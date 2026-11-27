@@ -234,7 +234,8 @@ static int fix_clustered_160(Cpu *c) {
 static int fix_ticks_100(Cpu *c) { c->x[9] = (uint64_t)rt_frame_ticks(*(const int64_t *)(uintptr_t)(c->x[19] + 0x240)); return 3; }
 static int fix_ticks_160(Cpu *c) { c->x[8] = (uint64_t)rt_frame_ticks(*(const int64_t *)(uintptr_t)(c->x[19] + 0x248)); return 3; }
 static int fix_frame_wait(Cpu *c) { (void)c; return rt_frame_wait() ? 2 : 0; }
-static int fix_vfr(Cpu *c) { rt_vfr_update(c->x[19]); return 0; }
+void rt_coop_frame(Cpu *c);  // (runtime/coop.c: co-op's game frame, on the game's main thread)
+static int fix_vfr(Cpu *c) { rt_vfr_update(c->x[19]); rt_coop_frame(c); return 0; }
 static int fix_persp_matrix(Cpu *c) { rt_persp_update(c->x[0]); return 0; }
 static int fix_persp_aspect(Cpu *c) { c->v[0] = rt_persp_aspect(c->x[0]); return 3; }
 // An actor's tag check (`if (!a) return 0; return hasTag(a->[0x570]->[0x88], hash)`) reached with the actor's +0x570

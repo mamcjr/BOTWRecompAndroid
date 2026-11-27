@@ -233,6 +233,11 @@ void rt_vfr_update(uint64_t vfr) {
     extern bool g_benchmark;
     extern void benchmark_vfr(void);
     if (g_benchmark) benchmark_vfr();  // (its held time and weather)
+    {   // co-op's game frame (runtime/coop.c): Recompiled from here; Native calls it from its VFR fix with the registers
+        extern bool native_on(void);
+        extern void rt_coop_frame(Cpu *c);
+        if (!native_on()) rt_coop_frame(kernel_current_cpu());
+    }
     if (!framepace_on()) return;
     static uint64_t last_t;
     static double real, given;  // seconds of real time and of game time handed out (only their gap matters)
