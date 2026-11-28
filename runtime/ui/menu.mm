@@ -17,6 +17,9 @@
 #include "option_rows.h"
 #include "imgui_internal.h"  // (NavCursorVisible)
 #include "osk.h"
+#include "coop_menu.h"
+extern "C" bool coop_draw_pending(void);  // (ui/coop_draw.mm: co-op names over heads, map arrows)
+extern "C" void coop_draw_overlay(void);
 #ifdef __APPLE__
 #include "imgui_impl_metal.h"
 #else
@@ -95,7 +98,7 @@ static void set_open(bool open) {
         extern int g_tab_request_ext;
         if (nfp_reader_state() == 1) g_tab_request_ext = 8;  // (the game looks for an amiibo: Controls, amiibo on top)
     }
-    else { settings_save(); osk_cancel(); g_text_busy = false; }
+    else { settings_save(); osk_cancel(); g_text_busy = false; coop_menu_leave(); }
 }
 
 static ImGuiKey key_from_scancode(SDL_Scancode sc) {
@@ -1178,6 +1181,7 @@ static void settings_icon(ImDrawList *dl, int id, ImVec2 c, float r, ImU32 col, 
         dl->AddLine(l, mid, col, t), dl->AddLine(rr, mid, col, t), dl->AddLine(mid, bot, col, t);
         break;
     }
+    case 11: coop_menu_icon(dl, c, r, col, t); break;  // (Multiplayer: ui/coop_menu.mm)
     case 9:
         dl->AddRect(ImVec2(c.x - r * 0.9f, c.y - r), ImVec2(c.x + r * 0.2f, c.y + r), col, 0, 0, t);
         dl->AddLine(ImVec2(c.x - r * 0.2f, c.y), ImVec2(c.x + r, c.y), col, t);
@@ -1230,6 +1234,7 @@ static void settings_page(int id, float scale, bool in_game, void (*prelaunch)(f
     case 9: tab_quit(scale, in_game); break;
 #ifdef __ANDROID__
     case 10: mods_tab_draw(scale); break;  // (ui/mods_tab.mm)
+    case 11: coop_menu_draw(scale, in_game); break;  // (ui/coop_menu.mm: co-op, 1.9.0 only)
 #endif
     }
 }
@@ -1246,14 +1251,19 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
     int ntabs = 0;
     if (prelaunch) tabs[ntabs++] = {"Prelaunch", -1, true};
     // ids (test hooks: LARECOMP_MENU_TAB) as in LAS Recomp, whose game-specific tabs (2-7) are gone
-    static const char *names[] = {"Video", "Audio", "", "", "", "", "", "", "Controls", "Quit", "Mods"};
+    static const char *names[] = {"Video", "Audio", "", "", "", "", "", "", "Controls", "Quit", "Mods", "Multiplayer"};
 #ifdef __ANDROID__
-    static const int order[] = {0, 1, 8, 10, 9};  // Video, Audio, Controls, Mods (runtime/mods.c), Quit
+    static const int order[] = {0, 1, 8, 10, 11, 9};  // Video, Audio, Controls, Mods (runtime/mods.c), Multiplayer, Quit
 #else
     static const int order[] = {8, 0, 1, 9};  // Controls, Video, Audio, Quit
 #endif
     for (int i : order)  // (Quit: in game only - the start screen has its own QUIT)
-        if (i != 9 || !prelaunch) tabs[ntabs++] = {names[i], i, true};
+        if (i != 9 || !prelaunch) {
+#ifdef __ANDROID__
+            if (i == 11 && !coop_menu_available()) continue;  // (co-op: 1.9.0 only)
+#endif
+            tabs[ntabs++] = {names[i], i, true};
+        }
 #ifdef __ANDROID__
     // The Sheikah look (design/sheikah-settings-v1): the window's gold frame with cut corners, the eye over the title,
     // the pages as tabs along the top (an icon and the name, the open one underlined in cyan), the page (option rows
@@ -1541,7 +1551,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
 #else
     bool touch = false;
 #endif
-    if (!open && !kbd && !g_settings.show_fps && !touch) {
+    if (!open && !kbd && !g_settings.show_fps && !touch && !coop_draw_pending()) {
         if (g_inited) { pthread_mutex_lock(&q_lock); q_events.clear(); pthread_mutex_unlock(&q_lock); }
         return;
     }
@@ -1610,6 +1620,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
         touch_controls_draw(io.DisplaySize, g_font_big ? g_font_big : ImGui::GetFont());
     }
 #endif
+    if (!open && !kbd) coop_draw_overlay();  // (the other players' names and map arrows, under the menu)
     if (open) {
         // dim the game behind the menu
         ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(0, 0, 0, 110));

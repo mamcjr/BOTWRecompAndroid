@@ -237,6 +237,8 @@ static int fix_frame_wait(Cpu *c) { (void)c; return rt_frame_wait() ? 2 : 0; }
 void rt_coop_frame(Cpu *c);  // (runtime/coop.c: co-op's game frame, on the game's main thread)
 static int fix_vfr(Cpu *c) { rt_vfr_update(c->x[19]); rt_coop_frame(c); return 0; }
 static int fix_persp_matrix(Cpu *c) { rt_persp_update(c->x[0]); return 0; }
+void rt_coop_lookat(uint64_t cam);  // (coop_looks.inc: the view camera's eye and look point, for names over heads)
+static int fix_lookat(Cpu *c) { rt_coop_lookat(c->x[0]); return 0; }
 static int fix_persp_aspect(Cpu *c) { c->v[0] = rt_persp_aspect(c->x[0]); return 3; }
 // An actor's tag check (`if (!a) return 0; return hasTag(a->[0x570]->[0x88], hash)`) reached with the actor's +0x570
 // still null - a rune's target (Magnesis, Stasis) being made or let go: the game read address 0x88 and Native mode
@@ -540,6 +542,7 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {190, 0x7000e9487c, 0, 0xa9bd7bfd, fix_frame_wait, "frame wait"},
     {190, 0x700151d494, 0, 0xb9407a68, fix_vfr, "VFR ratio"},
     {190, 0x7000eb4a44, 0, 0xbd409800, fix_persp_matrix, "projection matrix"},
+    {190, 0x7000eb2d5c, 0, 0x2d470801, fix_lookat, "view camera (co-op names)"},
     {190, 0x7000eb4a28, 0, 0xbd40b000, fix_persp_aspect, "projection aspect"},
     {190, 0x700120bc48, 0, 0xf9404500, fix_tag_null, "tag check, no target yet"},
 };

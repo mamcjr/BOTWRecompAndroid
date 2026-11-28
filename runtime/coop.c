@@ -31,6 +31,7 @@
 #include "cpu.h"
 #include "hle.h"
 #include "rt.h"
+#include "settings.h"
 
 // 1.9.0's canonical addresses (0x7000000000 + offset) -> where main is in this run's guest window (rt.h: it moves on
 // Android)
@@ -99,6 +100,11 @@ static const struct { uint64_t addr; uint32_t word; } expect[] = {
     {A_MATERIAL_GROUPS, 0xb9403828},  // ldr w8, [x1, #0x38]
     {A_EQUIP_GET, 0xa9bd7bfd},     // stp x29, x30, [sp, #-0x30]!
     {A_ACTOR_TYPE, 0xa9bf7bfd},    // stp x29, x30, [sp, #-0x10]!
+    // the other players on the map (coop_map.inc)
+    {0x7000d8aaa0ull, 0xa9bd7bfd},  // map icon place: stp x29, x30, [sp, #-0x30]!
+    {0x7000d7b8e4ull, 0xb9403c08},  // map icon dirty: ldr w8, [x0, #0x3c]
+    {0x7000d7b7a4ull, 0xb9403c08},  // map icon delete: ldr w8, [x0, #0x3c]
+    {0x7000d8ad10ull, 0xb9861009},  // map icon refresh free: ldrsw x9, [x0, #0x610]
 };
 
 static bool in_window(uint64_t a) { return a >= GUEST_LO && a < GUEST_HI; }
@@ -218,11 +224,22 @@ static int armor_count, gear_count;
 static const char *as_names[COOP_AS_NAME_COUNT], *as_strings[COOP_AS_STRING_COUNT];
 static int as_count, str_count;
 
+// Co-op wanted at this boot of the game: the environment (launchers, tests) or the menu's "Enable co-op"
+// (settings coop_enabled, ui/coop_menu.mm). Taken once per boot and kept: the overlay (fs.c) is built from it at boot,
+// and the menu offers the restart while the setting and this differ.
+static int coop_wanted_latch = -1;
 bool rt_coop_wanted(void) {
-    const char *port = getenv("SAVAGEWIND_COOP_PORT"), *peer = getenv("SAVAGEWIND_COOP_PEER");
-    const char *ov = getenv("LARECOMP_COOP_OVERLAY");
-    return ((port && *port) || (peer && *peer)) && !(ov && !strcmp(ov, "0"));
+    if (coop_wanted_latch < 0) {
+        const char *port = getenv("SAVAGEWIND_COOP_PORT"), *peer = getenv("SAVAGEWIND_COOP_PEER");
+        const char *ov = getenv("LARECOMP_COOP_OVERLAY");
+        extern void settings_load(void);
+        settings_load();  // (once; fs.c may ask before main.c loads them)
+        bool env = (port && *port) || (peer && *peer);
+        coop_wanted_latch = (env || g_settings.coop_enabled) && !(ov && !strcmp(ov, "0"));
+    }
+    return coop_wanted_latch;
 }
+RT_ON_RESET(coop_wanted_reset) { coop_wanted_latch = -1; }  // (a reboot takes the setting again)
 
 // A table file: line 1 its format's name, then one entry per line (the first is "", index 0)
 static int table_load(const char *path, char **data, const char **out, int cap) {
@@ -1041,6 +1058,10 @@ static void figure_animate(Cpu *c, int f, bool resync) {
     phase_lock(c, f);
 }
 
+// name tags, the map arrows, the death rule (runtime/coop_looks.inc, coop_map.inc; drawn by ui/coop_draw.mm)
+#include "coop_looks.inc"
+#include "coop_map.inc"
+
 static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     net_frames++;
     uint32_t area = local_area();
@@ -1114,6 +1135,9 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
         gear_frame(c, f, &r, pinfo);
         figure_animate(c, f, resync);
     }
+    tags_frame(pinfo);
+    revive_frame(pinfo, p, area);
+    map_frame(c, pinfo, area);
     if (net_frames % 300 == 0) {
         uint32_t sent = 0, received = 0;
         bool known = false;
@@ -1141,7 +1165,10 @@ void rt_coop_frame(Cpu *c) {
     if (!c || (!spawn && !coop_net_on()) || !code_matches()) return;
     float p[3];
     uint64_t pinfo = player_pos(p);
-    if (!pinfo) return;
+    if (!pinfo) {  // (loading, or the title screen)
+        revive_world_gone(), map_not_in_world(), tags_store(NULL, 0);
+        return;
+    }
     if (spawn) p0_frame(c, spawn, pinfo, p);
     if (coop_net_on()) {
         uint64_t t0 = plat_now_ns();
@@ -1159,4 +1186,5 @@ RT_ON_RESET(coop_reset) {
     equip_out = bone_mem = 0, memset(my_armor, 0, sizeof my_armor), memset(held, 0, sizeof held);
     create_mem = anim_mem = 0, code_ok = -1, net_frames = last_speed_frame = 0;
     memset(as_inst_last, 0, sizeof as_inst_last), memset(as_idx_last, 0, sizeof as_idx_last);
+    looks_reset(), map_reset();
 }

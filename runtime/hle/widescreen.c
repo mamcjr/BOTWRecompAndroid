@@ -144,6 +144,8 @@ static bool trig_scaled_match(const VertProj *e, const float *p) {
 
 void rt_persp_update(uint64_t proj) {
     atomic_store_explicit(&g_hooked, true, memory_order_release);
+    extern void rt_coop_persp(uint64_t proj);  // (coop_looks.inc: the world projection, for names over heads)
+    rt_coop_persp(proj);
     if (!proj || !widescreen_allowed()) return;
     float shape = load_shape();
     float *p = (float *)(uintptr_t)(proj + 0x98);  // near, far, fovy, sin, cos, tan, aspect (+0xB0)

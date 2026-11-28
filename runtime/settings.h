@@ -115,6 +115,13 @@ typedef struct {
     bool aspect_asked;   // the start screen's one-time "authentic 16:9 or unlocked?" question was answered
     bool menu_tip_seen;  // the start screen's one-time "how to open the menu" note was shown (first PLAY ever)
     char mods_off[512];  // game mods turned off (runtime/mods.c: their folder names, separated by '|')
+    // Co-op (runtime/ui/coop_menu.mm; game 1.9.0 only). coop_enabled: the co-op actor overlay is built at boot, so
+    // rt_coop_wanted() (coop.c) must honour it; coop_tint: COOP_TINT_*; coop_port: the room's port when hosting;
+    // coop_name: the nickname (UTF-8, COOP_NAME_LEN); coop_addr: the last address joined. No password is stored.
+    bool coop_enabled;
+    int coop_tint, coop_port;
+    char coop_name[24];
+    char coop_addr[128];
 } Settings;
 
 extern Settings g_settings;

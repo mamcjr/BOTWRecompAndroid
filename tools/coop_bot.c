@@ -9,6 +9,10 @@
 //     -d  delay in game frames, 30 a second (default 15)          -t  stop after this many seconds (default: never)
 //   coop_bot -H PORT [-c CODE] [-n NAME] [-t SECONDS]: hosts a room and walks a 3 m circle around the origin (area 1),
 //     state only - the bot's own self-test: a second bot joined to it on 127.0.0.1 copies it.
+//   coop_bot -D [-t SECONDS]: only listens for LAN room beacons (default 5 s) and prints the rooms it hears (one line a
+//     second); exit code 0 when at least one was heard, 1 otherwise.
+// A guest whose name another player in the room already uses is refused by the host: the bot prints the reason and
+// exits with code 3.
 // Build and run (Linux / WSL): sh tools/coop_bot.sh 192.168.1.4 -c P1TESTE
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
@@ -40,9 +44,11 @@ int main(int argc, char **argv) {
     int follow = 0, delay = 15;
     float dx = 1.5f, dz = 0;
     double seconds = 0;
+    bool discover = false;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (a[0] != '-') { peer = a; continue; }
+        if (!strcmp(a, "-D")) { discover = true; continue; }
         if (!v) { fprintf(stderr, "coop_bot: %s needs a value\n", a); return 2; }
         i++;
         if (!strcmp(a, "-c")) code = v;
@@ -54,6 +60,27 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-t")) seconds = atof(v);
         else if (!strcmp(a, "-H")) host_port = v;
         else { fprintf(stderr, "coop_bot: unknown option %s\n", a); return 2; }
+    }
+    if (discover) {  // (listen for room beacons only: the co-op network itself does not start)
+        double span = seconds > 0 ? seconds : 5, t0 = now_s();
+        int heard = 0;
+        signal(SIGINT, on_signal), signal(SIGTERM, on_signal);
+        coop_net_discover(true);
+        while (!stop && now_s() - t0 < span) {
+            struct timespec ts = {1, 0};
+            nanosleep(&ts, NULL);
+            CoopRoom rooms[8];
+            int n = coop_net_rooms(rooms, 8);
+            for (int k = 0; k < n; k++)
+                printf("coop_bot: room \"%s\" at %s:%d, %d/%d players, %s, %s, %.1f s ago\n", rooms[k].name, rooms[k].addr,
+                       rooms[k].port, rooms[k].players, rooms[k].max_players, rooms[k].needs_code ? "code needed" : "open",
+                       rooms[k].same_build ? "same build" : "other build", rooms[k].age_s);
+            if (!n) printf("coop_bot: no room heard yet\n");
+            if (n) heard = n;
+            fflush(stdout);
+        }
+        coop_net_discover(false);
+        return heard ? 0 : 1;
     }
     if ((!peer && !host_port) || follow < 0 || follow >= COOP_MAX_PLAYERS || delay < 0 || delay > DELAY_MAX) {
         fprintf(stderr, "usage: coop_bot HOST_IP[:PORT] [-c CODE] [-n NAME] [-f PID] [-x DX] [-z DZ] [-d FRAMES 0..%d] "
@@ -107,6 +134,11 @@ int main(int argc, char **argv) {
             memset(&s.stasisfx, 0, sizeof s.stasisfx);
             coop_net_set_local(&s);
             if (hist_tree[j]) coop_net_set_astree(&hist_t[j]);
+        }
+        if (coop_net_name_taken()) {  // (the host refused our name; the network is stopped already)
+            printf("coop_bot: refused: %s\n", coop_net_error());
+            fflush(stdout);
+            return 3;
         }
         int id = coop_net_my_id();
         if (id != id_said) printf("coop_bot: we are player %d\n", id), id_said = id;

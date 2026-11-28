@@ -403,6 +403,29 @@ _Static_assert(sizeof(CoopChallenge) == 24 && sizeof(CoopChallenge) < sizeof(Coo
                sizeof(CoopChallenge) < sizeof(CoopEventPacket) && sizeof(CoopChallenge) < sizeof(CoopNamePacket) &&
                sizeof(CoopChallenge) < sizeof(CoopPosePacket) && sizeof(CoopChallenge) < sizeof(CoopAsTreePacket),
                "challenge is distinct and smaller than a state datagram");
+// (BOTWRecompAndroid, 2026-11-28) The host refuses a guest: a small tagged datagram ("SWCX", 32 B, host -> guest). A
+// build that does not know it ignores it (its size matches no other kind), so a PC Savage Wind Co-op peer still
+// interoperates; such a guest is simply not told why (and a PC host does not check names at all).
+#define COOP_REFUSE_MAGIC 0x58435753u  // "SWCX"
+enum { COOP_REFUSE_NAME_TAKEN = 1 };
+typedef struct {
+    uint32_t magic;
+    uint8_t version, reason, pad[2];  // reason: COOP_REFUSE_*
+    uint64_t session, echo;           // the host's session, and the refused guest's (it ignores any other)
+    uint64_t pad2;
+} CoopRefuse;
+_Static_assert(sizeof(CoopRefuse) == 32 && sizeof(CoopRefuse) != sizeof(CoopChallenge), "co-op refusal wire layout");
+// LAN room beacon ("SWCR": the same four letters as the ragdoll pose, but it only travels to UDP COOP_DISCOVERY_PORT,
+// untagged: a listener does not know the room's code, and the code is never sent, only whether there is one).
+#define COOP_BEACON_MAGIC 0x52435753u  // "SWCR"
+#define COOP_BEACON_CODE 1u            // flags: the room needs a join code
+typedef struct {
+    uint32_t magic;
+    uint8_t version, players, max_players, flags;
+    uint16_t port, pad;
+    char name[COOP_NAME_LEN];  // the host's player name, NUL-terminated UTF-8 (coop_name_ok)
+} CoopBeacon;
+_Static_assert(sizeof(CoopBeacon) == 12 + COOP_NAME_LEN, "co-op beacon wire layout");
 // (protocol 80, coop-fauna) The host's small animals near the guest: an eighth datagram kind, host -> partner only.
 #define COOP_FAUNA_MAGIC 0x46435753u  // "SWCF"
 typedef struct {
@@ -571,6 +594,7 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static CoopState local;
 static uint32_t sent, received;
 static uint8_t sent_weather, sent_moon_day;
+static volatile bool refuse_pending;  // (guest) the host refused our name: the thread ends; coop_net_name_taken stops us
 static bool running, have_peer, host_mode;  // host_mode: no SAVAGEWIND_COOP_PEER, the peer is whoever calls
 static struct sockaddr_in peer;
 static CoopSocket sock = COOP_BAD_SOCKET;
@@ -759,7 +783,7 @@ void coop_net_stats(uint32_t *s, uint32_t *r, bool *peer_known) {
     pthread_mutex_unlock(&lock);
 }
 
-bool coop_net_on(void) { return running; }
+bool coop_net_on(void) { return running && !refuse_pending; }
 
 static CoopEnemyDamage local_enemies[COOP_ENEMY_LOCAL_MAX];  // (n6: the host's list may be longer than a packet)
 static uint16_t enemy_generation;
@@ -2156,6 +2180,7 @@ static uint64_t sim_next(void) {
 static void handle_datagram(const unsigned char *wire, int n, struct sockaddr_in from);
 static void send_local(uint32_t *seq);
 static void send_names(uint64_t now);
+static void send_beacon(uint64_t now);
 static volatile bool stop_req;  // coop_net_stop: the thread ends at its next turn
 static pthread_t net_tid;
 
@@ -2179,7 +2204,7 @@ static void *net_thread(void *arg) {
     (void)arg;
     uint32_t seq = 0;
     uint64_t next_send = 0;
-    while (!stop_req) {
+    while (!stop_req && !refuse_pending) {
         // wait for a packet, at most until the next send (or the next held packet's release)
         uint64_t now = plat_now_ns(), until = next_send, held = sim_next();
         if (held && held < until) until = held;
@@ -2223,6 +2248,7 @@ static void *net_thread(void *arg) {
         next_send = now + SEND_INTERVAL_MS * 1000000ull;
         send_local(&seq);
         send_names(now);
+        send_beacon(now);
     }
     return NULL;
 }
@@ -2518,6 +2544,56 @@ static void update_peer_tint(int pid, uint8_t tint) {
     LOG("[coop] player %d's tunic colour: %d\n", pid, (int)tint);
 }
 
+// (BOTWRecompAndroid) Unique names in a room. Case-insensitive for ASCII; "" is never a clash.
+static bool name_eq(const char *a, const char *b) {
+    for (; *a && *b; a++, b++) {
+        unsigned char x = (unsigned char)*a, y = (unsigned char)*b;
+        if (x >= 'A' && x <= 'Z') x += 32;
+        if (y >= 'A' && y <= 'Z') y += 32;
+        if (x != y) return false;
+    }
+    return *a == *b;
+}
+// (host, lock held) Does another player (the host, or a guest heard within CONN_LIVE_NS: a crashed phone rejoining
+// under the same name is not blocked by its old slot for long) already use this name?
+static bool name_in_use(const char *name, int pid, uint64_t now) {
+    if (!name[0]) return false;
+    if (pid != 0 && name_eq(name, local_name)) return true;
+    for (int g = 1; g < COOP_MAX_PLAYERS; g++)
+        if (g != pid && conn[g].used && conn[g].session && now - conn[g].last_ns <= CONN_LIVE_NS && names[g][0] &&
+            name_eq(name, names[g])) return true;
+    return false;
+}
+#define REFUSED_KEEP 8
+static uint64_t refused_session[REFUSED_KEEP];  // (host) guests told "name taken": told again if they keep sending
+static unsigned refused_next;
+static bool refused_has(uint64_t session) {
+    for (int i = 0; i < REFUSED_KEEP; i++) if (refused_session[i] == session) return true;
+    return false;
+}
+static void send_refuse(const struct sockaddr_in *to, uint64_t guest_session, int reason) {
+    CoopRefuse r = {.magic = COOP_REFUSE_MAGIC, .version = COOP_VERSION, .reason = (uint8_t)reason,
+                    .session = local_session, .echo = guest_session};
+    coop_sendto(sock, &r, (int)sizeof r, to);
+}
+// (host, lock held) Guest g's name is taken: tell it, forget it, and never admit that session again.
+static void host_refuse_name(int g) {
+    LOG("[coop] player %d (%s:%d) refused: the name \"%s\" is already in use\n", g, inet_ntoa(conn[g].addr.sin_addr),
+        ntohs(conn[g].addr.sin_port), names[g]);
+    uint64_t session = conn[g].session;
+    send_refuse(&conn[g].addr, session, COOP_REFUSE_NAME_TAKEN);
+    refused_session[refused_next++ % REFUSED_KEEP] = session;
+    retire(session);
+    conn[g].used = false;
+    view_reset(g);
+    link_reset(g), names_forget(g);
+    names[g][0] = 0, tints[g] = 0, pings[g] = -1;
+    if (g == partner_pid) {  // (back to a host nobody has joined yet: the next guest becomes the world partner)
+        partner_pid = -1, have_peer = false;
+        world_reset();
+    }
+}
+
 static void take_names(const CoopNamePacket *p, const struct sockaddr_in *from) {
     uint64_t now = plat_now_ns();
     if (p->echo != local_session) return;
@@ -2526,6 +2602,11 @@ static void take_names(const CoopNamePacket *p, const struct sockaddr_in *from) 
         for (int i = 1; i < COOP_MAX_PLAYERS && g < 0; i++)
             if (conn_recent(i, now) && conn[i].session == p->session && same_addr(&conn[i].addr, from)) g = i;
         if (g < 0) return;
+        if (p->count >= 1 && name_in_use(p->e[0].name, g, now)) {
+            memcpy(names[g], p->e[0].name, COOP_NAME_LEN);  // (for the log line)
+            host_refuse_name(g);
+            return;
+        }
         if (p->count >= 1) update_peer_name(g, p->e[0].name, now), update_peer_tint(g, p->e[0].tint);
         int r = rtt_ms(p, now);
         if (r >= 0) pings[g] = r;
@@ -2663,6 +2744,19 @@ static void handle_datagram(const unsigned char *wire, int n, struct sockaddr_in
         }
         return;
     }
+    if (n == (int)sizeof(CoopRefuse)) {  // (BOTWRecompAndroid) the host turns us away: only from our host, our session
+        CoopRefuse rf;
+        memcpy(&rf, wire, sizeof rf);
+        pthread_mutex_lock(&lock);
+        if (!host_mode && have_peer && same_addr(&from, &peer) && rf.magic == COOP_REFUSE_MAGIC &&
+            rf.version == COOP_VERSION && !rf.pad[0] && !rf.pad[1] && !rf.pad2 && rf.echo == local_session &&
+            rf.reason == COOP_REFUSE_NAME_TAKEN && !refuse_pending) {
+            LOG("[coop] the host refused our name: already in use in this room\n");
+            refuse_pending = true;
+        }
+        pthread_mutex_unlock(&lock);
+        return;
+    }
     if (n == (int)sizeof(CoopChallenge)) {
         CoopChallenge c;
         memcpy(&c, wire, sizeof c);
@@ -2787,7 +2881,8 @@ static void handle_datagram(const unsigned char *wire, int n, struct sockaddr_in
         uint64_t now = plat_now_ns();
         int pid = -1;
         if (host_mode) {
-            if (!session_retired(p.session) && host_confirm(&from, &p, now))
+            if (refused_has(p.session)) send_refuse(&from, p.session, COOP_REFUSE_NAME_TAKEN);  // (lost the first one)
+            else if (!session_retired(p.session) && host_confirm(&from, &p, now))
                 pid = host_admit(&from, &p, now);
         } else if (have_peer && same_addr(&from, &peer) && p.echo == local_session) {
             // Guest: only the host. A new host session (the host restarted) starts everything again.
@@ -3073,6 +3168,9 @@ bool coop_net_env_config(CoopNetConfig *c) {
 static bool env_driven;
 static char room_code[sizeof ((CoopNetConfig *)0)->code];
 static int local_join_port;
+static bool beacon_ok;  // (host) announce the room on the LAN: not a loopback / split-screen room
+static int bound_port;  // the UDP port the room listens on
+static bool name_taken;  // the host refused our name (until the next coop_net_start)
 static bool split_room;
 const char *coop_net_room_code(void) { return running && host_mode ? room_code : ""; }
 int coop_net_local_join_port(void) { return running && host_mode ? local_join_port : 0; }
@@ -3100,7 +3198,8 @@ static bool random_bytes(void *out, size_t n) {
 }
 static char start_error[160];
 bool coop_net_env_driven(void) { return running && env_driven; }
-const char *coop_net_error(void) { return start_error; }
+static void reap_refused(void);
+const char *coop_net_error(void) { reap_refused(); return start_error; }
 bool coop_menu_on(void) {
     static int on = -1;
     if (on < 0) on = !(getenv("SAVAGEWIND_COOP_MENU") && !strcmp(getenv("SAVAGEWIND_COOP_MENU"), "0"));
@@ -3126,8 +3225,11 @@ static bool resolve_v4(const char *host, struct in_addr *out) {
     return true;
 }
 
+static void reap_refused(void);
 bool coop_net_start(const CoopNetConfig *cfg) {
+    reap_refused();  // (a refused guest's stopped network is cleaned up first)
     start_error[0] = 0;
+    name_taken = false, refuse_pending = false;
     if (running) { snprintf(start_error, sizeof start_error, "already started"); return false; }
     if (!cfg || (cfg->mode != COOP_MODE_HOST && cfg->mode != COOP_MODE_JOIN)) {
         snprintf(start_error, sizeof start_error, "solo: nothing to start");
@@ -3221,6 +3323,12 @@ bool coop_net_start(const CoopNetConfig *cfg) {
     local_join_port = host_mode && (a.sin_addr.s_addr == htonl(INADDR_ANY) ||
                       a.sin_addr.s_addr == htonl(INADDR_LOOPBACK)) ? port : 0;
     split_room = cfg->loopback;
+    bound_port = port;
+    beacon_ok = host_mode && !cfg->loopback && (ntohl(a.sin_addr.s_addr) >> 24) != 127;
+    if (beacon_ok) {  // (the LAN room beacon goes out of this socket)
+        int one = 1;
+        setsockopt(sock, SOL_SOCKET, SO_BROADCAST, (const char *)&one, sizeof one);
+    }
     stop_req = false;
     sent_weather = sent_moon_day = 0;
     if (pthread_create(&net_tid, NULL, net_thread, NULL)) {
@@ -3247,7 +3355,7 @@ void coop_net_stop(void) {
     stop_req = true;
     pthread_join(net_tid, NULL);
     pthread_mutex_lock(&lock);
-    running = false, env_driven = false;
+    running = false, env_driven = false, beacon_ok = false, refuse_pending = false;
     coop_close(sock);
     sock = COOP_BAD_SOCKET;
     retire(peer_session);
@@ -3263,4 +3371,184 @@ void coop_net_stop(void) {
     room_code[0] = 0;
     pthread_mutex_unlock(&lock);
     LOG("[coop] network stopped (left the co-op session)\n");
+}
+
+// ---- (BOTWRecompAndroid, 2026-11-28) a guest the host refused: stop the network, say why
+static pthread_mutex_t reap_lock = PTHREAD_MUTEX_INITIALIZER;
+static void reap_refused(void) {
+    if (!refuse_pending) return;
+    pthread_mutex_lock(&reap_lock);
+    if (refuse_pending && running) {
+        coop_net_stop();  // (the thread already ended itself; this joins it and forgets the session)
+        name_taken = true;
+        snprintf(start_error, sizeof start_error, "That name is already in use in this room");
+    }
+    refuse_pending = false;
+    pthread_mutex_unlock(&reap_lock);
+}
+bool coop_net_name_taken(void) {
+    reap_refused();
+    return name_taken;
+}
+
+// ---- (BOTWRecompAndroid, 2026-11-28) LAN room discovery
+#ifdef __ANDROID__
+void plat_multicast_lock(bool on);  // runtime/platform/android.c: WifiManager.MulticastLock, needed to hear broadcasts
+#endif
+#define BEACON_EVERY_NS 1000000000ull
+#define ROOM_LIVE_NS 4000000000ull
+#define DISC_ROOMS 16
+
+// (host, net thread) Once a second, while there is room for another player: the room's beacon, UDP broadcast to
+// 255.255.255.255:COOP_DISCOVERY_PORT. SAVAGEWIND_COOP_BEACON_TO=<ipv4> (tests only: WSL2 does not loop broadcasts
+// back) sends it there too.
+static void send_beacon(uint64_t now) {
+    static uint64_t next_ns;
+    if (now < next_ns) return;
+    next_ns = now + BEACON_EVERY_NS;
+    CoopBeacon b;
+    memset(&b, 0, sizeof b);
+    pthread_mutex_lock(&lock);
+    bool ok = running && host_mode && beacon_ok && bound_port > 0 && bound_port < 65536;
+    int players = 0;
+    if (ok) {
+        uint8_t m = players_now(now);
+        for (int i = 0; i < COOP_MAX_PLAYERS; i++) players += (m >> i) & 1;
+        ok = players < COOP_MAX_PLAYERS;
+        b.magic = COOP_BEACON_MAGIC, b.version = COOP_VERSION, b.players = (uint8_t)players;
+        b.max_players = COOP_MAX_PLAYERS, b.flags = room_code[0] ? COOP_BEACON_CODE : 0;
+        b.port = (uint16_t)bound_port;
+        memcpy(b.name, local_name, COOP_NAME_LEN);
+    }
+    pthread_mutex_unlock(&lock);
+    if (!ok) return;
+    struct sockaddr_in to = {0};
+    to.sin_family = AF_INET, to.sin_port = htons(COOP_DISCOVERY_PORT), to.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    sendto(sock, (const char *)&b, sizeof b, 0, (const struct sockaddr *)&to, sizeof to);
+    const char *extra = getenv("SAVAGEWIND_COOP_BEACON_TO");
+    if (extra && *extra && inet_pton(AF_INET, extra, &to.sin_addr) == 1)
+        sendto(sock, (const char *)&b, sizeof b, 0, (const struct sockaddr *)&to, sizeof to);
+}
+
+typedef struct {
+    bool used;
+    uint32_t ip;     // network order
+    CoopRoom room;
+    uint64_t at_ns;  // last beacon
+} DiscRoom;
+static pthread_mutex_t disc_lock = PTHREAD_MUTEX_INITIALIZER;
+static DiscRoom disc_room[DISC_ROOMS];
+static CoopSocket disc_sock = COOP_BAD_SOCKET;
+static pthread_t disc_tid;
+static bool disc_on;
+static volatile bool disc_stop;
+
+// Untrusted input: every field is checked before it is kept.
+static void disc_take(const unsigned char *w, int n, const struct sockaddr_in *from) {
+    if (n != (int)sizeof(CoopBeacon)) return;
+    CoopBeacon b;
+    memcpy(&b, w, sizeof b);
+    if (b.magic != COOP_BEACON_MAGIC || b.pad || (b.flags & ~COOP_BEACON_CODE) || b.port < 1024 ||
+        b.max_players < 1 || b.max_players > COOP_MAX_PLAYERS || b.players < 1 || b.players > b.max_players ||
+        !memchr(b.name, 0, COOP_NAME_LEN) || !coop_name_ok(b.name))
+        return;
+    uint64_t now = plat_now_ns();
+    pthread_mutex_lock(&disc_lock);
+    int slot = -1, oldest = 0;
+    for (int i = 0; i < DISC_ROOMS; i++) {
+        if (disc_room[i].used && disc_room[i].ip == from->sin_addr.s_addr && disc_room[i].room.port == b.port) { slot = i; break; }
+        if (!disc_room[i].used) { if (slot < 0 || disc_room[slot].used) slot = i; }
+        else if (disc_room[i].at_ns < disc_room[oldest].at_ns) oldest = i;
+    }
+    if (slot < 0) slot = oldest;
+    DiscRoom *r = &disc_room[slot];
+    memset(r, 0, sizeof *r);
+    r->used = true, r->ip = from->sin_addr.s_addr, r->at_ns = now;
+    memcpy(r->room.name, b.name, COOP_NAME_LEN);
+    inet_ntop(AF_INET, &from->sin_addr, r->room.addr, sizeof r->room.addr);
+    r->room.port = b.port, r->room.players = b.players, r->room.max_players = b.max_players;
+    r->room.needs_code = (b.flags & COOP_BEACON_CODE) != 0, r->room.same_build = b.version == COOP_VERSION;
+    pthread_mutex_unlock(&disc_lock);
+}
+
+static void *disc_thread(void *arg) {
+    (void)arg;
+    while (!disc_stop) {
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(disc_sock, &fds);
+        struct timeval tv = {0, 200000};
+        if (select((int)disc_sock + 1, &fds, NULL, NULL, &tv) <= 0) continue;
+        unsigned char w[128];
+        struct sockaddr_in from;
+        socklen_t fl = sizeof from;
+        int n = (int)recvfrom(disc_sock, (char *)w, sizeof w, 0, (struct sockaddr *)&from, &fl);
+        if (n > 0 && from.sin_family == AF_INET) disc_take(w, n, &from);
+    }
+    return NULL;
+}
+
+void coop_net_discover(bool on) {
+    if (on == disc_on) return;
+    if (!on) {
+        disc_stop = true;
+        pthread_join(disc_tid, NULL);
+        coop_close(disc_sock);
+        disc_sock = COOP_BAD_SOCKET;
+        disc_on = false;
+        pthread_mutex_lock(&disc_lock);
+        memset(disc_room, 0, sizeof disc_room);
+        pthread_mutex_unlock(&disc_lock);
+#ifdef __ANDROID__
+        plat_multicast_lock(false);
+#endif
+        return;
+    }
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa)) return;
+#endif
+#ifdef __ANDROID__
+    plat_multicast_lock(true);
+#endif
+    CoopSocket s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    bool ok = s != COOP_BAD_SOCKET;
+    if (ok) {
+        int one = 1;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);
+#ifdef SO_REUSEPORT
+        setsockopt(s, SOL_SOCKET, SO_REUSEPORT, (const char *)&one, sizeof one);
+#endif
+        struct sockaddr_in a = {0};
+        a.sin_family = AF_INET, a.sin_addr.s_addr = htonl(INADDR_ANY), a.sin_port = htons(COOP_DISCOVERY_PORT);
+        ok = bind(s, (struct sockaddr *)&a, sizeof a) == 0;
+        if (!ok) LOG("[coop] cannot listen for rooms on UDP port %d\n", COOP_DISCOVERY_PORT);
+    }
+    disc_sock = s, disc_stop = false;
+    if (ok && pthread_create(&disc_tid, NULL, disc_thread, NULL)) ok = false;
+    if (!ok) {
+        if (s != COOP_BAD_SOCKET) coop_close(s);
+        disc_sock = COOP_BAD_SOCKET;
+#ifdef __ANDROID__
+        plat_multicast_lock(false);
+#endif
+        return;
+    }
+    disc_on = true;
+}
+
+int coop_net_rooms(CoopRoom *out, int max) {
+    int n = 0;
+    uint64_t now = plat_now_ns();
+    uint64_t at[DISC_ROOMS];
+    pthread_mutex_lock(&disc_lock);
+    for (int i = 0; i < DISC_ROOMS && out && n < max; i++) {
+        const DiscRoom *r = &disc_room[i];
+        if (!r->used || now - r->at_ns > ROOM_LIVE_NS) continue;
+        int k = n++;  // (insertion by newest first)
+        while (k > 0 && at[k - 1] < r->at_ns) out[k] = out[k - 1], at[k] = at[k - 1], k--;
+        out[k] = r->room, out[k].age_s = (now - r->at_ns) / 1e9, at[k] = r->at_ns;
+    }
+    pthread_mutex_unlock(&disc_lock);
+    return n;
 }

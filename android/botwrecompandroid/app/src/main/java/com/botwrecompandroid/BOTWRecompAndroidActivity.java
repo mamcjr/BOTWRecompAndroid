@@ -1315,6 +1315,31 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     // The game's vibration on the phone's (or a handheld's) own motor, where the controller has none (hle/input.c
     // input_rumble_apply, Controls > Vibration): a one-shot of ms at amplitude 1-255 the native side renews while the
     // game keeps vibrating, so a stalled game stops it; 0 stops it now.
+    // Co-op room discovery (runtime/coop_net.c coop_net_discover): Wi-Fi drops broadcast / multicast datagrams unless
+    // the app holds a MulticastLock. Taken while the multiplayer menu listens for rooms, released after.
+    private static android.net.wifi.WifiManager.MulticastLock multicastLock;
+
+    public static synchronized void setMulticastLock(boolean on) {
+        BOTWRecompAndroidActivity a = self;
+        if (a == null) return;
+        try {
+            if (on) {
+                if (multicastLock == null) {
+                    android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager)
+                        a.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                    if (wm == null) return;
+                    multicastLock = wm.createMulticastLock("botwrecomp-coop");
+                    multicastLock.setReferenceCounted(false);
+                }
+                if (!multicastLock.isHeld()) multicastLock.acquire();
+            } else if (multicastLock != null && multicastLock.isHeld()) {
+                multicastLock.release();
+            }
+        } catch (Throwable t) {
+            Log.w("BOTWRecompAndroid", "setMulticastLock: " + t);
+        }
+    }
+
     public static void vibrateDevice(int amplitude, int ms) {
         BOTWRecompAndroidActivity a = self;
         if (a == null) return;

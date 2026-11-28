@@ -308,6 +308,26 @@ typedef struct {
     float pos[3];
 } CoopLobbyEntry;
 int coop_net_lobby(CoopLobbyEntry *out, int max);  // us first, then the others the host knows of; count
+
+// (BOTWRecompAndroid, 2026-11-28) Rooms on the local network: a host announces its room on UDP COOP_DISCOVERY_PORT
+// (broadcast, about once a second: "SWCR" beacons) while it has room for more players; the multiplayer menu listens
+// while it is open. Android needs the Wi-Fi multicast lock to receive broadcasts (the activity takes it while
+// discovery is on).
+#define COOP_DISCOVERY_PORT 47001
+typedef struct {
+    char name[COOP_NAME_LEN];  // the host's player name ("" none)
+    char addr[64];             // the host's IPv4 address as text ("192.168.1.4")
+    int port;                  // the room's UDP port
+    int players, max_players;  // players in the room now (the host included), and at most
+    bool needs_code;           // a join code is set (the room is private: the code is its password)
+    bool same_build;           // the beacon's protocol is ours (a different build can't join)
+    double age_s;              // since its last beacon
+} CoopRoom;
+void coop_net_discover(bool on);                // start / stop listening for beacons (the menu, while it lists rooms)
+int coop_net_rooms(CoopRoom *out, int max);     // the rooms heard within the last 4 s, newest first; count
+// (2026-11-28) A guest whose name another player in the room already uses is refused by the host; the guest's
+// network stops and coop_net_error() says so. This is true after such a refusal (the menu asks for another name).
+bool coop_net_name_taken(void);
 void coop_net_set_local(const CoopState *s);
 bool coop_net_get_remote(CoopState *out, double *age_s);  // false until a packet arrived
 bool coop_net_get_host(CoopState *out, double *age_s, uint64_t *session);
