@@ -406,12 +406,12 @@ static void astree_send(uint64_t pinfo) {
 }
 
 static uint64_t anim_mem;  // guest SafeString + name for A_PLAY_AS (the game copies the name)
-static void play_as(Cpu *c, uint64_t actor, const char *name, int slot, int layer) {
+static bool play_as(Cpu *c, uint64_t actor, const char *name, int slot, int layer) {  // (the game's result)
     uint64_t as = LD64(actor + ACTOR_AS);
     size_t n = strlen(name);
-    if (!in_window(as) || n >= 0xc0) return;
+    if (!in_window(as) || n >= 0xc0) return false;
     if (!anim_mem) anim_mem = (uint64_t)(uintptr_t)hle_alloc(0x100);
-    if (!anim_mem) return;
+    if (!anim_mem) return false;
     memcpy((void *)(uintptr_t)(anim_mem + 0x40), name, n + 1);
     ST64(anim_mem, LD64(G(A_SAFESTRING_VT_SLOT)) + 0x10);
     ST64(anim_mem + 8, anim_mem + 0x40);
@@ -421,7 +421,9 @@ static void play_as(Cpu *c, uint64_t actor, const char *name, int slot, int laye
     memcpy(&c->v[0], &m1, 4), memcpy(&c->v[1], &m1, 4);
     c->x[0] = as, c->x[1] = anim_mem, c->x[2] = (uint64_t)slot, c->x[3] = (uint64_t)layer, c->x[4] = 1;
     guest_call(c, G(A_PLAY_AS));
+    bool ok = c->x[0] & 1;
     *c = saved;
+    return ok;
 }
 
 static void show_body(Cpu *c, uint64_t actor) {  // (every hideable material group of Link's model visible)
@@ -532,6 +534,7 @@ static float gear_near_m(int k) {  // (the paraglider's origin is above the head
 }
 
 typedef struct { uint64_t actor, unit; uint32_t id; float best; char name[32]; } Held;
+static uint8_t gear_bone_said[COOP_GEAR_COUNT];  // (the bone each piece was last sent on: logged when it changes)
 static Held held[COOP_GEAR_COUNT], held_find[COOP_GEAR_COUNT];
 static float bone_now[COOP_BONE_COUNT][12];
 static bool bone_have[COOP_BONE_COUNT];
@@ -615,9 +618,30 @@ static void gear_read(Cpu *c, uint64_t pa, CoopState *s) {
         memcpy(m, (void *)(uintptr_t)(held[k].actor + ACTOR_MTX), sizeof m);
         int b = nearest_bone(m, &d);
         if (b == COOP_BONE_NONE || d > gear_near_m(k) * 1.5f) continue;
+        // keep the bone it had unless another is clearly nearer (the Slate on the hip flipped Spine_2 / Pod_B at
+        // 0.33 / 0.35 m several times a second, 2026-11-28; upstream does the same)
+        static uint8_t prev_bone[COOP_GEAR_COUNT];
+        int pb = prev_bone[k];
+        if (pb != COOP_BONE_NONE && pb != b && pb < COOP_BONE_ROOT && bone_have[pb]) {
+            float dx = m[3] - bone_now[pb][3], dy = m[7] - bone_now[pb][7], dz = m[11] - bone_now[pb][11];
+            float dp = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (dp < d + 0.05f && !((pb == COOP_BONE_WEAPON_R || pb == COOP_BONE_WEAPON_L) && dp > 0.02f)) b = pb, d = dp;
+        }
+        prev_bone[k] = (uint8_t)b;
+        int nearest = b;
         // (on the back, the Pod bones are posed by the player's own code, not the clip: sent relative to the chest)
         if ((b == COOP_BONE_POD_A || b == COOP_BONE_POD_B) && k != COOP_GEAR_GLIDER && k != COOP_GEAR_SLATE && bone_have[COOP_BONE_SPINE_2])
             b = COOP_BONE_SPINE_2;
+        // (the paraglider, held over the head: relative to the chest too. Sent relative to a Pod bone it showed beside
+        // the other Link at body height, on its side, 2026-11-28: the avatar's Pods stay where the clip has them)
+        // Only while it is in a hand (gliding: 0.00 m from Weapon_R): after landing the game keeps it, hidden, near
+        // Link, and sent then it floated open behind the other Link (2026-11-28; upstream sends it only while gliding)
+        if (k == COOP_GEAR_GLIDER && nearest != COOP_BONE_WEAPON_R && nearest != COOP_BONE_WEAPON_L) continue;
+        if (k == COOP_GEAR_GLIDER && bone_have[COOP_BONE_SPINE_2] && !getenv("LARECOMP_COOP_GLIDER_NEAREST")) b = COOP_BONE_SPINE_2;
+        if (b != gear_bone_said[k]) {
+            LOG("[coop] our gear %d (%s) on %s, %.2f m from %s\n", k, held[k].name, bone_names[b], d, bone_names[nearest]);
+            gear_bone_said[k] = (uint8_t)b;
+        }
         // (a two-handed sword's wrist is turned away from the clip's: relative to the forearm it hangs right)
         if (k == COOP_GEAR_WEAPON && b == COOP_BONE_WEAPON_R && !strncmp(held[k].name, "Weapon_Lsword_", 14) && bone_have[COOP_BONE_ARM_R])
             b = COOP_BONE_ARM_R;
@@ -667,6 +691,7 @@ static void p0_frame(Cpu *c, const char *spawn, uint64_t pinfo, const float p[3]
 // ---- P1: the network and a stand-in figure per remote player
 #define FIGURES 3  // (4 players: us and 3 others)
 typedef struct { Owned o; char name[48], want_was[48], armor_was[32]; uint64_t retry_frame; int frames; } Pup;  // (an armor piece's puppet)
+typedef struct { uint16_t as; uint8_t seq, replays, ended_frames; bool idle; } EndGuard;  // (ended_guard)
 static struct {
     int pid;  // the player it stands for (-1: free)
     Owned o;
@@ -677,6 +702,8 @@ static struct {
     Pup gear[COOP_GEAR_COUNT];
     uint16_t as[AS_N];  // what it was told to play, per slot / layer
     uint8_t seq[AS_N];
+    EndGuard end;
+    const char *idle;   // (idle_frame: the idle clip it plays for its player's random idle, NULL: none)
 } fig[FIGURES];
 static uint64_t last_speed_frame;
 static float last_pos[3];
@@ -794,6 +821,105 @@ static bool armor_frame(Cpu *c, int f, const CoopState *r, uint64_t pinfo) {  //
     return ready;
 }
 
+// (diagnostic, 2026-11-28: during an idle the other Link's body moved while its hair, armor and gear stood still) what
+// a layer plays after a play: its record's AS name (the game's play returns nothing usable)
+static unsigned play_said;
+static void play_all(Cpu *c, int f, const char *name, int s, int l) {  // (the avatar and its ready armor puppets)
+    play_as(c, fig[f].o.actor, name, s, l);
+    const char *got = as_layer_name(as_layer_rec(fig[f].o.actor, s, l));
+    bool av_ok = !strcmp(got, name);
+    if (getenv("LARECOMP_COOP_ASLOG") && play_said < 400)
+        play_said++, LOG("[coop] player %d plays %s in %d.%d%s%s\n", fig[f].pid, name, s, l, av_ok ? "" : ": avatar has ", av_ok ? "" : got);
+    for (int k = 0; k < COOP_ARMOR_SLOTS; k++) {
+        if (!fig[f].pup[k].o.actor || fig[f].pup[k].frames < 6) continue;
+        play_as(c, fig[f].pup[k].o.actor, name, s, l);
+        const char *pg = as_layer_name(as_layer_rec(fig[f].pup[k].o.actor, s, l));
+        if (strcmp(pg, got) && play_said < 400)
+            play_said++, LOG("[coop] player %d: %s in %d.%d: avatar plays \"%s\", puppet %s plays \"%s\"\n", fig[f].pid, name, s, l,
+                             got, fig[f].pup[k].name, pg);
+    }
+}
+
+// The calm loop of an AS's family, for an avatar whose one-shot keeps ending (upstream astree_family_idle)
+static const char *family_idle(const char *n) {
+#define STARTS(p) (!strncmp(n, p, sizeof p - 1))
+    if (STARTS("WaterDive")) return "Fall";
+    if (STARTS("Swim")) return "SwimWait";
+    if (STARTS("Climb") || STARTS("WallOff")) return "ClimbWait";
+    if (STARTS("Ladder")) return "LadderWait";
+    if (STARTS("Squat")) return "SquatWait";
+    if (STARTS("Jump") || strstr(n, "Fall") || STARTS("SkyDive") || STARTS("Parashawl")) return "Fall";
+#undef STARTS
+    return "Wait";
+}
+
+// A one-shot that ENDED on the avatar while its player still plays it leaves the layer with no instance (+0x18 == 0),
+// and the avatar shows Link's bind pose: arms spread (upstream astree_ended_guard, 2026-11-11; here 2026-11-28: the
+// other Link glided arms spread instead of holding the paraglider). The body layers (slot 0 and 1, layer 0) are
+// played again, at most twice per AS received, after a grace of 3 frames; then the family's calm loop holds until the
+// player's state changes. LARECOMP_COOP_NO_ENDGUARD: off.
+static void ended_guard(Cpu *c, int f) {
+    static int on = -1;
+    static unsigned said;
+    if (on < 0) on = !getenv("LARECOMP_COOP_NO_ENDGUARD");
+    const int l0 = 0, u0 = COOP_AS_LAYERS;
+    uint16_t as0 = fig[f].as[l0];
+    if (!on || !as0 || as0 >= as_count) return;
+    EndGuard *e = &fig[f].end;
+    if (e->as != as0 || e->seq != fig[f].seq[l0]) memset(e, 0, sizeof *e), e->as = as0, e->seq = fig[f].seq[l0];
+    if (e->idle) return;
+    uint64_t a = fig[f].o.actor, r0 = as_layer_rec(a, 0, 0), r1 = as_layer_rec(a, 1, 0);
+    uint16_t as1 = fig[f].as[u0] < as_count ? fig[f].as[u0] : 0;
+    bool ended0 = r0 && !LD64(r0 + 0x18), ended1 = as1 && r1 && !LD64(r1 + 0x18);
+    if (!ended0 && !ended1) { e->ended_frames = 0; return; }
+    if (++e->ended_frames < 3) return;
+    e->ended_frames = 0;
+    const char *n = as_names[as0];
+    if (e->replays < 2 && strncmp(n, "WaterDive", 9)) {
+        e->replays++;
+        if (said++ < 60) LOG("[coop] player %d: %s ended on the avatar while still sent: played again (%u)\n", fig[f].pid, n, e->replays);
+        play_all(c, f, n, 0, 0);
+        if (as1) play_all(c, f, as_names[as1], 1, 0);
+        return;
+    }
+    const char *idle = family_idle(n);
+    if (said++ < 60) LOG("[coop] player %d: %s ended again: the avatar holds %s until the next state\n", fig[f].pid, n, idle);
+    e->idle = true;
+    play_all(c, f, idle, 0, 0);
+    play_all(c, f, idle, 1, 0);
+}
+
+// Random idles (2026-11-28: during an idle the other Link's body moved while its hair, armor and gear stood still).
+// The player's random fidgets are picked INSIDE the Wait AS (its 0.0 / 1.0 stay "Wait"); the avatar and each armor
+// puppet pick on their own, so the body fidgeted while the hair and armor did not. The fidget shows in the face slot
+// (3.0 "FaceRandomRelaxUpper"...: upstream idle_variant): its single-clip AS (coop_overlay.c COOP_CLIPS) is played on
+// the avatar and every puppet together, in 0.0 and 1.0, until the face slot changes. LARECOMP_COOP_NO_IDLECLIP: off.
+static void idle_frame(Cpu *c, int f, const CoopAsTree *t) {
+    static int on = -1;
+    if (on < 0) on = !getenv("LARECOMP_COOP_NO_IDLECLIP");
+    uint16_t b = t->as[0], fc = t->as[3 * COOP_AS_LAYERS];
+    const char *body = b && b < as_count ? as_names[b] : "", *face = fc && fc < as_count ? as_names[fc] : "";
+    const char *idle = NULL;
+    bool wait = !strncmp(body, "Wait", 4) && strncmp(body, "WaitAttention", 13);
+    if (wait && !strcmp(face, "FaceRandomNemui")) idle = "CoopIdleSleepy";
+    else if (wait && !strcmp(face, "FaceRandomRelaxUpper")) idle = "CoopIdleRelax";
+    else if (wait && !strcmp(face, "FaceRandomKinnikujiman")) idle = "CoopIdleFlex";
+    else if (wait && !strcmp(face, "FaceColdWaitRandom")) idle = "CoopColdFidget";
+    else if (wait && !strcmp(face, "FaceHotWaitRandom")) idle = "CoopHotFidget";
+    else if (!strncmp(body, "SquatWait", 9) && !strcmp(face, "FaceRandomWipeHand")) idle = "CoopIdleWipe";
+    if (!on || idle == fig[f].idle) return;
+    if (idle) {
+        LOG("[coop] player %d: random idle %s: %s on the avatar and its puppets\n", fig[f].pid, face, idle);
+        play_all(c, f, idle, 0, 0);
+        play_all(c, f, idle, 1, 0);
+    } else if (b && b < as_count) {  // (the fidget is over: the body's AS again, everyone in step)
+        play_all(c, f, body, 0, 0);
+        uint16_t u = t->as[COOP_AS_LAYERS];
+        if (u && u < as_count) play_all(c, f, as_names[u], 1, 0);
+    }
+    fig[f].idle = idle;
+}
+
 static void figure_animate(Cpu *c, int f, bool resync) {
     if (!fig[f].avatar) return;
     if (resync) memset(fig[f].as, 0, sizeof fig[f].as);  // (a new armor puppet: everyone plays again, in step)
@@ -812,11 +938,11 @@ static void figure_animate(Cpu *c, int f, bool resync) {
         if (idx >= as_count || (idx == fig[f].as[i] && t.seq[i] == fig[f].seq[i])) continue;
         fig[f].as[i] = idx, fig[f].seq[i] = t.seq[i];
         if (!idx) continue;
-        play_as(c, fig[f].o.actor, as_names[idx], i / COOP_AS_LAYERS, i % COOP_AS_LAYERS);
-        for (int k = 0; k < COOP_ARMOR_SLOTS; k++)
-            if (fig[f].pup[k].o.actor && fig[f].pup[k].frames >= 6)
-                play_as(c, fig[f].pup[k].o.actor, as_names[idx], i / COOP_AS_LAYERS, i % COOP_AS_LAYERS);
+        play_all(c, f, as_names[idx], i / COOP_AS_LAYERS, i % COOP_AS_LAYERS);
+        if (i == 0 || i == COOP_AS_LAYERS) fig[f].idle = NULL;  // (the body played again: its idle clip too, if any)
     }
+    idle_frame(c, f, &t);
+    ended_guard(c, f);
 }
 
 static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
@@ -882,7 +1008,7 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
             owned_set(&fig[f].o, spawn_now(c, figure_actor(), r.pos), pinfo);
             if (!fig[f].o.actor) { fig[f].retry_frame = net_frames + 60; continue; }
             fig[f].avatar = !strcmp(figure_actor(), AVATAR_ACTOR);
-            memset(fig[f].as, 0, sizeof fig[f].as), memset(fig[f].seq, 0, sizeof fig[f].seq);
+            memset(fig[f].as, 0, sizeof fig[f].as), memset(fig[f].seq, 0, sizeof fig[f].seq), fig[f].idle = NULL;
             if (fig[f].avatar) show_body(c, fig[f].o.actor);
         }
         write_mtx(fig[f].o.actor + ACTOR_MTX, r.pos, r.yaw);
