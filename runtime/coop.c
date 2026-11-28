@@ -69,7 +69,21 @@
 // does (A_MATERIAL_GROUPS with the piece's model, visible 0).
 #define A_EQUIP_GET 0x700056d8d8ull
 #define PLAYER_EQUIP 0x2500
-#define HAIR_ARMOR "Armor_Default_Head"  // (no head armor: Link's hair is this "armor", not part of his body model)
+#define HAIR_ARMOR "Armor_Default_Head"
+// Gear (melee weapon, shield, bow, paraglider, Slate): the sender finds the actors of those names sitting on one of
+// its Link's bones (twice a second, walking the process ring: every process has a pooled unit at +0x68 in one ring,
+// node at unit+0x10, the unit's id at +0x40 and live process at +0x48; an actor is what the game's own type test
+// says, proc->vtable[0x10](proc, 0x700056b6d0())) and sends each with its bone and its matrix relative to it; the
+// other phone puts a puppet of that item (Dm_CoopW_<Sword_044>, Dm_CoopGlider...) on the same bone of the other Link.
+// Bone world matrices: 0x700152f0d4(actor, Matrix34f *out, SafeString *bone) (the game's weapon code, "Weapon_R").
+#define A_BONE_MTX 0x700152f0d4ull
+#define A_ACTOR_TYPE 0x700056b6d0ull
+#define PROC_ID 0x60
+#define PROC_UNIT 0x68
+#define PROC_STATE 100
+#define UNIT_NODE 0x10
+#define UNIT_ID 0x40
+#define UNIT_ACTOR 0x48  // (no head armor: Link's hair is this "armor", not part of his body model)
 
 // The first instructions of the functions, as in 1.9.0: nothing is called when the code differs
 static const struct { uint64_t addr; uint32_t word; } expect[] = {
@@ -80,6 +94,7 @@ static const struct { uint64_t addr; uint32_t word; } expect[] = {
     {A_PLAY_AS, 0xf9406c08},       // ldr x8, [x0, #0xd8]
     {A_MATERIAL_GROUPS, 0xb9403828},  // ldr w8, [x1, #0x38]
     {A_EQUIP_GET, 0xa9bd7bfd},     // stp x29, x30, [sp, #-0x30]!
+    {A_ACTOR_TYPE, 0xa9bf7bfd},    // stp x29, x30, [sp, #-0x10]!
 };
 
 static bool in_window(uint64_t a) { return a >= GUEST_LO && a < GUEST_HI; }
@@ -193,9 +208,9 @@ static void owned_set(Owned *o, uint64_t actor, uint64_t pinfo) {
 // The index table is the player's AS list names sorted (coop/overlay/coop_astree.txt: both phones build it the same
 // way from the same game version's files); 0 = none.
 #define OVERLAY_DIR "coop/overlay"
-static char *as_data, *str_data, *armor_data;
-static const char *armor_names[1024];
-static int armor_count;
+static char *as_data, *str_data, *armor_data, *gear_data;
+static const char *armor_names[1024], *gear_names[1024];
+static int armor_count, gear_count;
 static const char *as_names[COOP_AS_NAME_COUNT], *as_strings[COOP_AS_STRING_COUNT];
 static int as_count, str_count;
 
@@ -236,6 +251,7 @@ static bool astree_names_load(void) {
     str_count = table_load(OVERLAY_DIR "/coop_astrings.txt", &str_data, as_strings, COOP_AS_STRING_COUNT);
     if (str_count < 1) as_strings[0] = "", str_count = 1;
     armor_count = table_load(OVERLAY_DIR "/coop_armor.txt", &armor_data, armor_names, 1024);
+    gear_count = table_load(OVERLAY_DIR "/coop_gear.txt", &gear_data, gear_names, 1024);
     LOG("[coop] AS tables: %d names, %d strings\n", as_count - 1, str_count - 1);
     return as_count > 1;
 }
@@ -442,19 +458,186 @@ static void armor_read(Cpu *c, uint64_t pa) {  // (sender, every half second)
     }
 }
 
+static bool in_table(const char *const *t, int n, const char *name) {  // (sorted, no empty entry first)
+    int lo = 0, hi = n - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2, r = strcmp(name, t[mid]);
+        if (!r) return true;
+        if (r < 0) hi = mid - 1;
+        else lo = mid + 1;
+    }
+    return false;
+}
+
 // The puppet for an armor name ("" when the overlay has none)
 static void armor_puppet(const char *armor, char out[48]) {
     out[0] = 0;
     if (!armor[0]) return;
     char p[48];
     snprintf(p, sizeof p, "Dm_CoopA_%.31s", armor);
-    int lo = 0, hi = armor_count - 1;  // (no empty entry first in this table)
-    while (lo <= hi) {
-        int mid = (lo + hi) / 2, r = strcmp(p, armor_names[mid]);
-        if (!r) { memcpy(out, p, sizeof p); return; }
-        if (r < 0) hi = mid - 1;
-        else lo = mid + 1;
+    if (in_table(armor_names, armor_count, p)) memcpy(out, p, sizeof p);
+}
+
+// ---- gear
+static const char *const bone_names[COOP_BONE_COUNT] = {"", "Weapon_R", "Weapon_L", "Pod_A", "Pod_B", "Spine_2",
+                                                         "Skl_Root", "Arm_2_R"};
+static uint64_t net_frames;  // (game frames since co-op started; net_frame counts them)
+static uint64_t bone_mem;  // guest SafeString at +0, its text at +0x40, the matrix out at +0x80
+static bool bone_matrix(Cpu *c, uint64_t actor, const char *bone, float out[12]) {
+    if (!bone_mem) bone_mem = (uint64_t)(uintptr_t)hle_alloc(0x100);
+    if (!bone_mem || !in_window(actor) || !in_window(LD64(actor + ACTOR_MODEL)) || strlen(bone) >= 0x30) return false;
+    memcpy((void *)(uintptr_t)(bone_mem + 0x40), bone, strlen(bone) + 1);
+    ST64(bone_mem, LD64(G(A_SAFESTRING_VT_SLOT)) + 0x10);
+    ST64(bone_mem + 8, bone_mem + 0x40);
+    Cpu saved = *c;
+    c->x[0] = actor, c->x[1] = bone_mem + 0x80, c->x[2] = bone_mem;
+    guest_call(c, G(A_BONE_MTX));
+    bool ok = c->x[0] & 1;
+    *c = saved;
+    if (ok) memcpy(out, (void *)(uintptr_t)(bone_mem + 0x80), 48);
+    for (int k = 0; ok && k < 12; k++) ok = isfinite(out[k]) && fabsf(out[k]) < 100000.0f;
+    return ok;
+}
+
+// 3x4 affine matrices (rows of 4, translation in the 4th column): o = a * b, and the inverse
+static void mtx_mul(const float a[12], const float b[12], float o[12]) {
+    for (int r = 0; r < 3; r++) {
+        for (int k = 0; k < 4; k++) o[r * 4 + k] = a[r * 4] * b[k] + a[r * 4 + 1] * b[4 + k] + a[r * 4 + 2] * b[8 + k];
+        o[r * 4 + 3] += a[r * 4 + 3];
     }
+}
+static bool mtx_inv(const float m[12], float o[12]) {
+    float a = m[0], b = m[1], c = m[2], d = m[4], e = m[5], f = m[6], g = m[8], h = m[9], i = m[10];
+    float A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g, det = a * A + b * B + c * C;
+    if (!isfinite(det) || fabsf(det) < 1e-6f) return false;
+    float r = 1 / det;
+    o[0] = A * r, o[1] = -(b * i - c * h) * r, o[2] = (b * f - c * e) * r;
+    o[4] = B * r, o[5] = (a * i - c * g) * r, o[6] = -(a * f - c * d) * r;
+    o[8] = C * r, o[9] = -(a * h - b * g) * r, o[10] = (a * e - b * d) * r;
+    for (int k = 0; k < 3; k++) o[k * 4 + 3] = -(o[k * 4] * m[3] + o[k * 4 + 1] * m[7] + o[k * 4 + 2] * m[11]);
+    return true;
+}
+
+static int gear_kind(const char *n) {
+    if (!strncmp(n, "Weapon_Sword_", 13) || !strncmp(n, "Weapon_Lsword_", 14) || !strncmp(n, "Weapon_Spear_", 13))
+        return COOP_GEAR_WEAPON;
+    if (!strncmp(n, "Weapon_Shield_", 14)) return COOP_GEAR_SHIELD;
+    if (!strncmp(n, "Weapon_Bow_", 11)) return COOP_GEAR_BOW;
+    if (!strcmp(n, "PlayerStole2")) return COOP_GEAR_GLIDER;
+    if (!strcmp(n, "Item_Conductor")) return COOP_GEAR_SLATE;
+    return -1;
+}
+static float gear_near_m(int k) {  // (the paraglider's origin is above the head; the Slate's on the hip)
+    return k == COOP_GEAR_GLIDER ? 2.5f : k == COOP_GEAR_SLATE ? 0.9f : 0.6f;
+}
+
+typedef struct { uint64_t actor, unit; uint32_t id; float best; char name[32]; } Held;
+static Held held[COOP_GEAR_COUNT], held_find[COOP_GEAR_COUNT];
+static float bone_now[COOP_BONE_COUNT][12];
+static bool bone_have[COOP_BONE_COUNT];
+
+static bool held_alive(const Held *h) {
+    if (!in_window(h->actor) || !in_window(h->unit)) return false;
+    return LD32(h->unit + UNIT_ID) == h->id && LD64(h->unit + UNIT_ACTOR) == h->actor && LD8(h->actor + PROC_STATE) != 3;
+}
+// The nearest of the sender's bones to an item (not the root; a hand only when the item is right on it: an item on the
+// back or the hip is not "held" because a hand passed by)
+static int nearest_bone(const float m[12], float *dist) {
+    int best = COOP_BONE_NONE;
+    *dist = 1e9f;
+    for (int b = COOP_BONE_WEAPON_R; b < COOP_BONE_ROOT; b++) {
+        if (!bone_have[b]) continue;
+        float dx = m[3] - bone_now[b][3], dy = m[7] - bone_now[b][7], dz = m[11] - bone_now[b][11];
+        float d = sqrtf(dx * dx + dy * dy + dz * dz);
+        if ((b == COOP_BONE_WEAPON_R || b == COOP_BONE_WEAPON_L) && d > 0.02f) continue;
+        if (d < *dist) *dist = d, best = b;
+    }
+    return best;
+}
+
+// Every live actor (game thread): fn(actor, name) for those `want` keeps
+static void walk_actors(Cpu *c, uint64_t pa, int (*want)(const char *), void (*fn)(uint64_t, const char *)) {
+    uint64_t start = in_window(pa) ? LD64(pa + PROC_UNIT) : 0;
+    if (!in_window(start)) return;
+    Cpu saved = *c;
+    guest_call(c, G(A_ACTOR_TYPE));
+    uint64_t actor_type = c->x[0];
+    *c = saved;
+    uint64_t u = start, unit_vt = LD64(start), lo = G(0x7000000000ull), hi = G(0x7003000000ull);
+    for (unsigned step = 0; step < 16384; step++) {
+        uint64_t next = LD64(u + UNIT_NODE + 8);
+        // (the ring passes through the manager's list head, which is no unit: units all share their first word)
+        uint64_t a = LD64(u) == unit_vt ? LD64(u + UNIT_ACTOR) : 0;
+        if (in_window(a) && LD32(u + UNIT_ID) == LD32(a + PROC_ID) && LD8(a + PROC_STATE) != 3) {
+            char name[64];
+            snprintf(name, sizeof name, "%.63s", (const char *)(uintptr_t)(a + 0x1c));
+            uint64_t vt = LD64(a), isa = in_window(vt) ? LD64(vt + 0x10) : 0;
+            if (want(name) >= 0 && isa >= lo && isa < hi) {
+                c->x[0] = a, c->x[1] = actor_type;
+                guest_call(c, isa);
+                bool is_actor = c->x[0] & 1;
+                *c = saved;
+                if (is_actor) fn(a, name);
+            }
+        }
+        if (!in_window(next)) break;
+        u = next - UNIT_NODE;
+        if (u == start) break;
+    }
+}
+static void gear_seen(uint64_t a, const char *name) {
+    int k = gear_kind(name);
+    float m[12], d;
+    memcpy(m, (void *)(uintptr_t)(a + ACTOR_MTX), sizeof m);
+    nearest_bone(m, &d);
+    if (k < 0 || d >= held_find[k].best) return;
+    Held *h = &held_find[k];
+    h->best = d, h->actor = a, h->unit = LD64(a + PROC_UNIT), h->id = LD32(a + PROC_ID);
+    snprintf(h->name, sizeof h->name, "%s", name);
+}
+
+// (sender, every frame) our Link's bones, the gear scan twice a second, each piece's bone and matrix relative to it
+static void gear_read(Cpu *c, uint64_t pa, CoopState *s) {
+    for (int b = 1; b < COOP_BONE_COUNT; b++) bone_have[b] = bone_matrix(c, pa, bone_names[b], bone_now[b]);
+    if (net_frames % 15 == 2) {
+        for (int k = 0; k < COOP_GEAR_COUNT; k++) memset(&held_find[k], 0, sizeof held_find[k]), held_find[k].best = gear_near_m(k);
+        walk_actors(c, pa, gear_kind, gear_seen);
+        for (int k = 0; k < COOP_GEAR_COUNT; k++) {
+            if (strcmp(held_find[k].name, held[k].name))
+                LOG("[coop] our gear %d: %s -> %s\n", k, held[k].name[0] ? held[k].name : "-", held_find[k].name[0] ? held_find[k].name : "-");
+            held[k] = held_find[k];
+        }
+    }
+    for (int k = 0; k < COOP_GEAR_COUNT; k++) {
+        CoopGear *g = &s->gear[k];
+        if (!held[k].name[0] || !held_alive(&held[k])) continue;
+        float m[12], d, inv[12];
+        memcpy(m, (void *)(uintptr_t)(held[k].actor + ACTOR_MTX), sizeof m);
+        int b = nearest_bone(m, &d);
+        if (b == COOP_BONE_NONE || d > gear_near_m(k) * 1.5f) continue;
+        // (on the back, the Pod bones are posed by the player's own code, not the clip: sent relative to the chest)
+        if ((b == COOP_BONE_POD_A || b == COOP_BONE_POD_B) && k != COOP_GEAR_GLIDER && k != COOP_GEAR_SLATE && bone_have[COOP_BONE_SPINE_2])
+            b = COOP_BONE_SPINE_2;
+        // (a two-handed sword's wrist is turned away from the clip's: relative to the forearm it hangs right)
+        if (k == COOP_GEAR_WEAPON && b == COOP_BONE_WEAPON_R && !strncmp(held[k].name, "Weapon_Lsword_", 14) && bone_have[COOP_BONE_ARM_R])
+            b = COOP_BONE_ARM_R;
+        if (!mtx_inv(bone_now[b], inv)) continue;
+        snprintf(g->name, sizeof g->name, "%s", held[k].name);
+        g->bone = (uint8_t)b;
+        mtx_mul(inv, m, g->rel);
+    }
+}
+
+// The puppet for a piece of gear ("" when the overlay has none)
+static void gear_puppet(int k, const char *name, char out[48]) {
+    out[0] = 0;
+    char p[48] = "";
+    if (k == COOP_GEAR_GLIDER) snprintf(p, sizeof p, "Dm_CoopGlider");
+    else if (k == COOP_GEAR_SLATE) snprintf(p, sizeof p, "Dm_CoopW_Slate");
+    else if (k == COOP_GEAR_CARRIED) return;
+    else if (!strncmp(name, "Weapon_", 7) && name[7]) snprintf(p, sizeof p, "Dm_CoopW_%.31s", name + 7);
+    if (p[0] && in_table(gear_names, gear_count, p)) memcpy(out, p, sizeof p);
+    else if (k == COOP_GEAR_WEAPON && in_table(gear_names, gear_count, "Dm_CoopSword")) snprintf(out, 48, "Dm_CoopSword");
 }
 
 // ---- P0: one actor circling Link (LARECOMP_COOP_SPAWN)
@@ -491,10 +674,11 @@ static struct {
     float pos[3], yaw;
     bool avatar;        // (Dm_CoopLinkE, not the stand-in)
     Pup pup[COOP_ARMOR_SLOTS];
+    Pup gear[COOP_GEAR_COUNT];
     uint16_t as[AS_N];  // what it was told to play, per slot / layer
     uint8_t seq[AS_N];
 } fig[FIGURES];
-static uint64_t net_frames, last_speed_frame;
+static uint64_t last_speed_frame;
 static float last_pos[3];
 
 // Dm_CoopLinkE when the overlay is up (fs.c served it) and its AS table loaded; else the P1 stand-in
@@ -527,6 +711,42 @@ static void pups_drop(Cpu *c, int f, uint64_t pinfo) {
     for (int i = 0; i < COOP_ARMOR_SLOTS; i++) {
         if (owned_alive(&fig[f].pup[i].o, pinfo)) despawn_now(c, fig[f].pup[i].o.actor);
         memset(&fig[f].pup[i], 0, sizeof fig[f].pup[i]);
+    }
+    for (int k = 0; k < COOP_GEAR_COUNT; k++) {
+        if (owned_alive(&fig[f].gear[k].o, pinfo)) despawn_now(c, fig[f].gear[k].o.actor);
+        memset(&fig[f].gear[k], 0, sizeof fig[f].gear[k]);
+    }
+}
+
+// (receiver) each piece the other player carries: a puppet on the same bone of its Link, at the sent offset
+static void gear_frame(Cpu *c, int f, const CoopState *r, uint64_t pinfo) {
+    if (!fig[f].avatar || getenv("LARECOMP_COOP_NO_GEAR")) return;
+    for (int k = 0; k < COOP_GEAR_COUNT; k++) {
+        const CoopGear *g = &r->gear[k];
+        char want[48] = "", nm[32];
+        snprintf(nm, sizeof nm, "%.31s", g->name);
+        float bm[12], w[12];
+        bool placed = g->bone > COOP_BONE_NONE && g->bone < COOP_BONE_COUNT && nm[0] &&
+                      bone_matrix(c, fig[f].o.actor, bone_names[g->bone], bm);
+        if (placed) gear_puppet(k, nm, want);
+        Pup *p = &fig[f].gear[k];
+        if (strcmp(p->want_was, want)) {
+            LOG("[coop] player %d gear %d: %s -> puppet %s\n", fig[f].pid, k, nm[0] ? nm : "-", want[0] ? want : "(none)");
+            snprintf(p->want_was, sizeof p->want_was, "%s", want);
+        }
+        bool alive = owned_alive(&p->o, pinfo);
+        if (alive && strcmp(p->name, want)) despawn_now(c, p->o.actor), alive = false;
+        if (!alive) {
+            memset(&p->o, 0, sizeof p->o), p->name[0] = 0, p->frames = 0;
+            if (!want[0] || net_frames < p->retry_frame) continue;
+            owned_set(&p->o, spawn_now(c, want, fig[f].pos), pinfo);
+            if (!p->o.actor) { p->retry_frame = net_frames + 60; continue; }
+            memcpy(p->name, want, sizeof want);
+        }
+        p->frames++;
+        mtx_mul(bm, g->rel, w);
+        memcpy((void *)(uintptr_t)(p->o.actor + ACTOR_MTX), w, 48);
+        memcpy((void *)(uintptr_t)(p->o.actor + ACTOR_MTX2), w, 48);
     }
 }
 
@@ -603,6 +823,7 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     uint64_t pa = LD64(pinfo + PINFO_PLAYER);
     if (net_frames % 15 == 1 && in_window(pa) && !getenv("LARECOMP_COOP_NO_ARMOR")) armor_read(c, pa);
     memcpy(s.armor, my_armor, sizeof s.armor);
+    if (in_window(pa) && !getenv("LARECOMP_COOP_NO_GEAR")) gear_read(c, pa, &s);
     coop_net_set_local(&s);
     astree_send(pinfo);
     // the others: a figure each, in our area, fresh within 3 s
@@ -655,6 +876,7 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
         write_mtx(fig[f].o.actor + ACTOR_MTX2, r.pos, r.yaw);
         memcpy(fig[f].pos, r.pos, sizeof fig[f].pos), fig[f].yaw = r.yaw;
         bool resync = armor_frame(c, f, &r, pinfo);
+        gear_frame(c, f, &r, pinfo);
         figure_animate(c, f, resync);
     }
     if (net_frames % 300 == 0) {
@@ -691,7 +913,7 @@ RT_ON_RESET(coop_reset) {
     memset(&p0, 0, sizeof p0);
     memset(fig, 0, sizeof fig);
     for (int i = 0; i < FIGURES; i++) fig[i].pid = -1;
-    equip_out = 0, memset(my_armor, 0, sizeof my_armor);
+    equip_out = bone_mem = 0, memset(my_armor, 0, sizeof my_armor), memset(held, 0, sizeof held);
     create_mem = anim_mem = 0, code_ok = -1, net_frames = last_speed_frame = 0;
     memset(as_inst_last, 0, sizeof as_inst_last), memset(as_idx_last, 0, sizeof as_idx_last);
 }

@@ -380,6 +380,138 @@ int main(int argc, char **argv) {
         printf("  overlay size on disk: %lld bytes\n", bytes);
     }
 
+    // the gear puppets
+    {
+        size_t gn;
+        uint8_t *gear = out_read(out, "coop_gear.txt", &gn);
+        int lines = 0, nw = 0;
+        bool gsorted = gear && !strncmp((char *)gear, "SWGEAR-ANDROID 1\n", 17);
+        char prev[200] = "";
+        for (size_t i = 17; gear && i < gn;) {
+            size_t j = i;
+            while (j < gn && gear[j] != '\n') j++;
+            char cur[200];
+            size_t len = j - i < 199 ? j - i : 199;
+            memcpy(cur, gear + i, len), cur[len] = 0;
+            if (lines && strcmp(prev, cur) >= 0) gsorted = false;
+            if (!strncmp(cur, "Dm_CoopW_", 9)) nw++;
+            memcpy(prev, cur, len + 1);
+            lines++;
+            i = j + 1;
+        }
+        printf("  coop_gear.txt: %d puppets (%d Dm_CoopW_*)\n", lines, nw);
+        check("coop_gear.txt header, sorted, unique", gsorted && lines > 100);
+        check("gear lists Dm_CoopSword, Dm_CoopGlider, Dm_CoopW_Slate",
+              gear && strstr((char *)gear, "Dm_CoopSword\n") && strstr((char *)gear, "Dm_CoopGlider\n") &&
+                  strstr((char *)gear, "Dm_CoopW_Slate\n"));
+        free(gear);
+
+        size_t szn = 0, sn = 0;
+        uint8_t *sz = out_read(out, "romfs/Actor/Pack/Dm_CoopW_Shield_001.sbactorpack", &szn);
+        uint8_t *sraw = sz ? yaz0_decompress(sz, szn, &sn) : NULL;
+        SarcArchive sp = {0};
+        check("Shield_001 pack opens", sraw && sarc_read(sraw, sn, false, &sp));
+        printf("  Shield_001 pack: %zu bytes, %d files\n", sn, sp.count);
+        check("Shield_001 pack: 5 files incl. DemoDummy.baslist, no player AS, no slot list",
+              sp.count == 5 && sarc_find(&sp, "Actor/ASList/DemoDummy.baslist") && !sarc_find(&sp, "Actor/ASList/CoopArmor.baslist"));
+        Aamp sk = {0}, sm = {0}, sg = {0};
+        check("Shield_001 link parses", aamp_file(&sp, "Actor/ActorLink/Dm_CoopW_Shield_001.bxml", &sk));
+        AampObj *t = aamp_obj_get(&sk.root, botw_name_hash("LinkTarget"));
+        check("Shield_001 LinkTarget",
+              t && !strcmp(pstr(t, "GParamUser") ?: "", "Dm_CoopW_Shield_001") && !strcmp(pstr(t, "ProfileUser") ?: "", "NPC") &&
+                  !strcmp(pstr(t, "ModelUser") ?: "", "CoopW_Shield_001") && !strcmp(pstr(t, "ElinkUser") ?: "", "Dummy"));
+        printf("  Shield_001 ASUser = %s\n", pstr(t, "ASUser") ?: "?");
+        check("Shield_001 ASUser is stole's (not CoopArmor)", t && strcmp(pstr(t, "ASUser") ?: "", "CoopArmor") != 0);
+        check("Shield_001 model list parses", aamp_file(&sp, "Actor/ModelList/CoopW_Shield_001.bmodellist", &sm));
+        AampList *smd = aamp_list_get(&sm.root, botw_name_hash("ModelData"));
+        smd = smd ? aamp_list_get(smd, botw_name_hash("ModelData_0")) : NULL;
+        AampList *sun = smd ? aamp_list_get(smd, botw_name_hash("Unit")) : NULL;
+        const char *sf = smd ? pstr(aamp_obj_get(smd, botw_name_hash("Base")), "Folder") : NULL;
+        const char *su = sun ? pstr(aamp_obj_get(sun, botw_name_hash("Unit_0")), "UnitName") : NULL;
+        printf("  Shield_001 model: %s / %s\n", sf ?: "?", su ?: "?");
+        check("Shield_001 model = Weapon_Shield_001 entry bfres / mainModel",
+              sf && su && !strcmp(sf, "Weapon_Shield_001") && !strcmp(su, "Weapon_Shield_001"));
+        check("Shield_001 GParam", aamp_file(&sp, "Actor/GeneralParamList/Dm_CoopW_Shield_001.bgparamlist", &sg) &&
+                                        aamp_obj_get(&sg.root, botw_name_hash("Event")) &&
+                                        pstr(aamp_obj_get(&sg.root, botw_name_hash("Event")), "VisibleOffActor1") &&
+                                        !*pstr(aamp_obj_get(&sg.root, botw_name_hash("Event")), "VisibleOffActor1"));
+
+        size_t gzn = 0, gsn = 0;
+        uint8_t *gz = out_read(out, "romfs/Actor/Pack/Dm_CoopGlider.sbactorpack", &gzn);
+        uint8_t *graw = gz ? yaz0_decompress(gz, gzn, &gsn) : NULL;
+        SarcArchive gp2 = {0};
+        check("Glider pack opens", graw && sarc_read(graw, gsn, false, &gp2));
+        printf("  Glider pack: %zu bytes, %d files\n", gsn, gp2.count);
+        Aamp gk = {0};
+        check("Glider link parses", aamp_file(&gp2, "Actor/ActorLink/Dm_CoopGlider.bxml", &gk));
+        AampObj *gt = aamp_obj_get(&gk.root, botw_name_hash("LinkTarget"));
+        printf("  Glider ModelUser=%s ElinkUser=%s ASUser=%s\n", pstr(gt, "ModelUser") ?: "?", pstr(gt, "ElinkUser") ?: "?",
+               pstr(gt, "ASUser") ?: "?");
+        check("Glider LinkTarget: GParamUser/ProfileUser set, stole's ModelUser/ElinkUser kept",
+              gt && !strcmp(pstr(gt, "GParamUser") ?: "", "Dm_CoopGlider") && !strcmp(pstr(gt, "ProfileUser") ?: "", "NPC") &&
+                  strcmp(pstr(gt, "ModelUser") ?: "", "CoopW_Glider") && strcmp(pstr(gt, "ElinkUser") ?: "", "Dummy") != 0);
+        check("Glider pack has stole's PlayerStole2.bmodellist and DemoDummy.baslist",
+              sarc_find(&gp2, "Actor/ModelList/PlayerStole2.bmodellist") && sarc_find(&gp2, "Actor/ASList/DemoDummy.baslist"));
+
+        // ActorInfo: Dm_CoopW_* instSize = max(stole, real weapon) x 3; the glider keeps stole's model and elink
+        int found = 0, bad = 0, si2 = -1;
+        for (int k = 0; acts && k < acts->v.arr.n; k++) {
+            BymlNode *x = byml_hash_get(&acts->v.arr.items[k], "name");
+            if (x && !strcmp(x->v.str, "Dm_PlayerStole2")) si2 = k;
+        }
+        BymlNode *stole_e = &acts->v.arr.items[si2];
+        for (int i = 0; acts && i < acts->v.arr.n; i++) {
+            BymlNode *me2 = &acts->v.arr.items[i];
+            BymlNode *nm = byml_hash_get(me2, "name");
+            if (!nm || (strncmp(nm->v.str, "Dm_CoopW_", 9) && strcmp(nm->v.str, "Dm_CoopSword") && strcmp(nm->v.str, "Dm_CoopGlider")))
+                continue;
+            found++;
+            char real[100];
+            if (!strcmp(nm->v.str, "Dm_CoopSword")) snprintf(real, sizeof real, "Weapon_Sword_001");
+            else if (!strcmp(nm->v.str, "Dm_CoopW_Slate")) snprintf(real, sizeof real, "Item_Conductor");
+            else if (!strcmp(nm->v.str, "Dm_CoopGlider")) real[0] = 0;
+            else snprintf(real, sizeof real, "Weapon_%s", nm->v.str + 9);
+            int64_t r = 0;
+            for (int k = 0; real[0] && k < acts->v.arr.n; k++) {
+                BymlNode *x = byml_hash_get(&acts->v.arr.items[k], "name");
+                if (x && !strcmp(x->v.str, real)) {
+                    BymlNode *in = byml_hash_get(&acts->v.arr.items[k], "instSize");
+                    r = in->type == BYML_UINT ? (int64_t)in->v.u : (int64_t)in->v.i;
+                }
+            }
+            BymlNode *sn2 = byml_hash_get(stole_e, "instSize"), *mine = byml_hash_get(me2, "instSize");
+            int64_t s = sn2->type == BYML_UINT ? (int64_t)sn2->v.u : (int64_t)sn2->v.i;
+            int64_t m = mine->type == BYML_UINT ? (int64_t)mine->v.u : (int64_t)mine->v.i;
+            if (m != (r > s ? r : s) * 3 || strcmp(byml_hash_get(me2, "profile")->v.str, "NPC")) bad++;
+            BymlNode *tr = byml_hash_get(me2, "traverseDist");
+            if (!tr || tr->type != BYML_FLOAT || tr->v.f != 99999.0f) bad++;
+            if (!strcmp(nm->v.str, "Dm_CoopGlider")) {
+                if (!byml_hash_get(me2, "elink") ||
+                    strcmp(byml_hash_get(me2, "bfres")->v.str, byml_hash_get(stole_e, "bfres")->v.str))
+                    bad++;
+            } else if (byml_hash_get(me2, "elink")) {
+                bad++;
+            }
+            uint32_t c = botw_name_hash(nm->v.str);
+            bool in_h = false;
+            for (int k = 0; k < hs->v.arr.n; k++) {
+                BymlNode *h = &hs->v.arr.items[k];
+                if ((h->type == BYML_UINT ? h->v.u : (uint32_t)h->v.i) == c) in_h = true;
+            }
+            if (!in_h) bad++;
+        }
+        printf("  ActorInfo gear entries: %d (bad %d)\n", found, bad);
+        check("ActorInfo has an entry per gear puppet with right fields", found == lines && bad == 0);
+        aamp_free(&sk), aamp_free(&sm), aamp_free(&sg), aamp_free(&gk);
+        sarc_free(&sp), sarc_free(&gp2), free(sraw), free(sz), free(graw), free(gz);
+        char cmd[1400];
+        snprintf(cmd, sizeof cmd, "du -sb '%s' | cut -f1", out);
+        FILE *du = popen(cmd, "r");
+        long long bytes = 0;
+        if (du) { if (fscanf(du, "%lld", &bytes) != 1) bytes = -1; pclose(du); }
+        printf("  overlay size on disk (with gear): %lld bytes\n", bytes);
+    }
+
     // idempotent
     check("second build ok", coop_overlay_build(rom_read, (void *)root, out, why, sizeof why));
     size_t zn2;

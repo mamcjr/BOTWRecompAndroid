@@ -178,6 +178,7 @@ static bool file_exists(const char *dir, const char *rel) {
 #define F_TREE "coop_astree.txt"
 #define F_STR "coop_astrings.txt"
 #define F_ARM "coop_armor.txt"
+#define F_GEAR "coop_gear.txt"
 #define F_VER "coop_overlay_version.txt"
 
 bool coop_overlay_ready(const char *out_dir) {
@@ -191,7 +192,7 @@ bool coop_overlay_ready(const char *out_dir) {
     buf[n] = 0;
     if (strcmp(buf, COOP_OVERLAY_VERSION "\n")) return false;
     return file_exists(out_dir, F_PACK) && file_exists(out_dir, F_INFO) && file_exists(out_dir, F_RSTB) &&
-           file_exists(out_dir, F_TREE) && file_exists(out_dir, F_STR) && file_exists(out_dir, F_ARM);
+           file_exists(out_dir, F_TREE) && file_exists(out_dir, F_STR) && file_exists(out_dir, F_ARM) && file_exists(out_dir, F_GEAR);
 }
 
 // ------------------------------------------------------------------ AAMP helpers
@@ -492,9 +493,41 @@ done:
 
 // ------------------------------------------------------------------ puppets
 // An actor this overlay adds: the avatar (index 0 of the list make_actorinfo returns) and one puppet per armor.
-typedef struct { char name[96], folder[96], unit[96], real[96]; } Puppet;
+// gear: a weapon / shield / bow / slate / glider puppet (no player AS); keep_model: the glider, which keeps Dm_PlayerStole2's model.
+typedef struct { char name[96], folder[96], unit[96], real[96], model_user[96]; bool gear, keep_model; } Puppet;
 
-static int puppet_cmp(const void *a, const void *b) { return strcmp(((const Puppet *)a)->name, ((const Puppet *)b)->name); }
+static int puppet_cmp(const void *a, const void *b) {
+    const Puppet *x = a, *y = b;
+    if (x->gear != y->gear) return x->gear ? 1 : -1;  // armor puppets first, then the gear
+    return strcmp(x->name, y->name);
+}
+
+static bool weapon_name_ok(const char *s) {
+    static const char *kinds[] = {"Sword_", "Lsword_", "Spear_", "Shield_", "Bow_"};
+    if (strncmp(s, "Weapon_", 7)) return false;
+    for (size_t k = 0; k < sizeof kinds / sizeof kinds[0]; k++) {
+        size_t kl = strlen(kinds[k]);
+        if (strncmp(s + 7, kinds[k], kl)) continue;
+        const char *d = s + 7 + kl;
+        if (!*d || strlen(s) >= 80) return false;
+        for (; *d; d++)
+            if (*d < '0' || *d > '9') return false;
+        return true;
+    }
+    return false;
+}
+
+static Puppet *puppet_push(Puppet **list, int *cnt, int *cap) {
+    if (*cnt == *cap) {
+        int nc = *cap ? *cap * 2 : 64;
+        Puppet *nl = realloc(*list, (size_t)nc * sizeof **list);
+        if (!nl) return NULL;
+        *list = nl, *cap = nc;
+    }
+    Puppet *p = &(*list)[(*cnt)++];
+    memset(p, 0, sizeof *p);
+    return p;
+}
 
 static bool armor_name_ok(const char *s) {
     if (strncmp(s, "Armor_", 6) || !strncmp(s, "Armor_Default", 13)) return false;
@@ -504,6 +537,8 @@ static bool armor_name_ok(const char *s) {
 }
 
 static void puppet_set(Puppet *p, const char *name, const char *folder, const char *unit, const char *real) {
+    memset(p, 0, sizeof *p);
+    snprintf(p->model_user, sizeof p->model_user, "CoopA_%s", name + 9);  // (armor puppets; gear sets its own)
     snprintf(p->name, sizeof p->name, "%s", name);
     snprintf(p->folder, sizeof p->folder, "%s", folder);
     snprintf(p->unit, sizeof p->unit, "%s", unit);
@@ -551,26 +586,53 @@ static bool make_actorinfo(Err *e, const uint8_t *src, size_t n, Puppet **list_o
         const char *nm = node_str(a, "name"), *pr = node_str(a, "profile"), *bf = node_str(a, "bfres"), *mm = node_str(a, "mainModel");
         if (!nm || !pr || !bf || !mm || !*bf || !*mm || !armor_name_ok(nm)) continue;
         if (strcmp(pr, "ArmorHead") && strcmp(pr, "ArmorUpper") && strcmp(pr, "ArmorLower")) continue;
-        if (cnt == cap) {
-            cap = cap ? cap * 2 : 64;
-            Puppet *nl = realloc(list, (size_t)cap * sizeof *list);
-            if (!nl) { fail(e, "out of memory"); goto done; }
-            list = nl;
-        }
+        Puppet *np_ = puppet_push(&list, &cnt, &cap);
+        if (!np_) { fail(e, "out of memory"); goto done; }
         char pn[96];
         snprintf(pn, sizeof pn, "Dm_CoopA_%s", nm);
-        puppet_set(&list[cnt++], pn, bf, mm, nm);
+        puppet_set(np_, pn, bf, mm, nm);
     }
     {
-        Puppet *nl = realloc(list, (size_t)(cnt + 2) * sizeof *list);
-        if (!nl) { fail(e, "out of memory"); goto done; }
-        list = nl;
+        Puppet *np_ = puppet_push(&list, &cnt, &cap);
+        if (!np_) { fail(e, "out of memory"); goto done; }
+        puppet_set(np_, "Dm_CoopA_Armor_Default_Head", "Armor_Default", "Armor_Default_Head", "Armor_Default_Head");
     }
-    puppet_set(&list[cnt++], "Dm_CoopA_Armor_Default_Head", "Armor_Default", "Armor_Default_Head", "Armor_Default_Head");
+    // gear: one per weapon / shield / bow (model from its ActorInfo entry), the fallback sword, the slate, the glider
+    for (int i = 0; i < acts->v.arr.n; i++) {
+        BymlNode *a = &acts->v.arr.items[i];
+        const char *nm = node_str(a, "name"), *bf = node_str(a, "bfres"), *mm = node_str(a, "mainModel");
+        if (!nm || !bf || !mm || !*bf || !*mm || !weapon_name_ok(nm)) continue;
+        Puppet *np_ = puppet_push(&list, &cnt, &cap);
+        if (!np_) { fail(e, "out of memory"); goto done; }
+        char pn[96], mu[96];
+        snprintf(pn, sizeof pn, "Dm_CoopW_%s", nm + 7);
+        snprintf(mu, sizeof mu, "CoopW_%s", nm + 7);
+        puppet_set(np_, pn, bf, mm, nm);
+        snprintf(np_->model_user, sizeof np_->model_user, "%s", mu);
+        np_->gear = true;
+    }
+    {
+        static const char *const extra[][5] = {  // name, folder, unit, real actor, model user ("" keep_model: the glider)
+            {"Dm_CoopSword", "Weapon_Sword_001", "Weapon_Sword_001", "Weapon_Sword_001", "CoopSword"},
+            {"Dm_CoopW_Slate", "Item_Conductor", "Item_Conductor", "Item_Conductor", "CoopW_Slate"},
+            {"Dm_CoopGlider", "", "", "", ""},
+        };
+        for (size_t k = 0; k < sizeof extra / sizeof extra[0]; k++) {
+            Puppet *np_ = puppet_push(&list, &cnt, &cap);
+            if (!np_) { fail(e, "out of memory"); goto done; }
+            puppet_set(np_, extra[k][0], extra[k][1], extra[k][2], extra[k][3]);
+            snprintf(np_->model_user, sizeof np_->model_user, "%s", extra[k][4]);
+            np_->gear = true;
+            np_->keep_model = !extra[k][1][0];
+        }
+    }
     qsort(list, (size_t)cnt, sizeof *list, puppet_cmp);
-    memmove(list + 1, list, (size_t)cnt * sizeof *list);
-    puppet_set(&list[0], ACTOR_NAME, "Link", "Link", "");
-    cnt++;
+    {
+        Puppet *np_ = puppet_push(&list, &cnt, &cap);  // (the avatar, moved to index 0)
+        if (!np_) { fail(e, "out of memory"); goto done; }
+        memmove(list + 1, list, (size_t)(cnt - 1) * sizeof *list);
+        puppet_set(&list[0], ACTOR_NAME, "Link", "Link", "");
+    }
 
     for (int pi = 0; pi < cnt; pi++) {
         Puppet *p = &list[pi];
@@ -593,10 +655,12 @@ static bool make_actorinfo(Err *e, const uint8_t *src, size_t n, Puppet **list_o
             if (ri_n && node_int(ri_n) > inst_new) inst_new = node_int(ri_n);
         }
         inst_new *= HEAP_SCALE;
-        byml_hash_remove(&entry, "elink");
+        if (!p->keep_model) byml_hash_remove(&entry, "elink");  // (the glider keeps the paraglider's effect set and model)
         if (!byml_hash_set_string(&entry, "name", p->name) || !byml_hash_set_float(&entry, "traverseDist", 99999.0f) ||
-            !byml_hash_set_string(&entry, "profile", "NPC") || !byml_hash_set_string(&entry, "bfres", p->folder) ||
-            !byml_hash_set_string(&entry, "mainModel", p->unit) || !byml_hash_set_int(&entry, "instSize", inst_new)) {
+            !byml_hash_set_string(&entry, "profile", "NPC") ||
+            (!p->keep_model && (!byml_hash_set_string(&entry, "bfres", p->folder) ||
+                                !byml_hash_set_string(&entry, "mainModel", p->unit))) ||
+            !byml_hash_set_int(&entry, "instSize", inst_new)) {
             byml_node_free(&entry);
             fail(e, "cannot edit the ActorInfo entry");
             goto done;
@@ -630,7 +694,7 @@ static bool make_puppet(Err *e, SarcArchive *stole, AampList *slots, const Puppe
     bool ok = false;
     Aamp link = {0}, gparam = {0}, models = {0};
     char model_user[128], path[256];
-    snprintf(model_user, sizeof model_user, "CoopA_%s", p->name + 9);
+    snprintf(model_user, sizeof model_user, "%s", p->model_user);
     sarc_init(pack);
     pack->hash_mul = stole->hash_mul;
     SarcFile *f = sarc_find(stole, "Actor/AIProgram/DemoDummy.baiprog");
@@ -639,13 +703,23 @@ static bool make_puppet(Err *e, SarcArchive *stole, AampList *slots, const Puppe
 
     if (!aamp_from_sarc(e, stole, "Actor/ActorLink/Dm_PlayerStole2.bxml", &link)) goto done;
     AampObj *t = need_obj(e, &link.root, "LinkTarget");
-    if (!t || !set_str(e, t, "GParamUser", p->name) || !set_str(e, t, "ProfileUser", "NPC") ||
-        !set_str(e, t, "ModelUser", model_user) || !set_str(e, t, "ElinkUser", "Dummy") || !set_str(e, t, "ASUser", "CoopArmor"))
-        goto done;
+    if (!t || !set_str(e, t, "GParamUser", p->name) || !set_str(e, t, "ProfileUser", "NPC")) goto done;
+    if (!p->keep_model && (!set_str(e, t, "ModelUser", model_user) || !set_str(e, t, "ElinkUser", "Dummy"))) goto done;
+    if (!p->gear && !set_str(e, t, "ASUser", "CoopArmor")) goto done;  // (gear keeps stole's ASUser: DemoDummy)
     if (!aamp_from_sarc(e, stole, "Actor/GeneralParamList/Dm_PlayerStole2.bgparamlist", &gparam)) goto done;
-    AampObj *ev = need_obj(e, &gparam.root, "Event");
-    if (!ev || !set_str(e, ev, "VisibleOffActor1", "")) goto done;
+    if (!p->keep_model) {
+        AampObj *ev = need_obj(e, &gparam.root, "Event");
+        if (!ev || !set_str(e, ev, "VisibleOffActor1", "")) goto done;
+    }
 
+    if (p->keep_model) {  // the glider: stole's model list and AS list as they are
+        SarcFile *ml = sarc_find(stole, "Actor/ModelList/PlayerStole2.bmodellist");
+        SarcFile *dl = sarc_find(stole, "Actor/ASList/DemoDummy.baslist");
+        if (!ml || !dl) { fail(e, "stole pack lacks its model / AS list"); goto done; }
+        if (!sarc_add(pack, "Actor/ModelList/PlayerStole2.bmodellist", ml->data, ml->size, 0) ||
+            !sarc_add(pack, "Actor/ASList/DemoDummy.baslist", dl->data, dl->size, 0)) { fail(e, "out of memory"); goto done; }
+        goto links;
+    }
     if (!aamp_from_sarc(e, stole, "Actor/ModelList/PlayerStole2.bmodellist", &models)) goto done;
     AampList *md = need_list(e, &models.root, "ModelData");
     md = md ? need_list(e, md, "ModelData_0") : NULL;
@@ -653,7 +727,7 @@ static bool make_puppet(Err *e, SarcArchive *stole, AampList *slots, const Puppe
     AampList *unit = md ? need_list(e, md, "Unit") : NULL;
     AampObj *u0 = unit ? need_obj(e, unit, "Unit_0") : NULL;
     if (!base || !u0 || !set_str(e, base, "Folder", p->folder) || !set_str(e, u0, "UnitName", p->unit)) goto done;
-    {
+    if (!p->gear) {  // the armor puppets get the player's multi-slot blending list too
         AampList copy;
         if (!aamp_list_clone(&copy, slots)) {
             aamp_list_free_contents(&copy);
@@ -668,7 +742,14 @@ static bool make_puppet(Err *e, SarcArchive *stole, AampList *slots, const Puppe
     }
     snprintf(path, sizeof path, "Actor/ModelList/%s.bmodellist", model_user);
     if (!add_aamp_file(e, pack, path, &models)) goto done;
-    if (!sarc_add(pack, "Actor/ASList/CoopArmor.baslist", aslist, aslist_n, 0)) { fail(e, "out of memory"); goto done; }
+    if (p->gear) {
+        SarcFile *dl = sarc_find(stole, "Actor/ASList/DemoDummy.baslist");
+        if (!dl || !sarc_add(pack, "Actor/ASList/DemoDummy.baslist", dl->data, dl->size, 0)) { fail(e, "no DemoDummy.baslist"); goto done; }
+    } else if (!sarc_add(pack, "Actor/ASList/CoopArmor.baslist", aslist, aslist_n, 0)) {
+        fail(e, "out of memory");
+        goto done;
+    }
+links:
     snprintf(path, sizeof path, "Actor/ActorLink/%s.bxml", p->name);
     if (!add_aamp_file(e, pack, path, &link)) goto done;
     snprintf(path, sizeof path, "Actor/GeneralParamList/%s.bgparamlist", p->name);
@@ -794,14 +875,15 @@ bool coop_overlay_build(CoopRomRead read, void *ud, const char *out_dir, char *w
         aamp_free(&pm);
         if (!good) { if (!why || !why[0]) fail(e, "cannot build the armor puppets"); goto done; }
     }
-    {  // coop_armor.txt: the puppet actor names, sorted (the runtime checks a name is here before creating it)
+    for (int gear = 0; gear < 2; gear++) {  // coop_armor.txt / coop_gear.txt: the puppet names, sorted (the runtime checks a name is here)
         size_t cap = 64;
         for (int i = 1; i < npups; i++) cap += strlen(pups[i].name) + 1;
         char *arm = malloc(cap);
         if (!arm) { fail(e, "out of memory"); goto done; }
-        size_t at = (size_t)snprintf(arm, cap, "SWARMOR-ANDROID 1\n");
-        for (int i = 1; i < npups; i++) at += (size_t)snprintf(arm + at, cap - at, "%s\n", pups[i].name);
-        bool w = write_file(e, out_dir, F_ARM, (const uint8_t *)arm, at);
+        size_t at = (size_t)snprintf(arm, cap, gear ? "SWGEAR-ANDROID 1\n" : "SWARMOR-ANDROID 1\n");
+        for (int i = 1; i < npups; i++)
+            if (pups[i].gear == (bool)gear) at += (size_t)snprintf(arm + at, cap - at, "%s\n", pups[i].name);
+        bool w = write_file(e, out_dir, gear ? F_GEAR : F_ARM, (const uint8_t *)arm, at);
         free(arm);
         if (!w) goto done;
     }
