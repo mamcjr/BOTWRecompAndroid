@@ -226,15 +226,23 @@ int main(int argc, char **argv) {
                   !strcmp(byml_hash_get(me, "mainModel")->v.str, "Link"));
         check("entry traverseDist float 99999", tr && tr->type == BYML_FLOAT && tr->v.f == 99999.0f);
         check("entry has no elink", byml_hash_get(me, "elink") == NULL);
-        int si = -1;
+        int si = -1, pl = -1;
         for (int i = 0; acts && i < acts->v.arr.n; i++) {
             BymlNode *s = byml_hash_get(&acts->v.arr.items[i], "name");
             if (s && !strcmp(s->v.str, "Dm_PlayerStole2")) si = i;
+            if (s && !strcmp(s->v.str, "GameROMPlayer")) pl = i;
         }
         BymlNode *sis = si >= 0 ? byml_hash_get(&acts->v.arr.items[si], "instSize") : NULL;
-        int64_t a = is ? (is->type == BYML_UINT ? (int64_t)is->v.u : (int64_t)is->v.i) : -1, b = sis ? (sis->type == BYML_UINT ? (int64_t)sis->v.u : (int64_t)sis->v.i) : -2;
-        printf("  instSize %lld (stole %lld)\n", (long long)a, (long long)b);
-        check("instSize = stole x 3", a == b * 3);
+        BymlNode *pis = pl >= 0 ? byml_hash_get(&acts->v.arr.items[pl], "instSize") : NULL;
+#define NODE_INT(n, none) ((n) ? ((n)->type == BYML_UINT ? (int64_t)(n)->v.u : (int64_t)(n)->v.i) : (none))
+        int64_t a = NODE_INT(is, -1), b = NODE_INT(sis, -2), pb = NODE_INT(pis, -3);
+        printf("  instSize %lld (stole %lld, player %lld)\n", (long long)a, (long long)b, (long long)pb);
+        // (the avatar's heap: the player's, x3 - stole's x3 ran out with three avatars, 2026-11-28)
+        check("instSize = max(stole, GameROMPlayer) x 3", a == (pb > b ? pb : b) * 3);
+        BymlNode *ab = byml_hash_get(me, "aabbMax"), *pab = pl >= 0 ? byml_hash_get(&acts->v.arr.items[pl], "aabbMax") : NULL;
+        BymlNode *abx = ab ? byml_hash_get(ab, "X") : NULL, *pabx = pab ? byml_hash_get(pab, "X") : NULL;
+        check("entry has the player's aabbMax", !pab || (abx && pabx && abx->type == pabx->type && abx->v.f == pabx->v.f));
+#undef NODE_INT
     }
 
     // RSTB

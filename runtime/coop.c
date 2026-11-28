@@ -680,6 +680,19 @@ static struct {
 } fig[FIGURES];
 static uint64_t last_speed_frame;
 static float last_pos[3];
+// How many other players are drawn (LARECOMP_COOP_FIGURES, 0..FIGURES, default all): each costs a Link, its armor and
+// gear puppets (memory, CPU and GPU time); players beyond it are still in the room, just not shown.
+static int figures_max(void) {
+    static int n = -1;
+    if (n < 0) {
+        const char *e = getenv("LARECOMP_COOP_FIGURES");
+        n = e && *e ? atoi(e) : FIGURES;
+        if (n < 0) n = 0;
+        if (n > FIGURES) n = FIGURES;
+    }
+    return n;
+}
+static uint64_t frame_ns, frame_ns_max;  // (game-thread time in net_frame since the last report)
 
 // Dm_CoopLinkE when the overlay is up (fs.c served it) and its AS table loaded; else the P1 stand-in
 // (LARECOMP_COOP_FIGURE, a Hateno villager)
@@ -856,7 +869,7 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
         int f = -1, free_slot = -1;
         for (int i = 0; i < FIGURES; i++) {
             if (fig[i].pid == pid) f = i;
-            if (fig[i].pid < 0 && free_slot < 0) free_slot = i;
+            if (fig[i].pid < 0 && free_slot < 0 && i < figures_max()) free_slot = i;
         }
         if (f < 0) {
             if (free_slot < 0) continue;  // (more players than figures)
@@ -885,9 +898,11 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
         coop_net_stats(&sent, &received, &known);
         int nf = 0;
         for (int i = 0; i < FIGURES; i++) nf += fig[i].pid >= 0 && fig[i].o.actor;
-        LOG("[coop] net: %s, id %d, players %#x, %d figure%s, sent %u, received %u, us at %.1f %.1f %.1f\n",
+        LOG("[coop] net: %s, id %d, players %#x, %d figure%s, sent %u, received %u, us at %.1f %.1f %.1f, "
+            "co-op %.2f ms a frame (max %.2f)\n",
             coop_net_is_host() ? "host" : "guest", coop_net_my_id(), players, nf, nf == 1 ? "" : "s", sent, received,
-            p[0], p[1], p[2]);
+            p[0], p[1], p[2], frame_ns / 300 / 1e6, frame_ns_max / 1e6);
+        frame_ns = frame_ns_max = 0;
     }
 }
 
@@ -906,7 +921,13 @@ void rt_coop_frame(Cpu *c) {
     uint64_t pinfo = player_pos(p);
     if (!pinfo) return;
     if (spawn) p0_frame(c, spawn, pinfo, p);
-    if (coop_net_on()) net_frame(c, pinfo, p);
+    if (coop_net_on()) {
+        uint64_t t0 = plat_now_ns();
+        net_frame(c, pinfo, p);
+        uint64_t dt = plat_now_ns() - t0;
+        frame_ns += dt;
+        if (dt > frame_ns_max) frame_ns_max = dt;
+    }
 }
 
 RT_ON_RESET(coop_reset) {

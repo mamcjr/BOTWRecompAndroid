@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 
-#define COOP_OVERLAY_VERSION "android-p2-4"
+#define COOP_OVERLAY_VERSION "android-p3-1"
 
 // Reads one RomFS file by path ("Pack/TitleBG.pack"); returns malloc'd bytes (*n) or NULL.
 typedef uint8_t *(*CoopRomRead)(void *ud, const char *path, size_t *n);

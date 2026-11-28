@@ -631,7 +631,10 @@ static bool make_actorinfo(Err *e, const uint8_t *src, size_t n, Puppet **list_o
         Puppet *np_ = puppet_push(&list, &cnt, &cap);  // (the avatar, moved to index 0)
         if (!np_) { fail(e, "out of memory"); goto done; }
         memmove(list + 1, list, (size_t)(cnt - 1) * sizeof *list);
-        puppet_set(&list[0], ACTOR_NAME, "Link", "Link", "");
+        // (heap: the player's own, GameROMPlayer's instSize x HEAP_SCALE, as upstream's 'player' entry. Dm_PlayerStole2's
+        // 86728 x 3 ran out with three avatars up: an AS node allocation got a null block, host and guest crashed
+        // together, 2026-11-28)
+        puppet_set(&list[0], ACTOR_NAME, "Link", "Link", "GameROMPlayer");
     }
 
     for (int pi = 0; pi < cnt; pi++) {
@@ -655,6 +658,17 @@ static bool make_actorinfo(Err *e, const uint8_t *src, size_t n, Puppet **list_o
             if (ri_n && node_int(ri_n) > inst_new) inst_new = node_int(ri_n);
         }
         inst_new *= HEAP_SCALE;
+        if (!strcmp(p->name, ACTOR_NAME)) {  // (the avatar: the player's bounds too, as upstream's 'player' entry)
+            int pl = find_actor(acts, "GameROMPlayer");
+            static const char *const keys[] = {"aabbMin", "aabbMax", "boundingForTraverse"};
+            for (size_t k = 0; pl >= 0 && k < sizeof keys / sizeof keys[0]; k++) {
+                BymlNode *dst = byml_hash_get(&entry, keys[k]), *src = byml_hash_get(&acts->v.arr.items[pl], keys[k]);
+                BymlNode tmp = {0};
+                if (!dst || !src || !byml_node_clone(&tmp, src)) continue;
+                byml_node_free(dst);
+                *dst = tmp;
+            }
+        }
         if (!p->keep_model) byml_hash_remove(&entry, "elink");  // (the glider keeps the paraglider's effect set and model)
         if (!byml_hash_set_string(&entry, "name", p->name) || !byml_hash_set_float(&entry, "traverseDist", 99999.0f) ||
             !byml_hash_set_string(&entry, "profile", "NPC") ||
