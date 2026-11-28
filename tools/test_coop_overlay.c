@@ -1,0 +1,281 @@
+// Tests for runtime/coop_overlay.c against the player's own 1.0.0 RomFS (never copied into the repo).
+// Usage: test_coop_overlay <romfs root> <out dir>   (the out dir is made of game data: keep it outside the repo)
+#include "../runtime/coop_overlay.h"
+#include "../runtime/botw_formats.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_fail;
+static void check(const char *name, bool ok) {
+    printf("%s: %s\n", ok ? "PASS" : "FAIL", name);
+    if (!ok) g_fail++;
+}
+
+static uint8_t *slurp(const char *path, size_t *n) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *d = malloc(sz > 0 ? (size_t)sz : 1);
+    if (d && fread(d, 1, (size_t)sz, f) != (size_t)sz) free(d), d = NULL;
+    fclose(f);
+    *n = d ? (size_t)sz : 0;
+    return d;
+}
+
+static uint8_t *rom_read(void *ud, const char *rel, size_t *n) {
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%s", (const char *)ud, rel);
+    return slurp(path, n);
+}
+
+static uint8_t *out_read(const char *dir, const char *rel, size_t *n) {
+    char path[1200];
+    snprintf(path, sizeof path, "%s/%s", dir, rel);
+    return slurp(path, n);
+}
+
+static const char *pstr(AampObj *o, const char *name) {
+    AampParam *p = o ? aamp_param_get(o, botw_name_hash(name)) : NULL;
+    return p && p->str ? p->str : NULL;
+}
+
+static bool aamp_file(SarcArchive *a, const char *name, Aamp *out) {
+    SarcFile *f = sarc_find(a, name);
+    return f && aamp_read(f->data, f->size, out);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) {
+        printf("usage: %s <romfs root> <out dir>\n", argv[0]);
+        return 2;
+    }
+    const char *root = argv[1], *out = argv[2];
+    char why[256] = {0};
+
+    bool built = coop_overlay_build(rom_read, (void *)root, out, why, sizeof why);
+    printf("  build: %s %s\n", built ? "ok" : "FAILED", why);
+    check("build", built);
+    if (!built) return 1;
+    check("ready after build", coop_overlay_ready(out));
+
+    // original data
+    size_t n;
+    uint8_t *title = rom_read((void *)root, "Pack/TitleBG.pack", &n);
+    SarcArchive ta = {0}, player = {0};
+    uint8_t *player_raw = NULL;
+    size_t pn = 0;
+    bool o1 = title && sarc_read(title, n, false, &ta);
+    SarcFile *pf = o1 ? sarc_find(&ta, "Actor/Pack/GameROMPlayer.sbactorpack") : NULL;
+    player_raw = pf ? yaz0_decompress(pf->data, pf->size, &pn) : NULL;
+    check("player pack opens", player_raw && sarc_read(player_raw, pn, false, &player));
+    Aamp orig_as = {0};
+    check("player baslist", aamp_file(&player, "Actor/ASList/Player.baslist", &orig_as));
+    AampList *odefs = aamp_list_get(&orig_as.root, botw_name_hash("ASDefines"));
+    int orig_n = odefs ? odefs->nobjs : -1;
+    printf("  original AS defines: %d\n", orig_n);
+
+    // the pack
+    size_t zn;
+    uint8_t *z = out_read(out, "romfs/Actor/Pack/Dm_CoopLinkE.sbactorpack", &zn);
+    check("pack file exists", z != NULL);
+    size_t an = 0;
+    uint8_t *raw = z ? yaz0_decompress(z, zn, &an) : NULL;
+    SarcArchive pack = {0};
+    check("pack is Yaz0 + SARC", raw && sarc_read(raw, an, false, &pack));
+    printf("  pack: uncompressed %zu bytes, %d files\n", an, pack.count);
+    int n_as_files = 0;
+    for (int i = 0; i < player.count; i++)
+        if (!strncmp(player.files[i].name, "Actor/AS/", 9)) n_as_files++;
+    // 5 fixed files + modellist + aslist counted below: DemoDummy, ActorLink, GParam, ModelList, ASList = 5
+    check("file count = 5 + player AS + clips", pack.count > 5 + n_as_files);
+    check("has DemoDummy.baiprog", sarc_find(&pack, "Actor/AIProgram/DemoDummy.baiprog") != NULL);
+    check("has ActorLink", sarc_find(&pack, "Actor/ActorLink/Dm_CoopLinkE.bxml") != NULL);
+    check("has GParam", sarc_find(&pack, "Actor/GeneralParamList/Dm_CoopLinkE.bgparamlist") != NULL);
+    check("has ModelList", sarc_find(&pack, "Actor/ModelList/CoopLink.bmodellist") != NULL);
+    check("has ASList", sarc_find(&pack, "Actor/ASList/CoopLink.baslist") != NULL);
+    check("has Player_SquatBowWait.bas (copied)", sarc_find(&pack, "Actor/AS/Player_SquatBowWait.bas") != NULL);
+    {
+        SarcFile *a = sarc_find(&pack, "Actor/AS/Player_Wait.bas"), *b = sarc_find(&player, "Actor/AS/Player_Wait.bas");
+        check("player AS copied as is", a && b && a->size == b->size && !memcmp(a->data, b->data, a->size));
+    }
+    {
+        SarcFile *f = sarc_find(&pack, "Actor/AIProgram/DemoDummy.baiprog");
+        check("no stole leftovers", f && !sarc_find(&pack, "Actor/ActorLink/Dm_PlayerStole2.bxml") &&
+                                         !sarc_find(&pack, "Actor/ModelList/PlayerStole2.bmodellist"));
+    }
+
+    Aamp link = {0}, gp = {0}, ml = {0}, al = {0}, bas = {0}, pl = {0};
+    check("ActorLink parses", aamp_file(&pack, "Actor/ActorLink/Dm_CoopLinkE.bxml", &link));
+    AampObj *lt = aamp_obj_get(&link.root, botw_name_hash("LinkTarget"));
+    check("LinkTarget params", lt && !strcmp(pstr(lt, "GParamUser") ?: "", "Dm_CoopLinkE") &&
+                                   !strcmp(pstr(lt, "ProfileUser") ?: "", "NPC") &&
+                                   !strcmp(pstr(lt, "ModelUser") ?: "", "CoopLink") &&
+                                   !strcmp(pstr(lt, "ElinkUser") ?: "", "Dummy") && !strcmp(pstr(lt, "ASUser") ?: "", "CoopLink"));
+    check("GParam parses", aamp_file(&pack, "Actor/GeneralParamList/Dm_CoopLinkE.bgparamlist", &gp));
+    AampObj *ev = aamp_obj_get(&gp.root, botw_name_hash("Event"));
+    check("GParam Event.VisibleOffActor1 empty", ev && pstr(ev, "VisibleOffActor1") && !*pstr(ev, "VisibleOffActor1"));
+    check("ModelList parses", aamp_file(&pack, "Actor/ModelList/CoopLink.bmodellist", &ml));
+    AampList *md = aamp_list_get(&ml.root, botw_name_hash("ModelData"));
+    md = md ? aamp_list_get(md, botw_name_hash("ModelData_0")) : NULL;
+    AampList *un = md ? aamp_list_get(md, botw_name_hash("Unit")) : NULL;
+    check("ModelList Folder/UnitName = Link",
+          md && un && !strcmp(pstr(aamp_obj_get(md, botw_name_hash("Base")), "Folder") ?: "", "Link") &&
+              !strcmp(pstr(aamp_obj_get(un, botw_name_hash("Unit_0")), "UnitName") ?: "", "Link"));
+    check("ModelList parses (player)", aamp_file(&player, "Actor/ModelList/Player_Link.bmodellist", &pl));
+    {
+        AampList *s = aamp_list_get(&ml.root, 4041283375u), *ps = aamp_list_get(&pl.root, 4041283375u);
+        Aamp tmp1 = {0};
+        (void)tmp1;
+        check("ModelList has the slot list, equal to the player's",
+              s && ps && s->nlists == ps->nlists && s->nobjs == ps->nobjs);
+    }
+
+    check("ASList parses", aamp_file(&pack, "Actor/ASList/CoopLink.baslist", &al));
+    AampList *defs = aamp_list_get(&al.root, botw_name_hash("ASDefines"));
+    int clips = 0;
+    {  // count the Coop clips by their files in the pack
+        for (int i = 0; i < pack.count; i++) {
+            const char *nm = pack.files[i].name;
+            if (!strncmp(nm, "Actor/AS/Player_Coop", 20) && !sarc_find(&player, nm)) clips++;
+        }
+    }
+    printf("  ASList: %d defines, %d clip files\n", defs ? defs->nobjs : -1, clips);
+    check("ASList = original + clips", defs && defs->nobjs == orig_n + clips && clips > 100);
+    bool sorted = defs != NULL, names = defs != NULL;
+    for (int i = 0; defs && i < defs->nobjs; i++) {
+        char key[32];
+        snprintf(key, sizeof key, "ASDefine_%d", i);
+        AampObj *o = aamp_obj_get(defs, botw_name_hash(key));
+        const char *nm = pstr(o, "Name"), *fn = pstr(o, "Filename");
+        if (!nm || !fn) { names = false; break; }
+        AampParam *p = aamp_param_get(o, botw_name_hash("Name"));
+        if (p->type != AAMP_STRING64) names = false;
+        if (i) {
+            snprintf(key, sizeof key, "ASDefine_%d", i - 1);
+            const char *pv = pstr(aamp_obj_get(defs, botw_name_hash(key)), "Name");
+            if (!pv || strcmp(pv, nm) >= 0) sorted = false;
+        }
+        if (!strncmp(nm, "Face", 4) || !strncmp(nm, "Voice", 5)) names = false;  // all renamed
+    }
+    check("ASDefines named ASDefine_0..N-1, String64, no Face*/Voice* left", names);
+    check("ASDefines sorted by byte order, unique", sorted);
+    {
+        bool hit = false;
+        for (int i = 0; defs && i < defs->nobjs; i++) {
+            char key[32];
+            snprintf(key, sizeof key, "ASDefine_%d", i);
+            AampObj *o = aamp_obj_get(defs, botw_name_hash(key));
+            if (!strcmp(pstr(o, "Name") ?: "", "CoopRun") && !strcmp(pstr(o, "Filename") ?: "", "Player_CoopRun")) hit = true;
+        }
+        check("CoopRun -> Player_CoopRun defined", hit);
+        bool face = false;
+        for (int i = 0; defs && i < defs->nobjs; i++) {
+            char key[32];
+            snprintf(key, sizeof key, "ASDefine_%d", i);
+            const char *nm = pstr(aamp_obj_get(defs, botw_name_hash(key)), "Name");
+            if (nm && !strncmp(nm, "CoopXFace", 9)) face = true;
+        }
+        check("CoopXFace* names exist", face);
+    }
+    check("clip .bas parses", aamp_file(&pack, "Actor/AS/Player_CoopRun.bas", &bas));
+    {
+        AampList *els = aamp_list_get(&bas.root, botw_name_hash("Elements"));
+        els = els ? aamp_list_get(els, botw_name_hash("Element0")) : NULL;
+        AampObj *par = els ? aamp_obj_get(els, botw_name_hash("Parameters")) : NULL;
+        AampParam *fn = par ? aamp_param_get(par, botw_name_hash("FileName")) : NULL;
+        check("CoopRun FileName = Nml_Move_Run (String64)", fn && fn->type == AAMP_STRING64 && !strcmp(fn->str, "Nml_Move_Run"));
+    }
+
+    // ActorInfo
+    size_t izn;
+    uint8_t *iraw = out_read(out, "romfs/Actor/ActorInfo.product.byml", &izn);
+    check("ActorInfo file is uncompressed BYML", iraw && izn > 4 && iraw[0] == 'Y' && iraw[1] == 'B');
+    Byml info = {0};
+    check("ActorInfo parses", iraw && byml_read(iraw, izn, &info));
+    BymlNode *acts = byml_hash_get(&info.root, "Actors"), *hs = byml_hash_get(&info.root, "Hashes");
+    int ent = -1;
+    bool hs_sorted = true;
+    uint32_t crc = botw_name_hash("Dm_CoopLinkE");
+    for (int i = 0; hs && i < hs->v.arr.n; i++) {
+        BymlNode *h = &hs->v.arr.items[i];
+        uint32_t v = h->type == BYML_UINT ? h->v.u : (uint32_t)h->v.i;
+        if (i) {
+            BymlNode *g = &hs->v.arr.items[i - 1];
+            uint32_t pv = g->type == BYML_UINT ? g->v.u : (uint32_t)g->v.i;
+            if (pv >= v) hs_sorted = false;
+        }
+        if (v == crc) ent = i;
+    }
+    check("Hashes ascending and contain the crc", hs_sorted && ent >= 0);
+    check("Actors and Hashes same length", acts && hs && acts->v.arr.n == hs->v.arr.n);
+    BymlNode *me = ent >= 0 && acts ? &acts->v.arr.items[ent] : NULL;
+    {
+        BymlNode *nm = byml_hash_get(me, "name"), *tr = byml_hash_get(me, "traverseDist"), *is = byml_hash_get(me, "instSize");
+        check("entry name/profile/bfres/mainModel",
+              nm && nm->type == BYML_STRING && !strcmp(nm->v.str, "Dm_CoopLinkE") &&
+                  !strcmp(byml_hash_get(me, "profile")->v.str, "NPC") && !strcmp(byml_hash_get(me, "bfres")->v.str, "Link") &&
+                  !strcmp(byml_hash_get(me, "mainModel")->v.str, "Link"));
+        check("entry traverseDist float 99999", tr && tr->type == BYML_FLOAT && tr->v.f == 99999.0f);
+        check("entry has no elink", byml_hash_get(me, "elink") == NULL);
+        int si = -1;
+        for (int i = 0; acts && i < acts->v.arr.n; i++) {
+            BymlNode *s = byml_hash_get(&acts->v.arr.items[i], "name");
+            if (s && !strcmp(s->v.str, "Dm_PlayerStole2")) si = i;
+        }
+        BymlNode *sis = si >= 0 ? byml_hash_get(&acts->v.arr.items[si], "instSize") : NULL;
+        int64_t a = is ? (is->type == BYML_UINT ? (int64_t)is->v.u : (int64_t)is->v.i) : -1, b = sis ? (sis->type == BYML_UINT ? (int64_t)sis->v.u : (int64_t)sis->v.i) : -2;
+        printf("  instSize %lld (stole %lld)\n", (long long)a, (long long)b);
+        check("instSize = stole x 3", a == b * 3);
+    }
+
+    // RSTB
+    size_t rzn;
+    uint8_t *rraw = out_read(out, "romfs/System/Resource/ResourceSizeTable.product.rsizetable", &rzn);
+    Rstb rs = {0};
+    check("RSTB parses (uncompressed)", rraw && rstb_read(rraw, rzn, &rs));
+    uint32_t sz = 0;
+    check("RSTB has the pack entry", rstb_get(&rs, "Actor/Pack/Dm_CoopLinkE.bactorpack", &sz) && sz == (((an + 31) & ~(size_t)31) + 0x10000));
+    printf("  RSTB pack entry %u\n", sz);
+    check("RSTB has an inner entry", rstb_get(&rs, "Actor/ASList/CoopLink.baslist", &sz) && sz >= 0x1000);
+    check("RSTB has a clip entry", rstb_get(&rs, "Actor/AS/Player_CoopRun.bas", &sz) && sz >= 0x1000);
+    check("RSTB ActorInfo not shrunk", !rstb_get(&rs, "Actor/ActorInfo.product.byml", &sz) || sz >= izn);
+
+    // the AS tree table
+    size_t tn;
+    uint8_t *tree = out_read(out, "coop_astree.txt", &tn);
+    {
+        int lines = 0;
+        for (size_t i = 0; tree && i < tn; i++) lines += tree[i] == '\n';
+        printf("  coop_astree.txt: %d lines\n", lines);
+        check("astree header, empty index 0, count", tree && !strncmp((char *)tree, "SWASTREE-ANDROID 1\n\n", 20) && lines == 2 + orig_n);
+    }
+    uint8_t *ver = out_read(out, "coop_overlay_version.txt", &tn);
+    check("version file", ver && tn == strlen(COOP_OVERLAY_VERSION) + 1 && !strncmp((char *)ver, COOP_OVERLAY_VERSION "\n", tn));
+
+    // idempotent
+    check("second build ok", coop_overlay_build(rom_read, (void *)root, out, why, sizeof why));
+    size_t zn2;
+    uint8_t *z2 = out_read(out, "romfs/Actor/Pack/Dm_CoopLinkE.sbactorpack", &zn2);
+    size_t in2;
+    uint8_t *i2 = out_read(out, "romfs/Actor/ActorInfo.product.byml", &in2);
+    size_t rn2;
+    uint8_t *r2 = out_read(out, "romfs/System/Resource/ResourceSizeTable.product.rsizetable", &rn2);
+    check("second build identical", z2 && i2 && r2 && zn2 == zn && !memcmp(z2, z, zn) && in2 == izn && !memcmp(i2, iraw, izn) &&
+                                        rn2 == rzn && !memcmp(r2, rraw, rzn) && coop_overlay_ready(out));
+
+    // a failing read leaves the overlay not ready
+    check("failing read reports why and is not ready", !coop_overlay_build(rom_read, (void *)"/nonexistent", out, why, sizeof why) &&
+                                                          why[0] && !coop_overlay_ready(out));
+    printf("  why: %s\n", why);
+
+    free(z2), free(i2), free(r2), free(ver), free(tree);
+    rstb_free(&rs), free(rraw), byml_free(&info), free(iraw);
+    aamp_free(&link), aamp_free(&gp), aamp_free(&ml), aamp_free(&al), aamp_free(&bas), aamp_free(&pl), aamp_free(&orig_as);
+    sarc_free(&pack), free(raw), free(z), sarc_free(&player), free(player_raw), sarc_free(&ta), free(title);
+    printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
+    return g_fail != 0;
+}

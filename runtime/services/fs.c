@@ -14,6 +14,11 @@
 #include "../ipc.h"
 #include "../paths.h"
 #include "../romfs_build.h"
+#include "../coop_overlay.h"
+#include "../platform.h"
+
+#define COOP_OVERLAY_DIR "coop/overlay"  // (relative to the version folder, the data root)
+bool rt_coop_wanted(void);          // (coop.c: co-op asked for in this run)
 
 #define FS_PATH_NOT_FOUND MAKE_RESULT(2, 1)
 #define FS_PATH_EXISTS MAKE_RESULT(2, 2)
@@ -143,12 +148,54 @@ static const char *mods_dir(void) {
     return e && *e ? e : NULL;
 }
 
-static bool mods_override(const char *path, char *out, size_t cap) {
-    const char *d = mods_dir();
+// Co-op (runtime/coop_overlay.c): the other player's Link is an actor built from the player's own files at boot into
+// coop/overlay/romfs (the version folder's), served like a mod and before every other one (it adds Dm_CoopLinkE and
+// edits ActorInfo and the ResourceSizeTable, which those mods' own copies would otherwise hide).
+static bool coop_on;
+static const char *coop_dir(void) { return coop_on ? COOP_OVERLAY_DIR : NULL; }
+
+static bool dir_override(const char *d, const char *path, char *out, size_t cap) {
     if (!d) return false;
     snprintf(out, cap, "%s/romfs/%s", d, path);
     struct stat sb;
     return stat(out, &sb) == 0 && S_ISREG(sb.st_mode);
+}
+
+static bool mods_override(const char *path, char *out, size_t cap) {
+    return dir_override(coop_dir(), path, out, cap) || dir_override(mods_dir(), path, out, cap);
+}
+
+// The game's files by path while the image is indexed (the builder reads them before any mod is applied)
+static int rom_index_fd = -1;
+static uint8_t *coop_rom_read(void *ud, const char *path, size_t *n) {
+    (void)ud;
+    for (int i = 0; i < rom_nfiles; i++) {
+        if (strcmp(rom_files[i].path, path)) continue;
+        uint8_t *d = malloc(rom_files[i].size ? rom_files[i].size : 1);
+        if (d && img_pread(rom_index_fd, d, rom_files[i].size, rom_files[i].off) == (ssize_t)rom_files[i].size) {
+            *n = rom_files[i].size;
+            return d;
+        }
+        free(d);
+        return NULL;
+    }
+    return NULL;
+}
+
+// Builds the overlay when co-op is on (1.9.0 only) and it is missing or from another builder version
+static void coop_overlay_prepare(int fd) {
+    if (!rt_coop_wanted() || rt_game_version() != 190) return;
+    if (!coop_overlay_ready(COOP_OVERLAY_DIR)) {
+        char why[256] = "";
+        uint64_t t0 = plat_now_ns();
+        rom_index_fd = fd;
+        bool ok = coop_overlay_build(coop_rom_read, NULL, COOP_OVERLAY_DIR, why, sizeof why);
+        rom_index_fd = -1;
+        LOG("[coop] overlay %s in %.1f s%s%s\n", ok ? "built" : "NOT built", (plat_now_ns() - t0) / 1e9, ok ? "" : ": ",
+            ok ? "" : why);
+        if (!ok) return;
+    }
+    coop_on = true;
 }
 
 static int rom_cmp(const void *a, const void *b) {
@@ -205,6 +252,13 @@ static void walk_new(const char *root, const char *rel, char **known, int nknown
         if (S_ISDIR(sb.st_mode)) { walk_new(root, r2, known, nknown, out, n, cap); continue; }
         const char *key = r2;
         if (bsearch(&key, known, nknown, sizeof *known, path_cmp)) continue;  // replaces an existing file
+        const char *dot = strrchr(r2, '.');
+        if (dot && !strchr(dot, '/')) {  // X.<ext> of the game's X.s<ext>: served wrapped in its place, not a new file
+            char sv[1100];
+            snprintf(sv, sizeof sv, "%.*s.s%s", (int)(dot - r2), r2, dot + 1);
+            const char *skey = sv;
+            if (bsearch(&skey, known, nknown, sizeof *known, path_cmp)) continue;
+        }
         if (*n == *cap) { *cap = *cap ? *cap * 2 : 64; *out = realloc(*out, sizeof **out * *cap); }
         strlcpy((*out)[*n].rel, r2, sizeof (*out)[*n].rel);
         strlcpy((*out)[*n].host, h2, sizeof (*out)[*n].host);
@@ -261,10 +315,11 @@ static void add_new_files(int fd, const uint64_t *h, const uint8_t *dmeta, uint6
     qsort(known, rom_nfiles, sizeof *known, path_cmp);
     NewFile *nf = NULL;
     int n = 0, cap = 0;
-    const char *mods = R->dlc ? NULL : mods_dir();  // (LARECOMP_MODS: the game's files)
-    if (mods) {
+    const char *dirs[2] = {R->dlc ? NULL : coop_dir(), R->dlc ? NULL : mods_dir()};  // (co-op's, LARECOMP_MODS)
+    for (int k = 0; k < 2; k++) {
+        if (!dirs[k]) continue;
         char root[1100];
-        snprintf(root, sizeof root, "%s/romfs", mods);
+        snprintf(root, sizeof root, "%s/romfs", dirs[k]);
         walk_new(root, "", known, rom_nfiles, &nf, &n, &cap);
     }
     int from_dir = n;
@@ -404,6 +459,7 @@ static void rom_index(int fd) {
     // Mods: replacement files are served from the mods folder (LARECOMP_MODS), then from the game mods turned on in
     // the menu's Mods page (runtime/mods.c: mods/<mod>/romfs, Android). The file-meta table is patched (in a copy) to
     // point them at data appended past the end of the image; reads there go to host files.
+    if (!R->dlc) coop_overlay_prepare(fd);
     mods_scan();
     mods_select_dlc(R->dlc);  // (the DLC's image: the mods of its title)
     for (int i = 0; i < rom_nfiles; i++) {

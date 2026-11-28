@@ -52,6 +52,16 @@
 #define ACTOR_MTX2 0x3d0
 #define PINFO_POS 0x88
 #define PINFO_PLAYER 0x60
+// P2: the other player's Link (Dm_CoopLinkE, runtime/coop_overlay.c builds it from the player's files at boot).
+// Animation: 0x700149f250(AS controller = actor+0x560, SafeString *name, slot, layer, 1) with s0 = s1 = -1 plays an
+// AS of the actor's list by name (what the AI's play helper does). Link's model hides material groups until the
+// player code shows them: 0x700126ba4c(*(0x7001d66c98), model = *(actor+0x4e0), 0, 1) shows them all.
+#define A_PLAY_AS 0x700149f250ull
+#define A_MATERIAL_GROUPS 0x700126ba4cull
+#define A_MATERIAL_GROUPS_ARG 0x7001d66c98ull
+#define ACTOR_AS 0x560
+#define ACTOR_MODEL 0x4e0
+#define AVATAR_ACTOR "Dm_CoopLinkE"
 
 // The first instructions of the functions, as in 1.9.0: nothing is called when the code differs
 static const struct { uint64_t addr; uint32_t word; } expect[] = {
@@ -59,6 +69,8 @@ static const struct { uint64_t addr; uint32_t word; } expect[] = {
     {A_PARAMS_INIT, 0x52801882},   // mov w2, #0xc4
     {A_PARAMS_ADD, 0x79c00408},    // ldrsh w8, [x0, #2]
     {A_DELETE_ACTOR, 0xa9bb7bfd},  // stp x29, x30, [sp, #-0x50]!
+    {A_PLAY_AS, 0xf9406c08},       // ldr x8, [x0, #0xd8]
+    {A_MATERIAL_GROUPS, 0xb9403828},  // ldr w8, [x1, #0x38]
 };
 
 static bool in_window(uint64_t a) { return a >= GUEST_LO && a < GUEST_HI; }
@@ -168,6 +180,125 @@ static void owned_set(Owned *o, uint64_t actor, uint64_t pinfo) {
     o->actor = actor, o->pinfo = pinfo, o->vtable = actor ? LD64(actor) : 0;
 }
 
+// ---- P2: the AS (animation) each slot / layer plays, sent by name index; the figure plays the same by name.
+// The index table is the player's AS list names sorted (coop/overlay/coop_astree.txt: both phones build it the same
+// way from the same game version's files); 0 = none.
+#define OVERLAY_DIR "coop/overlay"
+static char *as_data;
+static const char *as_names[COOP_AS_NAME_COUNT];
+static int as_count;
+
+bool rt_coop_wanted(void) {
+    const char *port = getenv("SAVAGEWIND_COOP_PORT"), *peer = getenv("SAVAGEWIND_COOP_PEER");
+    const char *ov = getenv("LARECOMP_COOP_OVERLAY");
+    return ((port && *port) || (peer && *peer)) && !(ov && !strcmp(ov, "0"));
+}
+
+static bool astree_names_load(void) {
+    static int tried;
+    if (tried++) return as_count > 1;
+    if (!rt_coop_wanted()) return false;
+    FILE *f = fopen(OVERLAY_DIR "/coop_astree.txt", "rb");
+    if (!f) return false;
+    as_data = malloc(64 << 10);
+    size_t n = as_data ? fread(as_data, 1, (64 << 10) - 1, f) : 0;
+    fclose(f);
+    if (!n) return false;
+    as_data[n] = 0;
+    char *p = strchr(as_data, '\n');  // (line 1: the format's name)
+    if (!p) return false;
+    p++;
+    while (*p && as_count < COOP_AS_NAME_COUNT) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = 0;
+        as_names[as_count++] = p;
+        if (!nl) break;
+        p = nl + 1;
+    }
+    LOG("[coop] AS name table: %d names\n", as_count - 1);
+    return as_count > 1;
+}
+
+static int as_index(const char *n) {  // (sorted from 1: a binary search)
+    if (!n[0]) return 0;
+    int lo = 1, hi = as_count - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2, r = strcmp(n, as_names[mid]);
+        if (!r) return mid;
+        if (r < 0) hi = mid - 1;
+        else lo = mid + 1;
+    }
+    return 0;
+}
+
+// A slot's layer record in the AS controller (actor+0x560): slot count at +0xb8, slots of 0x50 bytes at *(+0xc0), a
+// slot's layer count at +0x20 and its layers (0x98 bytes each) at *(+0x28); a layer's AS name at *(*(rec)+0x10) while
+// *(rec+0x18) (the playing instance) is set (upstream's runtime/coop/astree.inc)
+static uint64_t as_layer_rec(uint64_t actor, int s, int l) {
+    uint64_t as = in_window(actor) ? LD64(actor + ACTOR_AS) : 0;
+    if (!in_window(as) || s >= (int)LD32(as + 0xb8)) return 0;
+    uint64_t sl = LD64(as + 0xc0);
+    if (!in_window(sl)) return 0;
+    sl += (uint64_t)s * 0x50;
+    if (l >= (int)LD32(sl + 0x20)) return 0;
+    uint64_t arr = LD64(sl + 0x28);
+    return in_window(arr) ? arr + (uint64_t)l * 0x98 : 0;
+}
+static const char *as_layer_name(uint64_t rec) {
+    if (!rec || !LD64(rec + 0x18)) return "";
+    uint64_t r = LD64(rec), n = in_window(r) ? LD64(r + 0x10) : 0;
+    return in_window(n) ? (const char *)(uintptr_t)n : "";
+}
+
+#define AS_N (COOP_AS_SLOTS * COOP_AS_LAYERS)
+static uint64_t as_inst_last[AS_N];
+static uint16_t as_idx_last[AS_N];
+static uint8_t as_seq[AS_N];
+
+static void astree_send(uint64_t pinfo) {
+    uint64_t pa = LD64(pinfo + PINFO_PLAYER);
+    if (!in_window(pa) || !astree_names_load()) return;
+    CoopAsTree t;
+    memset(&t, 0, sizeof t);
+    for (int i = 0; i < AS_N; i++) {
+        uint64_t rec = as_layer_rec(pa, i / COOP_AS_LAYERS, i % COOP_AS_LAYERS);
+        uint64_t inst = rec ? LD64(rec + 0x18) : 0;
+        uint16_t idx = (uint16_t)as_index(as_layer_name(rec));
+        if (idx && idx == as_idx_last[i] && inst && as_inst_last[i] && inst != as_inst_last[i]) as_seq[i]++;  // (again)
+        as_idx_last[i] = idx, as_inst_last[i] = inst;
+        t.as[i] = idx, t.seq[i] = as_seq[i];
+    }
+    coop_net_set_astree(&t);
+}
+
+static uint64_t anim_mem;  // guest SafeString + name for A_PLAY_AS (the game copies the name)
+static void play_as(Cpu *c, uint64_t actor, const char *name, int slot, int layer) {
+    uint64_t as = LD64(actor + ACTOR_AS);
+    size_t n = strlen(name);
+    if (!in_window(as) || n >= 0xc0) return;
+    if (!anim_mem) anim_mem = (uint64_t)(uintptr_t)hle_alloc(0x100);
+    if (!anim_mem) return;
+    memcpy((void *)(uintptr_t)(anim_mem + 0x40), name, n + 1);
+    ST64(anim_mem, LD64(G(A_SAFESTRING_VT_SLOT)) + 0x10);
+    ST64(anim_mem + 8, anim_mem + 0x40);
+    Cpu saved = *c;
+    float m1 = -1.0f;
+    memset(&c->v[0], 0, 16), memset(&c->v[1], 0, 16);
+    memcpy(&c->v[0], &m1, 4), memcpy(&c->v[1], &m1, 4);
+    c->x[0] = as, c->x[1] = anim_mem, c->x[2] = (uint64_t)slot, c->x[3] = (uint64_t)layer, c->x[4] = 1;
+    guest_call(c, G(A_PLAY_AS));
+    *c = saved;
+}
+
+static void show_body(Cpu *c, uint64_t actor) {  // (every hideable material group of Link's model visible)
+    uint64_t model = LD64(actor + ACTOR_MODEL);
+    if (!in_window(model)) return;
+    Cpu saved = *c;
+    c->x[0] = LD64(G(A_MATERIAL_GROUPS_ARG)), c->x[1] = model, c->x[2] = 0, c->x[3] = 1;
+    guest_call(c, G(A_MATERIAL_GROUPS));
+    *c = saved;
+}
+
 // ---- P0: one actor circling Link (LARECOMP_COOP_SPAWN)
 static struct {
     Owned o;
@@ -199,17 +330,39 @@ static struct {
     Owned o;
     uint64_t retry_frame;
     float pos[3], yaw;
+    bool avatar;        // (Dm_CoopLinkE, not the stand-in)
+    uint16_t as[AS_N];  // what it was told to play, per slot / layer
+    uint8_t seq[AS_N];
 } fig[FIGURES];
 static uint64_t net_frames, last_speed_frame;
 static float last_pos[3];
 
+// Dm_CoopLinkE when the overlay is up (fs.c served it) and its AS table loaded; else the P1 stand-in
+// (LARECOMP_COOP_FIGURE, a Hateno villager)
 static const char *figure_actor(void) {
     static const char *f;
     if (!f) {
         f = getenv("LARECOMP_COOP_FIGURE");
-        if (!f || !*f) f = "Npc_HatenoVillage001";
+        if (!f || !*f) f = astree_names_load() ? AVATAR_ACTOR : "Npc_HatenoVillage001";
+        LOG("[coop] other players shown as %s\n", f);
     }
     return f;
+}
+
+static void figure_animate(Cpu *c, int f) {
+    if (!fig[f].avatar) return;
+    CoopAsTree t;
+    double age = 0;
+    coop_net_view(fig[f].pid);
+    bool ok = coop_net_remote_astree(&t, &age);
+    coop_net_view(-1);
+    if (!ok || age > 1.0) return;
+    for (int i = 0; i < AS_N; i++) {
+        uint16_t idx = t.as[i];
+        if (idx >= as_count || (idx == fig[f].as[i] && t.seq[i] == fig[f].seq[i])) continue;
+        fig[f].as[i] = idx, fig[f].seq[i] = t.seq[i];
+        if (idx) play_as(c, fig[f].o.actor, as_names[idx], i / COOP_AS_LAYERS, i % COOP_AS_LAYERS);
+    }
 }
 
 static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
@@ -227,6 +380,7 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     memcpy(last_pos, p, sizeof last_pos), last_speed_frame = net_frames;
     s.area = area;
     coop_net_set_local(&s);
+    astree_send(pinfo);
     // the others: a figure each, in our area, fresh within 3 s
     uint32_t players = coop_net_players(3.0);
     for (int i = 0; i < FIGURES; i++) {  // (figures whose player left, went elsewhere or is silent: removed)
@@ -267,10 +421,14 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
             if (net_frames < fig[f].retry_frame) continue;
             owned_set(&fig[f].o, spawn_now(c, figure_actor(), r.pos), pinfo);
             if (!fig[f].o.actor) { fig[f].retry_frame = net_frames + 60; continue; }
+            fig[f].avatar = !strcmp(figure_actor(), AVATAR_ACTOR);
+            memset(fig[f].as, 0, sizeof fig[f].as), memset(fig[f].seq, 0, sizeof fig[f].seq);
+            if (fig[f].avatar) show_body(c, fig[f].o.actor);
         }
         write_mtx(fig[f].o.actor + ACTOR_MTX, r.pos, r.yaw);
         write_mtx(fig[f].o.actor + ACTOR_MTX2, r.pos, r.yaw);
         memcpy(fig[f].pos, r.pos, sizeof fig[f].pos), fig[f].yaw = r.yaw;
+        figure_animate(c, f);
     }
     if (net_frames % 300 == 0) {
         uint32_t sent = 0, received = 0;
@@ -306,5 +464,6 @@ RT_ON_RESET(coop_reset) {
     memset(&p0, 0, sizeof p0);
     memset(fig, 0, sizeof fig);
     for (int i = 0; i < FIGURES; i++) fig[i].pid = -1;
-    create_mem = 0, code_ok = -1, net_frames = last_speed_frame = 0;
+    create_mem = anim_mem = 0, code_ok = -1, net_frames = last_speed_frame = 0;
+    memset(as_inst_last, 0, sizeof as_inst_last), memset(as_idx_last, 0, sizeof as_idx_last);
 }

@@ -1,0 +1,605 @@
+// Co-op RomFS overlay builder: see coop_overlay.h. Port of the Dm_CoopLinkE variant of SavageWind-Coop's
+// Co-op/build_overlay.py (MIT): make_pack(), the ActorInfo entry and the ResourceSizeTable rule of runtime/services/fs.c.
+#include "coop_overlay.h"
+
+#include "botw_formats.h"
+
+#include <errno.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+
+#define ACTOR_NAME "Dm_CoopLinkE"
+#define MODEL_USER "CoopLink"
+#define HEAP_SCALE 3
+#define PLAYER_MODELLIST_SLOTS 4041283375u  // raw AAMP name hash of the multi-slot blending list in Player_Link.bmodellist
+
+// Single-clip AS for the avatar (AS name, clip in Player_Animation); build_overlay.py COOP_CLIPS, protocols 14 to 81.
+static const struct { const char *as_name, *clip; } COOP_CLIPS[] = {
+    {"CoopWait", "Nml_Wait"}, {"CoopWalk", "Nml_Move_Walk"}, {"CoopRun", "Nml_Move_Run"},
+    {"CoopDash", "Nml_Move_Dash"}, {"CoopJump", "Nml_Wait_Jump"}, {"CoopFall", "Fall"},
+    {"CoopGlide", "Float_Float_F"}, {"CoopSwimWait", "Swim_Wait"}, {"CoopSwim", "Swim_Move_Slow_F"},
+    {"CoopSwimFast", "Swim_Move_Dash"}, {"CoopClimbWait", "Climb_Wall_Wait_FootL"},
+    {"CoopClimb", "Climb_Wall_Move_U"}, {"CoopCut1", "Sword_Attack_S1"}, {"CoopCut2", "Sword_Attack_S2"},
+    {"CoopCut3", "Sword_Attack_S3"}, {"CoopCutFinish", "Sword_Attack_SF"}, {"CoopCutDash", "Sword_Attack_Dash"},
+    {"CoopCutSpin", "Sword_Attack_Charge"}, {"CoopSquatWait", "Squat_Wait_FootL"},
+    {"CoopSquatMove", "Squat_Move_Walk"}, {"CoopGuard", "Shield_Guard_Wait"}, {"CoopBow", "Bow_Attack_Charge"},
+    {"CoopHorseWait", "Horse_Wait"}, {"CoopHorseRun", "Horse_Move_Gear_2"}, {"CoopClimbDown", "Climb_Wall_Move_D"},
+    {"CoopClimbLeft", "Climb_Wall_Move_L"}, {"CoopClimbRight", "Climb_Wall_Move_R"},
+    {"CoopLsword1", "Lsword_Attack_S1"}, {"CoopLswordFinish", "Lsword_Attack_SF"}, {"CoopSpear1", "Spear_Attack_S1"},
+    {"CoopSpearFinish", "Spear_Attack_SF"}, {"CoopGuardJust", "Shield_Guard_Just"},
+    {"CoopBackJump", "A_Pose_Lsword_BackJump"}, {"CoopSideHop", "A_Pose_Lsword_Step"},
+    {"CoopLand", "A_Pose_Sword_Land"}, {"CoopDamage", "Nml_Damage_L_B"}, {"CoopBowShoot", "Bow_Attack_Shoot"},
+    {"CoopDie", "Nml_Die"}, {"CoopLswordSpin", "Lsword_Attack_Charge"}, {"CoopSpearRush", "Spear_Attack_Charge_Rush"},
+    {"CoopThrowAim", "Sword_Throw_Charge_Wait"}, {"CoopThrow", "Sword_Throw_Throw"},
+    {"CoopLswordThrowAim", "Lsword_Throw_Charge_Wait"}, {"CoopLswordThrow", "Lsword_Throw_Throw"},
+    {"CoopSpearThrowAim", "Spear_Throw_Charge_Wait"}, {"CoopSpearThrow", "Spear_Throw_Throw"},
+    {"CoopCarry", "Lift_Up_Barrel"}, {"CoopCarryThrow", "Lift_Throw_Barrel"}, {"CoopSurf", "Shield_Board_Go2"},
+    {"CoopSurfAir", "Shield_Board_Fall_Loop"}, {"CoopSurfJump", "Shield_Board_Jump"},
+    {"CoopSurfLand", "Shield_Board_Land"}, {"CoopSurfOn", "Shield_Board_ON"}, {"CoopSurfOff", "Shield_Board_OFF"},
+    {"CoopSurfStagger", "Shield_Board_Stagger_Slope_0"}, {"CoopLadderWait", "Ladder_Wait_FootL"},
+    {"CoopLadderUp", "Ladder_Up_FootR"}, {"CoopLadderDown", "Ladder_Down"}, {"CoopSlide", "Slide_F_50"},
+    {"CoopRolldown", "Rolldown"}, {"CoopClimbDash", "Wall_Dash_FootL"}, {"CoopPush", "Push_Roll_Walk_ShoulderL"},
+    {"CoopTired", "Nml_Tired_Wait"}, {"CoopBrake", "Nml_Move_Run_Brake_FootL"}, {"CoopGet", "Nml_Get"},
+    {"CoopChestKick", "Demo_Get_Kick_TreasureBox"}, {"CoopChestOpen", "Demo_Get_Unlock_Treasurebox"},
+    {"CoopSlateSet", "Demo_Common_SheikPad_Set_St"}, {"CoopSlateLook", "Demo_Common_SheikPad_LookPad"},
+    {"CoopSlateTouch", "Demo_Common_SheikPad_Touch"}, {"CoopSlateDownload", "Demo_Common_SheikPad_DownLoad_Ready_St"},
+    {"CoopSlateWaist", "Demo_Common_SheikPad_LookWaist"}, {"CoopCookGood", "Demo_Get_Cooking_Good_Loop"},
+    {"CoopCookBad", "Demo_Get_Cooking_Bad_Loop"}, {"CoopLookAround", "Nml_Lookaround"}, {"CoopDive", "Swim_Dive_St"},
+    {"CoopRuneAim", "Item_IceMaker_Ready"}, {"CoopBombReady", "Item_Bomb_Ready"}, {"CoopMagne", "MagneCatch_Wait"},
+    {"CoopScope", "Item_Scope_Ready"}, {"CoopEquipOn", "Equip_Sword_On_Natural"},
+    {"CoopEquipOff", "Equip_Sword_Off_Natural"}, {"CoopWhistle", "Horse_Call"}, {"CoopTalk", "Nml_Talk"},
+    {"CoopTalking", "Nml_Talk_Talk_L"}, {"CoopTalkShow", "Nml_Talk_Weapon_Show_Sword"},
+    {"CoopTalkSlate", "Nml_Talk_SheikPad_Show_On"}, {"CoopHorseSoothe", "Horse_Move_Soothe"},
+    {"CoopHorseRodeo", "Horse_Rodeo"}, {"CoopWakeboard", "WakeBoard_Normal"}, {"CoopWakeboardAir", "WakeBoard_Air"},
+    {"CoopFreeze", "Nml_Damage_Freeze"}, {"CoopUnsteady", "Nml_Wait_Unsteady"},
+    {"CoopWaterfall", "Swim_Waterfall_Up"}, {"CoopClimbSlip", "Climb_Slip_FootR"},
+    {"CoopTalkHello", "Nml_Talk_Hello"}, {"CoopTalkYes", "Nml_Talk_Yes"}, {"CoopTalkSurprise", "Nml_Talk_Surprise"},
+    {"CoopTalkEmbarrass", "Nml_Talk_Embarrass"}, {"CoopTalkHandover", "Nml_Talk_HoldOut"},
+    {"CoopDoorPush", "Door_Push_R"}, {"CoopDoorSlide", "Door_Slide_R"},
+    {"CoopMount", "Horse_Rideon_WaitHorse_Ed_R90"}, {"CoopDismount", "Horse_Dismount_R90"},
+    {"CoopHorseJump", "Horse_Jump_Gear_3"}, {"CoopWarp", "Demo_Warp_Nml"}, {"CoopFreezeBreak", "Freeze_Break"},
+    {"CoopLandDamage", "Nml_Damage_Land"}, {"CoopStandup", "Nml_Damage_L_F_Standup"},
+    {"CoopGuardBreak", "Shield_Guard_Break"}, {"CoopGuardHit", "Shield_Guard_Hit"}, {"CoopSwimDie", "Swim_Die"},
+    {"CoopSwimJump", "Swim_Jump_St"}, {"CoopSwimAttack", "Swim_Attack"}, {"CoopClimbJump", "Climb_Wall_Jump_U_FootR"},
+    {"CoopClimbEdge", "Climb_Wall_Ed_Edge_L"}, {"CoopParaOn", "Equip_Float_On"}, {"CoopStagger", "Nml_Stagger_U"},
+    {"CoopIdleSleepy", "Random_Nml_Wait_Nemui"}, {"CoopIdleRelax", "Random_Nml_Wait_RelaxUpper"},
+    {"CoopIdleFlex", "Random_Nml_Wait_Kinnikujiman"}, {"CoopIdleWipe", "Random_Squat_Wait_WipeHand_FootL"},
+    {"CoopColdFidget", "Nml_Cold_Wait_Random"}, {"CoopHotFidget", "Nml_Hot_Wait_Random"},
+    {"CoopColdWait", "Nml_Cold_Wait"}, {"CoopHotWait", "Nml_Hot_Wait"}, {"CoopLockonWait", "Nml_LockonBattle_Wait"},
+    {"CoopHurtWait", "Nml_Damage_Wait"}, {"CoopLockonSword", "Sword_Lockon_Wait"},
+    {"CoopLockonLsword", "Lsword_Lockon_Wait"}, {"CoopLockonSpear", "Spear_Lockon_Wait"},
+    {"CoopArmSword", "A_Pose_Sword_Wait"}, {"CoopArmLsword", "A_Pose_Lsword_Wait"},
+    {"CoopArmSpear", "A_Pose_Spear_Wait"}, {"CoopArmBow", "A_Pose_Bow_Wait"},
+    {"CoopCutJumpLoop", "Sword_Attack_Jump_Loop"}, {"CoopCutFall", "Sword_Attack_Fall"},
+    {"CoopCutHorseCharge", "Sword_Charge_Horse_Wait"}, {"CoopSelfie", "SelfCameraPose_RaiseHandL"},
+    {"CoopDemoLookaround", "Nml_Lookaround"}, {"CoopCutJumpSt", "Sword_Attack_Jump_F_St"},
+    {"CoopCutJumpLand", "Sword_Attack_Jump_F_Ed"}, {"CoopCutFallLand", "Sword_Attack_Fall_Ed"},
+    {"CoopCutHorse", "Sword_Attack_Horse_R"}, {"CoopHorseCrash", "Horse_Crash"}, {"CoopHorseSlip", "Horse_Move_Slip"},
+    {"CoopHorseCourbette", "Horse_Courbette_Gear_3"}, {"CoopHorseDead", "Nml_Die_Horse_R"},
+    {"CoopHorseSpur", "Horse_Move_Gear_3_Go"}, {"CoopGrabPut", "Lift_Put_Rock"}, {"CoopParaOff", "Equip_Float_Off"},
+    {"CoopLiftPutPouch", "Demo_Lift_Put_Pouch_L"}, {"CoopClimbTreeTop", "Climb_Tree_Top_Sharp_FootL"},
+    {"CoopClimbTreeEd", "Climb_Tree_Ed_Sharp"}, {"CoopClimbTreeTurn", "Climb_Tree_Turn_Sharp_R0_FootLtoR"},
+    {"CoopGroundDownWall", "Climb_Wall_DownToWall"}, {"CoopLadderJump", "Ladder_Jump_FootL"},
+    {"CoopLadderToClimb", "Climb_Wall_Jump_L_FootL"}, {"CoopWallOff", "Climb_Wall_Off_Tired_FootL"},
+    {"CoopWallOffSquat", "Climb_WallOff_ToSquat_FootL"}, {"CoopMasterDead", "MasterSwordDead"},
+    {"CoopTurn", "Nml_Move_Run_Brake_FootL"}, {"CoopTurnLockon", "Nml_Lockon_Turn_R"},
+    {"CoopDemoTurn", "Demo_Turn_Wait90R"}, {"CoopEquipNg", "Equip_Empty_On_Natural"},
+    {"CoopBowReload", "Bow_Attack_Load"}, {"CoopThrowCatch", "Sword_Throw_Catch"}, {"CoopItemLOn", "Equip_Item_L_On"},
+    {"CoopItemLOff", "Equip_Item_L_Off"}, {"CoopCutJumpLoopLsword", "Lsword_Attack_Jump_Loop"},
+    {"CoopCutJumpLoopSpear", "Spear_Attack_Jump_D30"}, {"CoopCutFallLsword", "Lsword_Attack_Jump_Loop"},
+    {"CoopCutFallSpear", "Spear_Attack_Fall"}, {"CoopCutHorseChargeLsword", "Lsword_Charge_Horse_Wait"},
+    {"CoopCutHorseChargeSpear", "Spear_Charge_Horse_Wait"}, {"CoopSelfieLsword", "SelfCameraPose_Lsword"},
+    {"CoopSelfieSpear", "SelfCameraPose_Spear"}, {"CoopCutJumpStLsword", "Lsword_Attack_Jump"},
+    {"CoopCutJumpStSpear", "Spear_Attack_Jump_D60"}, {"CoopCutJumpLandLsword", "Lsword_Attack_Jump_Land"},
+    {"CoopCutJumpLandSpear", "Spear_Attack_Jump_F_Ed"}, {"CoopCutFallLandLsword", "Lsword_Attack_Jump_Land"},
+    {"CoopCutFallLandSpear", "Spear_Attack_Fall_Ed"}, {"CoopCutHorseLsword", "Lsword_Attack_Horse_R"},
+    {"CoopCutHorseSpear", "Spear_Attack_Horse_R30"}, {"CoopLswordThrowCatch", "Lsword_Throw_Catch"},
+    {"CoopEatFood", "Eat_OneHand_R"}, {"CoopEatDish", "Eat_Normal"}, {"CoopEatSkewer", "Eat_BBQ"},
+    {"CoopEatBizarre", "Eat_LookBad"}, {"CoopEatHard", "Eat_Hard"}, {"CoopEatDrink", "Eat_Drink"},
+    {"CoopEatFairy", "Eat_Fairy"},
+};
+#define N_CLIPS (sizeof COOP_CLIPS / sizeof COOP_CLIPS[0])
+
+typedef struct {
+    char *why;
+    size_t why_size;
+} Err;
+
+static bool fail(Err *e, const char *fmt, ...) {
+    if (e->why && e->why_size) {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(e->why, e->why_size, fmt, ap);
+        va_end(ap);
+    }
+    return false;
+}
+
+// ------------------------------------------------------------------ files
+static bool mkdir_p(const char *dir) {
+    char tmp[1024];
+    size_t n = strlen(dir);
+    if (!n || n >= sizeof tmp) return false;
+    memcpy(tmp, dir, n + 1);
+    for (size_t i = 1; i <= n; i++) {
+        if (tmp[i] == '/' || tmp[i] == 0) {
+            char c = tmp[i];
+            tmp[i] = 0;
+            if (mkdir(tmp, 0777) && errno != EEXIST) {
+                struct stat sb;
+                if (stat(tmp, &sb) || !S_ISDIR(sb.st_mode)) return false;
+            }
+            tmp[i] = c;
+        }
+    }
+    return true;
+}
+
+// Writes dir/rel through name.tmp + rename; makes the folders.
+static bool write_file(Err *e, const char *dir, const char *rel, const uint8_t *d, size_t n) {
+    char path[1100], tmp[1110];
+    snprintf(path, sizeof path, "%s/%s", dir, rel);
+    char *slash = strrchr(path, '/');
+    if (slash) {
+        *slash = 0;
+        if (!mkdir_p(path)) return fail(e, "cannot create folder %s", path);
+        *slash = '/';
+    }
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return fail(e, "cannot write %s", tmp);
+    bool ok = (n == 0 || fwrite(d, 1, n, f) == n);
+    ok = (fclose(f) == 0) && ok;
+    if (!ok) {
+        remove(tmp);
+        return fail(e, "write failed for %s", tmp);
+    }
+    if (rename(tmp, path)) {
+        remove(tmp);
+        return fail(e, "cannot rename %s", tmp);
+    }
+    return true;
+}
+
+static bool file_exists(const char *dir, const char *rel) {
+    char path[1100];
+    snprintf(path, sizeof path, "%s/%s", dir, rel);
+    struct stat sb;
+    return stat(path, &sb) == 0 && S_ISREG(sb.st_mode);
+}
+
+#define F_PACK "romfs/Actor/Pack/Dm_CoopLinkE.sbactorpack"
+#define F_INFO "romfs/Actor/ActorInfo.product.byml"
+#define F_RSTB "romfs/System/Resource/ResourceSizeTable.product.rsizetable"
+#define F_TREE "coop_astree.txt"
+#define F_VER "coop_overlay_version.txt"
+
+bool coop_overlay_ready(const char *out_dir) {
+    if (!out_dir) return false;
+    char path[1100], buf[64] = {0};
+    snprintf(path, sizeof path, "%s/%s", out_dir, F_VER);
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    if (strcmp(buf, COOP_OVERLAY_VERSION "\n")) return false;
+    return file_exists(out_dir, F_PACK) && file_exists(out_dir, F_INFO) && file_exists(out_dir, F_RSTB) &&
+           file_exists(out_dir, F_TREE);
+}
+
+// ------------------------------------------------------------------ AAMP helpers
+static bool aamp_from_sarc(Err *e, SarcArchive *a, const char *name, Aamp *out) {
+    SarcFile *f = sarc_find(a, name);
+    if (!f) return fail(e, "%s not in the archive", name);
+    if (!aamp_read(f->data, f->size, out)) return fail(e, "cannot parse %s", name);
+    return true;
+}
+
+static bool set_str(Err *e, AampObj *o, const char *param, const char *val) {
+    AampParam *p = o ? aamp_param_get(o, botw_name_hash(param)) : NULL;
+    if (!p) return fail(e, "missing parameter %s", param);
+    if (!aamp_param_set_string(p, val)) return fail(e, "cannot set %s", param);
+    return true;
+}
+
+static AampObj *need_obj(Err *e, AampList *l, const char *name) {
+    AampObj *o = l ? aamp_obj_get(l, botw_name_hash(name)) : NULL;
+    if (!o) fail(e, "missing object %s", name);
+    return o;
+}
+static AampList *need_list(Err *e, AampList *l, const char *name) {
+    AampList *r = l ? aamp_list_get(l, botw_name_hash(name)) : NULL;
+    if (!r) fail(e, "missing list %s", name);
+    return r;
+}
+
+static bool add_aamp_file(Err *e, SarcArchive *pack, const char *name, Aamp *a) {
+    size_t n;
+    uint8_t *d = aamp_write(a, &n);
+    if (!d) return fail(e, "cannot write %s", name);
+    bool ok = sarc_add(pack, name, d, n, 0);
+    free(d);
+    return ok || fail(e, "cannot add %s", name);
+}
+
+// ------------------------------------------------------------------ AS list rows
+typedef struct { char *name, *file; } AsRow;
+
+static int row_cmp(const void *a, const void *b) {
+    return strcmp(((const AsRow *)a)->name, ((const AsRow *)b)->name);  // strcmp: unsigned byte order
+}
+static int str_cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+static char *dup(const char *s) {
+    size_t n = strlen(s) + 1;
+    char *r = malloc(n);
+    if (r) memcpy(r, s, n);
+    return r;
+}
+
+// ------------------------------------------------------------------ the pack
+// Builds the actor pack into *pack_out (SARC archive, files owned) and the sorted original AS names into *as_names.
+static bool make_pack(Err *e, SarcArchive *player, SarcArchive *stole, SarcArchive *pack, char ***as_names, int *n_as_names) {
+    bool ok = false;
+    Aamp link = {0}, gparam = {0}, models = {0}, pmodels = {0}, aslist = {0}, tmpl = {0};
+    AsRow *rows = NULL;
+    int nrows = 0;
+    SarcFile *f;
+
+    sarc_init(pack);
+    pack->hash_mul = stole->hash_mul;
+
+    f = sarc_find(stole, "Actor/AIProgram/DemoDummy.baiprog");
+    if (!f) return fail(e, "stole pack has no DemoDummy.baiprog");
+    if (!sarc_add(pack, "Actor/AIProgram/DemoDummy.baiprog", f->data, f->size, 0)) return fail(e, "out of memory");
+
+    // ActorLink
+    if (!aamp_from_sarc(e, stole, "Actor/ActorLink/Dm_PlayerStole2.bxml", &link)) goto done;
+    AampObj *t = need_obj(e, &link.root, "LinkTarget");
+    if (!t || !set_str(e, t, "GParamUser", ACTOR_NAME) || !set_str(e, t, "ProfileUser", "NPC") ||
+        !set_str(e, t, "ModelUser", MODEL_USER) || !set_str(e, t, "ElinkUser", "Dummy") || !set_str(e, t, "ASUser", "CoopLink"))
+        goto done;
+
+    // GeneralParamList
+    if (!aamp_from_sarc(e, stole, "Actor/GeneralParamList/Dm_PlayerStole2.bgparamlist", &gparam)) goto done;
+    AampObj *ev = need_obj(e, &gparam.root, "Event");
+    if (!ev || !set_str(e, ev, "VisibleOffActor1", "")) goto done;
+
+    // ModelList: Link's model, plus the player's multi-slot blending list
+    if (!aamp_from_sarc(e, stole, "Actor/ModelList/PlayerStole2.bmodellist", &models)) goto done;
+    AampList *md = need_list(e, &models.root, "ModelData");
+    md = md ? need_list(e, md, "ModelData_0") : NULL;
+    AampObj *base = md ? need_obj(e, md, "Base") : NULL;
+    AampList *unit = md ? need_list(e, md, "Unit") : NULL;
+    AampObj *u0 = unit ? need_obj(e, unit, "Unit_0") : NULL;
+    if (!base || !u0 || !set_str(e, base, "Folder", "Link") || !set_str(e, u0, "UnitName", "Link")) goto done;
+    if (!aamp_from_sarc(e, player, "Actor/ModelList/Player_Link.bmodellist", &pmodels)) goto done;
+    AampList *slots = aamp_list_get(&pmodels.root, PLAYER_MODELLIST_SLOTS);
+    if (!slots) {
+        fail(e, "Player_Link.bmodellist has no slot list %u", PLAYER_MODELLIST_SLOTS);
+        goto done;
+    }
+    {
+        AampList copy;
+        if (!aamp_list_clone(&copy, slots)) {
+            aamp_list_free_contents(&copy);
+            fail(e, "out of memory cloning the slot list");
+            goto done;
+        }
+        AampList *dst = aamp_list_get(&models.root, PLAYER_MODELLIST_SLOTS);
+        if (dst) {
+            aamp_list_free_contents(dst);
+            *dst = copy;
+        } else {
+            dst = aamp_list_add_list(&models.root, PLAYER_MODELLIST_SLOTS);
+            if (!dst) {
+                aamp_list_free_contents(&copy);
+                fail(e, "out of memory");
+                goto done;
+            }
+            *dst = copy;
+        }
+    }
+    if (!add_aamp_file(e, pack, "Actor/ModelList/" MODEL_USER ".bmodellist", &models)) goto done;
+
+    // the player's AS files, as they are
+    for (int i = 0; i < player->count; i++) {
+        SarcFile *pf = &player->files[i];
+        if (!strncmp(pf->name, "Actor/AS/", 9) && !sarc_add(pack, pf->name, pf->data, pf->size, 0)) {
+            fail(e, "out of memory");
+            goto done;
+        }
+    }
+
+    // single-clip AS: the player's Player_SquatBowWait.bas with another FileName
+    if (!aamp_from_sarc(e, player, "Actor/AS/Player_SquatBowWait.bas", &tmpl)) goto done;
+    AampList *els = need_list(e, &tmpl.root, "Elements");
+    els = els ? need_list(e, els, "Element0") : NULL;
+    AampObj *par = els ? need_obj(e, els, "Parameters") : NULL;
+    AampParam *fn = par ? aamp_param_get(par, botw_name_hash("FileName")) : NULL;
+    if (!fn || fn->type != AAMP_STRING64) {
+        fail(e, "Player_SquatBowWait.bas has no String64 FileName");
+        goto done;
+    }
+
+    // AS list: the player's defines (Face* / Voice* renamed CoopX*) + one per clip, sorted by byte order of the name
+    if (!aamp_from_sarc(e, player, "Actor/ASList/Player.baslist", &aslist)) goto done;
+    AampList *defs = need_list(e, &aslist.root, "ASDefines");
+    if (!defs) goto done;
+    int total = defs->nobjs + (int)N_CLIPS;
+    rows = calloc((size_t)total, sizeof *rows);
+    if (!rows) {
+        fail(e, "out of memory");
+        goto done;
+    }
+    char **orig = calloc((size_t)defs->nobjs + 1, sizeof *orig);
+    if (!orig) {
+        fail(e, "out of memory");
+        goto done;
+    }
+    for (int i = 0; i < defs->nobjs; i++) {
+        AampParam *pn = aamp_param_get(&defs->objs[i], botw_name_hash("Name"));
+        AampParam *pf = aamp_param_get(&defs->objs[i], botw_name_hash("Filename"));
+        if (!pn || !pf || !pn->str || !pf->str) {
+            fail(e, "ASDefine without Name / Filename");
+            goto done_orig;
+        }
+        orig[i] = dup(pn->str);
+        char nm[128];
+        if (!strncmp(pn->str, "Face", 4) || !strncmp(pn->str, "Voice", 5)) snprintf(nm, sizeof nm, "CoopX%s", pn->str);
+        else snprintf(nm, sizeof nm, "%s", pn->str);
+        if (strlen(nm) > 63 || strlen(pf->str) > 63) {
+            fail(e, "AS define too long: %s", nm);
+            goto done_orig;
+        }
+        rows[nrows].name = dup(nm);
+        rows[nrows].file = dup(pf->str);
+        nrows++;
+    }
+    qsort(orig, (size_t)defs->nobjs, sizeof *orig, str_cmp);
+    for (size_t i = 0; i < N_CLIPS; i++) {
+        char file[128], path[160];
+        if (!aamp_param_set_string(fn, COOP_CLIPS[i].clip)) {
+            fail(e, "clip name too long: %s", COOP_CLIPS[i].clip);
+            goto done_orig;
+        }
+        snprintf(path, sizeof path, "Actor/AS/Player_%s.bas", COOP_CLIPS[i].as_name);
+        if (!add_aamp_file(e, pack, path, &tmpl)) goto done_orig;
+        snprintf(file, sizeof file, "Player_%s", COOP_CLIPS[i].as_name);
+        rows[nrows].name = dup(COOP_CLIPS[i].as_name);
+        rows[nrows].file = dup(file);
+        nrows++;
+    }
+    qsort(rows, (size_t)nrows, sizeof *rows, row_cmp);
+    aamp_list_clear_objs(defs);
+    for (int i = 0; i < nrows; i++) {
+        char key[32];
+        snprintf(key, sizeof key, "ASDefine_%d", i);
+        AampObj *o = aamp_list_add_obj(defs, botw_name_hash(key));
+        if (!o || !aamp_obj_add_string(o, botw_name_hash("Name"), AAMP_STRING64, rows[i].name) ||
+            !aamp_obj_add_string(o, botw_name_hash("Filename"), AAMP_STRING64, rows[i].file)) {
+            fail(e, "out of memory");
+            goto done_orig;
+        }
+    }
+    if (!add_aamp_file(e, pack, "Actor/ASList/CoopLink.baslist", &aslist)) goto done_orig;
+
+    if (!add_aamp_file(e, pack, "Actor/ActorLink/" ACTOR_NAME ".bxml", &link) ||
+        !add_aamp_file(e, pack, "Actor/GeneralParamList/" ACTOR_NAME ".bgparamlist", &gparam))
+        goto done_orig;
+
+    *as_names = orig;
+    *n_as_names = 0;
+    while (orig[*n_as_names]) (*n_as_names)++;
+    orig = NULL;
+    ok = true;
+done_orig:
+    if (orig) {
+        for (int i = 0; orig[i]; i++) free(orig[i]);
+        free(orig);
+    }
+done:
+    for (int i = 0; i < nrows; i++) free(rows[i].name), free(rows[i].file);
+    free(rows);
+    aamp_free(&link), aamp_free(&gparam), aamp_free(&models), aamp_free(&pmodels), aamp_free(&aslist), aamp_free(&tmpl);
+    if (!ok) sarc_free(pack);
+    return ok;
+}
+
+// ------------------------------------------------------------------ ActorInfo
+static const char *node_str(BymlNode *h, const char *key) {
+    BymlNode *n = byml_hash_get(h, key);
+    return n && n->type == BYML_STRING ? n->v.str : NULL;
+}
+
+static int64_t node_int(BymlNode *n) {
+    if (!n) return 0;
+    if (n->type == BYML_UINT) return n->v.u;
+    if (n->type == BYML_INT) return n->v.i;
+    return 0;
+}
+
+static int find_actor(BymlNode *acts, const char *name) {
+    for (int i = 0; i < acts->v.arr.n; i++) {
+        const char *s = node_str(&acts->v.arr.items[i], "name");
+        if (s && !strcmp(s, name)) return i;
+    }
+    return -1;
+}
+
+// Adds the Dm_CoopLinkE entry to the decompressed ActorInfo; *out is the new (uncompressed) BYML.
+static bool make_actorinfo(Err *e, const uint8_t *src, size_t n, uint8_t **out, size_t *out_n) {
+    Byml info;
+    bool ok = false;
+    BymlNode entry = {0};
+    if (!byml_read(src, n, &info)) return fail(e, "cannot parse ActorInfo");
+    BymlNode *acts = byml_hash_get(&info.root, "Actors"), *hashes = byml_hash_get(&info.root, "Hashes");
+    if (!acts || !hashes || acts->type != BYML_ARRAY || hashes->type != BYML_ARRAY ||
+        acts->v.arr.n != hashes->v.arr.n) {
+        fail(e, "ActorInfo has no matching Actors / Hashes");
+        goto done;
+    }
+    int old = find_actor(acts, ACTOR_NAME);  // (already there: a mod; replaced)
+    if (old >= 0) byml_arr_remove(acts, old), byml_arr_remove(hashes, old);
+    int si = find_actor(acts, "Dm_PlayerStole2");
+    if (si < 0) {
+        fail(e, "ActorInfo has no Dm_PlayerStole2");
+        goto done;
+    }
+    if (!byml_node_clone(&entry, &acts->v.arr.items[si])) {
+        fail(e, "out of memory");
+        goto done;
+    }
+    BymlNode *inst = byml_hash_get(&entry, "instSize");
+    if (!inst || (inst->type != BYML_INT && inst->type != BYML_UINT)) {
+        fail(e, "Dm_PlayerStole2 has no instSize");
+        goto done;
+    }
+    int64_t inst_new = node_int(inst) * HEAP_SCALE;
+    byml_hash_remove(&entry, "elink");
+    if (!byml_hash_set_string(&entry, "name", ACTOR_NAME) || !byml_hash_set_float(&entry, "traverseDist", 99999.0f) ||
+        !byml_hash_set_string(&entry, "profile", "NPC") || !byml_hash_set_string(&entry, "bfres", "Link") ||
+        !byml_hash_set_string(&entry, "mainModel", "Link") || !byml_hash_set_int(&entry, "instSize", inst_new)) {
+        fail(e, "cannot edit the ActorInfo entry");
+        goto done;
+    }
+    uint32_t crc = botw_name_hash(ACTOR_NAME);
+    int at = 0;
+    while (at < hashes->v.arr.n && (uint32_t)node_int(&hashes->v.arr.items[at]) < crc) at++;
+    BymlNode h = {0};
+    if (crc > 0x7FFFFFFFu) h.type = BYML_UINT, h.v.u = crc;
+    else h.type = BYML_INT, h.v.i = (int32_t)crc;
+    if (!byml_arr_insert(hashes, at, &h) || !byml_arr_insert(acts, at, &entry)) {
+        fail(e, "cannot insert into ActorInfo");
+        goto done;
+    }
+    *out = byml_write(&info, out_n);
+    if (!*out) {
+        fail(e, "cannot write ActorInfo");
+        goto done;
+    }
+    ok = true;
+done:
+    byml_node_free(&entry);
+    byml_free(&info);
+    return ok;
+}
+
+// ------------------------------------------------------------------ RSTB
+static bool rstb_grow(Rstb *t, const char *name, uint32_t need, bool add_missing) {
+    uint32_t cur;
+    if (rstb_get(t, name, &cur)) return cur >= need || rstb_set(t, name, need);
+    return !add_missing || rstb_set(t, name, need);
+}
+
+// ------------------------------------------------------------------ build
+bool coop_overlay_build(CoopRomRead read, void *ud, const char *out_dir, char *why, size_t why_size) {
+    Err er = {why, why_size}, *e = &er;
+    bool ok = false;
+    uint8_t *title = NULL, *player_raw = NULL, *stole_z = NULL, *stole_raw = NULL, *info_z = NULL,
+            *info_raw = NULL, *rstb_z = NULL, *rstb_raw = NULL, *pack_raw = NULL, *pack_z = NULL, *info_new = NULL,
+            *rstb_new = NULL;
+    size_t title_n = 0, stole_zn = 0, stole_n = 0, player_n = 0, info_zn = 0, info_n = 0, rstb_zn = 0, rstb_n = 0,
+           pack_n = 0, pack_zn = 0, info_new_n = 0, rstb_new_n = 0;
+    SarcArchive title_a = {0}, player = {0}, stole = {0}, pack = {0};
+    bool have_title = false, have_player = false, have_stole = false, have_pack = false;
+    Rstb rstb = {0};
+    bool have_rstb = false;
+    char **as_names = NULL;
+    int n_as = 0;
+    char *tree = NULL;
+
+    if (why && why_size) why[0] = 0;
+    if (!read || !out_dir || !*out_dir) return fail(e, "bad arguments");
+    if (!mkdir_p(out_dir)) return fail(e, "cannot create %s", out_dir);
+    {  // an unfinished build must not look ready
+        char vp[1100];
+        snprintf(vp, sizeof vp, "%s/%s", out_dir, F_VER);
+        remove(vp);
+    }
+
+    title = read(ud, "Pack/TitleBG.pack", &title_n);
+    if (!title) { fail(e, "cannot read Pack/TitleBG.pack"); goto done; }
+    if (!sarc_read(title, title_n, false, &title_a)) { fail(e, "TitleBG.pack is not a SARC"); goto done; }
+    have_title = true;
+    SarcFile *pf = sarc_find(&title_a, "Actor/Pack/GameROMPlayer.sbactorpack");
+    if (!pf) { fail(e, "TitleBG.pack has no GameROMPlayer.sbactorpack"); goto done; }
+    player_raw = yaz0_decompress(pf->data, pf->size, &player_n);
+    if (!player_raw || !sarc_read(player_raw, player_n, false, &player)) { fail(e, "cannot open GameROMPlayer pack"); goto done; }
+    have_player = true;
+
+    stole_z = read(ud, "Actor/Pack/Dm_PlayerStole2.sbactorpack", &stole_zn);
+    if (!stole_z) { fail(e, "cannot read Dm_PlayerStole2.sbactorpack"); goto done; }
+    stole_raw = yaz0_decompress(stole_z, stole_zn, &stole_n);
+    if (!stole_raw || !sarc_read(stole_raw, stole_n, false, &stole)) { fail(e, "cannot open Dm_PlayerStole2 pack"); goto done; }
+    have_stole = true;
+
+    if (!make_pack(e, &player, &stole, &pack, &as_names, &n_as)) goto done;
+    have_pack = true;
+    pack_raw = sarc_write(&pack, &pack_n);
+    if (!pack_raw) { fail(e, "cannot write the pack"); goto done; }
+    pack_z = yaz0_store(pack_raw, pack_n, &pack_zn);
+    if (!pack_z) { fail(e, "out of memory"); goto done; }
+
+    info_z = read(ud, "Actor/ActorInfo.product.sbyml", &info_zn);
+    if (!info_z) { fail(e, "cannot read ActorInfo.product.sbyml"); goto done; }
+    info_raw = yaz0_decompress(info_z, info_zn, &info_n);
+    if (!info_raw) { fail(e, "ActorInfo is not Yaz0"); goto done; }
+    if (!make_actorinfo(e, info_raw, info_n, &info_new, &info_new_n)) goto done;
+
+    rstb_z = read(ud, "System/Resource/ResourceSizeTable.product.srsizetable", &rstb_zn);
+    if (!rstb_z) { fail(e, "cannot read ResourceSizeTable"); goto done; }
+    rstb_raw = yaz0_decompress(rstb_z, rstb_zn, &rstb_n);
+    if (!rstb_raw || !rstb_read(rstb_raw, rstb_n, &rstb)) { fail(e, "cannot parse ResourceSizeTable"); goto done; }
+    have_rstb = true;
+    {
+        char name[160];
+        bool good = true;
+        rstb_name_from_path("Actor/Pack/" ACTOR_NAME ".sbactorpack", name, sizeof name);
+        good = good && rstb_grow(&rstb, name, (uint32_t)(((pack_n + 31) & ~(size_t)31) + 0x10000), true);
+        rstb_name_from_path("Actor/ActorInfo.product.sbyml", name, sizeof name);
+        good = good && rstb_grow(&rstb, name, (uint32_t)(((info_new_n + 31) & ~(size_t)31) + 0x10000), false);
+        for (int i = 0; i < pack.count && good; i++) {  // add_only: the game's own entries stay
+            uint32_t cur, need = (uint32_t)(pack.files[i].size * 10);
+            if (need < 0x1000) need = 0x1000;
+            if (!rstb_get(&rstb, pack.files[i].name, &cur)) good = rstb_set(&rstb, pack.files[i].name, need);
+        }
+        if (!good) { fail(e, "cannot update ResourceSizeTable"); goto done; }
+    }
+    rstb_new = rstb_write(&rstb, &rstb_new_n);
+    if (!rstb_new) { fail(e, "cannot write ResourceSizeTable"); goto done; }
+
+    // the AS index table: line 1 header, line 2 empty (index 0 = none), then the player's own AS names, sorted
+    {
+        size_t cap = 64;
+        for (int i = 0; i < n_as; i++) cap += strlen(as_names[i]) + 1;
+        tree = malloc(cap);
+        if (!tree) { fail(e, "out of memory"); goto done; }
+        size_t at = (size_t)snprintf(tree, cap, "SWASTREE-ANDROID 1\n\n");
+        for (int i = 0; i < n_as; i++) at += (size_t)snprintf(tree + at, cap - at, "%s\n", as_names[i]);
+        if (!write_file(e, out_dir, "romfs/Actor/Pack/Dm_CoopLinkE.sbactorpack", pack_z, pack_zn) ||
+            !write_file(e, out_dir, F_INFO, info_new, info_new_n) || !write_file(e, out_dir, F_RSTB, rstb_new, rstb_new_n) ||
+            !write_file(e, out_dir, F_TREE, (const uint8_t *)tree, at))
+            goto done;
+    }
+    if (!write_file(e, out_dir, F_VER, (const uint8_t *)(COOP_OVERLAY_VERSION "\n"), sizeof COOP_OVERLAY_VERSION)) goto done;
+    ok = true;
+done:
+    if (as_names) {
+        for (int i = 0; i < n_as; i++) free(as_names[i]);
+        free(as_names);
+    }
+    free(tree), free(rstb_new), free(pack_z), free(pack_raw), free(info_new), free(info_raw), free(info_z);
+    free(rstb_raw), free(rstb_z), free(stole_raw), free(stole_z), free(player_raw), free(title);
+    if (have_rstb) rstb_free(&rstb);
+    if (have_pack) sarc_free(&pack);
+    if (have_stole) sarc_free(&stole);
+    if (have_player) sarc_free(&player);
+    if (have_title) sarc_free(&title_a);
+    return ok;
+}
