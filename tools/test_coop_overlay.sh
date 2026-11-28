@@ -8,7 +8,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROMFS=${ROMFS:-/mnt/d/Projetos/Jogos/Android/BOTWRecomp/Dump/01007EF00011E000/romfs}
 OUT=${OUT:-/tmp/coop_overlay_test}
 BIN=${BIN:-/tmp/test_coop_overlay_bin}
-gcc -std=c11 -g -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined -o "$BIN" \
+gcc -std=c11 -g -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined -D_POSIX_C_SOURCE=200809L -o "$BIN" \
     "$HERE/test_coop_overlay.c" "$HERE/../runtime/coop_overlay.c" "$HERE/../runtime/botw_formats.c"
 rm -rf "$OUT"
 "$BIN" "$ROMFS" "$OUT"

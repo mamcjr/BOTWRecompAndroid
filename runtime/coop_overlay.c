@@ -176,6 +176,8 @@ static bool file_exists(const char *dir, const char *rel) {
 #define F_INFO "romfs/Actor/ActorInfo.product.byml"
 #define F_RSTB "romfs/System/Resource/ResourceSizeTable.product.rsizetable"
 #define F_TREE "coop_astree.txt"
+#define F_STR "coop_astrings.txt"
+#define F_ARM "coop_armor.txt"
 #define F_VER "coop_overlay_version.txt"
 
 bool coop_overlay_ready(const char *out_dir) {
@@ -189,7 +191,7 @@ bool coop_overlay_ready(const char *out_dir) {
     buf[n] = 0;
     if (strcmp(buf, COOP_OVERLAY_VERSION "\n")) return false;
     return file_exists(out_dir, F_PACK) && file_exists(out_dir, F_INFO) && file_exists(out_dir, F_RSTB) &&
-           file_exists(out_dir, F_TREE);
+           file_exists(out_dir, F_TREE) && file_exists(out_dir, F_STR) && file_exists(out_dir, F_ARM);
 }
 
 // ------------------------------------------------------------------ AAMP helpers
@@ -411,6 +413,103 @@ done:
     return ok;
 }
 
+// ------------------------------------------------------------------ AS string table
+// AS element types whose inputs are string selectors (astree_tables.py STRING_SELECTORS)
+static bool is_string_selector(int64_t k) {
+    static const int ks[] = {2, 3, 4, 8, 18, 20, 24, 31, 33, 38, 45, 46, 47, 50, 84, 87, 94, 97, 98, 99};
+    for (size_t i = 0; i < sizeof ks / sizeof ks[0]; i++)
+        if (ks[i] == k) return true;
+    return false;
+}
+
+// "SWASTRINGS-ANDROID 1", an empty line (index 0), then the selector strings of the player's AS trees, sorted, unique.
+static bool make_strings(Err *e, SarcArchive *player, char **out, size_t *out_n) {
+    bool ok = false;
+    Aamp al = {0};
+    char **v = NULL;
+    size_t nv = 0, cap = 0;
+    char *buf = NULL;
+    if (!aamp_from_sarc(e, player, "Actor/ASList/Player.baslist", &al)) return false;
+    AampList *defs = need_list(e, &al.root, "ASDefines");
+    if (!defs) goto done;
+    for (int i = 0; i < defs->nobjs; i++) {
+        AampParam *pf = aamp_param_get(&defs->objs[i], botw_name_hash("Filename"));
+        if (!pf || !pf->str) continue;
+        char path[160];
+        snprintf(path, sizeof path, "Actor/AS/%s.bas", pf->str);
+        Aamp bas = {0};
+        SarcFile *f = sarc_find(player, path);
+        if (!f || !aamp_read(f->data, f->size, &bas)) {  // (a define without a file: skipped)
+            aamp_free(&bas);
+            continue;
+        }
+        AampList *els = aamp_list_get(&bas.root, botw_name_hash("Elements"));
+        for (int j = 0; els && j < els->nlists; j++) {
+            AampList *el = &els->lists[j];
+            AampObj *par = aamp_obj_get(el, botw_name_hash("Parameters"));
+            AampParam *ti = par ? aamp_param_get(par, botw_name_hash("TypeIndex")) : NULL;
+            if (!ti || (ti->type != AAMP_INT && ti->type != AAMP_U32) || ti->size < 4) continue;
+            int32_t kind;
+            memcpy(&kind, ti->data, 4);
+            if (!is_string_selector(kind)) continue;
+            AampList *ext = aamp_list_get(el, botw_name_hash("Extend"));
+            AampList *sa = ext ? aamp_list_get(ext, botw_name_hash("StringArray")) : NULL;
+            AampObj *s0 = sa ? aamp_obj_get(sa, botw_name_hash("StringArray0")) : NULL;
+            for (int k = 0; s0 && k < s0->n; k++) {
+                const char *s = s0->params[k].str;
+                if (!s || !*s || !strcmp(s, "default")) continue;
+                if (nv == cap) {
+                    cap = cap ? cap * 2 : 256;
+                    char **nvp = realloc(v, cap * sizeof *v);
+                    if (!nvp) { aamp_free(&bas); fail(e, "out of memory"); goto done; }
+                    v = nvp;
+                }
+                if (!(v[nv] = dup(s))) { aamp_free(&bas); fail(e, "out of memory"); goto done; }
+                nv++;
+            }
+        }
+        aamp_free(&bas);
+    }
+    qsort(v, nv, sizeof *v, str_cmp);
+    size_t total = 64;
+    for (size_t i = 0; i < nv; i++) total += strlen(v[i]) + 1;
+    buf = malloc(total);
+    if (!buf) { fail(e, "out of memory"); goto done; }
+    size_t at = (size_t)snprintf(buf, total, "SWASTRINGS-ANDROID 1\n\n");
+    for (size_t i = 0; i < nv; i++) {
+        if (i && !strcmp(v[i], v[i - 1])) continue;
+        at += (size_t)snprintf(buf + at, total - at, "%s\n", v[i]);
+    }
+    *out = buf, *out_n = at;
+    buf = NULL;
+    ok = true;
+done:
+    for (size_t i = 0; i < nv; i++) free(v[i]);
+    free(v), free(buf);
+    aamp_free(&al);
+    return ok;
+}
+
+// ------------------------------------------------------------------ puppets
+// An actor this overlay adds: the avatar (index 0 of the list make_actorinfo returns) and one puppet per armor.
+typedef struct { char name[96], folder[96], unit[96], real[96]; } Puppet;
+
+static int puppet_cmp(const void *a, const void *b) { return strcmp(((const Puppet *)a)->name, ((const Puppet *)b)->name); }
+
+static bool armor_name_ok(const char *s) {
+    if (strncmp(s, "Armor_", 6) || !strncmp(s, "Armor_Default", 13)) return false;
+    for (const char *p = s; *p; p++)
+        if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || *p == '_')) return false;
+    return strlen(s) < 80;
+}
+
+static void puppet_set(Puppet *p, const char *name, const char *folder, const char *unit, const char *real) {
+    snprintf(p->name, sizeof p->name, "%s", name);
+    snprintf(p->folder, sizeof p->folder, "%s", folder);
+    snprintf(p->unit, sizeof p->unit, "%s", unit);
+    snprintf(p->real, sizeof p->real, "%s", real);
+}
+
 // ------------------------------------------------------------------ ActorInfo
 static const char *node_str(BymlNode *h, const char *key) {
     BymlNode *n = byml_hash_get(h, key);
@@ -432,11 +531,13 @@ static int find_actor(BymlNode *acts, const char *name) {
     return -1;
 }
 
-// Adds the Dm_CoopLinkE entry to the decompressed ActorInfo; *out is the new (uncompressed) BYML.
-static bool make_actorinfo(Err *e, const uint8_t *src, size_t n, uint8_t **out, size_t *out_n) {
+// Adds the Dm_CoopLinkE and armor puppet entries to the decompressed ActorInfo; *out is the new (uncompressed) BYML.
+// *list_out (malloc'd, *np entries): [0] the avatar, then the puppets sorted by name (the hair puppet included).
+static bool make_actorinfo(Err *e, const uint8_t *src, size_t n, Puppet **list_out, int *np, uint8_t **out, size_t *out_n) {
     Byml info;
     bool ok = false;
-    BymlNode entry = {0};
+    Puppet *list = NULL;
+    int cnt = 0, cap = 0;
     if (!byml_read(src, n, &info)) return fail(e, "cannot parse ActorInfo");
     BymlNode *acts = byml_hash_get(&info.root, "Actors"), *hashes = byml_hash_get(&info.root, "Hashes");
     if (!acts || !hashes || acts->type != BYML_ARRAY || hashes->type != BYML_ARRAY ||
@@ -444,49 +545,138 @@ static bool make_actorinfo(Err *e, const uint8_t *src, size_t n, uint8_t **out, 
         fail(e, "ActorInfo has no matching Actors / Hashes");
         goto done;
     }
-    int old = find_actor(acts, ACTOR_NAME);  // (already there: a mod; replaced)
-    if (old >= 0) byml_arr_remove(acts, old), byml_arr_remove(hashes, old);
-    int si = find_actor(acts, "Dm_PlayerStole2");
-    if (si < 0) {
-        fail(e, "ActorInfo has no Dm_PlayerStole2");
-        goto done;
+    // the puppets: every armor piece with a model, then Link's hair (the "no head armor" actor)
+    for (int i = 0; i < acts->v.arr.n; i++) {
+        BymlNode *a = &acts->v.arr.items[i];
+        const char *nm = node_str(a, "name"), *pr = node_str(a, "profile"), *bf = node_str(a, "bfres"), *mm = node_str(a, "mainModel");
+        if (!nm || !pr || !bf || !mm || !*bf || !*mm || !armor_name_ok(nm)) continue;
+        if (strcmp(pr, "ArmorHead") && strcmp(pr, "ArmorUpper") && strcmp(pr, "ArmorLower")) continue;
+        if (cnt == cap) {
+            cap = cap ? cap * 2 : 64;
+            Puppet *nl = realloc(list, (size_t)cap * sizeof *list);
+            if (!nl) { fail(e, "out of memory"); goto done; }
+            list = nl;
+        }
+        char pn[96];
+        snprintf(pn, sizeof pn, "Dm_CoopA_%s", nm);
+        puppet_set(&list[cnt++], pn, bf, mm, nm);
     }
-    if (!byml_node_clone(&entry, &acts->v.arr.items[si])) {
-        fail(e, "out of memory");
-        goto done;
+    {
+        Puppet *nl = realloc(list, (size_t)(cnt + 2) * sizeof *list);
+        if (!nl) { fail(e, "out of memory"); goto done; }
+        list = nl;
     }
-    BymlNode *inst = byml_hash_get(&entry, "instSize");
-    if (!inst || (inst->type != BYML_INT && inst->type != BYML_UINT)) {
-        fail(e, "Dm_PlayerStole2 has no instSize");
-        goto done;
-    }
-    int64_t inst_new = node_int(inst) * HEAP_SCALE;
-    byml_hash_remove(&entry, "elink");
-    if (!byml_hash_set_string(&entry, "name", ACTOR_NAME) || !byml_hash_set_float(&entry, "traverseDist", 99999.0f) ||
-        !byml_hash_set_string(&entry, "profile", "NPC") || !byml_hash_set_string(&entry, "bfres", "Link") ||
-        !byml_hash_set_string(&entry, "mainModel", "Link") || !byml_hash_set_int(&entry, "instSize", inst_new)) {
-        fail(e, "cannot edit the ActorInfo entry");
-        goto done;
-    }
-    uint32_t crc = botw_name_hash(ACTOR_NAME);
-    int at = 0;
-    while (at < hashes->v.arr.n && (uint32_t)node_int(&hashes->v.arr.items[at]) < crc) at++;
-    BymlNode h = {0};
-    if (crc > 0x7FFFFFFFu) h.type = BYML_UINT, h.v.u = crc;
-    else h.type = BYML_INT, h.v.i = (int32_t)crc;
-    if (!byml_arr_insert(hashes, at, &h) || !byml_arr_insert(acts, at, &entry)) {
-        fail(e, "cannot insert into ActorInfo");
-        goto done;
+    puppet_set(&list[cnt++], "Dm_CoopA_Armor_Default_Head", "Armor_Default", "Armor_Default_Head", "Armor_Default_Head");
+    qsort(list, (size_t)cnt, sizeof *list, puppet_cmp);
+    memmove(list + 1, list, (size_t)cnt * sizeof *list);
+    puppet_set(&list[0], ACTOR_NAME, "Link", "Link", "");
+    cnt++;
+
+    for (int pi = 0; pi < cnt; pi++) {
+        Puppet *p = &list[pi];
+        BymlNode entry = {0};
+        int old = find_actor(acts, p->name);  // (already there: a mod; replaced)
+        if (old >= 0) byml_arr_remove(acts, old), byml_arr_remove(hashes, old);
+        int si = find_actor(acts, "Dm_PlayerStole2");
+        if (si < 0) { fail(e, "ActorInfo has no Dm_PlayerStole2"); goto done; }
+        if (!byml_node_clone(&entry, &acts->v.arr.items[si])) { fail(e, "out of memory"); goto done; }
+        BymlNode *inst = byml_hash_get(&entry, "instSize");
+        if (!inst || (inst->type != BYML_INT && inst->type != BYML_UINT)) {
+            byml_node_free(&entry);
+            fail(e, "Dm_PlayerStole2 has no instSize");
+            goto done;
+        }
+        int64_t inst_new = node_int(inst);
+        if (p->real[0]) {  // a puppet gets at least its real item's heap size
+            int ri = find_actor(acts, p->real);
+            BymlNode *ri_n = ri >= 0 ? byml_hash_get(&acts->v.arr.items[ri], "instSize") : NULL;
+            if (ri_n && node_int(ri_n) > inst_new) inst_new = node_int(ri_n);
+        }
+        inst_new *= HEAP_SCALE;
+        byml_hash_remove(&entry, "elink");
+        if (!byml_hash_set_string(&entry, "name", p->name) || !byml_hash_set_float(&entry, "traverseDist", 99999.0f) ||
+            !byml_hash_set_string(&entry, "profile", "NPC") || !byml_hash_set_string(&entry, "bfres", p->folder) ||
+            !byml_hash_set_string(&entry, "mainModel", p->unit) || !byml_hash_set_int(&entry, "instSize", inst_new)) {
+            byml_node_free(&entry);
+            fail(e, "cannot edit the ActorInfo entry");
+            goto done;
+        }
+        uint32_t crc = botw_name_hash(p->name);
+        int at = 0;
+        while (at < hashes->v.arr.n && (uint32_t)node_int(&hashes->v.arr.items[at]) < crc) at++;
+        BymlNode h = {0};
+        if (crc > 0x7FFFFFFFu) h.type = BYML_UINT, h.v.u = crc;
+        else h.type = BYML_INT, h.v.i = (int32_t)crc;
+        if (!byml_arr_insert(hashes, at, &h) || !byml_arr_insert(acts, at, &entry)) {
+            byml_node_free(&entry);
+            fail(e, "cannot insert into ActorInfo");
+            goto done;
+        }
     }
     *out = byml_write(&info, out_n);
-    if (!*out) {
-        fail(e, "cannot write ActorInfo");
-        goto done;
-    }
+    if (!*out) { fail(e, "cannot write ActorInfo"); goto done; }
+    *list_out = list, *np = cnt;
+    list = NULL;
     ok = true;
 done:
-    byml_node_free(&entry);
+    free(list);
     byml_free(&info);
+    return ok;
+}
+
+// ------------------------------------------------------------------ armor puppet pack (slim: no Actor/AS files)
+static bool make_puppet(Err *e, SarcArchive *stole, AampList *slots, const Puppet *p, const uint8_t *aslist,
+                        size_t aslist_n, SarcArchive *pack) {
+    bool ok = false;
+    Aamp link = {0}, gparam = {0}, models = {0};
+    char model_user[128], path[256];
+    snprintf(model_user, sizeof model_user, "CoopA_%s", p->name + 9);
+    sarc_init(pack);
+    pack->hash_mul = stole->hash_mul;
+    SarcFile *f = sarc_find(stole, "Actor/AIProgram/DemoDummy.baiprog");
+    if (!f) { sarc_free(pack); return fail(e, "stole pack has no DemoDummy.baiprog"); }
+    if (!sarc_add(pack, "Actor/AIProgram/DemoDummy.baiprog", f->data, f->size, 0)) { sarc_free(pack); return fail(e, "out of memory"); }
+
+    if (!aamp_from_sarc(e, stole, "Actor/ActorLink/Dm_PlayerStole2.bxml", &link)) goto done;
+    AampObj *t = need_obj(e, &link.root, "LinkTarget");
+    if (!t || !set_str(e, t, "GParamUser", p->name) || !set_str(e, t, "ProfileUser", "NPC") ||
+        !set_str(e, t, "ModelUser", model_user) || !set_str(e, t, "ElinkUser", "Dummy") || !set_str(e, t, "ASUser", "CoopArmor"))
+        goto done;
+    if (!aamp_from_sarc(e, stole, "Actor/GeneralParamList/Dm_PlayerStole2.bgparamlist", &gparam)) goto done;
+    AampObj *ev = need_obj(e, &gparam.root, "Event");
+    if (!ev || !set_str(e, ev, "VisibleOffActor1", "")) goto done;
+
+    if (!aamp_from_sarc(e, stole, "Actor/ModelList/PlayerStole2.bmodellist", &models)) goto done;
+    AampList *md = need_list(e, &models.root, "ModelData");
+    md = md ? need_list(e, md, "ModelData_0") : NULL;
+    AampObj *base = md ? need_obj(e, md, "Base") : NULL;
+    AampList *unit = md ? need_list(e, md, "Unit") : NULL;
+    AampObj *u0 = unit ? need_obj(e, unit, "Unit_0") : NULL;
+    if (!base || !u0 || !set_str(e, base, "Folder", p->folder) || !set_str(e, u0, "UnitName", p->unit)) goto done;
+    {
+        AampList copy;
+        if (!aamp_list_clone(&copy, slots)) {
+            aamp_list_free_contents(&copy);
+            fail(e, "out of memory cloning the slot list");
+            goto done;
+        }
+        AampList *dst = aamp_list_get(&models.root, PLAYER_MODELLIST_SLOTS);
+        if (dst) aamp_list_free_contents(dst);
+        else dst = aamp_list_add_list(&models.root, PLAYER_MODELLIST_SLOTS);
+        if (!dst) { aamp_list_free_contents(&copy); fail(e, "out of memory"); goto done; }
+        *dst = copy;
+    }
+    snprintf(path, sizeof path, "Actor/ModelList/%s.bmodellist", model_user);
+    if (!add_aamp_file(e, pack, path, &models)) goto done;
+    if (!sarc_add(pack, "Actor/ASList/CoopArmor.baslist", aslist, aslist_n, 0)) { fail(e, "out of memory"); goto done; }
+    snprintf(path, sizeof path, "Actor/ActorLink/%s.bxml", p->name);
+    if (!add_aamp_file(e, pack, path, &link)) goto done;
+    snprintf(path, sizeof path, "Actor/GeneralParamList/%s.bgparamlist", p->name);
+    if (!add_aamp_file(e, pack, path, &gparam)) goto done;
+    ok = true;
+done:
+    aamp_free(&link), aamp_free(&gparam), aamp_free(&models);
+    if (!ok) sarc_free(pack);
     return ok;
 }
 
@@ -495,6 +685,20 @@ static bool rstb_grow(Rstb *t, const char *name, uint32_t need, bool add_missing
     uint32_t cur;
     if (rstb_get(t, name, &cur)) return cur >= need || rstb_set(t, name, need);
     return !add_missing || rstb_set(t, name, need);
+}
+
+// The pack's own entry, and an entry for every file inside it that has none (add_only: the game's own stay).
+static bool rstb_add_pack(Rstb *t, const char *actor, size_t pack_n, const SarcArchive *pack) {
+    char name[160], path[160];
+    snprintf(path, sizeof path, "Actor/Pack/%s.sbactorpack", actor);
+    rstb_name_from_path(path, name, sizeof name);
+    if (!rstb_grow(t, name, (uint32_t)(((pack_n + 31) & ~(size_t)31) + 0x10000), true)) return false;
+    for (int i = 0; i < pack->count; i++) {
+        uint32_t cur, need = (uint32_t)(pack->files[i].size * 10);
+        if (need < 0x1000) need = 0x1000;
+        if (!rstb_get(t, pack->files[i].name, &cur) && !rstb_set(t, pack->files[i].name, need)) return false;
+    }
+    return true;
 }
 
 // ------------------------------------------------------------------ build
@@ -512,7 +716,10 @@ bool coop_overlay_build(CoopRomRead read, void *ud, const char *out_dir, char *w
     bool have_rstb = false;
     char **as_names = NULL;
     int n_as = 0;
-    char *tree = NULL;
+    Puppet *pups = NULL;
+    int npups = 0;
+    char *tree = NULL, *strs = NULL;
+    size_t strs_n = 0;
 
     if (why && why_size) why[0] = 0;
     if (!read || !out_dir || !*out_dir) return fail(e, "bad arguments");
@@ -550,7 +757,7 @@ bool coop_overlay_build(CoopRomRead read, void *ud, const char *out_dir, char *w
     if (!info_z) { fail(e, "cannot read ActorInfo.product.sbyml"); goto done; }
     info_raw = yaz0_decompress(info_z, info_zn, &info_n);
     if (!info_raw) { fail(e, "ActorInfo is not Yaz0"); goto done; }
-    if (!make_actorinfo(e, info_raw, info_n, &info_new, &info_new_n)) goto done;
+    if (!make_actorinfo(e, info_raw, info_n, &pups, &npups, &info_new, &info_new_n)) goto done;
 
     rstb_z = read(ud, "System/Resource/ResourceSizeTable.product.srsizetable", &rstb_zn);
     if (!rstb_z) { fail(e, "cannot read ResourceSizeTable"); goto done; }
@@ -559,17 +766,44 @@ bool coop_overlay_build(CoopRomRead read, void *ud, const char *out_dir, char *w
     have_rstb = true;
     {
         char name[160];
-        bool good = true;
-        rstb_name_from_path("Actor/Pack/" ACTOR_NAME ".sbactorpack", name, sizeof name);
-        good = good && rstb_grow(&rstb, name, (uint32_t)(((pack_n + 31) & ~(size_t)31) + 0x10000), true);
+        bool good = rstb_add_pack(&rstb, ACTOR_NAME, pack_n, &pack);
         rstb_name_from_path("Actor/ActorInfo.product.sbyml", name, sizeof name);
         good = good && rstb_grow(&rstb, name, (uint32_t)(((info_new_n + 31) & ~(size_t)31) + 0x10000), false);
-        for (int i = 0; i < pack.count && good; i++) {  // add_only: the game's own entries stay
-            uint32_t cur, need = (uint32_t)(pack.files[i].size * 10);
-            if (need < 0x1000) need = 0x1000;
-            if (!rstb_get(&rstb, pack.files[i].name, &cur)) good = rstb_set(&rstb, pack.files[i].name, need);
-        }
         if (!good) { fail(e, "cannot update ResourceSizeTable"); goto done; }
+    }
+
+    // the armor puppets (and the hair): slim packs sharing the avatar's AS list, written and sized one by one
+    {
+        SarcFile *asl = sarc_find(&pack, "Actor/ASList/CoopLink.baslist");
+        Aamp pm = {0};
+        bool good = asl && aamp_from_sarc(e, &player, "Actor/ModelList/Player_Link.bmodellist", &pm);
+        AampList *slots = good ? aamp_list_get(&pm.root, PLAYER_MODELLIST_SLOTS) : NULL;
+        if (good && !slots) good = fail(e, "Player_Link.bmodellist has no slot list");
+        for (int i = 1; good && i < npups; i++) {
+            SarcArchive pp;
+            size_t ppn = 0, ppzn = 0;
+            if (!make_puppet(e, &stole, slots, &pups[i], asl->data, asl->size, &pp)) { good = false; break; }
+            uint8_t *raw = sarc_write(&pp, &ppn), *z = raw ? yaz0_store(raw, ppn, &ppzn) : NULL;
+            char rel[200];
+            snprintf(rel, sizeof rel, "romfs/Actor/Pack/%s.sbactorpack", pups[i].name);
+            good = z && rstb_add_pack(&rstb, pups[i].name, ppn, &pp) && write_file(e, out_dir, rel, z, ppzn);
+            if (!z) fail(e, "cannot write %s", pups[i].name);
+            free(z), free(raw);
+            sarc_free(&pp);
+        }
+        aamp_free(&pm);
+        if (!good) { if (!why || !why[0]) fail(e, "cannot build the armor puppets"); goto done; }
+    }
+    {  // coop_armor.txt: the puppet actor names, sorted (the runtime checks a name is here before creating it)
+        size_t cap = 64;
+        for (int i = 1; i < npups; i++) cap += strlen(pups[i].name) + 1;
+        char *arm = malloc(cap);
+        if (!arm) { fail(e, "out of memory"); goto done; }
+        size_t at = (size_t)snprintf(arm, cap, "SWARMOR-ANDROID 1\n");
+        for (int i = 1; i < npups; i++) at += (size_t)snprintf(arm + at, cap - at, "%s\n", pups[i].name);
+        bool w = write_file(e, out_dir, F_ARM, (const uint8_t *)arm, at);
+        free(arm);
+        if (!w) goto done;
     }
     rstb_new = rstb_write(&rstb, &rstb_new_n);
     if (!rstb_new) { fail(e, "cannot write ResourceSizeTable"); goto done; }
@@ -584,7 +818,8 @@ bool coop_overlay_build(CoopRomRead read, void *ud, const char *out_dir, char *w
         for (int i = 0; i < n_as; i++) at += (size_t)snprintf(tree + at, cap - at, "%s\n", as_names[i]);
         if (!write_file(e, out_dir, "romfs/Actor/Pack/Dm_CoopLinkE.sbactorpack", pack_z, pack_zn) ||
             !write_file(e, out_dir, F_INFO, info_new, info_new_n) || !write_file(e, out_dir, F_RSTB, rstb_new, rstb_new_n) ||
-            !write_file(e, out_dir, F_TREE, (const uint8_t *)tree, at))
+            !write_file(e, out_dir, F_TREE, (const uint8_t *)tree, at) ||
+            !make_strings(e, &player, &strs, &strs_n) || !write_file(e, out_dir, F_STR, (const uint8_t *)strs, strs_n))
             goto done;
     }
     if (!write_file(e, out_dir, F_VER, (const uint8_t *)(COOP_OVERLAY_VERSION "\n"), sizeof COOP_OVERLAY_VERSION)) goto done;
@@ -594,7 +829,7 @@ done:
         for (int i = 0; i < n_as; i++) free(as_names[i]);
         free(as_names);
     }
-    free(tree), free(rstb_new), free(pack_z), free(pack_raw), free(info_new), free(info_raw), free(info_z);
+    free(pups), free(strs), free(tree), free(rstb_new), free(pack_z), free(pack_raw), free(info_new), free(info_raw), free(info_z);
     free(rstb_raw), free(rstb_z), free(stole_raw), free(stole_z), free(player_raw), free(title);
     if (have_rstb) rstb_free(&rstb);
     if (have_pack) sarc_free(&pack);

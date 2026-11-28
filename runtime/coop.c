@@ -62,6 +62,14 @@
 #define ACTOR_AS 0x560
 #define ACTOR_MODEL 0x4e0
 #define AVATAR_ACTOR "Dm_CoopLinkE"
+// Armor: the player's equipment component (player actor + 0x2500), slots +0x10/+0x20/+0x30 = head / upper / lower;
+// 0x700056d8d8(slot, out[0x20]) resolves a slot to the equipped item (out+8), whose actor name is at +0x1c. Each
+// piece the other player wears is a puppet of its own (Dm_CoopA_<armor>, coop_overlay.c), playing the same AS as the
+// avatar at the avatar's place; the avatar's body parts a piece covers are hidden the way the player's equipment code
+// does (A_MATERIAL_GROUPS with the piece's model, visible 0).
+#define A_EQUIP_GET 0x700056d8d8ull
+#define PLAYER_EQUIP 0x2500
+#define HAIR_ARMOR "Armor_Default_Head"  // (no head armor: Link's hair is this "armor", not part of his body model)
 
 // The first instructions of the functions, as in 1.9.0: nothing is called when the code differs
 static const struct { uint64_t addr; uint32_t word; } expect[] = {
@@ -71,6 +79,7 @@ static const struct { uint64_t addr; uint32_t word; } expect[] = {
     {A_DELETE_ACTOR, 0xa9bb7bfd},  // stp x29, x30, [sp, #-0x50]!
     {A_PLAY_AS, 0xf9406c08},       // ldr x8, [x0, #0xd8]
     {A_MATERIAL_GROUPS, 0xb9403828},  // ldr w8, [x1, #0x38]
+    {A_EQUIP_GET, 0xa9bd7bfd},     // stp x29, x30, [sp, #-0x30]!
 };
 
 static bool in_window(uint64_t a) { return a >= GUEST_LO && a < GUEST_HI; }
@@ -184,9 +193,11 @@ static void owned_set(Owned *o, uint64_t actor, uint64_t pinfo) {
 // The index table is the player's AS list names sorted (coop/overlay/coop_astree.txt: both phones build it the same
 // way from the same game version's files); 0 = none.
 #define OVERLAY_DIR "coop/overlay"
-static char *as_data;
-static const char *as_names[COOP_AS_NAME_COUNT];
-static int as_count;
+static char *as_data, *str_data, *armor_data;
+static const char *armor_names[1024];
+static int armor_count;
+static const char *as_names[COOP_AS_NAME_COUNT], *as_strings[COOP_AS_STRING_COUNT];
+static int as_count, str_count;
 
 bool rt_coop_wanted(void) {
     const char *port = getenv("SAVAGEWIND_COOP_PORT"), *peer = getenv("SAVAGEWIND_COOP_PEER");
@@ -194,29 +205,135 @@ bool rt_coop_wanted(void) {
     return ((port && *port) || (peer && *peer)) && !(ov && !strcmp(ov, "0"));
 }
 
+// A table file: line 1 its format's name, then one entry per line (the first is "", index 0)
+static int table_load(const char *path, char **data, const char **out, int cap) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    *data = malloc(64 << 10);
+    size_t n = *data ? fread(*data, 1, (64 << 10) - 1, f) : 0;
+    fclose(f);
+    if (!n) return 0;
+    (*data)[n] = 0;
+    char *p = strchr(*data, '\n');
+    if (!p) return 0;
+    p++;
+    int count = 0;
+    while (*p && count < cap) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = 0;
+        out[count++] = p;
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return count;
+}
+
 static bool astree_names_load(void) {
     static int tried;
     if (tried++) return as_count > 1;
     if (!rt_coop_wanted()) return false;
-    FILE *f = fopen(OVERLAY_DIR "/coop_astree.txt", "rb");
-    if (!f) return false;
-    as_data = malloc(64 << 10);
-    size_t n = as_data ? fread(as_data, 1, (64 << 10) - 1, f) : 0;
-    fclose(f);
-    if (!n) return false;
-    as_data[n] = 0;
-    char *p = strchr(as_data, '\n');  // (line 1: the format's name)
-    if (!p) return false;
-    p++;
-    while (*p && as_count < COOP_AS_NAME_COUNT) {
-        char *nl = strchr(p, '\n');
-        if (nl) *nl = 0;
-        as_names[as_count++] = p;
-        if (!nl) break;
-        p = nl + 1;
-    }
-    LOG("[coop] AS name table: %d names\n", as_count - 1);
+    as_count = table_load(OVERLAY_DIR "/coop_astree.txt", &as_data, as_names, COOP_AS_NAME_COUNT);
+    str_count = table_load(OVERLAY_DIR "/coop_astrings.txt", &str_data, as_strings, COOP_AS_STRING_COUNT);
+    if (str_count < 1) as_strings[0] = "", str_count = 1;
+    armor_count = table_load(OVERLAY_DIR "/coop_armor.txt", &armor_data, armor_names, 1024);
+    LOG("[coop] AS tables: %d names, %d strings\n", as_count - 1, str_count - 1);
     return as_count > 1;
+}
+
+static int str_index(const char *n) {  // (sorted from 1; a value no case names is sent as "": same choice both sides)
+    if (!n[0]) return 0;
+    int lo = 1, hi = str_count - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2, r = strcmp(n, as_strings[mid]);
+        if (!r) return mid;
+        if (r < 0) hi = mid - 1;
+        else lo = mid + 1;
+    }
+    return 0;
+}
+
+// ---- the AS inputs every selector / blender of an AS tree reads (upstream's runtime/coop/astree.inc): one table in
+// the AS controller (actor+0x560): +0xe0 u32 slot count, +0xe8 -> 8-byte slots, +0xf0 u8 map[67] kind -> slot
+// (negative: not registered). Kinds < 30 a float inline (21 GroundNormal: a pointer to a vec3); 44..62 and 64 a
+// pointer to a string object (+8 char *, +0x10 int capacity); 66 Bool a pointer to a u64 bit set; 42 Charge,
+// 43 Combo an int inline. Speed comes from the actor's velocity (actor+0x400).
+#define ASIN_KINDS 67
+#define ASIN_MAP 0xf0
+#define ACTOR_VEL 0x400
+static const uint8_t asin_float_kinds[COOP_ASIN_FLOATS] = {0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 15, 16, 17, 23, 24, 25, 26, 28};
+static const uint8_t asin_str_kinds[COOP_ASIN_STRS] = {44, 45, 47, 48, 49, 54, 57, 58, 59, 60, 61};
+
+static uint64_t asin_holder(uint64_t actor) {
+    uint64_t h = in_window(actor) ? LD64(actor + ACTOR_AS) : 0;
+    return in_window(h) && in_window(LD64(h + 0xe8)) ? h : 0;
+}
+static uint64_t asin_slot(uint64_t h, int kind) {
+    if (!h || kind < 0 || kind >= ASIN_KINDS) return 0;
+    int8_t m = (int8_t)LD8(h + ASIN_MAP + (uint64_t)kind);
+    if (m < 0) return 0;
+    uint32_t n = LD32(h + 0xe0);
+    return LD64(h + 0xe8) + (uint64_t)((uint32_t)m < n ? (uint32_t)m : 0) * 8;
+}
+static const char *asin_str(uint64_t slot) {
+    uint64_t o = slot ? LD64(slot) : 0, p = in_window(o) ? LD64(o + 8) : 0;
+    return in_window(p) ? (const char *)(uintptr_t)p : "";
+}
+static void asin_set_str(uint64_t slot, const char *str) {
+    uint64_t o = slot ? LD64(slot) : 0, p = in_window(o) ? LD64(o + 8) : 0;
+    int cap = in_window(o) ? (int)LD32(o + 0x10) : 0;
+    if (!in_window(p) || cap <= 0) return;
+    int n = (int)strlen(str);
+    if (n > cap - 1) n = cap - 1;
+    if (strncmp((const char *)(uintptr_t)p, str, (size_t)n + 1)) {
+        memcpy((void *)(uintptr_t)p, str, (size_t)n);
+        ST8(p + (uint64_t)n, 0);
+    }
+}
+
+static void asin_read(uint64_t pa, CoopAsTree *t) {  // (sender: our player's inputs)
+    t->normal[1] = 1;
+    uint64_t h = asin_holder(pa);
+    if (!h) return;
+    for (int i = 0; i < COOP_ASIN_FLOATS; i++) {
+        uint64_t sl = asin_slot(h, asin_float_kinds[i]);
+        float f = 0;
+        if (sl) memcpy(&f, (void *)(uintptr_t)sl, 4);
+        t->f[i] = isfinite(f) && fabsf(f) <= 100000 ? f : 0;
+    }
+    uint64_t sl = asin_slot(h, 21), v = sl ? LD64(sl) : 0;
+    if (in_window(v)) {
+        float n[3];
+        memcpy(n, (void *)(uintptr_t)v, 12);
+        if (isfinite(n[0]) && isfinite(n[1]) && isfinite(n[2]) && fabsf(n[0]) <= 2 && fabsf(n[1]) <= 2 && fabsf(n[2]) <= 2)
+            memcpy(t->normal, n, 12);
+    }
+    sl = asin_slot(h, 66), v = sl ? LD64(sl) : 0;
+    if (in_window(v)) t->bools = LD64(v);
+    int ci = (sl = asin_slot(h, 42)) ? (int)LD32(sl) : 0, co = (sl = asin_slot(h, 43)) ? (int)LD32(sl) : 0;
+    t->charge = (int16_t)(ci < -1000 ? -1000 : ci > 1000 ? 1000 : ci);
+    t->combo = (int16_t)(co < -1000 ? -1000 : co > 1000 ? 1000 : co);
+    for (int i = 0; i < COOP_ASIN_STRS; i++) t->str[i] = (uint8_t)str_index(asin_str(asin_slot(h, asin_str_kinds[i])));
+    float vel[3];
+    memcpy(vel, (void *)(uintptr_t)(pa + ACTOR_VEL), 12);
+    for (int i = 0; i < 3; i++) t->vel[i] = isfinite(vel[i]) && fabsf(vel[i]) <= 20 ? vel[i] : 0;
+}
+
+static void asin_write(uint64_t actor, const CoopAsTree *t) {  // (receiver: the other player's, on its Link)
+    uint64_t h = asin_holder(actor);
+    if (!h) return;
+    for (int i = 0; i < COOP_ASIN_FLOATS; i++) {
+        uint64_t sl = asin_slot(h, asin_float_kinds[i]);
+        if (sl) memcpy((void *)(uintptr_t)sl, &t->f[i], 4);
+    }
+    uint64_t sl = asin_slot(h, 21), v = sl ? LD64(sl) : 0;
+    if (in_window(v)) memcpy((void *)(uintptr_t)v, t->normal, 12);
+    sl = asin_slot(h, 66), v = sl ? LD64(sl) : 0;
+    if (in_window(v)) ST64(v, t->bools);
+    if ((sl = asin_slot(h, 42))) ST32(sl, (uint32_t)(int32_t)t->charge);
+    if ((sl = asin_slot(h, 43))) ST32(sl, (uint32_t)(int32_t)t->combo);
+    for (int i = 0; i < COOP_ASIN_STRS; i++)
+        if ((sl = asin_slot(h, asin_str_kinds[i])) && t->str[i] < str_count) asin_set_str(sl, as_strings[t->str[i]]);
+    memcpy((void *)(uintptr_t)(actor + ACTOR_VEL), t->vel, 12);
 }
 
 static int as_index(const char *n) {  // (sorted from 1: a binary search)
@@ -260,6 +377,7 @@ static void astree_send(uint64_t pinfo) {
     if (!in_window(pa) || !astree_names_load()) return;
     CoopAsTree t;
     memset(&t, 0, sizeof t);
+    if (!getenv("LARECOMP_COOP_NO_ASIN")) asin_read(pa, &t);
     for (int i = 0; i < AS_N; i++) {
         uint64_t rec = as_layer_rec(pa, i / COOP_AS_LAYERS, i % COOP_AS_LAYERS);
         uint64_t inst = rec ? LD64(rec + 0x18) : 0;
@@ -299,6 +417,46 @@ static void show_body(Cpu *c, uint64_t actor) {  // (every hideable material gro
     *c = saved;
 }
 
+// ---- armor
+static uint64_t equip_out;  // guest memory for A_EQUIP_GET's result
+static char my_armor[COOP_ARMOR_SLOTS][32];
+static void armor_read(Cpu *c, uint64_t pa) {  // (sender, every half second)
+    uint64_t equip = LD64(pa + PLAYER_EQUIP);
+    if (!equip_out) equip_out = (uint64_t)(uintptr_t)hle_alloc(0x20);
+    for (int i = 0; i < COOP_ARMOR_SLOTS; i++) {
+        char nm[32] = "";
+        if (in_window(equip) && equip_out) {
+            memset((void *)(uintptr_t)equip_out, 0, 0x20);
+            Cpu saved = *c;
+            c->x[0] = equip + 0x10 + (uint64_t)i * 0x10, c->x[1] = equip_out;
+            guest_call(c, G(A_EQUIP_GET));
+            *c = saved;
+            uint64_t it = LD64(equip_out + 8);
+            const char *in = in_window(it) ? (const char *)(uintptr_t)(it + 0x1c) : "";
+            if (!strncmp(in, "Armor_", 6) && strncmp(in, "Armor_Default", 13)) snprintf(nm, sizeof nm, "%.31s", in);
+        }
+        if (strcmp(nm, my_armor[i])) {
+            LOG("[coop] our armor %d: %s -> %s\n", i, my_armor[i][0] ? my_armor[i] : "-", nm[0] ? nm : "-");
+            memcpy(my_armor[i], nm, sizeof nm);
+        }
+    }
+}
+
+// The puppet for an armor name ("" when the overlay has none)
+static void armor_puppet(const char *armor, char out[48]) {
+    out[0] = 0;
+    if (!armor[0]) return;
+    char p[48];
+    snprintf(p, sizeof p, "Dm_CoopA_%.31s", armor);
+    int lo = 0, hi = armor_count - 1;  // (no empty entry first in this table)
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2, r = strcmp(p, armor_names[mid]);
+        if (!r) { memcpy(out, p, sizeof p); return; }
+        if (r < 0) hi = mid - 1;
+        else lo = mid + 1;
+    }
+}
+
 // ---- P0: one actor circling Link (LARECOMP_COOP_SPAWN)
 static struct {
     Owned o;
@@ -325,12 +483,14 @@ static void p0_frame(Cpu *c, const char *spawn, uint64_t pinfo, const float p[3]
 
 // ---- P1: the network and a stand-in figure per remote player
 #define FIGURES 3  // (4 players: us and 3 others)
+typedef struct { Owned o; char name[48], want_was[48], armor_was[32]; uint64_t retry_frame; int frames; } Pup;  // (an armor piece's puppet)
 static struct {
     int pid;  // the player it stands for (-1: free)
     Owned o;
     uint64_t retry_frame;
     float pos[3], yaw;
     bool avatar;        // (Dm_CoopLinkE, not the stand-in)
+    Pup pup[COOP_ARMOR_SLOTS];
     uint16_t as[AS_N];  // what it was told to play, per slot / layer
     uint8_t seq[AS_N];
 } fig[FIGURES];
@@ -349,19 +509,80 @@ static const char *figure_actor(void) {
     return f;
 }
 
-static void figure_animate(Cpu *c, int f) {
+static void outfit_apply(Cpu *c, int f) {  // (body shown, then each piece hides what it covers)
+    uint64_t mc = LD64(fig[f].o.actor + ACTOR_MODEL);
+    if (!in_window(mc)) return;
+    show_body(c, fig[f].o.actor);
+    for (int i = 0; i < COOP_ARMOR_SLOTS; i++) {
+        uint64_t a = fig[f].pup[i].o.actor, am = a ? LD64(a + ACTOR_MODEL) : 0;
+        if (!in_window(am)) continue;
+        Cpu saved = *c;
+        c->x[0] = LD64(G(A_MATERIAL_GROUPS_ARG)), c->x[1] = mc, c->x[2] = am, c->x[3] = 0;
+        guest_call(c, G(A_MATERIAL_GROUPS));
+        *c = saved;
+    }
+}
+
+static void pups_drop(Cpu *c, int f, uint64_t pinfo) {
+    for (int i = 0; i < COOP_ARMOR_SLOTS; i++) {
+        if (owned_alive(&fig[f].pup[i].o, pinfo)) despawn_now(c, fig[f].pup[i].o.actor);
+        memset(&fig[f].pup[i], 0, sizeof fig[f].pup[i]);
+    }
+}
+
+static bool armor_frame(Cpu *c, int f, const CoopState *r, uint64_t pinfo) {  // true: a puppet just became ready
+    if (!fig[f].avatar || getenv("LARECOMP_COOP_NO_ARMOR")) return false;
+    bool ready = false, changed = false;
+    for (int i = 0; i < COOP_ARMOR_SLOTS; i++) {
+        char want[48];
+        char nm[32];
+        snprintf(nm, sizeof nm, "%.31s", r->armor[i]);
+        armor_puppet(i == 0 && !nm[0] ? HAIR_ARMOR : nm, want);
+        Pup *p = &fig[f].pup[i];
+        if (strcmp(p->want_was, want) || strcmp(p->armor_was, nm)) {
+            LOG("[coop] player %d armor %d: %s -> puppet %s\n", fig[f].pid, i, nm[0] ? nm : "-", want[0] ? want : "(none)");
+            snprintf(p->want_was, sizeof p->want_was, "%s", want), snprintf(p->armor_was, sizeof p->armor_was, "%s", nm);
+        }
+        bool alive = owned_alive(&p->o, pinfo);
+        if (alive && strcmp(p->name, want)) despawn_now(c, p->o.actor), alive = false, changed = true;
+        if (!alive) {
+            if (p->o.actor || p->name[0]) changed = true;
+            memset(&p->o, 0, sizeof p->o), p->name[0] = 0, p->frames = 0;
+            if (!want[0] || net_frames < p->retry_frame) continue;
+            owned_set(&p->o, spawn_now(c, want, fig[f].pos), pinfo);
+            if (!p->o.actor) { p->retry_frame = net_frames + 60; continue; }
+            memcpy(p->name, want, sizeof want);
+        }
+        if (++p->frames == 6) ready = changed = true;  // (its AS controller and model are up by then)
+        memcpy((void *)(uintptr_t)(p->o.actor + ACTOR_MTX), (void *)(uintptr_t)(fig[f].o.actor + ACTOR_MTX), 48);
+        memcpy((void *)(uintptr_t)(p->o.actor + ACTOR_MTX2), (void *)(uintptr_t)(fig[f].o.actor + ACTOR_MTX2), 48);
+    }
+    if (changed) outfit_apply(c, f);
+    return ready;
+}
+
+static void figure_animate(Cpu *c, int f, bool resync) {
     if (!fig[f].avatar) return;
+    if (resync) memset(fig[f].as, 0, sizeof fig[f].as);  // (a new armor puppet: everyone plays again, in step)
     CoopAsTree t;
     double age = 0;
     coop_net_view(fig[f].pid);
     bool ok = coop_net_remote_astree(&t, &age);
     coop_net_view(-1);
     if (!ok || age > 1.0) return;
+    bool asin = !getenv("LARECOMP_COOP_NO_ASIN");
+    if (asin) asin_write(fig[f].o.actor, &t);
+    for (int k = 0; k < COOP_ARMOR_SLOTS; k++)
+        if (asin && fig[f].pup[k].o.actor && fig[f].pup[k].frames >= 6) asin_write(fig[f].pup[k].o.actor, &t);
     for (int i = 0; i < AS_N; i++) {
         uint16_t idx = t.as[i];
         if (idx >= as_count || (idx == fig[f].as[i] && t.seq[i] == fig[f].seq[i])) continue;
         fig[f].as[i] = idx, fig[f].seq[i] = t.seq[i];
-        if (idx) play_as(c, fig[f].o.actor, as_names[idx], i / COOP_AS_LAYERS, i % COOP_AS_LAYERS);
+        if (!idx) continue;
+        play_as(c, fig[f].o.actor, as_names[idx], i / COOP_AS_LAYERS, i % COOP_AS_LAYERS);
+        for (int k = 0; k < COOP_ARMOR_SLOTS; k++)
+            if (fig[f].pup[k].o.actor && fig[f].pup[k].frames >= 6)
+                play_as(c, fig[f].pup[k].o.actor, as_names[idx], i / COOP_AS_LAYERS, i % COOP_AS_LAYERS);
     }
 }
 
@@ -379,6 +600,9 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     }
     memcpy(last_pos, p, sizeof last_pos), last_speed_frame = net_frames;
     s.area = area;
+    uint64_t pa = LD64(pinfo + PINFO_PLAYER);
+    if (net_frames % 15 == 1 && in_window(pa) && !getenv("LARECOMP_COOP_NO_ARMOR")) armor_read(c, pa);
+    memcpy(s.armor, my_armor, sizeof s.armor);
     coop_net_set_local(&s);
     astree_send(pinfo);
     // the others: a figure each, in our area, fresh within 3 s
@@ -394,6 +618,7 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
             coop_net_view(-1);
         }
         if (!here) {
+            pups_drop(c, i, pinfo);
             if (owned_alive(&fig[i].o, pinfo)) despawn_now(c, fig[i].o.actor);
             LOG("[coop] player %d: figure removed\n", fig[i].pid);
             memset(&fig[i], 0, sizeof fig[i]), fig[i].pid = -1;
@@ -418,6 +643,7 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
             LOG("[coop] player %d: in our area\n", pid);
         }
         if (!owned_alive(&fig[f].o, pinfo)) {
+            pups_drop(c, f, pinfo);
             if (net_frames < fig[f].retry_frame) continue;
             owned_set(&fig[f].o, spawn_now(c, figure_actor(), r.pos), pinfo);
             if (!fig[f].o.actor) { fig[f].retry_frame = net_frames + 60; continue; }
@@ -428,7 +654,8 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
         write_mtx(fig[f].o.actor + ACTOR_MTX, r.pos, r.yaw);
         write_mtx(fig[f].o.actor + ACTOR_MTX2, r.pos, r.yaw);
         memcpy(fig[f].pos, r.pos, sizeof fig[f].pos), fig[f].yaw = r.yaw;
-        figure_animate(c, f);
+        bool resync = armor_frame(c, f, &r, pinfo);
+        figure_animate(c, f, resync);
     }
     if (net_frames % 300 == 0) {
         uint32_t sent = 0, received = 0;
@@ -464,6 +691,7 @@ RT_ON_RESET(coop_reset) {
     memset(&p0, 0, sizeof p0);
     memset(fig, 0, sizeof fig);
     for (int i = 0; i < FIGURES; i++) fig[i].pid = -1;
+    equip_out = 0, memset(my_armor, 0, sizeof my_armor);
     create_mem = anim_mem = 0, code_ok = -1, net_frames = last_speed_frame = 0;
     memset(as_inst_last, 0, sizeof as_inst_last), memset(as_idx_last, 0, sizeof as_idx_last);
 }

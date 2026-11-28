@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static int g_fail;
 static void check(const char *name, bool ok) {
@@ -56,7 +57,11 @@ int main(int argc, char **argv) {
     const char *root = argv[1], *out = argv[2];
     char why[256] = {0};
 
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     bool built = coop_overlay_build(rom_read, (void *)root, out, why, sizeof why);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    printf("  build time: %.2f s\n", (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9);
     printf("  build: %s %s\n", built ? "ok" : "FAILED", why);
     check("build", built);
     if (!built) return 1;
@@ -255,6 +260,125 @@ int main(int argc, char **argv) {
     }
     uint8_t *ver = out_read(out, "coop_overlay_version.txt", &tn);
     check("version file", ver && tn == strlen(COOP_OVERLAY_VERSION) + 1 && !strncmp((char *)ver, COOP_OVERLAY_VERSION "\n", tn));
+
+    // the AS string table
+    {
+        size_t sn;
+        uint8_t *st = out_read(out, "coop_astrings.txt", &sn);
+        check("astrings exists with header + empty index 0", st && !strncmp((char *)st, "SWASTRINGS-ANDROID 1\n\n", 22));
+        int count = 0;
+        bool ssorted = st != NULL;
+        char prev[256] = "";
+        for (size_t i = 22; st && i < sn;) {
+            size_t j = i;
+            while (j < sn && st[j] != '\n') j++;
+            char cur[256];
+            size_t len = j - i < 255 ? j - i : 255;
+            memcpy(cur, st + i, len), cur[len] = 0;
+            if (!len || (count && strcmp(prev, cur) >= 0)) ssorted = false;
+            memcpy(prev, cur, len + 1);
+            count++;
+            i = j + 1;
+        }
+        printf("  coop_astrings.txt: %d strings (+ the empty one)\n", count);
+        check("astrings sorted, unique, non-empty, newline-terminated", ssorted && sn && st[sn - 1] == '\n' && count > 50);
+        free(st);
+    }
+
+    // the armor puppets
+    {
+        size_t an2;
+        uint8_t *arm = out_read(out, "coop_armor.txt", &an2);
+        int lines = 0;
+        bool asorted = arm && !strncmp((char *)arm, "SWARMOR-ANDROID 1\n", 18);
+        char prev[200] = "";
+        for (size_t i = 18; arm && i < an2;) {
+            size_t j = i;
+            while (j < an2 && arm[j] != '\n') j++;
+            char cur[200];
+            size_t len = j - i < 199 ? j - i : 199;
+            memcpy(cur, arm + i, len), cur[len] = 0;
+            if (strncmp(cur, "Dm_CoopA_Armor_", 15) || (lines && strcmp(prev, cur) >= 0)) asorted = false;
+            memcpy(prev, cur, len + 1);
+            lines++;
+            i = j + 1;
+        }
+        printf("  coop_armor.txt: %d puppets\n", lines);
+        check("coop_armor.txt header, sorted, unique", asorted && lines > 100);
+        bool has_hair = arm && strstr((char *)arm, "Dm_CoopA_Armor_Default_Head\n") != NULL;
+        check("hair puppet listed", has_hair);
+        free(arm);
+
+        size_t pzn = 0;
+        uint8_t *pz = out_read(out, "romfs/Actor/Pack/Dm_CoopA_Armor_001_Upper.sbactorpack", &pzn);
+        size_t pn2 = 0;
+        uint8_t *praw = pz ? yaz0_decompress(pz, pzn, &pn2) : NULL;
+        SarcArchive pp = {0};
+        check("Armor_001_Upper puppet pack opens", praw && sarc_read(praw, pn2, false, &pp));
+        printf("  Armor_001_Upper pack: %zu bytes, %d files\n", pn2, pp.count);
+        bool noas = true;
+        for (int i = 0; i < pp.count; i++)
+            if (!strncmp(pp.files[i].name, "Actor/AS/", 9)) noas = false;
+        check("puppet pack has 5 files and no Actor/AS", pp.count == 5 && noas);
+        Aamp pk = {0}, pg = {0}, pml = {0};
+        check("puppet ActorLink parses", aamp_file(&pp, "Actor/ActorLink/Dm_CoopA_Armor_001_Upper.bxml", &pk));
+        AampObj *t = aamp_obj_get(&pk.root, botw_name_hash("LinkTarget"));
+        check("puppet LinkTarget",
+              t && !strcmp(pstr(t, "GParamUser") ?: "", "Dm_CoopA_Armor_001_Upper") && !strcmp(pstr(t, "ProfileUser") ?: "", "NPC") &&
+                  !strcmp(pstr(t, "ModelUser") ?: "", "CoopA_Armor_001_Upper") && !strcmp(pstr(t, "ElinkUser") ?: "", "Dummy") &&
+                  !strcmp(pstr(t, "ASUser") ?: "", "CoopArmor"));
+        check("puppet GParam parses", aamp_file(&pp, "Actor/GeneralParamList/Dm_CoopA_Armor_001_Upper.bgparamlist", &pg));
+        check("puppet ModelList parses", aamp_file(&pp, "Actor/ModelList/CoopA_Armor_001_Upper.bmodellist", &pml));
+        AampList *pmd = aamp_list_get(&pml.root, botw_name_hash("ModelData"));
+        pmd = pmd ? aamp_list_get(pmd, botw_name_hash("ModelData_0")) : NULL;
+        AampList *pun = pmd ? aamp_list_get(pmd, botw_name_hash("Unit")) : NULL;
+        check("puppet Folder/UnitName = Armor_001 / Armor_001_Upper",
+              pmd && pun && !strcmp(pstr(aamp_obj_get(pmd, botw_name_hash("Base")), "Folder") ?: "", "Armor_001") &&
+                  !strcmp(pstr(aamp_obj_get(pun, botw_name_hash("Unit_0")), "UnitName") ?: "", "Armor_001_Upper"));
+        check("puppet model list has the slot list", aamp_list_get(&pml.root, 4041283375u) != NULL);
+        SarcFile *pa = sarc_find(&pp, "Actor/ASList/CoopArmor.baslist"), *aa = sarc_find(&pack, "Actor/ASList/CoopLink.baslist");
+        check("puppet ASList = avatar ASList", pa && aa && pa->size == aa->size && !memcmp(pa->data, aa->data, aa->size));
+
+        // ActorInfo entries of the puppets, and their instSize (max of stole and the real armor, x3)
+        int found = 0, bad = 0;
+        for (int i = 0; acts && i < acts->v.arr.n; i++) {
+            BymlNode *nm = byml_hash_get(&acts->v.arr.items[i], "name");
+            if (!nm || strncmp(nm->v.str, "Dm_CoopA_", 9)) continue;
+            found++;
+            const char *real = nm->v.str + 9;
+            int ri = -1, si2 = -1;
+            for (int k = 0; k < acts->v.arr.n; k++) {
+                BymlNode *x = byml_hash_get(&acts->v.arr.items[k], "name");
+                if (x && !strcmp(x->v.str, real)) ri = k;
+                if (x && !strcmp(x->v.str, "Dm_PlayerStole2")) si2 = k;
+            }
+            BymlNode *rn = ri >= 0 ? byml_hash_get(&acts->v.arr.items[ri], "instSize") : NULL;
+            BymlNode *sn = byml_hash_get(&acts->v.arr.items[si2], "instSize"), *mine = byml_hash_get(&acts->v.arr.items[i], "instSize");
+            int64_t r = rn ? (rn->type == BYML_UINT ? (int64_t)rn->v.u : (int64_t)rn->v.i) : 0;
+            int64_t s = sn->type == BYML_UINT ? (int64_t)sn->v.u : (int64_t)sn->v.i;
+            int64_t m = mine->type == BYML_UINT ? (int64_t)mine->v.u : (int64_t)mine->v.i;
+            if (m != (r > s ? r : s) * 3 || byml_hash_get(&acts->v.arr.items[i], "elink") ||
+                strcmp(byml_hash_get(&acts->v.arr.items[i], "profile")->v.str, "NPC"))
+                bad++;
+            uint32_t c = botw_name_hash(nm->v.str);
+            bool in_hashes = false;
+            for (int k = 0; k < hs->v.arr.n; k++) {
+                BymlNode *h = &hs->v.arr.items[k];
+                if ((h->type == BYML_UINT ? h->v.u : (uint32_t)h->v.i) == c) in_hashes = true;
+            }
+            if (!in_hashes) bad++;
+        }
+        printf("  ActorInfo puppet entries: %d (bad %d)\n", found, bad);
+        check("ActorInfo has an entry per puppet with right instSize", found == lines && bad == 0);
+        aamp_free(&pk), aamp_free(&pg), aamp_free(&pml);
+        sarc_free(&pp), free(praw), free(pz);
+        char cmd[1400];
+        snprintf(cmd, sizeof cmd, "du -sb '%s' | cut -f1", out);
+        FILE *du = popen(cmd, "r");
+        long long bytes = 0;
+        if (du) { if (fscanf(du, "%lld", &bytes) != 1) bytes = -1; pclose(du); }
+        printf("  overlay size on disk: %lld bytes\n", bytes);
+    }
 
     // idempotent
     check("second build ok", coop_overlay_build(rom_read, (void *)root, out, why, sizeof why));
