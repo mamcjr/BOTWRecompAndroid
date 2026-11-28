@@ -57,6 +57,8 @@
 // AS of the actor's list by name (what the AI's play helper does). Link's model hides material groups until the
 // player code shows them: 0x700126ba4c(*(0x7001d66c98), model = *(actor+0x4e0), 0, 1) shows them all.
 #define A_PLAY_AS 0x700149f250ull
+#define A_STOP_AS 0x700149f1f0ull  // (as, slot, layer, 1): stops a layer (upstream stop_anim_l)
+#define A_AS_SYNC_LAYER 0x70014a21dcull  // (asDst, asSrc, slotDst, slotSrc, layerDst, layerSrc): phase copied (phase_lock)
 #define A_MATERIAL_GROUPS 0x700126ba4cull
 #define A_MATERIAL_GROUPS_ARG 0x7001d66c98ull
 #define ACTOR_AS 0x560
@@ -92,6 +94,8 @@ static const struct { uint64_t addr; uint32_t word; } expect[] = {
     {A_PARAMS_ADD, 0x79c00408},    // ldrsh w8, [x0, #2]
     {A_DELETE_ACTOR, 0xa9bb7bfd},  // stp x29, x30, [sp, #-0x50]!
     {A_PLAY_AS, 0xf9406c08},       // ldr x8, [x0, #0xd8]
+    {A_STOP_AS, 0xb940b808},       // ldr w8, [x0, #0xb8]
+    {A_AS_SYNC_LAYER, 0xb940b808}, // ldr w8, [x0, #0xb8]
     {A_MATERIAL_GROUPS, 0xb9403828},  // ldr w8, [x1, #0x38]
     {A_EQUIP_GET, 0xa9bd7bfd},     // stp x29, x30, [sp, #-0x30]!
     {A_ACTOR_TYPE, 0xa9bf7bfd},    // stp x29, x30, [sp, #-0x10]!
@@ -824,7 +828,35 @@ static bool armor_frame(Cpu *c, int f, const CoopState *r, uint64_t pinfo) {  //
 // (diagnostic, 2026-11-28: during an idle the other Link's body moved while its hair, armor and gear stood still) what
 // a layer plays after a play: its record's AS name (the game's play returns nothing usable)
 static unsigned play_said;
+// The player's Face* / Voice* AS are CoopX<name> in the avatar's list (coop_overlay.c: the player's AS events start
+// them by name, and on this NPC class they would land in the upper-body slot); played under the plain name they were
+// not found and the other Link never changed its face (2026-11-28). Upstream avatar_as_alias.
+static const char *as_alias(const char *name, char buf[96]) {
+    if (strncmp(name, "Face", 4) && strncmp(name, "Voice", 5)) return name;
+    snprintf(buf, 96, "CoopX%.80s", name);
+    return buf;
+}
+
+static void stop_as(Cpu *c, uint64_t actor, int slot, int layer) {
+    uint64_t as = in_window(actor) ? LD64(actor + ACTOR_AS) : 0;
+    if (!in_window(as)) return;
+    Cpu saved = *c;
+    c->x[0] = as, c->x[1] = (uint64_t)slot, c->x[2] = (uint64_t)layer, c->x[3] = 1;
+    guest_call(c, G(A_STOP_AS));
+    *c = saved;
+}
+// (a layer its player left empty is stopped on the avatar and its puppets: upstream astree_play_all(NULL). Kept
+// playing, an upper-body / face layer left over from a bomb throw turned the head away from the hair puppet's, 2026-11-28)
+static void stop_all(Cpu *c, int f, int s, int l) {
+    stop_as(c, fig[f].o.actor, s, l);
+    for (int k = 0; k < COOP_ARMOR_SLOTS; k++)
+        if (fig[f].pup[k].o.actor && fig[f].pup[k].frames >= 6) stop_as(c, fig[f].pup[k].o.actor, s, l);
+    if (getenv("LARECOMP_COOP_ASLOG") && play_said < 400) play_said++, LOG("[coop] player %d stops %d.%d\n", fig[f].pid, s, l);
+}
+
 static void play_all(Cpu *c, int f, const char *name, int s, int l) {  // (the avatar and its ready armor puppets)
+    char alias[96];
+    name = as_alias(name, alias);
     play_as(c, fig[f].o.actor, name, s, l);
     const char *got = as_layer_name(as_layer_rec(fig[f].o.actor, s, l));
     bool av_ok = !strcmp(got, name);
@@ -920,6 +952,42 @@ static void idle_frame(Cpu *c, int f, const CoopAsTree *t) {
     fig[f].idle = idle;
 }
 
+// Phase lock (upstream astree_phase_lock; here 2026-11-28, user: "falta de sincronismo entre as partes na execucao do
+// movimento, umas estao mais atrasadas que as outras"). The player keeps its layers in step itself every frame, and
+// an armor piece follows its wearer's slot (FUN_710117282c), all through 0x70014a21dc(asDst, asSrc, slotDst, slotSrc,
+// layerDst, layerSrc): the source instance's normalized phase set on the destination (it checks slot / layer counts
+// and empty layers itself). The avatar and its puppets are separate AS instances that drift apart. Each frame: the
+// avatar's 1.0 <- its 0.0 when both play the same AS, then every puppet layer <- the avatar's same layer when both play
+// the same AS. LARECOMP_COOP_NO_PHASELOCK: off.
+static void as_sync_layer(Cpu *c, uint64_t dst, uint64_t src, int sd, int ss, int ld, int ls) {
+    uint64_t asd = in_window(dst) ? LD64(dst + ACTOR_AS) : 0, ass = in_window(src) ? LD64(src + ACTOR_AS) : 0;
+    if (!in_window(asd) || !in_window(ass)) return;
+    Cpu saved = *c;
+    c->x[0] = asd, c->x[1] = ass, c->x[2] = (uint64_t)sd, c->x[3] = (uint64_t)ss, c->x[4] = (uint64_t)ld, c->x[5] = (uint64_t)ls;
+    guest_call(c, G(A_AS_SYNC_LAYER));
+    *c = saved;
+}
+static void phase_lock(Cpu *c, int f) {
+    static int on = -1;
+    static unsigned locks;
+    if (on < 0) on = !getenv("LARECOMP_COOP_NO_PHASELOCK"), LOG("[coop] phase lock (avatar layers + puppets in step) %s\n", on ? "on" : "off");
+    uint64_t a = fig[f].o.actor;
+    if (!on || !a) return;
+    const char *n00 = as_layer_name(as_layer_rec(a, 0, 0)), *n10 = as_layer_name(as_layer_rec(a, 1, 0));
+    if (n00[0] && !strcmp(n00, n10)) as_sync_layer(c, a, a, 1, 0, 0, 0);
+    for (int k = 0; k < COOP_ARMOR_SLOTS; k++) {
+        uint64_t p = fig[f].pup[k].frames >= 6 ? fig[f].pup[k].o.actor : 0;
+        if (!p) continue;
+        for (int s = 0; s < COOP_AS_SLOTS; s++)
+            for (int l = 0; l < COOP_AS_LAYERS; l++) {
+                const char *na = as_layer_name(as_layer_rec(a, s, l));
+                if (!na[0] || strcmp(as_layer_name(as_layer_rec(p, s, l)), na)) continue;
+                as_sync_layer(c, p, a, s, s, l, l);
+                if (!locks++) LOG("[coop] phase lock: first puppet layer %d.%d (%s) synced to the avatar\n", s, l, na);
+            }
+    }
+}
+
 static void figure_animate(Cpu *c, int f, bool resync) {
     if (!fig[f].avatar) return;
     if (resync) memset(fig[f].as, 0, sizeof fig[f].as);  // (a new armor puppet: everyone plays again, in step)
@@ -937,12 +1005,40 @@ static void figure_animate(Cpu *c, int f, bool resync) {
         uint16_t idx = t.as[i];
         if (idx >= as_count || (idx == fig[f].as[i] && t.seq[i] == fig[f].seq[i])) continue;
         fig[f].as[i] = idx, fig[f].seq[i] = t.seq[i];
-        if (!idx) continue;
+        if (!idx) { stop_all(c, f, i / COOP_AS_LAYERS, i % COOP_AS_LAYERS); continue; }
         play_all(c, f, as_names[idx], i / COOP_AS_LAYERS, i % COOP_AS_LAYERS);
         if (i == 0 || i == COOP_AS_LAYERS) fig[f].idle = NULL;  // (the body played again: its idle clip too, if any)
     }
     idle_frame(c, f, &t);
     ended_guard(c, f);
+    // A layer of the avatar or a puppet playing some other AS than its player's gets it again (upstream: an AS event
+    // of the puppet can start another AS in a slot; an ended layer, "", is left alone: one-shots end by themselves).
+    // LARECOMP_COOP_NO_RELAYER: off.
+    static int relayer = -1;
+    static unsigned relayer_said;
+    if (relayer < 0) relayer = !getenv("LARECOMP_COOP_NO_RELAYER");
+    for (int i = 0; relayer && i < AS_N; i++) {
+        if (!fig[f].as[i] || fig[f].as[i] >= as_count) continue;
+        int s = i / COOP_AS_LAYERS, l = i % COOP_AS_LAYERS;
+        bool body = i == 0 || i == COOP_AS_LAYERS;
+        if (body && fig[f].end.idle) continue;  // (holding its family's calm loop: ended_guard)
+        static uint64_t next_try[FIGURES][AS_N];  // (at most every 15 frames a layer: a name that never matches is not
+        if (net_frames < next_try[f][i]) continue;  //  restarted every frame)
+        char alias[96];
+        const char *want = as_alias(body && fig[f].idle ? fig[f].idle : as_names[fig[f].as[i]], alias);
+        for (int k = -1; k < COOP_ARMOR_SLOTS; k++) {
+            uint64_t a = k < 0 ? fig[f].o.actor : fig[f].pup[k].frames >= 6 ? fig[f].pup[k].o.actor : 0;
+            if (!a) continue;
+            const char *now = as_layer_name(as_layer_rec(a, s, l));
+            if (!now[0] || !strcmp(now, want)) continue;
+            if (relayer_said++ < 60)
+                LOG("[coop] player %d: %d.%d of %s plays %s, not %s: replayed\n", fig[f].pid, s, l,
+                    k < 0 ? "the avatar" : fig[f].pup[k].name, now, want);
+            play_as(c, a, want, s, l);
+            next_try[f][i] = net_frames + 15;
+        }
+    }
+    phase_lock(c, f);
 }
 
 static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
