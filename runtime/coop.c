@@ -1062,6 +1062,8 @@ static void figure_animate(Cpu *c, int f, bool resync) {
 // name tags, the map arrows, the death rule (runtime/coop_looks.inc, coop_map.inc; drawn by ui/coop_draw.mm)
 #include "coop_looks.inc"
 #include "coop_map.inc"
+#include "coop_world.inc"
+#include "coop_enemies.inc"
 
 static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     net_frames++;
@@ -1077,12 +1079,16 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     }
     memcpy(last_pos, p, sizeof last_pos), last_speed_frame = net_frames;
     s.area = area;
+    s.flags |= COOP_FLAG_IN_WORLD;  // (net_frame runs only with a world up)
+    weather_publish(c, &s);  // (host: its overworld weather; coop_world.inc)
     uint64_t pa = LD64(pinfo + PINFO_PLAYER);
     if (net_frames % 15 == 1 && in_window(pa) && !getenv("LARECOMP_COOP_NO_ARMOR")) armor_read(c, pa);
     memcpy(s.armor, my_armor, sizeof s.armor);
     if (in_window(pa) && !getenv("LARECOMP_COOP_NO_GEAR")) gear_read(c, pa, &s);
     coop_net_set_local(&s);
     astree_send(pinfo);
+    time_frame(), weather_frame(c);  // (the host's clock and weather: coop_world.inc)
+    enemies_frame(c, pinfo, p);      // (shared enemies: coop_enemies.inc)
     // the others: a figure each, in our area, fresh within 3 s; none while our Link is dead (the game over screen and
     // the reload after Continue unload every actor - see revive_holding)
     uint32_t players = coop_net_players(3.0);
@@ -1177,7 +1183,8 @@ void rt_coop_frame(Cpu *c) {
     float p[3];
     uint64_t pinfo = player_pos(p);
     if (!pinfo) {  // (loading, or the title screen)
-        revive_world_gone(), map_not_in_world(), tags_store(NULL, 0);
+        revive_world_gone(), map_not_in_world(), tags_store(NULL, 0), enemies_not_in_world();
+        if (coop_net_on()) coop_net_set_hour(-1);
         return;
     }
     if (spawn) p0_frame(c, spawn, pinfo, p);
@@ -1197,5 +1204,5 @@ RT_ON_RESET(coop_reset) {
     equip_out = bone_mem = 0, memset(my_armor, 0, sizeof my_armor), memset(held, 0, sizeof held);
     create_mem = anim_mem = 0, code_ok = -1, net_frames = last_speed_frame = 0;
     memset(as_inst_last, 0, sizeof as_inst_last), memset(as_idx_last, 0, sizeof as_idx_last);
-    looks_reset(), map_reset();
+    looks_reset(), map_reset(), world_reset(), enemies_reset();
 }

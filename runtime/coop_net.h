@@ -434,6 +434,8 @@ void coop_net_set_spawn_names(const CoopSpawnName *n, int count);  // sent with 
 bool coop_net_remote_spawn_name(uint32_t id, char *out, size_t cap);
 // The peer's spawned enemies it reports (COOP_ENEMY_SPAWNED), with how long ago each was last heard of. Returns count.
 int coop_net_remote_spawned(CoopEnemyDamage *out, double *heard_age_s, int max);
+// (tools/coop_bot -E, tests) Player pid's enemy entries as heard, with how long ago each was heard of. Returns count.
+int coop_net_enemies_of(int pid, CoopEnemyDamage *out, double *heard_age_s, int max);
 
 // (protocol 14) Shared physics objects (shrine puzzles: boxes, blocks, plates, balls, doors), by map HashId. Each
 // object has at most one owner, the side whose game moved it last; the owner sends its pose and velocity, the other

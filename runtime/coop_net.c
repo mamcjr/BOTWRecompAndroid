@@ -1841,6 +1841,21 @@ int coop_net_remote_spawned(CoopEnemyDamage *out, double *heard_age_s, int max) 
     return n;
 }
 
+// (tools/coop_bot -E) Player pid's enemy entries as heard (newest flags, largest damage, newest position) with how
+// long ago each was heard of. Returns count.
+int coop_net_enemies_of(int pid, CoopEnemyDamage *out, double *heard_age_s, int max) {
+    int n = 0;
+    uint64_t now = plat_now_ns();
+    pthread_mutex_lock(&lock);
+    if (pid >= 0 && pid < COOP_MAX_PLAYERS && link_on(pid)) {
+        const WorldLink *w = &wl[pid];
+        for (int i = 0; i < w->n && n < max; i++)
+            if (w->heard[i]) out[n] = w->en[i], heard_age_s[n++] = (now - w->heard[i]) / 1e9;
+    }
+    pthread_mutex_unlock(&lock);
+    return n;
+}
+
 // (lock held) the sum of the links' totals, but not link `except`
 static uint32_t damage_sum(uint32_t hash, int except) {
     uint64_t d = 0;
