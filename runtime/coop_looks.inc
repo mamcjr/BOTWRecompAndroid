@@ -28,16 +28,24 @@ static int marker_tint(int pid) {
 }
 
 // ---- the game's view camera and projection (hooks: rt_coop_lookat, rt_coop_persp)
-static struct {
-    volatile uint32_t seq;  // odd while written
+// (2026-11-28, names flickering on the POCO: every camera passes the hook - shadows, reflections, others - from
+// several threads, and "the last one seen" was often not the player's view; a seq lock with several writers also made
+// reads fail. Now each frame keeps the camera nearest our Link (eye and look point), under a mutex, and the names use
+// the last finished frame's.)
+typedef struct {
     float eye[3], at[3];
-    volatile uint64_t frame;  // net_frames when last seen
-} cam_seen;
+    uint64_t frame;  // net_frames when seen (0: none)
+    float score;     // distance of the eye + of the look point from our Link (smaller: more likely the player's view)
+} CamPick;
+static pthread_mutex_t cam_lock = PTHREAD_MUTEX_INITIALIZER;
+static CamPick cam_cur, cam_done;  // (being collected this frame; the last finished frame's)
+static float cam_me[3];
+static bool cam_me_ok;
 static volatile uint64_t world_proj;  // the world camera's projection object (far plane > 10001)
 
 // sead::LookAtCamera::doUpdateMatrix (1.9.0 0x7000eb2d5c, first instruction ldp s1, s2, [x0, #0x38]): x0 = the camera;
-// eye at +0x38, look point at +0x44, up at +0x50. Every camera passes here; the view cameras (eye off the origin, up
-// near +y) are the ones kept, the last seen each frame.
+// eye at +0x38, look point at +0x44, up at +0x50. Every camera passes here; of the view cameras (eye off the origin,
+// up near +y) the one nearest our Link is kept each frame.
 void rt_coop_lookat(uint64_t cam) {
     if (!in_window(cam)) return;
     float f[9];
@@ -45,10 +53,23 @@ void rt_coop_lookat(uint64_t cam) {
     for (int i = 0; i < 9; i++)
         if (!isfinite(f[i])) return;
     if (!((fabsf(f[0]) + fabsf(f[1]) + fabsf(f[2])) > 1.0f && f[7] > 0.5f)) return;
-    __atomic_add_fetch(&cam_seen.seq, 1, __ATOMIC_SEQ_CST);
-    memcpy(cam_seen.eye, f, 12), memcpy(cam_seen.at, f + 3, 12);
-    cam_seen.frame = net_frames;
-    __atomic_add_fetch(&cam_seen.seq, 1, __ATOMIC_SEQ_CST);
+    pthread_mutex_lock(&cam_lock);
+    uint64_t fr = net_frames;
+    if (cam_cur.frame != fr) {
+        if (cam_cur.frame) cam_done = cam_cur;
+        memset(&cam_cur, 0, sizeof cam_cur);
+    }
+    float score = 0;
+    if (cam_me_ok) {
+        float de[3] = {f[0] - cam_me[0], f[1] - cam_me[1], f[2] - cam_me[2]};
+        float da[3] = {f[3] - cam_me[0], f[4] - cam_me[1], f[5] - cam_me[2]};
+        score = sqrtf(de[0] * de[0] + de[1] * de[1] + de[2] * de[2]) + sqrtf(da[0] * da[0] + da[1] * da[1] + da[2] * da[2]);
+    }
+    if (!cam_cur.frame || score < cam_cur.score) {
+        memcpy(cam_cur.eye, f, 12), memcpy(cam_cur.at, f + 3, 12);
+        cam_cur.frame = fr, cam_cur.score = score;
+    }
+    pthread_mutex_unlock(&cam_lock);
 }
 
 // sead::PerspectiveProjection's matrix rebuild (1.9.0 0x7000eb4a44; hle/widescreen.c rt_persp_update): x0 = the
@@ -61,16 +82,16 @@ void rt_coop_persp(uint64_t proj) {
     if (nf[1] > 10001.0f) world_proj = proj;
 }
 
-static bool cam_view(float eye[3], float at[3]) {  // (the camera seen within the last few frames)
-    for (int tries = 0; tries < 4; tries++) {
-        uint32_t s0 = __atomic_load_n(&cam_seen.seq, __ATOMIC_SEQ_CST);
-        if (s0 & 1) continue;
-        memcpy(eye, cam_seen.eye, 12), memcpy(at, cam_seen.at, 12);
-        uint64_t fr = cam_seen.frame;
-        if (__atomic_load_n(&cam_seen.seq, __ATOMIC_SEQ_CST) != s0) continue;
-        return fr && net_frames - fr <= 4;
-    }
-    return false;
+// (game thread) The player's view: the camera picked in the last finished frame (this frame's may still be coming).
+// me: our Link's position, for the next frames' pick (NULL: keep the last one).
+static bool cam_view(const float *me, float eye[3], float at[3]) {
+    pthread_mutex_lock(&cam_lock);
+    if (me) memcpy(cam_me, me, sizeof cam_me), cam_me_ok = isfinite(me[0]) && isfinite(me[1]) && isfinite(me[2]);
+    uint64_t fr = net_frames;
+    CamPick c = cam_cur.frame && cam_cur.frame < fr ? cam_cur : cam_done;
+    pthread_mutex_unlock(&cam_lock);
+    memcpy(eye, c.eye, 12), memcpy(at, c.at, 12);
+    return c.frame && fr - c.frame <= 4;
 }
 static bool world_projection(float out[2]) {  // tan(fovy / 2), aspect
     uint64_t p = world_proj;
@@ -78,8 +99,16 @@ static bool world_projection(float out[2]) {  // tan(fovy / 2), aspect
     float nf[2], ta[2];
     memcpy(nf, (const void *)(uintptr_t)(p + 0x98), 8);
     memcpy(ta, (const void *)(uintptr_t)(p + 0xac), 8);
-    if (!(nf[1] > 10001.0f) || !(ta[0] > 0.05f && ta[0] < 10) || !(ta[1] > 0.5f && ta[1] < 6)) return false;
-    out[0] = ta[0], out[1] = ta[1];
+    // (2026-11-28, names blinking: 1-2 frames in 150 read values that fail the checks - the object mid-update; the
+    // last good ones are kept for 15 frames)
+    static float good[2];
+    static uint64_t good_frame;
+    if (!(nf[1] > 10001.0f) || !(ta[0] > 0.05f && ta[0] < 10) || !(ta[1] > 0.5f && ta[1] < 6)) {
+        if (!good_frame || net_frames - good_frame > 15) return false;
+        out[0] = good[0], out[1] = good[1];
+        return true;
+    }
+    out[0] = good[0] = ta[0], out[1] = good[1] = ta[1], good_frame = net_frames;
     return true;
 }
 
@@ -116,13 +145,37 @@ int coop_name_tags(CoopNameTag *out, int max) {
 }
 
 // Game thread, after the figures are placed
+// LARECOMP_COOP_TAGLOG=1 (diagnosis, 2026-11-28 names flickering): every 150 frames, how many frames had names and
+// why the others did not (no camera, no projection, a cutscene or menu; per figure: gone, far / behind, off screen).
+static struct { unsigned frames, shown, nocam, noproj, event, gone, far, offscr; float camscore; } tagst;
+static void tags_stat(int n) {
+    static int on = -1;
+    if (on < 0) on = getenv("LARECOMP_COOP_TAGLOG") && atoi(getenv("LARECOMP_COOP_TAGLOG")) != 0;
+    if (!on) return;
+    tagst.frames++, tagst.shown += n > 0;
+    if (tagst.frames < 150) return;
+    LOG("[coop] tags: %u frames, names in %u; none: no camera %u, no projection %u, cutscene/menu %u; figures gone %u, "
+        "far/behind %u, off screen %u; camera pick score %.1f m\n", tagst.frames, tagst.shown, tagst.nocam, tagst.noproj,
+        tagst.event, tagst.gone, tagst.far, tagst.offscr, tagst.camscore);
+    memset(&tagst, 0, sizeof tagst);
+}
+
 static void tags_frame(uint64_t pinfo) {
     CoopNameTag t[COOP_MAX_PLAYERS];
     int n = 0;
     static int off = -1;
     if (off < 0) off = env_off("LARECOMP_COOP_NO_TAGS");
-    float eye[3], at[3], proj[2], f[3], r[3], u[3];
-    bool show = !off && cam_view(eye, at) && world_projection(proj) && !framepace_in_event() && !framepace_in_menu();
+    float eye[3], at[3], proj[2], f[3], r[3], u[3], me[3];
+    memcpy(me, (const void *)(uintptr_t)(pinfo + PINFO_POS), sizeof me);
+    bool cam_ok = cam_view(me, eye, at), proj_ok = world_projection(proj);
+    bool ev = framepace_in_event() || framepace_in_menu();
+    tagst.nocam += !cam_ok, tagst.noproj += !proj_ok, tagst.event += ev;
+    if (cam_ok) {
+        pthread_mutex_lock(&cam_lock);
+        tagst.camscore = cam_done.score;
+        pthread_mutex_unlock(&cam_lock);
+    }
+    bool show = !off && cam_ok && proj_ok && !ev;
     if (show) {
         f[0] = at[0] - eye[0], f[1] = at[1] - eye[1], f[2] = at[2] - eye[2];
         float fl = sqrtf(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
@@ -135,7 +188,8 @@ static void tags_frame(uint64_t pinfo) {
         u[0] = r[1] * f[2] - r[2] * f[1], u[1] = r[2] * f[0] - r[0] * f[2], u[2] = r[0] * f[1] - r[1] * f[0];
     }
     for (int i = 0; show && i < FIGURES && n < COOP_MAX_PLAYERS; i++) {
-        if (fig[i].pid < 0 || !owned_alive(&fig[i].o, pinfo)) continue;
+        if (fig[i].pid < 0) continue;
+        if (!owned_alive(&fig[i].o, pinfo)) { tagst.gone++; continue; }
         float m[12];
         memcpy(m, (const void *)(uintptr_t)(fig[i].o.actor + ACTOR_MTX), sizeof m);
         float p[3] = {m[3], m[7] + TAG_HEAD, m[11]};
@@ -143,10 +197,10 @@ static void tags_frame(uint64_t pinfo) {
         float d[3] = {p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]};
         float dist = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
         float z = d[0] * f[0] + d[1] * f[1] + d[2] * f[2];
-        if (dist > TAG_FAR || z < 0.3f) continue;  // (too far, or behind the camera)
+        if (dist > TAG_FAR || z < 0.3f) { tagst.far++; continue; }  // (too far, or behind the camera)
         float x = (d[0] * r[0] + d[1] * r[1] + d[2] * r[2]) / (z * proj[0] * proj[1]);
         float y = (d[0] * u[0] + d[1] * u[1] + d[2] * u[2]) / (z * proj[0]);
-        if (fabsf(x) > 1.2f || fabsf(y) > 1.2f) continue;  // (off the screen)
+        if (fabsf(x) > 1.2f || fabsf(y) > 1.2f) { tagst.offscr++; continue; }  // (off the screen)
         CoopNameTag *g = &t[n];
         memset(g, 0, sizeof *g);
         if (!coop_net_player_name(fig[i].pid, g->name, sizeof g->name) || !g->name[0])
@@ -162,6 +216,7 @@ static void tags_frame(uint64_t pinfo) {
         }
         n++;
     }
+    tags_stat(n);
     tags_store(t, n);
 }
 
@@ -170,6 +225,7 @@ static void tags_frame(uint64_t pinfo) {
 static struct {
     bool pending, gone, dead;
     uint64_t pinfo, pa, since_ns, died_ns;  // (pinfo / player actor / time at the death; when the world came back)
+    float died_at[3];  // (where we died)
     uint64_t y_since[COOP_MAX_PLAYERS];  // (frame since each other player's height held still)
     float y_last[COOP_MAX_PLAYERS];
 } rev;
@@ -201,18 +257,22 @@ static void revive_reset(void) { memset(&rev, 0, sizeof rev); }
 // (no player: a load is running) the reload after a death has begun
 static void revive_world_gone(void) { if (rev.pending) rev.gone = true; }
 
+// (net_frame) Our Link is dead (from the death to the reload after Continue): no figures then.
+static bool revive_holding(void) { return rev.dead; }
+
 // Every frame in the world (game thread)
 static void revive_frame(uint64_t pinfo, const float me[3], uint32_t area) {
     static int off = -1;
     if (off < 0) off = env_off("LARECOMP_COOP_NO_REVIVE");
-    if (off) { rev.pending = false; return; }
     uint64_t pa = LD64(pinfo + PINFO_PLAYER);
     const char *as = in_window(pa) ? as_layer_name(as_layer_rec(pa, 0, 0)) : "";
     bool dead = strstr(as, "Dead") || !strncmp(as, "Die", 3);
+    if (off) { rev.pending = false, rev.dead = dead; return; }  // (rev.dead still: revive_holding)
     uint64_t now = plat_now_ns();
     if (dead && !rev.dead) {
         if (!rev.pending) LOG("[coop] revive: our player died; back next to the other player after the reload\n");
         rev.pending = true, rev.gone = false, rev.since_ns = 0, rev.pinfo = pinfo, rev.pa = pa, rev.died_ns = now;
+        memcpy(rev.died_at, me, sizeof rev.died_at);
     }
     rev.dead = dead;
     if (!rev.pending) return;
@@ -232,6 +292,10 @@ static void revive_frame(uint64_t pinfo, const float me[3], uint32_t area) {
     }
     // (back in the world: the player was gone or replaced, and now it plays something that is not the death)
     if (pinfo != rev.pinfo || pa != rev.pa || !as[0]) rev.gone = true;
+    // (2026-11-28 on the POCO: Continue reloads with the same PlayerInfo and player actor, so the above never fired;
+    // the reload puts Link at the save point - more than 5 m from where he died. A fairy revives in place: no.)
+    float jx = me[0] - rev.died_at[0], jy = me[1] - rev.died_at[1], jz = me[2] - rev.died_at[2];
+    if (!dead && jx * jx + jy * jy + jz * jz > 25.0f) rev.gone = true;
     if (dead || !rev.gone || !as[0] || framepace_in_event()) { rev.since_ns = 0; return; }
     if (!rev.since_ns) rev.since_ns = now;
     if (now - rev.since_ns < 3000000000ull) return;  // (3 s for the reload to settle: the position is the save point's)
@@ -273,7 +337,9 @@ static void revive_frame(uint64_t pinfo, const float me[3], uint32_t area) {
 }
 
 static void looks_reset(void) {
-    memset(&cam_seen, 0, sizeof cam_seen);
+    pthread_mutex_lock(&cam_lock);
+    memset(&cam_cur, 0, sizeof cam_cur), memset(&cam_done, 0, sizeof cam_done), cam_me_ok = false;
+    pthread_mutex_unlock(&cam_lock);
     world_proj = 0;
     tags_store(NULL, 0);
     revive_reset();

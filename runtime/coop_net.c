@@ -3296,7 +3296,8 @@ bool coop_net_start(const CoopNetConfig *cfg) {
     size_t code_len = strlen(code);
     while (code_len && strchr(" \t\r\n", code[code_len - 1])) code_len--;
     snprintf(room_code, sizeof room_code, "%.*s", (int)code_len, code);
-    if (host_mode && !room_code[0] && (ntohl(a.sin_addr.s_addr) >> 24) != 127 && (!open_room || strcmp(open_room, "1"))) {
+    if (host_mode && !room_code[0] && !cfg->open_room && (ntohl(a.sin_addr.s_addr) >> 24) != 127 &&
+        (!open_room || strcmp(open_room, "1"))) {
         static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
         unsigned char bytes[8];
         if (!random_bytes(bytes, sizeof bytes)) {

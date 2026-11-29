@@ -717,6 +717,7 @@ static struct {
     int pid;  // the player it stands for (-1: free)
     Owned o;
     uint64_t retry_frame;
+    uint64_t born;      // net_frames when its actor was made (0: none since the last quick death)
     float pos[3], yaw;
     bool avatar;        // (Dm_CoopLinkE, not the stand-in)
     Pup pup[COOP_ARMOR_SLOTS];
@@ -1082,14 +1083,16 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     if (in_window(pa) && !getenv("LARECOMP_COOP_NO_GEAR")) gear_read(c, pa, &s);
     coop_net_set_local(&s);
     astree_send(pinfo);
-    // the others: a figure each, in our area, fresh within 3 s
+    // the others: a figure each, in our area, fresh within 3 s; none while our Link is dead (the game over screen and
+    // the reload after Continue unload every actor - see revive_holding)
     uint32_t players = coop_net_players(3.0);
+    bool hold = revive_holding();
     for (int i = 0; i < FIGURES; i++) {  // (figures whose player left, went elsewhere or is silent: removed)
         if (fig[i].pid < 0) continue;
         CoopState r;
         double age = 0;
         bool here = false;
-        if (players >> fig[i].pid & 1) {
+        if ((players >> fig[i].pid & 1) && !hold) {
             coop_net_view(fig[i].pid);
             here = coop_net_get_remote(&r, &age) && r.area == area;
             coop_net_view(-1);
@@ -1101,7 +1104,7 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
             memset(&fig[i], 0, sizeof fig[i]), fig[i].pid = -1;
         }
     }
-    for (int pid = 0; pid < 32; pid++) {
+    for (int pid = 0; pid < 32 && !hold; pid++) {
         if (!(players >> pid & 1)) continue;
         CoopState r;
         double age = 0;
@@ -1121,9 +1124,17 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
         }
         if (!owned_alive(&fig[f].o, pinfo)) {
             pups_drop(c, f, pinfo);
+            // (2026-11-28: after a death and Continue the game unloads every actor; made again each frame, ours kept
+            // the reload from ending (60 ms a frame of creates, the game stuck). Gone within a second: wait 2 s.)
+            if (fig[f].born && net_frames - fig[f].born < 30) {
+                fig[f].retry_frame = net_frames + 60, fig[f].born = 0;
+                static unsigned quick_logs;
+                if (quick_logs++ < 8) LOG("[coop] player %d: figure gone within a second; next try in 2 s\n", pid);
+            }
             if (net_frames < fig[f].retry_frame) continue;
             owned_set(&fig[f].o, spawn_now(c, figure_actor(), r.pos), pinfo);
             if (!fig[f].o.actor) { fig[f].retry_frame = net_frames + 60; continue; }
+            fig[f].born = net_frames;
             fig[f].avatar = !strcmp(figure_actor(), AVATAR_ACTOR);
             memset(fig[f].as, 0, sizeof fig[f].as), memset(fig[f].seq, 0, sizeof fig[f].seq), fig[f].idle = NULL;
             if (fig[f].avatar) show_body(c, fig[f].o.actor);

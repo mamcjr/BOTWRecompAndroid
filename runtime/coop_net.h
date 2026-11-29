@@ -258,6 +258,7 @@ typedef struct {
     char code[64];       // the join code ("" none)
     char name[COOP_NAME_LEN];  // this player's name shown to the others ("" none)
     bool loopback;       // host a room reachable only from this PC
+    bool open_room;      // host with code "": an open room (else a random code is made, as SAVAGEWIND_COOP_OPEN=1 does)
 } CoopNetConfig;
 bool coop_net_env_config(CoopNetConfig *out);  // false: no SAVAGEWIND_COOP_PORT / _PEER (menu decides)
 bool coop_net_start(const CoopNetConfig *cfg);  // false: not started (coop_net_error says why); already on: false

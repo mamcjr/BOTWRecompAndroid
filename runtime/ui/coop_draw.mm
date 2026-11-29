@@ -10,6 +10,8 @@
 #include <math.h>
 
 #include "imgui.h"
+#include <SDL3/SDL.h>
+#include <stdlib.h>
 
 extern "C" {
 #include "../coop_net.h"
@@ -88,6 +90,16 @@ extern "C" bool coop_draw_pending(void) { return coop_name_tags(NULL, 0) > 0 || 
 
 // Inside an ImGui frame (between NewFrame and Render); the game thread's snapshots drawn on the background list.
 extern "C" void coop_draw_overlay(void) {
+    static int tag_log = -1;  // (LARECOMP_COOP_TAGLOG=1: how many overlay frames had names, every 300)
+    static unsigned drawn, with;
+    if (tag_log < 0) tag_log = getenv("LARECOMP_COOP_TAGLOG") && atoi(getenv("LARECOMP_COOP_TAGLOG")) != 0;
+    if (tag_log) {
+        drawn++, with += coop_name_tags(NULL, 0) > 0;
+        if (drawn >= 300) {
+            SDL_Log("[coop] tags drawn: %u of %u overlay frames had names", with, drawn);
+            drawn = with = 0;
+        }
+    }
     if (!coop_draw_pending()) return;
     ImVec2 d = ImGui::GetIO().DisplaySize;
     if (!(d.x > 8) || !(d.y > 8)) return;

@@ -37,13 +37,18 @@ uint64_t plat_now_ns(void) {
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
 }
+#ifdef __ANDROID__
+// (built for a phone with the NDK and run from adb shell: no app, so no Wi-Fi multicast lock to take)
+void plat_multicast_lock(bool on);
+void plat_multicast_lock(bool on) { (void)on; }
+#endif
 static double now_s(void) { return plat_now_ns() * 1e-9; }
 
 int main(int argc, char **argv) {
     const char *peer = NULL, *code = "", *name = "Bot", *host_port = NULL;
     int follow = 0, delay = 15;
     float dx = 1.5f, dz = 0;
-    double seconds = 0;
+    double seconds = 0, hold = 0;
     bool discover = false;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -58,6 +63,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-z")) dz = (float)atof(v);
         else if (!strcmp(a, "-d")) delay = atoi(v);
         else if (!strcmp(a, "-t")) seconds = atof(v);
+        else if (!strcmp(a, "-s")) hold = atof(v);
         else if (!strcmp(a, "-H")) host_port = v;
         else { fprintf(stderr, "coop_bot: unknown option %s\n", a); return 2; }
     }
@@ -84,7 +90,7 @@ int main(int argc, char **argv) {
     }
     if ((!peer && !host_port) || follow < 0 || follow >= COOP_MAX_PLAYERS || delay < 0 || delay > DELAY_MAX) {
         fprintf(stderr, "usage: coop_bot HOST_IP[:PORT] [-c CODE] [-n NAME] [-f PID] [-x DX] [-z DZ] [-d FRAMES 0..%d] "
-                        "[-t SECONDS]\n", DELAY_MAX);
+                        "[-t SECONDS] [-s SECONDS: follow that long, then stand still]\n", DELAY_MAX);
         return 2;
     }
     if (host_port) setenv("SAVAGEWIND_COOP_PORT", host_port, 1), unsetenv("SAVAGEWIND_COOP_PEER");
@@ -126,7 +132,13 @@ int main(int argc, char **argv) {
             if (tree) hist_t[k] = t;
             filled++;
         } else filled = 0;  // (the copied player is gone: the bot stands still until it is back)
-        if (filled > delay && !host_port) {
+        static CoopState held;
+        static CoopAsTree held_t;
+        static bool held_ok, held_tree;
+        if (hold > 0 && held_ok && now_s() - start >= hold) {  // (-s: stands where it was, for the revive test)
+            coop_net_set_local(&held);
+            if (held_tree) coop_net_set_astree(&held_t);
+        } else if (filled > delay && !host_port) {
             int j = (int)((frames - delay) % (DELAY_MAX + 1));
             CoopState s = hist[j];
             s.pos[0] += dx, s.pos[2] += dz;
@@ -134,6 +146,8 @@ int main(int argc, char **argv) {
             memset(&s.stasisfx, 0, sizeof s.stasisfx);
             coop_net_set_local(&s);
             if (hist_tree[j]) coop_net_set_astree(&hist_t[j]);
+            held = s, held_ok = true, held_tree = hist_tree[j];
+            if (held_tree) held_t = hist_t[j];
         }
         if (coop_net_name_taken()) {  // (the host refused our name; the network is stopped already)
             printf("coop_bot: refused: %s\n", coop_net_error());

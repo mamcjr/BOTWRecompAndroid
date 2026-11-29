@@ -258,6 +258,7 @@ void do_host(void) {
     cfg.mode = COOP_MODE_HOST;
     cfg.port = port;
     snprintf(cfg.code, sizeof cfg.code, "%s", g_host_code);
+    cfg.open_room = !g_host_code[strspn(g_host_code, " \t")];  // (no password: open - not a random code)
     snprintf(cfg.name, sizeof cfg.name, "%s", name);
     g_name_taken = false;
     if (!start_net(cfg, name)) return;

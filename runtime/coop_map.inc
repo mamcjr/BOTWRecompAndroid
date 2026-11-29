@@ -398,7 +398,7 @@ static void maparrow_frame(uint64_t pinfo) {
                 float theta_l = atan2f(lm[4], lm[0]) * 180 / 3.14159265f;
                 theta_deg = theta_l + (yaw_p - yaw_l);
                 map_rot = theta_l - (yaw_l - 180);
-            } else if (cam_view(eye, at)) {
+            } else if (cam_view(NULL, eye, at)) {
                 float cam = atan2f(at[0] - eye[0], at[2] - eye[2]) * 180 / 3.14159265f;
                 theta_deg = yaw_p - cam;
                 map_rot = 180 - cam;
