@@ -17,6 +17,9 @@
 #include "../../settings.h"
 #include "../../ui/menu.h"
 #include "vk.h"
+#ifdef __ANDROID__
+#include "bc_astc_v3.h"
+#endif
 #include "dyn_vi.h"
 #include "timing_trace.h"
 #include "device_compat.h"
@@ -867,6 +870,8 @@ static void create_device(void) {
     b->shaderStorageImageWriteWithoutFormat = h->shaderStorageImageWriteWithoutFormat;
 #ifdef __ANDROID__
     if (g_vk.api >= VK_API_VERSION_1_2) f12.shaderFloat16 = h12.shaderFloat16;
+    g_vk.bc_astc_v3_features = g_vk.api >= VK_API_VERSION_1_2 && b->textureCompressionASTC_LDR &&
+                               f12.shaderFloat16 && f12.shaderInt8;
     g_vk.lsfg_features = g_vk.api >= VK_API_VERSION_1_2 && h12.shaderFloat16 && h->shaderStorageImageExtendedFormats &&
                          h->shaderStorageImageWriteWithoutFormat;
 #endif
@@ -2342,6 +2347,7 @@ void ui_window_init(void) {
     vk_exec_init();
     vk_shaders_init();
 #ifdef __ANDROID__
+    vk_bc_astc_v3_init();
     vk_watchdog_start();  // (watchdog.c: says where the game stops, if it does - issue #401)
 #endif
     atexit(quick_exit_handler);

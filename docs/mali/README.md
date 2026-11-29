@@ -11,3 +11,5 @@ Referências oficiais e notas próprias para BOTWRecompAndroid — Mali Edition.
 Dispositivo-alvo: Motorola Edge 60, Dimensity 7300, Mali-G615 MC2. Registrar versão real do driver e capacidades em cada teste. Não presumir suporte a extensões pela versão do Android. Nenhuma otimização descrita aqui foi validada no fork.
 
 - [Rodada experimental 1 no Edge 60](round-01.md)
+
+- [BCn para ASTC com shader v3](bcn-astc-v3.md)
