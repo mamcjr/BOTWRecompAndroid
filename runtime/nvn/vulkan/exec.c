@@ -8423,6 +8423,9 @@ static void draw_(CmdRec *r, bool indexed) {
         gres_premerge((pr->vi->uses_gmem_map ? 1u : 0u) | (pr->fi->uses_gmem_map ? 2u : 0u));  // (before the pass opens)
 #endif
     begin_pass();
+#ifdef __ANDROID__
+    const bool draw_inplace_feedback = ninplace > 0;
+#endif
     ninplace = 0;
     if (!in_pass) { stat_skipped++; return; }
     VkCommandBuffer cb = vk_cmd();
@@ -8956,7 +8959,7 @@ static void draw_(CmdRec *r, bool indexed) {
     if (!use_index) vkCmdDraw(cb, count, inst, first, base_inst);
     else vkCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
 #ifdef __ANDROID__
-    if (mali_tile_split && ninplace) mali_pass_feedback = true;
+    if (mali_tile_split && draw_inplace_feedback) mali_pass_feedback = true;
 #endif
     if (g_debug_frame) pick_after_draw();
     pass_written |= draw_w;
