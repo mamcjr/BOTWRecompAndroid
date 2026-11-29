@@ -1,11 +1,13 @@
 // The menu's Multiplayer page: see coop_menu.h. Ported in spirit from SavageWind-Coop's Options > Co-op (MIT), rebuilt on
 // our option rows (option_rows.mm) and text fields (osk.mm: the on-screen keyboard with a controller or a finger).
 //
-// Page, top to bottom: Enable co-op (settings coop_enabled: the co-op actor overlay is built at boot, so a restart),
-// Player (nickname, marker colour), then either
-//   - not in a room: Rooms on this network (listening: coop_net_discover), Join a room (address or link + password),
-//     Create a room (port + password), or
-//   - in a room: its address, password, an invite link to copy, the players (ping), Leave.
+// Page (BOTW Mobile UI v2.1, design/mobile-menu-v2), top to bottom: Enable co-op (settings coop_enabled: the co-op
+// actor overlay is built at boot, so a restart), Player (nickname, marker colour), then either
+//   - not in a room: Rooms on this network (cards; a locked one asks its password in place: coop_net_discover), Join a
+//     room (address or link + password), Create a room (room name, port, password), or
+//   - in a room: its name, address, password, an invite link to copy, the players (ping), Leave (asks first: the game
+//     restarts).
+// The room's name travels in the LAN beacon's name field (coop_net.c: older builds put the host's nickname there).
 // Threads: everything here runs on the UI's thread, inside the menu's frame.
 #include "coop_menu.h"
 
@@ -22,6 +24,8 @@
 #include "i18n.h"
 #include "imgui.h"
 #include "option_rows.h"
+#include "osk.h"
+#include "ui_theme.h"
 
 #if defined(__ANDROID__) || defined(__linux__)
 #include <arpa/inet.h>
@@ -58,7 +62,6 @@ char g_peer[160];       // who we joined ("ip:port")
 int g_hosted_port;      // the port of the room we host
 bool g_disc_on;         // listening for rooms
 Uint64 g_disc_since;
-Uint64 g_copied_until;  // "Link copied" shown until (SDL ticks)
 
 void say(const char *key, bool warn = true) { g_msg = key; g_msg_raw = false; g_msg_warn = warn; }
 void say_raw(const std::string &text, bool warn = true) { g_msg = text; g_msg_raw = true; g_msg_warn = warn; }
@@ -69,13 +72,6 @@ void init_once(void) {
     snprintf(g_join, sizeof g_join, "%s", g_settings.coop_addr);
     if (g_settings.coop_port < 1 || g_settings.coop_port > 65535) g_settings.coop_port = kDefaultPort;
     snprintf(g_port_buf, sizeof g_port_buf, "%d", g_settings.coop_port);
-}
-
-void note(const char *text, bool warn) {
-    ImGui::PushTextWrapPos(0);
-    if (warn) ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s", text);
-    else ImGui::TextDisabled("%s", text);
-    ImGui::PopTextWrapPos();
 }
 
 // ------------------------------------------------------------------------------------------------------ links
@@ -205,6 +201,8 @@ bool clean_name(char out[COOP_NAME_LEN]) {
     return out[0] != 0;
 }
 
+void room_name_now(char out[COOP_NAME_LEN]);  // (below)
+
 bool start_net(const CoopNetConfig &cfg, const char *name) {
     coop_menu_leave();
     coop_net_set_name(name);
@@ -249,10 +247,11 @@ void do_join(void) {
 void do_host(void) {
     char name[COOP_NAME_LEN];
     if (!clean_name(name)) return say("Type a nickname first.");
-    int port = atoi(g_port_buf);
-    if (port < 1024 || port > 65535) port = kDefaultPort;
+    // (the port checked here, before the network: the field keeps what was typed)
+    int port = g_port_buf[0] ? atoi(g_port_buf) : kDefaultPort;
+    if (port < 1024 || port > 65535 || strspn(g_port_buf, "0123456789") != strlen(g_port_buf))
+        return say("Use a port from 1024 to 65535.");
     g_settings.coop_port = port;
-    snprintf(g_port_buf, sizeof g_port_buf, "%d", port);
     CoopNetConfig cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.mode = COOP_MODE_HOST;
@@ -260,12 +259,31 @@ void do_host(void) {
     snprintf(cfg.code, sizeof cfg.code, "%s", g_host_code);
     cfg.open_room = !g_host_code[strspn(g_host_code, " \t")];  // (no password: open - not a random code)
     snprintf(cfg.name, sizeof cfg.name, "%s", name);
+    room_name_now(cfg.room_name);  // (the name in the LAN list)
     g_name_taken = false;
     if (!start_net(cfg, name)) return;
     g_joining = false;
     g_hosted_port = port;
     settings_save();
 }
+
+// The room name a new room gets when none is typed: "<nickname>'s room", as the beacon carries it (cut to fit)
+void default_room_name(char out[COOP_NAME_LEN]) {
+    char nick[COOP_NAME_LEN], raw[96];
+    if (!clean_name(nick)) snprintf(nick, sizeof nick, "%s", "Link");
+    snprintf(raw, sizeof raw, tr("%s's room"), nick);
+    coop_name_clean(raw, out);
+}
+
+// The room name typed, or the default one
+void room_name_now(char out[COOP_NAME_LEN]) {
+    coop_name_clean(g_settings.coop_room, out);
+    if (!out[0]) default_room_name(out);
+}
+
+char g_join_room[COOP_NAME_LEN];  // the name of the room picked in the list (a guest's "Room" row)
+CoopRoom g_locked;                // the locked room whose password is asked
+char g_locked_code[64];
 
 void rooms_section(void) {
     if (!g_disc_on) coop_net_discover(true), g_disc_on = true, g_disc_since = SDL_GetTicks();
@@ -278,24 +296,52 @@ void rooms_section(void) {
         return c ? c < 0 : a.port < b.port;
     });
     opt_section("Rooms on this network");
-    if (!n) note(tr(SDL_GetTicks() - g_disc_since < 2500 ? "Looking for rooms on this Wi-Fi..." : "No rooms found. Friends must be on the same Wi-Fi network."), false);
+    if (!n) {
+        if (SDL_GetTicks() - g_disc_since < 2500) opt_empty("Looking for rooms on this Wi-Fi...", NULL);
+        else opt_empty("No rooms found.", "Make sure the devices are on the same Wi-Fi network.");
+    }
     for (int i = 0; i < n; i++) {
         const CoopRoom &r = rooms[i];
-        char label[COOP_NAME_LEN + 70], value[96];
-        snprintf(label, sizeof label, "%s", r.name[0] ? r.name : r.addr);
-        if (!r.same_build) snprintf(value, sizeof value, "%s", tr("Other version"));
-        else snprintf(value, sizeof value, r.needs_code ? "%d/%d  %s" : "%d/%d", r.players, r.max_players, tr("Locked"));
+        char count[24];
+        snprintf(count, sizeof count, "%d / %d", r.players, r.max_players);
         ImGui::PushID(i);
         if (!r.same_build) opt_disable_next();
-        if (opt_action(label, value, r.same_build ? "Join this room. A locked room asks for its password first."
-                                                  : "This room runs a different version of the co-op and can't be joined.",
-                       false)) {
-            snprintf(g_join, sizeof g_join, "%s:%d", r.addr, r.port);
-            g_join_code[0] = 0;
-            if (r.needs_code) say("This room needs a password: type it below, then press Join room.", false);
-            else do_join();
-        }
+        bool hit = opt_card(r.name[0] ? r.name : r.addr,
+                            !r.same_build ? "Different build - can't join" : r.needs_code ? "Password protected" : "Same Wi-Fi network",
+                            r.needs_code ? 100 + ui::S_LOCK : ui::I_HOME, count,
+                            !r.same_build ? "Other version" : r.needs_code ? "Password" : "Join");
         ImGui::PopID();
+        if (!hit) continue;
+        snprintf(g_join, sizeof g_join, "%s:%d", r.addr, r.port);
+        snprintf(g_join_room, sizeof g_join_room, "%s", r.name);
+        g_join_code[0] = 0;
+        if (r.needs_code) {  // (its password in place: a modal over the list)
+            g_locked = r, g_locked_code[0] = 0;
+            ImGui::OpenPopup("##room_password");
+        } else do_join();
+    }
+    opt_group_end();
+    if (ui::modal_begin("##room_password")) {
+        ui::modal_title(g_locked.name[0] ? g_locked.name : g_locked.addr);
+        ui::modal_body("This room needs a password.");
+        ImGui::PushFont(ui::font(ui::F_VALUE));
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+        bool enter = ui_input_text("##pw", g_locked_code, sizeof g_locked_code,
+                                   ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue, tr("Room password"),
+                                   "Room password");
+        ImGui::PopFont();
+        ImGui::Dummy(ImVec2(0, 16 * ui::k));
+        bool cancel = ui::button("Cancel", ui::B_SECONDARY);
+        ImGui::SameLine(0, 12 * ui::k);
+        bool join = ui::button("Join", ui::B_PRIMARY, ui::I_ARROW_RIGHT, true, !g_locked_code[0]) || (enter && g_locked_code[0]);
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) && !ui_text_busy()) cancel = true;
+        if (join) {
+            snprintf(g_join_code, sizeof g_join_code, "%s", g_locked_code);
+            do_join();
+        }
+        if (join || cancel) ImGui::CloseCurrentPopup();
+        ui::modal_end();
     }
 }
 
@@ -308,8 +354,11 @@ void join_section(void) {
         if (coop_link_parse(g_join, a, sizeof a, &p, c, sizeof c) && c[0]) snprintf(g_join_code, sizeof g_join_code, "%s", c);
     }
     opt_text("Password", g_join_code, sizeof g_join_code, "None",
-             "The room's password, if the host set one. Leave it empty for an open room.");
-    if (opt_button("Paste from clipboard", "Fills in the address and password from a copied invite link or address.")) {
+             "The room's password, if the host set one. Leave it empty for an open room.", OPT_TEXT_PASSWORD);
+    opt_group_end();
+    ui::actions_begin();
+    ui::actions_next("Paste invite", ui::B_SECONDARY, ui::I_COPY);
+    if (ui::button("Paste invite", ui::B_SECONDARY, ui::I_COPY)) {
         char *clip = SDL_HasClipboardText() ? SDL_GetClipboardText() : NULL;
         char a[128], c[64];
         int p = 0;
@@ -321,22 +370,36 @@ void join_section(void) {
         } else say("Nothing to paste: copy an address or link first.");
         if (clip) SDL_free(clip);
     }
-    if (opt_button("Join room", "Connects to the room at that address.")) do_join();
+    ui::actions_next("Join room", ui::B_PRIMARY, ui::I_ARROW_RIGHT);
+    if (ui::button("Join room", ui::B_PRIMARY, ui::I_ARROW_RIGHT, true)) g_join_room[0] = 0, do_join();
+    ui::actions_end();
 }
 
 void create_section(void) {
     opt_section("Create a room");
-    if (opt_text("Port", g_port_buf, sizeof g_port_buf, "47000", "The UDP port friends connect to. Default 47000.")) {
-        int p = atoi(g_port_buf);
-        if (p < 1024 || p > 65535) p = kDefaultPort;
-        g_settings.coop_port = p;
-        snprintf(g_port_buf, sizeof g_port_buf, "%d", p);
-        settings_save();
+    {
+        char def[COOP_NAME_LEN];
+        default_room_name(def);
+        if (opt_text("Room name", g_settings.coop_room, sizeof g_settings.coop_room, def,
+                     "The name friends see in their list of rooms on this Wi-Fi. Empty: your nickname's room.")) {
+            char clean[COOP_NAME_LEN];
+            coop_name_clean(g_settings.coop_room, clean);
+            snprintf(g_settings.coop_room, sizeof g_settings.coop_room, "%s", clean);
+            settings_save();
+        }
     }
-    opt_text("Room password", g_host_code, sizeof g_host_code, "None (open room)",
-             "Players need this password to join. Leave it empty and anyone who knows your address can join.");
-    if (opt_button("Create room", "Starts a room here. Friends on your Wi-Fi find it in their list, or join with your address."))
-        do_host();
+    if (opt_text("Port", g_port_buf, sizeof g_port_buf, "47000", "Default 47000. From 1024 to 65535.", OPT_TEXT_NUMBER)) {
+        int p = atoi(g_port_buf);
+        if (p >= 1024 && p <= 65535) g_settings.coop_port = p, settings_save();
+    }
+    opt_text("Room password", g_host_code, sizeof g_host_code, "Leave it empty for an open room",
+             "Players need this password to join. Leave it empty and anyone who knows your address can join.",
+             OPT_TEXT_PASSWORD);
+    opt_group_end();
+    ui::actions_begin();
+    ui::actions_next("Create room", ui::B_PRIMARY, ui::I_ARROW_RIGHT);
+    if (ui::button("Create room", ui::B_PRIMARY, ui::I_ARROW_RIGHT, true)) do_host();
+    ui::actions_end();
 }
 
 void room_section(void) {
@@ -345,41 +408,62 @@ void room_section(void) {
     if (n < 0) n = 0;
     bool host = coop_net_is_host();
     opt_section("Room");
+    const char *rn = host ? coop_net_room_name() : g_join_room;
+    if (rn && *rn) opt_info("Room name", rn);
     char addr[96] = "";
     if (host) {
         char ip[64];
         if (lan_address(ip, sizeof ip)) snprintf(addr, sizeof addr, "%s:%d", ip, g_hosted_port ? g_hosted_port : g_settings.coop_port);
     } else snprintf(addr, sizeof addr, "%s", g_peer);
-    bool copy_addr = opt_action("Address", addr[0] ? addr : tr("Unknown"), "Friends on the same Wi-Fi type this to join. Press to copy.");
-    if (copy_addr && addr[0]) SDL_SetClipboardText(addr);
+    if (opt_action("Address", addr[0] ? addr : tr("Unknown"), "Friends on the same Wi-Fi type this to join. Press to copy.") &&
+        addr[0]) {
+        SDL_SetClipboardText(addr);
+        ui::toast("Address copied.");
+    }
     if (host) {
         const char *code = coop_net_room_code();
-        opt_action("Room password", code && *code ? code : tr("None (open room)"), "Players need this password to join.");
+        opt_info("Room password", code && *code ? "Protected" : "Open, no password",
+                 code && *code ? "Players need this password to join." : "Anyone who knows your address can join.");
         const char *ip = strchr(addr, ':');
         bool have = addr[0] && ip;
-        bool copied = SDL_GetTicks() < g_copied_until;
-        if (opt_action("Copy invite link", copied ? "Link copied" : "", "Copies a link with your address, port and password to send to friends.") && have) {
+        if (!have) opt_disable_next();
+        if (opt_button("Copy invite link", "Copies a link with your address, port and password to send to friends.", "Copy",
+                       ui::S_COPY)) {
             char host_ip[64], link[300];
             snprintf(host_ip, sizeof host_ip, "%.*s", (int)(ip - addr), addr);
             coop_link_make(host_ip, atoi(ip + 1), code, link, sizeof link);
             SDL_SetClipboardText(link);
-            g_copied_until = SDL_GetTicks() + 3000;
+            ui::toast("Link copied.");
         }
     } else {
-        opt_action("Connection", n > 1 ? "Connected" : "Connecting...", "");
+        opt_info("Connection", n > 1 ? "Connected" : "Connecting...");
     }
     opt_section("Players");
     for (int i = 0; i < n; i++) {
         const CoopLobbyEntry &p = lobby[i];
-        char value[96] = "", ping[24] = "";
+        char role[96] = "", ping[24] = "";
         if (p.ping_ms >= 0 && !p.me) snprintf(ping, sizeof ping, "%d ms", p.ping_ms);
-        snprintf(value, sizeof value, "%s%s%s", p.me ? tr("You") : p.host ? tr("Host") : p.partner ? tr("Partner") : "",
-                 (p.me || p.host || p.partner) && ping[0] ? "  " : "", ping);
+        snprintf(role, sizeof role, "%s%s%s", p.me ? tr("You") : "", p.me && p.host ? " - " : "",
+                 p.host ? tr("Host") : p.partner ? tr("Partner") : "");
         ImGui::PushID(i);
-        opt_action(p.name[0] ? p.name : "?", value, "", false);
+        opt_info(p.name[0] ? p.name : "?", ping, role);
         ImGui::PopID();
     }
-    if (opt_button("Leave room", "Leaves the room and restarts the game. Unsaved progress is lost.")) {
+    opt_group_end();
+    ui::actions_begin();
+    ui::actions_next("Leave room", ui::B_DANGER);
+    if (ui::button("Leave room", ui::B_DANGER)) ImGui::OpenPopup("##leave");
+    ui::actions_end();
+    {   // (the help line under the action)
+        ImGui::Dummy(ImVec2(0, 10 * ui::k));
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        float h = ui::text(ImGui::GetWindowDrawList(), ui::F_HELP, p, ui::col::text_secondary,
+                           tr("Leaving restarts the game. Progress since the last save is lost."),
+                           ImGui::GetContentRegionAvail().x, 1.5f);
+        ImGui::Dummy(ImVec2(0, h));
+    }
+    if (ui::confirm("##leave", "Leave the room?", "The game restarts. Progress since the last save is lost.",
+                    "Leave and restart", true) == 1) {
         coop_net_stop();
         g_joining = false;
         g_msg.clear();
@@ -392,20 +476,25 @@ void room_section(void) {
 void coop_menu_draw(float scale, bool in_game) {
     init_once();
     opt_begin("##coop", scale);
-    opt_section("Multiplayer");
+    opt_page("Multiplayer", "Explore Hyrule with your friends.", "Experimental");
     if (!coop_menu_available()) {
         coop_menu_leave();
-        note(tr("Co-op is only available for game version 1.9.0. Choose that version on the start screen to use it."), false);
+        ui::notice("Co-op is only available for game version 1.9.0. Choose that version on the start screen to use it.");
         opt_end();
         return;
     }
+    opt_section("Multiplayer");
     if (opt_toggle("Enable co-op", &g_settings.coop_enabled, false,
                    "Prepares the game for co-op at the next start. Turn it off to play solo as usual."))
         settings_save();
     bool ready = g_settings.coop_enabled && rt_coop_wanted();  // (the overlay was built at this boot)
     if (g_settings.coop_enabled && !rt_coop_wanted() && in_game) {
-        note(tr("Co-op is on, but the game must restart to use it. Unsaved progress is lost."), true);
-        if (opt_button("Restart the game now", "Restarts the game at once. Unsaved progress is lost.")) rt_request_reboot(kRebootGame);
+        if (opt_button("Restart the game now", "Co-op is on, but the game must restart to use it. Unsaved progress is lost.",
+                       "Restart"))
+            ImGui::OpenPopup("##restart");
+        if (ui::confirm("##restart", "Restart the game?", "Co-op needs a restart. Progress since the last save is lost.",
+                        "Restart", true) == 1)
+            rt_request_reboot(kRebootGame);
     }
 
     opt_section("Player");
@@ -425,6 +514,7 @@ void coop_menu_draw(float scale, bool in_game) {
         coop_net_set_tint(g_settings.coop_tint);
         settings_save();
     }
+    opt_group_end();
 
     bool on = coop_net_on();
     if (g_joining && !on) {  // a guest's network stopped: refused (the nickname) or the start failed
@@ -437,26 +527,28 @@ void coop_menu_draw(float scale, bool in_game) {
         }
     }
     if (g_name_taken && !on) say("That nickname is already in use in the room. Pick another one.");
+    if (!g_msg.empty()) {  // (the outcome stays until the next try: errors in the error look)
+        ImGui::Dummy(ImVec2(0, 18 * ui::k));
+        ui::notice(g_msg_raw ? g_msg.c_str() : g_msg.c_str(), g_msg_warn);
+    }
 
     if (on) {
         coop_menu_leave();
         room_section();
     } else if (!g_settings.coop_enabled) {
         coop_menu_leave();
-        note(tr("To play co-op, turn on Enable co-op and restart the game."), false);
+        ImGui::Dummy(ImVec2(0, 18 * ui::k));
+        ui::notice("To play co-op, turn on Enable co-op and restart the game.");
     } else if (!in_game) {
         coop_menu_leave();
-        note(tr("Create or join a room from this page once the game is running."), false);
+        ImGui::Dummy(ImVec2(0, 18 * ui::k));
+        ui::notice("Create or join a room from this page once the game is running. Your nickname and colour can be set now.");
     } else if (!ready) {
         coop_menu_leave();
     } else {
         rooms_section();
         join_section();
         create_section();
-    }
-    if (!g_msg.empty()) {
-        ImGui::Spacing();
-        note(g_msg_raw ? g_msg.c_str() : tr(g_msg.c_str()), g_msg_warn);
     }
     opt_end();
 }

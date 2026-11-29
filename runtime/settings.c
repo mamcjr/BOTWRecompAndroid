@@ -405,6 +405,7 @@ void settings_load(void) {
         else if (!strcmp(key, "coop_tint")) g_settings.coop_tint = atoi(val) >= 0 && atoi(val) < 8 ? atoi(val) : 0;
         else if (!strcmp(key, "coop_port")) g_settings.coop_port = atoi(val) >= 1 && atoi(val) <= 65535 ? atoi(val) : 47000;
         else if (!strcmp(key, "coop_name")) snprintf(g_settings.coop_name, sizeof g_settings.coop_name, "%s", val);
+        else if (!strcmp(key, "coop_room")) snprintf(g_settings.coop_room, sizeof g_settings.coop_room, "%s", val);
         else if (!strcmp(key, "coop_addr")) snprintf(g_settings.coop_addr, sizeof g_settings.coop_addr, "%s", val);
         else if (!strcmp(key, "aspect_asked")) g_settings.aspect_asked = atoi(val) != 0, aspect_key = true;
         else bind_settings_load(key, val);  // bind_pad_* / bind_key_*: runtime/hle/bindings.c
@@ -503,8 +504,9 @@ static void settings_save_locked(void) {
     fprintf(f, "aspect_asked = %d\n", g_settings.aspect_asked);
     fprintf(f, "menu_tip_seen = %d\n", g_settings.menu_tip_seen);
     fprintf(f, "mods_off = %s\n", g_settings.mods_off);
-    fprintf(f, "coop_enabled = %d\ncoop_tint = %d\ncoop_port = %d\ncoop_name = %s\ncoop_addr = %s\n", g_settings.coop_enabled,
-            g_settings.coop_tint, g_settings.coop_port, g_settings.coop_name, g_settings.coop_addr);
+    fprintf(f, "coop_enabled = %d\ncoop_tint = %d\ncoop_port = %d\ncoop_name = %s\ncoop_room = %s\ncoop_addr = %s\n",
+            g_settings.coop_enabled, g_settings.coop_tint, g_settings.coop_port, g_settings.coop_name, g_settings.coop_room,
+            g_settings.coop_addr);
     bind_settings_save(f);
     fclose(f);
 }

@@ -3,10 +3,13 @@
 // each. Select a binding, then press the new button / key (Esc or 5 s without a press cancels; a button already in
 // use swaps over). Drawn in whichever ImGui context is current.
 #include <SDL3/SDL.h>
+#include <math.h>
 #include <stdio.h>
 
 #include "i18n.h"
 #include "imgui.h"
+#include "option_rows.h"
+#include "ui_theme.h"
 
 extern "C" {
 #include "../input_bind.h"
@@ -41,80 +44,74 @@ extern "C" bool touch_edit_available(void);  // ui/touch_controls.mm
 extern "C" void touch_edit_begin_layout(int icons);  // (1 the action layout, 0 the classic one)
 extern "C" void touch_layout_reset(void);
 
+// A percentage setting (stored as a share: 1 = 100%) as a slider row in steps of 5
+static bool pct_row(const char *label, float *v, int lo, int hi, const char *desc) {
+    int p = (int)roundf(*v * 100);
+    if (!opt_int(label, &p, lo, hi, 5, 100, "%d%%", desc)) return false;
+    *v = p / 100.0f;
+    return true;  // (saved when the menu closes: not on every step of a drag)
+}
+
 // No controller: the on-screen controls' layout instead of bindings (Android has no keyboard to bind, as a rule)
 static void touch_layout_draw(void) {
-    ImGui::TextUnformatted(tr("No controller connected: the on-screen controls"));
-    ImGui::PushTextWrapPos(0);
-    ImGui::TextDisabled("%s", tr("Move the buttons and the stick where your thumbs like them. Connect a controller to remap "
-                                 "its buttons instead."));
-    ImGui::PopTextWrapPos();
-    ImGui::Spacing();
+    opt_section("Touch layout");
     bool can = touch_edit_available();
-    ImGui::BeginDisabled(!can);
+    const char *why = can ? "While editing, touch a button to select it, then - and + change its own size."
+                    : g_settings.touch_controls ? "Get into the game to edit the layout."
+                                                : "Turn on Touch controls (Video tab) to edit the layout.";
     if (g_settings.touch_scheme == 1) {  // (two layouts: the icons' in the world, the classic one in the game's menus)
-        if (ImGui::Button(tr("Edit the action layout"), ImVec2(-1, 0))) touch_edit_begin_layout(1);
-        if (ImGui::Button(tr("Edit the classic layout"), ImVec2(-1, 0))) touch_edit_begin_layout(0);
-    } else if (ImGui::Button(tr("Edit touch layout"), ImVec2(-1, 0))) touch_edit_begin_layout(0);
-    ImGui::EndDisabled();
-    ImGui::PushTextWrapPos(0);
-    ImGui::TextDisabled("%s", tr("While editing, touch a button to select it, then - and + change its own size."));
-    ImGui::PopTextWrapPos();
+        if (!can) opt_disable_next();
+        if (opt_button("Edit the action layout", why, "Edit")) touch_edit_begin_layout(1);
+        if (!can) opt_disable_next();
+        if (opt_button("Edit the classic layout", "Used in the game's menus.", "Edit")) touch_edit_begin_layout(0);
+    } else {
+        if (!can) opt_disable_next();
+        if (opt_button("Edit touch layout", why, "Edit")) touch_edit_begin_layout(0);
+    }
     bool def = true;
     for (int i = 0; i < TOUCH_NCTL; i++) def &= g_settings.touch_pos[i][0] < 0;
     for (int i = 0; i < TOUCH_NCTL2; i++) def &= g_settings.touch_pos2[i][0] < 0;
-    ImGui::BeginDisabled(def);
-    if (ImGui::Button(tr("Reset layout to defaults"), ImVec2(-1, 0))) touch_layout_reset();
-    ImGui::EndDisabled();
-    if (!can) ImGui::TextDisabled("%s", tr(g_settings.touch_controls ? "Get into the game to edit the layout."
-                                                                     : "Turn on Touch controls (Video tab) to edit the layout."));
-    ImGui::Spacing();
-    float sz = g_settings.touch_scale * 100, op = g_settings.touch_opacity * 100;
-    ImGui::TextUnformatted(tr("Button size"));
-    ImGui::SetNextItemWidth(-1);
-    if (ImGui::SliderFloat("##Size", &sz, 60, 160, "%.0f%%")) g_settings.touch_scale = sz / 100;
-    if (ImGui::IsItemDeactivatedAfterEdit()) settings_save();
-    ImGui::TextUnformatted(tr("Opacity"));
-    ImGui::SetNextItemWidth(-1);
-    if (ImGui::SliderFloat("##Opacity", &op, 20, 100, "%.0f%%")) g_settings.touch_opacity = op / 100;
-    if (ImGui::IsItemDeactivatedAfterEdit()) settings_save();
+    if (def) opt_disable_next();
+    if (opt_button("Reset layout to defaults", "Puts the buttons and the stick back where they started.", "Reset"))
+        ImGui::OpenPopup("##touch_reset");
+    if (ui::confirm("##touch_reset", "Reset the layout?", "Only the touch controls' positions and sizes go back to the "
+                    "defaults.", "Reset") == 1)
+        touch_layout_reset();
+    pct_row("Button size", &g_settings.touch_scale, 60, 160, NULL);
+    pct_row("Opacity", &g_settings.touch_opacity, 20, 100, NULL);
     // FPS-style play (ui/touch_controls.mm drag_frame): the camera by dragging, the sticks hidden, larger areas
-    auto hint = [](const char *s) {
-        ImGui::PushTextWrapPos(0);
-        ImGui::TextDisabled("%s", tr(s));
-        ImGui::PopTextWrapPos();
-    };
-    ImGui::Spacing();
     bool icons = g_settings.touch_scheme == 1;
-    if (ImGui::Checkbox(tr("Action icons in the world"), &icons)) g_settings.touch_scheme = icons ? 1 : 0, settings_save();
-    hint("While playing in the world, buttons drawn as what they do (attack, jump, the bow...) instead of A, B, ZR. The "
-         "game's menus keep the classic buttons. Edit the layout while playing to move them.");
+    if (opt_toggle("Action icons in the world", &icons, false,
+                   "While playing in the world, buttons drawn as what they do (attack, jump, the bow...) instead of A, B, "
+                   "ZR. The game's menus keep the classic buttons. Edit the layout while playing to move them.")) {
+        g_settings.touch_scheme = icons ? 1 : 0;
+        settings_save();
+    }
     if (icons) {  // (the bow and throw buttons' drag: ui/touch_controls.mm recompute)
-        float as = (g_settings.touch_aim_sens > 0.1f ? g_settings.touch_aim_sens : 1.0f) * 100;
-        ImGui::TextUnformatted(tr("Aim sensitivity (bow, throw)"));
-        ImGui::SetNextItemWidth(-1);
-        if (ImGui::SliderFloat("##AimSens", &as, 25, 200, "%.0f%%")) g_settings.touch_aim_sens = as / 100;
-        if (ImGui::IsItemDeactivatedAfterEdit()) settings_save();
-        if (ImGui::Checkbox(tr("Simple controls in talks"), &g_settings.touch_talk)) settings_save();
-        hint("In a conversation only the stick, A and B stay on the screen. Off: all the buttons stay.");
+        if (!(g_settings.touch_aim_sens > 0.1f)) g_settings.touch_aim_sens = 1.0f;
+        pct_row("Aim sensitivity (bow, throw)", &g_settings.touch_aim_sens, 25, 200, NULL);
+        if (opt_toggle("Simple controls in talks", &g_settings.touch_talk, false,
+                       "In a conversation only the stick, A and B stay on the screen. Off: all the buttons stay."))
+            settings_save();
     }
-    if (ImGui::Checkbox(tr("Minimap at the top"), &g_settings.touch_minimap_top)) settings_save();  // (hle/widescreen.c, #254)
-    hint("While the touch controls are on the screen, the minimap and its gauges move to the top right, away from the "
-         "buttons. Off: they stay in their usual place, under the buttons.");
-    ImGui::Spacing();
-    if (ImGui::Checkbox(tr("Camera by dragging"), &g_settings.touch_drag_camera)) settings_save();
-    hint("The camera turns while a finger moves on the right half of the screen and stops when it stops, as in phone "
-         "shooters, instead of a stick held to one side.");
-    if (g_settings.touch_drag_camera || g_settings.touch_scheme == 1) {  // (the action layout's camera drags too: #199)
-        float sens = g_settings.touch_drag_sens * 100;
-        ImGui::TextUnformatted(tr("Drag sensitivity"));
-        ImGui::SetNextItemWidth(-1);
-        if (ImGui::SliderFloat("##DragSens", &sens, 25, 400, "%.0f%%")) g_settings.touch_drag_sens = sens / 100;
-        if (ImGui::IsItemDeactivatedAfterEdit()) settings_save();
-    }
-    if (ImGui::Checkbox(tr("Sticks only while touched"), &g_settings.touch_sticks_hidden)) settings_save();
-    hint("The sticks are drawn only while a finger holds them, for a cleaner screen.");
-    if (ImGui::Checkbox(tr("Larger stick areas"), &g_settings.touch_half_areas)) settings_save();
-    hint("Each stick starts anywhere on its half of the screen, not only in the lower part. The buttons stay in front.");
+    if (opt_toggle("Minimap at the top", &g_settings.touch_minimap_top, false,  // (hle/widescreen.c, #254)
+                   "While the touch controls are on the screen, the minimap and its gauges move to the top right, away from "
+                   "the buttons. Off: they stay in their usual place, under the buttons."))
+        settings_save();
+    if (opt_toggle("Camera by dragging", &g_settings.touch_drag_camera, false,
+                   "The camera turns while a finger moves on the right half of the screen and stops when it stops, as in "
+                   "phone shooters, instead of a stick held to one side."))
+        settings_save();
+    if (g_settings.touch_drag_camera || g_settings.touch_scheme == 1)  // (the action layout's camera drags too: #199)
+        pct_row("Drag sensitivity", &g_settings.touch_drag_sens, 25, 400, NULL);
+    if (opt_toggle("Sticks only while touched", &g_settings.touch_sticks_hidden, false,
+                   "The sticks are drawn only while a finger holds them, for a cleaner screen."))
+        settings_save();
+    if (opt_toggle("Larger stick areas", &g_settings.touch_half_areas, false,
+                   "Each stick starts anywhere on its half of the screen, not only in the lower part. The buttons stay in "
+                   "front."))
+        settings_save();
+    opt_group_end();
 }
 #endif
 
@@ -134,13 +131,11 @@ extern "C" void controls_bindings_draw(float scale) {
     char line[200];
     if (n > 0) snprintf(line, sizeof line, tr("Controller: %s  (%s button names)"), pad_name ? pad_name : tr("connected"), fam_name[fam % 3]);
     else snprintf(line, sizeof line, tr("No controller connected  (%s button names shown)"), fam_name[fam % 3]);
-    ImGui::TextUnformatted(line);
-    ImGui::PushTextWrapPos(0);
-    ImGui::TextDisabled("%s", tr(keys ? "Select a binding, then press the new button or key. Esc (or 5 seconds) cancels. A button "
-                               "that's already in use swaps with the old one."
-                             : "Select a binding, then press the new button. 5 seconds without a press cancel. A button "
-                               "that's already in use swaps with the old one."));
-    ImGui::PopTextWrapPos();
+    opt_section("Controller buttons");
+    opt_info(line, "", keys ? "Select a binding, then press the new button or key. Esc (or 5 seconds) cancels. A button "
+                              "that's already in use swaps with the old one."
+                            : "Select a binding, then press the new button. 5 seconds without a press cancel. A button "
+                              "that's already in use swaps with the old one.");
 
     int cd, cs, ms;
     bind_capture_active(&cd, &cs, &ms);
@@ -162,32 +157,53 @@ extern "C" void controls_bindings_draw(float scale) {
         else if (kind == 4) snprintf(msg, sizeof msg, tr("Nothing pressed: %s unchanged."), bind_input_name(rslot));
         if (kind == 1 || kind == 2 || kind == 5) settings_save();
     }
-    if (msg[0]) ImGui::TextColored(ImVec4(0.93f, 0.76f, 0.33f, 1), "%s", msg);
-
     {   // the sticks' dead zone (hle/input.c): for worn sticks that drift
-        float dz = g_settings.stick_deadzone * 100;
-        ImGui::TextUnformatted(tr("Stick dead zone"));
-        ImGui::SetNextItemWidth(-1);
-        if (ImGui::SliderFloat("##Deadzone", &dz, 0, 40, dz < 0.5f ? tr("Off") : "%.0f%%")) g_settings.stick_deadzone = dz / 100;
-        if (ImGui::IsItemDeactivatedAfterEdit()) settings_save();
-        ImGui::PushTextWrapPos(0);
-        ImGui::TextDisabled("%s", tr("A stick held this close to the centre counts as centred, for worn sticks that move Link "
-                                     "or the camera on their own (drift). Off: only the game's own."));
-        ImGui::PopTextWrapPos();
+        int dz = (int)roundf(g_settings.stick_deadzone * 100);
+        if (opt_int("Stick dead zone", &dz, 0, 40, 1, 0, "%d%%",
+                    "A stick held this close to the centre counts as centred, for worn sticks that move Link or the camera "
+                    "on their own (drift). Off: only the game's own.", "Off"))
+            g_settings.stick_deadzone = dz / 100.0f;
     }
-
-    if (ImGui::BeginTable("##binds", keys ? 3 : 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX)) {
+    // in the order a player thinks of them: face buttons, shoulders, Plus / Minus, d-pad, sticks
+    static const int order[] = {BIND_A, BIND_B, BIND_X, BIND_Y, BIND_L, BIND_R, BIND_ZL, BIND_ZR, BIND_PLUS,
+                                BIND_MINUS, BIND_UP, BIND_DOWN, BIND_LEFT, BIND_RIGHT, BIND_LSTICK, BIND_RSTICK,
+                                BIND_LS_UP, BIND_LS_DOWN, BIND_LS_LEFT, BIND_LS_RIGHT, BIND_RS_UP, BIND_RS_DOWN,
+                                BIND_RS_LEFT, BIND_RS_RIGHT};
+    if (!keys) {  // (a row each: the Switch input, the button bound to it; a tap waits for the new button)
+        opt_group_end();
+        if (msg[0]) ui::notice(msg);
+        opt_section("Bindings");
+        for (int slot : order) {
+            if (slot >= BIND_PAD_COUNT) continue;  // (stick directions: keyboard only)
+            char val[96];
+            bool waiting = cd == BIND_DEV_PAD && cs == slot;
+            if (waiting) snprintf(val, sizeof val, tr("Press %s...  %d"), tr("a button"), (ms + 999) / 1000);
+            else snprintf(val, sizeof val, "%s%s", bind_pad_label(g_bind_pad[slot], fam), bind_is_default_slot(BIND_DEV_PAD, slot) ? "" : " *");
+            if (opt_action(bind_input_name(slot), val, NULL, false)) {
+                if (waiting) bind_capture_cancel();
+                else bind_capture_begin(BIND_DEV_PAD, slot);
+            }
+        }
+        if (bind_is_default(BIND_DEV_PAD)) opt_disable_next();
+        if (opt_button("Reset controller to defaults", "Bindings apply to the game only. Menus keep the fixed layout (right "
+                       "face button select, bottom face button back), and the in-game menu always opens with the back "
+                       "button or the menu button on the screen, or the controller's Back + Start held together, or its "
+                       "Home / Guide button - so this page can't be locked out. The game's button icons follow the "
+                       "controller bindings.", "Reset")) {
+            bind_capture_cancel();
+            bind_reset(BIND_DEV_PAD);
+        }
+        opt_group_end();
+        return;
+    }
+    opt_group_end();
+    if (msg[0]) ImGui::TextColored(ImVec4(0.93f, 0.76f, 0.33f, 1), "%s", msg);
+    if (ImGui::BeginTable("##binds", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX)) {
         ImGui::TableSetupColumn("Switch", ImGuiTableColumnFlags_WidthStretch, 1.0f);
         ImGui::TableSetupColumn(tr("Controller"), ImGuiTableColumnFlags_WidthStretch, 1.3f);
-        if (keys) ImGui::TableSetupColumn("Keyboard", ImGuiTableColumnFlags_WidthStretch, 1.3f);
+        ImGui::TableSetupColumn("Keyboard", ImGuiTableColumnFlags_WidthStretch, 1.3f);
         ImGui::TableHeadersRow();
-        // in the order a player thinks of them: face buttons, shoulders, Plus / Minus, d-pad, sticks
-        static const int order[] = {BIND_A, BIND_B, BIND_X, BIND_Y, BIND_L, BIND_R, BIND_ZL, BIND_ZR, BIND_PLUS,
-                                    BIND_MINUS, BIND_UP, BIND_DOWN, BIND_LEFT, BIND_RIGHT, BIND_LSTICK, BIND_RSTICK,
-                                    BIND_LS_UP, BIND_LS_DOWN, BIND_LS_LEFT, BIND_LS_RIGHT, BIND_RS_UP, BIND_RS_DOWN,
-                                    BIND_RS_LEFT, BIND_RS_RIGHT};
         for (int slot : order) {
-            if (!keys && slot >= BIND_PAD_COUNT) continue;  // (stick directions: keyboard only)
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
             ImGui::AlignTextToFramePadding();
@@ -195,7 +211,6 @@ extern "C" void controls_bindings_draw(float scale) {
             ImGui::TableNextColumn();
             if (slot < BIND_PAD_COUNT) cell(BIND_DEV_PAD, slot, fam, cd, cs, ms);
             else ImGui::TextDisabled("%s", tr(slot < BIND_RS_UP ? "Left stick" : "Right stick"));
-            if (!keys) continue;
             ImGui::TableNextColumn();
             cell(BIND_DEV_KEY, slot, fam, cd, cs, ms);
         }
@@ -205,23 +220,14 @@ extern "C" void controls_bindings_draw(float scale) {
     ImGui::BeginDisabled(bind_is_default(BIND_DEV_PAD));
     if (ImGui::Button(tr("Reset controller to defaults"))) { bind_capture_cancel(); bind_reset(BIND_DEV_PAD); }
     ImGui::EndDisabled();
-    if (keys) {
-        ImGui::SameLine();
-        ImGui::BeginDisabled(bind_is_default(BIND_DEV_KEY));
-        if (ImGui::Button("Reset keyboard to defaults")) { bind_capture_cancel(); bind_reset(BIND_DEV_KEY); }
-        ImGui::EndDisabled();
-    }
+    ImGui::SameLine();
+    ImGui::BeginDisabled(bind_is_default(BIND_DEV_KEY));
+    if (ImGui::Button("Reset keyboard to defaults")) { bind_capture_cancel(); bind_reset(BIND_DEV_KEY); }
+    ImGui::EndDisabled();
     ImGui::PushTextWrapPos(0);
-#ifdef __ANDROID__
-    ImGui::TextDisabled("%s", tr("Bindings apply to the game only. Menus keep the fixed layout (right face button select, bottom "
-                        "face button back), and the in-game menu always opens with the back button or the menu button "
-                        "on the screen, or the controller's Back + Start held together, or its Home / Guide button - so "
-                        "this page can't be locked out. The game's button icons follow the controller bindings."));
-#else
     ImGui::TextDisabled("Bindings apply to the game only. Menus keep the fixed layout (right face button / Enter "
                         "select, bottom face button / Esc back), and the in-game menu always opens with F1 or Esc, or "
                         "the controller's Back + Start held together, or its Home / Guide button - so this page can't be "
                         "locked out. The game's button icons follow the controller bindings.");
-#endif
     ImGui::PopTextWrapPos();
 }

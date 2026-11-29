@@ -259,6 +259,7 @@ typedef struct {
     char name[COOP_NAME_LEN];  // this player's name shown to the others ("" none)
     bool loopback;       // host a room reachable only from this PC
     bool open_room;      // host with code "": an open room (else a random code is made, as SAVAGEWIND_COOP_OPEN=1 does)
+    char room_name[COOP_NAME_LEN];  // host: the room's name in the LAN list ("" the host's name; coop_name_clean)
 } CoopNetConfig;
 bool coop_net_env_config(CoopNetConfig *out);  // false: no SAVAGEWIND_COOP_PORT / _PEER (menu decides)
 bool coop_net_start(const CoopNetConfig *cfg);  // false: not started (coop_net_error says why); already on: false
@@ -316,7 +317,7 @@ int coop_net_lobby(CoopLobbyEntry *out, int max);  // us first, then the others 
 // discovery is on).
 #define COOP_DISCOVERY_PORT 47001
 typedef struct {
-    char name[COOP_NAME_LEN];  // the host's player name ("" none)
+    char name[COOP_NAME_LEN];  // the room's name (older builds: the host's player name; "" none)
     char addr[64];             // the host's IPv4 address as text ("192.168.1.4")
     int port;                  // the room's UDP port
     int players, max_players;  // players in the room now (the host included), and at most
@@ -325,6 +326,7 @@ typedef struct {
     double age_s;              // since its last beacon
 } CoopRoom;
 void coop_net_discover(bool on);                // start / stop listening for beacons (the menu, while it lists rooms)
+const char *coop_net_room_name(void);           // (host) the room's name as announced ("" none)
 int coop_net_rooms(CoopRoom *out, int max);     // the rooms heard within the last 4 s, newest first; count
 // (2026-11-28) A guest whose name another player in the room already uses is refused by the host; the guest's
 // network stops and coop_net_error() says so. This is true after such a refusal (the menu asks for another name).

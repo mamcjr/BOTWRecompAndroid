@@ -423,7 +423,7 @@ typedef struct {
     uint32_t magic;
     uint8_t version, players, max_players, flags;
     uint16_t port, pad;
-    char name[COOP_NAME_LEN];  // the host's player name, NUL-terminated UTF-8 (coop_name_ok)
+    char name[COOP_NAME_LEN];  // the room's name (the host's player name when it has none), NUL-terminated UTF-8 (coop_name_ok)
 } CoopBeacon;
 _Static_assert(sizeof(CoopBeacon) == 12 + COOP_NAME_LEN, "co-op beacon wire layout");
 // (protocol 80, coop-fauna) The host's small animals near the guest: an eighth datagram kind, host -> partner only.
@@ -3169,6 +3169,8 @@ static bool env_driven;
 static char room_code[sizeof ((CoopNetConfig *)0)->code];
 static int local_join_port;
 static bool beacon_ok;  // (host) announce the room on the LAN: not a loopback / split-screen room
+static char room_name[COOP_NAME_LEN];  // (host) the room's name in the beacon ("" the host's name)
+const char *coop_net_room_name(void) { return room_name; }
 static int bound_port;  // the UDP port the room listens on
 static bool name_taken;  // the host refused our name (until the next coop_net_start)
 static bool split_room;
@@ -3326,6 +3328,7 @@ bool coop_net_start(const CoopNetConfig *cfg) {
     split_room = cfg->loopback;
     bound_port = port;
     beacon_ok = host_mode && !cfg->loopback && (ntohl(a.sin_addr.s_addr) >> 24) != 127;
+    coop_name_clean(host_mode ? cfg->room_name : "", room_name);  // (the beacon's name: the menu's room name)
     if (beacon_ok) {  // (the LAN room beacon goes out of this socket)
         int one = 1;
         setsockopt(sock, SOL_SOCKET, SO_BROADCAST, (const char *)&one, sizeof one);
@@ -3419,7 +3422,7 @@ static void send_beacon(uint64_t now) {
         b.magic = COOP_BEACON_MAGIC, b.version = COOP_VERSION, b.players = (uint8_t)players;
         b.max_players = COOP_MAX_PLAYERS, b.flags = room_code[0] ? COOP_BEACON_CODE : 0;
         b.port = (uint16_t)bound_port;
-        memcpy(b.name, local_name, COOP_NAME_LEN);
+        memcpy(b.name, room_name[0] ? room_name : local_name, COOP_NAME_LEN);  // (the same field: older listeners show it too)
     }
     pthread_mutex_unlock(&lock);
     if (!ok) return;
