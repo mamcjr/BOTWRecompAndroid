@@ -246,6 +246,30 @@ static int fix_tag_null(Cpu *c) {
     c->x[0] = 0;
     return 2;
 }
+// A stale actor (tools/patches.py STALE_ACTOR_SITES, the same sites and the same check; SavageWindRecomp's, #415 #596):
+// an actor already gone, or its link (+ 0x570) or the link's + 0x88, outside the game's heap (hle/framepace.c
+// rt_actor_link_valid, which logs it). fix_tag_null above only saw the link, one instruction after the
+// `ldr x8, [x0, #0x570]` that crashed on such an actor (#611: 1.8.2 Native, guest pc 1010f7eb4); on 1.8.2 and 1.9.0
+// these take its place, so the helper still costs one trip through the gate a call, not two.
+int rt_actor_link_valid(uint64_t actor);   // hle/framepace.c
+// At the helper's `cbz x0, <none>` (the link, its second copy: answers 0) and the kind's (whose <none> answers for
+// itself): no actor or a stale one goes to <none> (the alt address), else on to the `ldr x8, [x0, #0x570]`.
+static int fix_stale_cbz_clear(Cpu *c) {
+    if (c->x[0] && rt_actor_link_valid(c->x[0])) return 3;
+    c->x[0] = 0;
+    return 1;
+}
+static int fix_stale_cbz_keep(Cpu *c) { return c->x[0] && rt_actor_link_valid(c->x[0]) ? 3 : 1; }
+// At `ldr x8, [x19, #0x570]` (x19 not null there): the camera target's copy of the helper leaves by its path of "no
+// target", the checks of an actor's flag by name by their "no such flag" (the alt address).
+static int fix_stale_link(Cpu *c) { return rt_actor_link_valid(c->x[19]) ? 0 : 1; }
+// At an AI message's `ldr x20, [x1, #0x5f0]`: a link whose actor is null sends nothing (its `strb wzr, [x0, #0x14]`,
+// then the function's false).
+static int fix_stale_ai_msg(Cpu *c) {
+    if (c->x[1]) return 0;
+    *(uint8_t *)(uintptr_t)(c->x[0] + 0x14) = 0;
+    return 1;
+}
 // #333: observe the task's registered queue node before setup consumes it and before
 // cancellation removes it. Opt-in only; replay the original instructions unchanged.
 typedef struct { uint64_t before, after, thread, when; unsigned phase; int core; } Task160Event;
@@ -535,12 +559,28 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {182, 0x70014092f4, 0, 0xb9407a68, fix_vfr, "VFR ratio"},
     {182, 0x7000da13f4, 0, 0xbd409800, fix_persp_matrix, "projection matrix"},
     {182, 0x7000da13d8, 0, 0xbd40b000, fix_persp_aspect, "projection aspect"},
-    {182, 0x70010f7eb8, 0, 0xf9404500, fix_tag_null, "tag check, no target yet"},
+    {182, 0x70010f7eb0, 0x70010f7ec0, 0xb4000080, fix_stale_cbz_clear, "stale actor: helper"},
+    {182, 0x70010f89b0, 0x70010f89c8, 0xb40000c0, fix_stale_cbz_clear, "stale actor: helper2"},
+    {182, 0x70010f8f4c, 0x70010f8ff4, 0xb4000540, fix_stale_cbz_keep, "stale actor: kind"},
+    {182, 0x7000cd7160, 0x7000cd7118, 0xf942ba68, fix_stale_link, "stale actor: target"},
+    {182, 0x70010f89f0, 0x70010f8a28, 0xf942ba68, fix_stale_link, "stale actor: flag"},
+    {182, 0x70010f8a60, 0x70010f8a28, 0xf942ba68, fix_stale_link, "stale actor: flag2"},
+    {182, 0x70010f8a7c, 0x70010f8a28, 0xf942ba68, fix_stale_link, "stale actor: flag3"},
+    {182, 0x70010f8aa0, 0x70010f8a28, 0xf942ba68, fix_stale_link, "stale actor: flag4"},
+    {182, 0x7000aa8160, 0x7000aa81b0, 0xf942f834, fix_stale_ai_msg, "stale actor: ai_msg"},
     {190, 0x7000e9487c, 0, 0xa9bd7bfd, fix_frame_wait, "frame wait"},
     {190, 0x700151d494, 0, 0xb9407a68, fix_vfr, "VFR ratio"},
     {190, 0x7000eb4a44, 0, 0xbd409800, fix_persp_matrix, "projection matrix"},
     {190, 0x7000eb4a28, 0, 0xbd40b000, fix_persp_aspect, "projection aspect"},
-    {190, 0x700120bc48, 0, 0xf9404500, fix_tag_null, "tag check, no target yet"},
+    {190, 0x700120bc40, 0x700120bc50, 0xb4000080, fix_stale_cbz_clear, "stale actor: helper"},
+    {190, 0x700120c740, 0x700120c758, 0xb40000c0, fix_stale_cbz_clear, "stale actor: helper2"},
+    {190, 0x700120ccdc, 0x700120cd84, 0xb4000540, fix_stale_cbz_keep, "stale actor: kind"},
+    {190, 0x7000dea400, 0x7000dea3b8, 0xf942ba68, fix_stale_link, "stale actor: target"},
+    {190, 0x700120c780, 0x700120c7b8, 0xf942ba68, fix_stale_link, "stale actor: flag"},
+    {190, 0x700120c7f0, 0x700120c7b8, 0xf942ba68, fix_stale_link, "stale actor: flag2"},
+    {190, 0x700120c80c, 0x700120c7b8, 0xf942ba68, fix_stale_link, "stale actor: flag3"},
+    {190, 0x700120c830, 0x700120c7b8, 0xf942ba68, fix_stale_link, "stale actor: flag4"},
+    {190, 0x7000bbb670, 0x7000bbb6c0, 0xf942f834, fix_stale_ai_msg, "stale actor: ai_msg"},
 };
 int native_patch_c(Cpu *c, uint32_t i) { return fixes[i].fn(c); }
 
