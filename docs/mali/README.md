@@ -15,3 +15,5 @@ Dispositivo-alvo: Motorola Edge 60, Dimensity 7300, Mali-G615 MC2. Registrar ver
 - [BCn para ASTC com shader v3](bcn-astc-v3.md)
 
 - [RAM de texturas, buffers transitórios e sombras distantes](memory-shadow.md)
+
+- [Assinatura dos APKs e atualização da edição Mali](apk-signing.md)

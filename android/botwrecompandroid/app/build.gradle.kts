@@ -9,6 +9,7 @@ val repo: File = rootDir.resolve("../..").canonicalFile
 val deps: File = repo.resolve("android/deps/out")  // android/deps/build_deps.sh
 val gen = layout.buildDirectory.dir("generated/botwrecompandroid")
 val maliExperimental = providers.gradleProperty("botwMaliExperimental").orNull == "true"
+val maliVersionCode = providers.gradleProperty("botwMaliVersionCode").orNull?.toInt()
 val packageName = if (maliExperimental) "com.botwrecomp.android.mali" else "com.botwrecomp.android"
 // The release key: outside the repository, in ~/.botwrecompandroid/keystore.properties (storeFile, storePassword, keyAlias,
 // keyPassword); without it, release builds are signed with the debug key
@@ -25,7 +26,7 @@ android {
         resValue("string", "shortcut_target_package", packageName)
         minSdk = 30
         targetSdk = 36
-        versionCode = 56
+        versionCode = if (maliExperimental) maliVersionCode ?: 56 else 56
         versionName = if (maliExperimental) "0.5.3-beta-mali-memory-shadow-mips" else "0.5.3-beta"
         ndk {
             abiFilters += "arm64-v8a"

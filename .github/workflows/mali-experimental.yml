@@ -22,6 +22,15 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Set experimental APK version and check signing configuration
+        env:
+          EXPECTED_CERT: ${{ vars.BOTW_MALI_SIGNING_SHA256 }}
+        run: |
+          if [[ ! "$EXPECTED_CERT" =~ ^[[:xdigit:]]{64}$ ]]; then
+            echo "::error::Set the BOTW_MALI_SIGNING_SHA256 repository variable. See docs/mali/apk-signing.md."
+            exit 1
+          fi
+          echo "BOTW_MALI_VERSION_CODE=$((56 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
       - name: Test Mali submission policy
         run: |
           python3 tools/test_mali_tile_split.py
@@ -67,17 +76,43 @@ jobs:
           python3 tools/test_bc_astc_v3.py
       - name: Build experimental APK
         working-directory: android/botwrecompandroid
-        run: bash gradlew --no-daemon assembleDebug -PbotwMaliExperimental=true
-      - name: Verify APK and record build identity
         run: |
-          apk=android/botwrecompandroid/app/build/outputs/apk/debug/app-debug.apk
+          bash gradlew --no-daemon assembleDebug -PbotwMaliExperimental=true "-PbotwMaliVersionCode=$BOTW_MALI_VERSION_CODE"
+      - name: Sign with the permanent Mali APK key
+        env:
+          APK_KEYSTORE_B64: ${{ secrets.BOTW_MALI_KEYSTORE_B64 }}
+          APK_KEYSTORE_PASSWORD: ${{ secrets.BOTW_MALI_KEYSTORE_PASSWORD }}
+        run: |
+          if [[ -z "$APK_KEYSTORE_B64" || -z "$APK_KEYSTORE_PASSWORD" ]]; then
+            echo "::error::Configure the Mali APK signing secrets. See docs/mali/apk-signing.md."
+            exit 1
+          fi
+          keystore="$(mktemp "$RUNNER_TEMP/botw-mali.XXXXXXXX")"
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$APK_KEYSTORE_B64" | base64 --decode > "$keystore"
+          unset APK_KEYSTORE_B64
+          mkdir -p mali-apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
+            --ks "$keystore" --ks-type PKCS12 --ks-key-alias botw-mali \
+            --ks-pass env:APK_KEYSTORE_PASSWORD --v4-signing-enabled false \
+            --out mali-apk/BOTWRecomp-Mali-experimental.apk \
+            android/botwrecompandroid/app/build/outputs/apk/debug/app-debug.apk
+      - name: Verify APK and record build identity
+        env:
+          EXPECTED_CERT: ${{ vars.BOTW_MALI_SIGNING_SHA256 }}
+        run: |
           dest=mali-apk
-          mkdir "$dest"
-          cp "$apk" "$dest/BOTWRecomp-Mali-experimental.apk"
+          apk="$dest/BOTWRecomp-Mali-experimental.apk"
           tools="$ANDROID_HOME/build-tools/36.0.0"
-          "$tools/apksigner" verify "$apk"
+          "$tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/mali-apk-signer.txt"
+          cert="$(awk -F ': ' '/^Signer #[0-9]+ certificate SHA-256 digest: / {print tolower($2)}' "$RUNNER_TEMP/mali-apk-signer.txt")"
+          if [[ "$cert" != "${EXPECTED_CERT,,}" ]]; then
+            echo "::error::The APK signer does not match the pinned Mali certificate."
+            exit 1
+          fi
+          printf '%s\n' "$cert" > "$dest/SIGNING-CERT-SHA256"
           "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/mali-apk-badging.txt"
-          grep -F "package: name='com.botwrecomp.android.mali'" "$RUNNER_TEMP/mali-apk-badging.txt"
+          grep -F "package: name='com.botwrecomp.android.mali' versionCode='$BOTW_MALI_VERSION_CODE'" "$RUNNER_TEMP/mali-apk-badging.txt"
           unzip -Z1 "$apk" > "$RUNNER_TEMP/mali-apk-files.txt"
           for entry in lib/arm64-v8a/libmain.so lib/arm64-v8a/libzig.so lib/arm64-v8a/libpymain.so lib/arm64-v8a/libunicorn.so assets/gen.id; do
             grep -Fx "$entry" "$RUNNER_TEMP/mali-apk-files.txt"
