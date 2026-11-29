@@ -46,6 +46,9 @@ typedef VkSpan CbwinSpan;
 #include "timing_trace.h"
 #include "object_cache.h"
 #include "dyn_vi.h"
+#ifdef __ANDROID__
+#include "device_compat.h"
+#endif
 #include "../renderer.h"
 #include "../../settings.h"
 #include "../../paths.h"
@@ -136,6 +139,15 @@ static uint64_t submit_seq;  // last submitted
 static uint64_t work_seq;
 static bool game_pending;
 static uint64_t last_submit_ns;  // (begin_pass: LARECOMP_VK_CHUNK_US)
+bool vk_async_on(void);
+bool vk_driver_is_qualcomm(void);
+static long pass_split_us;
+static bool mali_tile_split, mali_tile_stats;
+static bool mali_mrt_pass, mali_pass_feedback;
+static struct {
+    uint32_t mrt_passes, color_loads, color_clears, ds_loads, ds_clears;
+    uint32_t boundary_submits, timed_splits, mrt_splits, deferrals;
+} mali_tiles;
 #endif
 static pthread_mutex_t seq_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool in_pass;
@@ -1864,6 +1876,17 @@ const char *renderer_stats(void) {
         for (int i = 0; i < CMD_COUNT; i++) if (op_counts[i]) LOG(" %d:%llu", i, (unsigned long long)op_counts[i]);
         LOG("\n");
     }
+#ifdef __ANDROID__
+    if (mali_tile_stats) {
+        LOG("[mali-tiles] frame=%llu passes=%llu mrt=%u color_load=%u color_clear=%u ds_load=%u ds_clear=%u "
+            "boundary_submit=%u timed_split=%u mrt_split=%u deferred_check=%u feedback_copy=%llu inplace_break=%llu\n",
+            (unsigned long long)vk_frame_counter(), (unsigned long long)stat_passes, mali_tiles.mrt_passes,
+            mali_tiles.color_loads, mali_tiles.color_clears, mali_tiles.ds_loads, mali_tiles.ds_clears,
+            mali_tiles.boundary_submits, mali_tiles.timed_splits, mali_tiles.mrt_splits, mali_tiles.deferrals,
+            (unsigned long long)stat_feedback_copies, (unsigned long long)stat_inplace_breaks);
+        memset(&mali_tiles, 0, sizeof mali_tiles);
+    }
+#endif
     int compiles = atomic_exchange(&stat_compiles, 0);
     compiles_before += (uint64_t)compiles;
     skipped_before += stat_skipped;
@@ -2014,6 +2037,21 @@ void vk_exec_init(void) {
 #ifdef __ANDROID__
     extern void vk_memfd_probe(void);
     vk_memfd_probe();  // (LARECOMP_MEMFD_PROBE=1: memfd_probe.c)
+    const char *split_us = getenv("LARECOMP_VK_SPLIT_US");
+    pass_split_us = split_us ? atol(split_us) : vk_driver_is_qualcomm() ? 0 : 3000;
+    bool experiment = false;
+#ifdef BOTW_MALI_EXPERIMENTAL
+    experiment = true;
+#endif
+    bool hold_tiles = experiment;
+    bool explicit_hold = vk_compat_parse_env_bool(getenv("LARECOMP_MALI_TILE_SPLIT"), &hold_tiles);
+    if (vk_driver_is_mali() && (experiment || explicit_hold)) {
+        mali_tile_stats = true;
+        mali_tile_split = hold_tiles && !split_us && pass_split_us > 0 && vk_async_on();
+        LOG("[mali-tiles] policy=%s split_us=%ld eligible_mrt_split_us=%ld explicit_split=%d async=%d rendering=%s\n",
+            mali_tile_split ? "defer" : "baseline", pass_split_us, mali_tile_split ? 2 * pass_split_us : pass_split_us,
+            split_us != NULL, vk_async_on(), g_vk.dyn_render ? "dynamic" : "classic");
+    }
     gcopy_mode = !g_vk.host_import && !getenv("LARECOMP_VK_NO_GCOPY");
     if (gcopy_mode) LOG("[vk] no heap import: shader global memory through CPU copies\n");
     // (for good, without placed memory: the vertex cache and the texture checks fed by write tracking - vc_flush)
@@ -2527,8 +2565,10 @@ static void begin_pass(void) {
         }
         extern int vk_ab(const char *what);
         long ch = chunk > 0 && AB("chunk") == 1 ? 500 : chunk;
-        if (ch > 0 && vk_async_on() && last_submit_ns && SDL_GetTicksNS() - last_submit_ns > (uint64_t)ch * 1000 && !no_chunks_now())
+        if (ch > 0 && vk_async_on() && last_submit_ns && SDL_GetTicksNS() - last_submit_ns > (uint64_t)ch * 1000 && !no_chunks_now()) {
+            if (mali_tile_stats) mali_tiles.boundary_submits++;
             renderer_submit();
+        }
     }
 #endif
     if (dl_on == 2) renderer_flush();  // (LARECOMP_VK_DEVLOST_TRACE=2: each pass its own submission)
@@ -2748,6 +2788,24 @@ static void begin_pass(void) {
     if (!vk_begin_rendering(cb, &ri, pass_color, pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
                             (VkSampleCountFlagBits)pass_samples))
         return;
+#ifdef __ANDROID__
+    if (mali_tile_stats) {
+        uint32_t colors = 0;
+        for (uint32_t i = 0; i < pass_ncolor; i++) {
+            if (!ca[i].imageView) continue;
+            colors++;
+            mali_tiles.color_loads += ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
+            mali_tiles.color_clears += ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+        }
+        mali_tiles.ds_loads += (has_d && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) +
+                               (has_s && sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
+        mali_tiles.ds_clears += (has_d && da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) +
+                                (has_s && sa.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+        mali_mrt_pass = colors >= 3 && has_d;
+        mali_pass_feedback = false;
+        mali_tiles.mrt_passes += mali_mrt_pass;
+    }
+#endif
     if (g_debug_frame) pass_dump_b = st.rt.ncolor && st.rt.color[0] ? st.rt.color[0]->backend : NULL;
     pass_dump_layer = ~0u;
     if (g_debug_frame && !pass_dump_b && st.rt.depth && st.rt.depth->backend) {  // depth only (shadow maps)
@@ -8897,6 +8955,9 @@ static void draw_(CmdRec *r, bool indexed) {
     // ---- draw
     if (!use_index) vkCmdDraw(cb, count, inst, first, base_inst);
     else vkCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
+#ifdef __ANDROID__
+    if (mali_tile_split && ninplace) mali_pass_feedback = true;
+#endif
     if (g_debug_frame) pick_after_draw();
     pass_written |= draw_w;
     stat_draws++;
@@ -9847,17 +9908,23 @@ int vk_ab(const char *what) {
 
 static void split_long_pass(void) {
 #ifdef __ANDROID__
-    static long split = -1;
-    if (split < 0) {  // (3 ms by default; not on Qualcomm's driver, as LARECOMP_VK_CHUNK_US)
-        extern bool vk_driver_is_qualcomm(void);
-        const char *e = getenv("LARECOMP_VK_SPLIT_US");
-        split = e ? atol(e) : vk_driver_is_qualcomm() ? 0 : 3000;
-    }
-    extern bool vk_async_on(void);
     static unsigned n;  // (the clock every 32 draws: a clock read per draw showed up in the profile)
-    if (split > 0 && in_pass && !(++n & 31) && AB("split") != 1 && vk_async_on() && last_submit_ns &&
-        SDL_GetTicksNS() - last_submit_ns > (uint64_t)split * 1000 && !no_chunks_now())
-        renderer_submit();
+    if (pass_split_us <= 0 || !in_pass || (++n & 31) || AB("split") == 1 || !vk_async_on() || !last_submit_ns)
+        return;
+    uint64_t elapsed_ns = SDL_GetTicksNS() - last_submit_ns;
+    uint64_t split_ns = (uint64_t)pass_split_us * 1000;
+    if (elapsed_ns <= split_ns || no_chunks_now()) return;
+    // An early submit ends the pass and makes a tiler store and reload its attachments. Give a depth+MRT
+    // pass another interval to reach its real boundary. Keep the earlier submit for in-place feedback.
+    if (mali_tile_split && mali_mrt_pass && !mali_pass_feedback && elapsed_ns < 2 * split_ns) {
+        mali_tiles.deferrals++;
+        return;
+    }
+    if (mali_tile_stats) {
+        mali_tiles.timed_splits++;
+        mali_tiles.mrt_splits += mali_mrt_pass;
+    }
+    renderer_submit();
 #endif
 }
 

@@ -22,6 +22,8 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Test Mali submission policy
+        run: python3 tools/test_mali_tile_split.py
       - name: Install Android build tools
         run: |
           sdk="${ANDROID_HOME:-$RUNNER_TEMP/android-sdk}"
@@ -63,7 +65,10 @@ jobs:
           dest=mali-apk
           mkdir "$dest"
           cp "$apk" "$dest/BOTWRecomp-Mali-experimental.apk"
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$tools/apksigner" verify "$apk"
+          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/mali-apk-badging.txt"
+          grep -F "package: name='com.botwrecomp.android.mali'" "$RUNNER_TEMP/mali-apk-badging.txt"
           unzip -Z1 "$apk" > "$RUNNER_TEMP/mali-apk-files.txt"
           for entry in lib/arm64-v8a/libmain.so lib/arm64-v8a/libzig.so lib/arm64-v8a/libpymain.so lib/arm64-v8a/libunicorn.so assets/gen.id; do
             grep -Fx "$entry" "$RUNNER_TEMP/mali-apk-files.txt"
