@@ -14,19 +14,34 @@ jobs:
     env:
       CMAKE_BUILD_PARALLEL_LEVEL: '4'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           submodules: recursive
           persist-credentials: false
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
       - name: Install Android build tools
         run: |
-          sdkmanager --install 'platforms;android-36' 'build-tools;36.0.0' 'ndk;30.0.16248370' 'cmake;3.30.4'
-          echo "ANDROID_NDK_LINUX=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
-          echo "$ANDROID_HOME/cmake/3.30.4/bin" >> "$GITHUB_PATH"
+          sdk="${ANDROID_HOME:-$RUNNER_TEMP/android-sdk}"
+          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$sdkmanager" ]; then
+            archive="$RUNNER_TEMP/android-command-line-tools.zip"
+            curl --fail --silent --show-error --location --retry 3 \
+              https://dl.google.com/android/repository/commandlinetools-linux-16111833_latest.zip -o "$archive"
+            echo "e025545c62a8e64c7559119566a569fb1dec5f60  $archive" | sha1sum --check
+            unzip -q "$archive" -d "$RUNNER_TEMP/android-command-line-tools"
+            mkdir -p "$sdk/cmdline-tools"
+            mv "$RUNNER_TEMP/android-command-line-tools/cmdline-tools" "$sdk/cmdline-tools/latest"
+            rm "$archive"
+          fi
+          yes | "$sdkmanager" --sdk_root="$sdk" --licenses > /dev/null || test "${PIPESTATUS[1]}" -eq 0
+          "$sdkmanager" --sdk_root="$sdk" --install 'platforms;android-36' 'build-tools;36.0.0' 'ndk;30.0.16248370' 'cmake;3.30.4'
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_LINUX=$sdk/ndk/30.0.16248370" >> "$GITHUB_ENV"
+          echo "$sdk/cmake/3.30.4/bin" >> "$GITHUB_PATH"
       - name: Cache Android native dependencies
         id: deps
         uses: actions/cache@v4
