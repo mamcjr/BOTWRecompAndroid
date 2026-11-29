@@ -90,6 +90,20 @@ extern "C" void mods_tab_draw(float scale) {
             mods[i].on = on;
             settings_save();
         }
+        if (mods[i].modules && mods[i].on) {  // (its exefs/subsdkN: off until turned on here - runtime/mods.h, #602)
+            char label[160];
+            snprintf(label, sizeof label, "%s: %s", mods[i].name, tr("its own code (exefs modules)"));
+            bool code = mods[i].code;
+            if (opt_toggle(label, &code, false,
+                           "This mod brings code of its own (exefs subsdk modules) made for the Switch's game code. Most "
+                           "of those, like performance mods (BOTW Optimizer), don't work with the recompiled game and stop "
+                           "it after Play. Turn it on only for a mod made to work here. While it is off, the mod's exefs "
+                           "patches are left out too. Applies when the game starts again (the game code may be built again).")) {
+                mods_set_code(mods[i].name, code);
+                mods[i].code = code;
+                settings_save();
+            }
+        }
     }
     {   // A mod made for the DLC (its folder for the DLC's title, as Relics of the Past ships) with no DLC set up: the
         // game closes at the title screen (#65 - reproduced on 1.6.0, fine with the DLC)
