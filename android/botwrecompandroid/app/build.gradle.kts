@@ -26,7 +26,7 @@ android {
         minSdk = 30
         targetSdk = 36
         versionCode = 56
-        versionName = if (maliExperimental) "0.5.3-beta-mali-astcv3" else "0.5.3-beta"
+        versionName = if (maliExperimental) "0.5.3-beta-mali-memory-shadow" else "0.5.3-beta"
         ndk {
             abiFilters += "arm64-v8a"
         }

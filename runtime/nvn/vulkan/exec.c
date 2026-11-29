@@ -143,6 +143,8 @@ bool vk_async_on(void);
 bool vk_driver_is_qualcomm(void);
 static long pass_split_us;
 static bool mali_tile_split, mali_tile_stats;
+static bool mali_transient_trim, mali_skip_far_shadow;
+static uint64_t mali_far_shadow_draws;
 static bool mali_mrt_pass, mali_pass_feedback;
 static struct {
     uint32_t mrt_passes, color_loads, color_clears, ds_loads, ds_clears;
@@ -1154,9 +1156,9 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     cur_sub = (cur_sub + 1) % SUBS;
     stat_flushes++;
     cum_submits++;
+    g_exec_s = (uint32_t)(SDL_GetTicksNS() / 1000000000ull);  // (Prog.used_s, transient buffer aging)
     ring_retire();
     vk_collect_dead();
-    g_exec_s = (uint32_t)(SDL_GetTicksNS() / 1000000000ull);  // (Prog.used_s)
     pipe_evict();
     prog_evict();
 }
@@ -1273,7 +1275,13 @@ bool vk_low_ram(void) {
 }
 #define CHUNK_SIZE (vk_low_ram() ? 16ull << 20 : 64ull << 20)
 #define RING_KEEP (vk_low_ram() ? 2 : 4)
-typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t size, used, seq, frame; } Chunk;  // frame: last picked
+typedef struct {
+    VkBuffer buf;
+    VmaAllocation mem;
+    uint8_t *ptr;
+    uint64_t size, used, seq, frame;
+    uint32_t used_s;
+} Chunk;
 static Chunk *chunks;
 static int nchunks, active = -1;
 
@@ -1301,7 +1309,40 @@ static int new_chunk(uint64_t size) {
     return nchunks++;
 }
 
-static void ring_retire(void) {}  // chunks are recycled lazily in vk_transient
+static void ring_remove(int i) {
+    vmaDestroyBuffer(g_vk.vma, chunks[i].buf, chunks[i].mem);
+    chunks[i] = chunks[--nchunks];
+    if (active == i) active = -1;
+    else if (active == nchunks) active = i;
+}
+
+static void ring_retire(void) {
+#ifdef __ANDROID__
+    // Age by seconds even at low frame rates. A loading burst can leave the active chunk oversized and the
+    // normal allocator may never visit its slow path again. The submission sequence protects even that chunk.
+    static uint32_t last_check;
+    if (!mali_transient_trim || !nchunks || last_check == g_exec_s) return;
+    last_check = g_exec_s;
+    uint64_t target = CHUNK_SIZE, done = 0, freed = 0;
+    int regular = 0;
+    for (int i = 0; i < nchunks; i++) regular += chunks[i].size <= target;
+    bool checked = false, retired_copybacks = false;
+    for (int i = nchunks - 1; i >= 0; i--) {
+        Chunk *c = &chunks[i];
+        bool usual_size = c->size <= target;
+        if (g_exec_s - c->used_s < 10 || (usual_size && regular <= 2)) continue;
+        if (!checked) { done = vk_completed_seq(); checked = true; }
+        if (c->seq > done) continue;
+        if (!retired_copybacks) { gcopy_retire(done); retired_copybacks = true; }
+        freed += c->size;
+        regular -= usual_size;
+        ring_remove(i);
+    }
+    if (freed)
+        LOG("[mali-ring] retired %llu MiB of idle transient buffers; %d chunks left\n",
+            (unsigned long long)(freed >> 20), nchunks);
+#endif
+}
 
 VkSpan vk_transient(uint64_t size, uint64_t align) {
     if (align < 16) align = 16;
@@ -1312,6 +1353,7 @@ VkSpan vk_transient(uint64_t size, uint64_t align) {
         if (off + size <= c->size) {
             c->used = off + size;
             c->seq = pending;
+            c->used_s = g_exec_s;
             stat_upload_bytes += size;
             return (VkSpan){c->buf, off, c->ptr + off};
         }
@@ -1324,20 +1366,28 @@ VkSpan vk_transient(uint64_t size, uint64_t align) {
     // grew the ring for good, and the app's memory with it - 256 MB steps up to the crash in #131. The first free one
     // is always picked, so after a burst the extra chunks stay unpicked.
     uint64_t now = renderer_present_count();
-    for (int i = nchunks - 1; i >= 0 && nchunks > RING_KEEP; i--) {
-        if (i == active || chunks[i].seq > done || now - chunks[i].frame < 300) continue;
-        vmaDestroyBuffer(g_vk.vma, chunks[i].buf, chunks[i].mem);
-        chunks[i] = chunks[--nchunks];
-        if (active == nchunks) active = i;
+    bool size_aware = false;
+#ifdef __ANDROID__
+    size_aware = mali_transient_trim;
+#endif
+    if (!size_aware) {
+        for (int i = nchunks - 1; i >= 0 && nchunks > RING_KEEP; i--) {
+            if (i == active || chunks[i].seq > done || now - chunks[i].frame < 300) continue;
+            ring_remove(i);
+        }
     }
     int pick = -1;
-    for (int i = 0; i < nchunks; i++)
-        if (i != active && chunks[i].seq <= done && chunks[i].size >= size) { pick = i; break; }
+    for (int i = 0; i < nchunks; i++) {
+        if (i == active || chunks[i].seq > done || chunks[i].size < size) continue;
+        if (pick < 0 || chunks[i].size < chunks[pick].size) pick = i;
+        if (!size_aware) break;
+    }
     if (pick < 0) pick = new_chunk(size > CHUNK_SIZE ? size : CHUNK_SIZE);
     active = pick;
     chunks[pick].used = size;
     chunks[pick].seq = pending;
     chunks[pick].frame = now;
+    chunks[pick].used_s = g_exec_s;
     stat_upload_bytes += size;
     return (VkSpan){chunks[pick].buf, 0, chunks[pick].ptr};
 }
@@ -1877,6 +1927,11 @@ const char *renderer_stats(void) {
         LOG("\n");
     }
 #ifdef __ANDROID__
+    if (mali_far_shadow_draws) {
+        LOG("[mali-shadow] frame=%llu far_cascade_draws_skipped=%llu\n",
+            (unsigned long long)vk_frame_counter(), (unsigned long long)mali_far_shadow_draws);
+        mali_far_shadow_draws = 0;
+    }
     if (mali_tile_stats) {
         LOG("[mali-tiles] frame=%llu passes=%llu mrt=%u color_load=%u color_clear=%u ds_load=%u ds_clear=%u "
             "boundary_submit=%u timed_split=%u mrt_split=%u deferred_check=%u feedback_copy=%llu inplace_break=%llu\n",
@@ -2054,6 +2109,17 @@ void vk_exec_init(void) {
     }
     gcopy_mode = !g_vk.host_import && !getenv("LARECOMP_VK_NO_GCOPY");
     if (gcopy_mode) LOG("[vk] no heap import: shader global memory through CPU copies\n");
+    const char *trim_env = getenv("LARECOMP_MALI_TRANSIENT_TRIM");
+    const char *shadow_env = getenv("LARECOMP_MALI_SKIP_FAR_SHADOW");
+    bool trim = experiment, skip_far = experiment;
+    bool trim_override = vk_compat_parse_env_bool(trim_env, &trim);
+    bool shadow_override = vk_compat_parse_env_bool(shadow_env, &skip_far);
+    if (vk_driver_is_mali() && (experiment || trim_override || shadow_override)) {
+        mali_transient_trim = trim;
+        mali_skip_far_shadow = skip_far && rt_game_version() == 182;
+        LOG("[mali-ring] periodic trim=%d\n", mali_transient_trim);
+        LOG("[mali-shadow] skip far sun cascade=%d (game version %d)\n", mali_skip_far_shadow, rt_game_version());
+    }
     // (for good, without placed memory: the vertex cache and the texture checks fed by write tracking - vc_flush)
     // (nor with an exported file to map there: vk_heap_place turns it on if that fails)
     extern bool vk_heap_file_asked(void);
@@ -8029,10 +8095,31 @@ static void draw(CmdRec *r, bool indexed) {
     draw_(r, indexed);
     PROF_ADD(prof_draw);
 }
+#ifdef __ANDROID__
+static bool mali_far_sun_cascade(const RtState *rt) {
+    const NvnTexture *depth = rt->depth;
+    const NvnTextureView *view = &rt->dview;
+    // BOTW 1.8.2 uses three slices of this D16 array for the sun. Clear commands still run, so the last
+    // slice stays cleared rather than sampling an undefined or stale depth result.
+    return rt->ncolor == 0 && depth && depth->target == 4 && depth->format == 0x32 &&
+           depth->width == 896 && depth->height == 896 && depth->depth == 3 &&
+           depth->levels <= 1 && depth->samples <= 1 && rt->has_dview &&
+           (view->setmask & 2) && view->min_layer == 2 && view->num_layers <= 1 &&
+           (!(view->setmask & 1) || view->base_level == 0) &&
+           (!(view->setmask & 4) || view->format == 0x32);
+}
+#endif
+
 static uint64_t prof_tp_;
 static void draw_(CmdRec *r, bool indexed) {
     if (prof) prof_tp_ = SDL_GetTicksNS();
     if (!st.program) { stat_skipped++; return; }
+#ifdef __ANDROID__
+    if (mali_skip_far_shadow && mali_far_sun_cascade(&st.rt)) {
+        mali_far_shadow_draws++;
+        return;
+    }
+#endif
     ShaderKey vkey = {0}, fkey = {0};
     vkey.glsl = fkey.glsl = 1;
     vkey.flip_y = fkey.flip_y = nvn_window_origin() == 0;

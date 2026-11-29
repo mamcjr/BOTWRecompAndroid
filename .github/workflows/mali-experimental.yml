@@ -23,7 +23,9 @@ jobs:
           distribution: temurin
           java-version: '17'
       - name: Test Mali submission policy
-        run: python3 tools/test_mali_tile_split.py
+        run: |
+          python3 tools/test_mali_tile_split.py
+          python3 tools/test_mali_memory_shadow.py
       - name: Install Android build tools
         run: |
           sdk="${ANDROID_HOME:-$RUNNER_TEMP/android-sdk}"

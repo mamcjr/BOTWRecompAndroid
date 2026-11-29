@@ -13,3 +13,5 @@ Dispositivo-alvo: Motorola Edge 60, Dimensity 7300, Mali-G615 MC2. Registrar ver
 - [Rodada experimental 1 no Edge 60](round-01.md)
 
 - [BCn para ASTC com shader v3](bcn-astc-v3.md)
+
+- [RAM transitória e sombras distantes](memory-shadow.md)
