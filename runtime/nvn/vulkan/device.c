@@ -17,6 +17,9 @@
 #include "../../settings.h"
 #include "../../ui/menu.h"
 #include "vk.h"
+#ifdef __ANDROID__
+#include "bc_astc_v3.h"
+#endif
 #include "dyn_vi.h"
 #include "timing_trace.h"
 #include "device_compat.h"
@@ -731,10 +734,10 @@ static void create_device(void) {
         LOG("[vk] no dynamic rendering (%s): classic render passes\n", dr_reason);
     else if (dr_env_valid || dr_setting == 1)
         LOG("[vk] dynamic rendering enabled (%s)\n", dr_reason);
-    LOG("[vk-cap] gpu %s vendor %#x device %#x api %u.%u.%u driver-id %u name %s info %s\n",
+    LOG("[vk-cap] gpu %s vendor %#x device %#x api %u.%u.%u driver-id %u name %s info %s version %#x\n",
         g_vk.props.deviceName, g_vk.props.vendorID, g_vk.props.deviceID, VK_API_VERSION_MAJOR(g_vk.props.apiVersion),
         VK_API_VERSION_MINOR(g_vk.props.apiVersion), VK_API_VERSION_PATCH(g_vk.props.apiVersion),
-        (unsigned)driver.driverID, driver.driverName, driver.driverInfo);
+        (unsigned)driver.driverID, driver.driverName, driver.driverInfo, g_vk.props.driverVersion);
     LOG("[vk-cap] storage16 %u timeline %u mirror-clamp %u scalar %u dynamic-rendering %u sync2 %u demote %u terminate %u maintenance4 %u int64 %u int8 %u storage8 %u uniform-storage8 %u BC %u ASTC %u timestamps %u\n",
         h11.storageBuffer16BitAccess, h12.timelineSemaphore, h12.samplerMirrorClampToEdge, h12.scalarBlockLayout,
         h13.dynamicRendering, h13.synchronization2, h13.shaderDemoteToHelperInvocation, h13.shaderTerminateInvocation,
@@ -867,6 +870,8 @@ static void create_device(void) {
     b->shaderStorageImageWriteWithoutFormat = h->shaderStorageImageWriteWithoutFormat;
 #ifdef __ANDROID__
     if (g_vk.api >= VK_API_VERSION_1_2) f12.shaderFloat16 = h12.shaderFloat16;
+    g_vk.bc_astc_v3_features = g_vk.api >= VK_API_VERSION_1_2 && b->textureCompressionASTC_LDR &&
+                               f12.shaderFloat16 && f12.shaderInt8;
     g_vk.lsfg_features = g_vk.api >= VK_API_VERSION_1_2 && h12.shaderFloat16 && h->shaderStorageImageExtendedFormats &&
                          h->shaderStorageImageWriteWithoutFormat;
 #endif
@@ -2342,6 +2347,7 @@ void ui_window_init(void) {
     vk_exec_init();
     vk_shaders_init();
 #ifdef __ANDROID__
+    vk_bc_astc_v3_init();
     vk_watchdog_start();  // (watchdog.c: says where the game stops, if it does - issue #401)
 #endif
     atexit(quick_exit_handler);

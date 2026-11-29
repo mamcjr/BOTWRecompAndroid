@@ -30,3 +30,7 @@ commit 9950b9e (branch `mali-fixes`, StonedEdge).
 
 **From Swap2-Native's Banana Native** (MIT): the write-fault run in `runtime/platform/android.c` (`wt_frun`) follows its
 `fault_run` (6624426f).
+
+**BC2, BC3 and BC7 to ASTC in the Mali experiment** uses the
+[bcn_layer shader-v3 shaders](third_party/bcn_layer_shader_v3/README.md).
+ASTC encoder by Lee Gao, BC decoders from Granite by Hans-Kristian Arntzen, via Pipetto-crypto and Lee Gao's MIT layer.

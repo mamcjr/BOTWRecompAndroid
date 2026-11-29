@@ -1,206 +1,23 @@
-# BOTWRecompAndroid
+# BOTWRecompAndroid — Mali Edition
 
 [English](README.md) | **Português**
 
-[![Listed on PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/754-the-legend-of-zelda-breath-of-the-wild/)
+Fork independente do [BOTWRecompAndroid](https://github.com/mamcjr/BOTWRecompAndroid), com foco integral em GPUs ARM Mali. O dispositivo de referência para os testes será o Motorola Edge 60, com Dimensity 7300 e Mali-G615 MC2.
 
-Um porte de *The Legend of Zelda: Breath of the Wild* (Nintendo Switch, versões **1.0.0, 1.6.0, 1.8.2 e 1.9.0**) para
-Android. **Não é emulação do Switch**: o código do jogo pode ser recompilado em C para o celular ou, no modo nativo
-experimental, executado diretamente na CPU ARM64. A API gráfica do jogo (NVN) é traduzida para Vulkan.
+## Objetivos do fork
 
-O projeto parte do motor do **[LAS Recomp](https://github.com/peiikai/LASRecomp)**, de peiikai (uma recompilação de
-*Link's Awakening*), e do seu porte para Android, o **[LASRecompAndroid](https://github.com/mamcjr/LASRecompAndroid)**.
+- Melhorar desempenho sustentado, estabilidade e frame pacing em Mali.
+- Otimizar a tradução NVN → Vulkan, renderização em tiles, shaders, texturas e sincronização.
+- Reduzir consumo de RAM, largura de banda e pressão térmica.
+- Investigar caminhos gráficos especializados para Mali, guiados por benchmarks.
 
-> [!WARNING]
-> **Beta.** Testado principalmente em um celular (POCO F7 Ultra, Adreno 830, driver Mesa Turnip). O desempenho e a
-> compatibilidade variam entre aparelhos; espere bugs, sobretudo em GPUs ainda não testadas fisicamente. Veja as
-> [notas da 0.5.3-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.5.3-beta) e as
-> [notas de desenvolvimento](docs/BOTW-PORT.md).
+O suporte a outras GPUs não é prioridade. Outras Mali também precisam de validação independente. Este fork está em desenvolvimento; os resultados do upstream não representam testes realizados neste fork.
 
-## Plataforma suportada
+[Releases do fork](https://github.com/VictorGNW/BOTWRecompAndroid/releases) · [Reportar problemas](https://github.com/VictorGNW/BOTWRecompAndroid/issues)
 
-Android é o único alvo do aplicativo. Os ports e pacotes desktop foram descontinuados em 2026-10-22.
-Windows, Linux e macOS podem continuar sendo usados como ambientes de desenvolvimento com o Android SDK/NDK.
+## Documentação e créditos do upstream
 
-## Estado
-
-- **Jogável** da tela de título até o mundo, com saves, no POCO F7 Ultra testado. As quatro versões listadas são
-  suportadas no modo recompilado. O modo nativo foi testado com 1.0.0 e 1.9.0; 1.6.0 e 1.8.2 ainda precisam de testes
-  nesse modo.
-- **Código do jogo:** escolha o modo Recompilado (compila o código uma vez no celular) ou Nativo experimental (dispensa
-  essa compilação). Quem configurou o modo Recompilado pode alternar para o Nativo depois.
-- **Arquivos do jogo:** copie os dados extraídos para a pasta do app ou, desde a **0.2.3-beta**, use-os no lugar, sem
-  uma cópia extra de cerca de 16 GB. Usar no lugar exige acesso a todos os arquivos do Android, e a pasta original
-  precisa continuar disponível.
-- **DLC, saves e mods:** instale os dados extraídos do seu Passe de Expansão; importe ou exporte saves em ZIP ou importe
-  uma pasta de saves de emulador; use mods, inclusive os que adicionam arquivos e pastas de mod do DLC. O uso de mods
-  no lugar ainda precisa de mais testes.
-- **Vídeo e controles:** opção de 60 fps nas versões do jogo compatíveis e cutscenes a 60 fps experimentais,
-  proporção livre da tela, resoluções interna e de saída, upscaling FSR 1 ou Snapdragon GSR 1, FXAA/SMAA, controles de
-  toque e físicos e giroscópio. O app oferece escolha de driver Vulkan e opções de compatibilidade.
-- **Geração de quadros (LSFG), opcional:** a geração de quadros do Lossless Scaling com o seu próprio `Lossless.dll`
-  (Lossless Scaling para Windows, não incluído; coloque-o em `Download/`, `LSFG/` ou `Documents/Emulation/bios/`), de 2x a
-  4x, em Vídeo. O código da geração de quadros é GPL-3.0-or-later, então **um APK com ele é GPL-3.0-or-later como um
-  todo**: veja o [NOTICE.md](NOTICE.md).
-- **0.3.0:** crashes e travamentos depois de 30+ minutos nas GPUs Mali, a dissolução da viagem rápida, folhas
-  surgindo no chão, as janelas do estábulo e as telas de carregamento na proporção livre, taxa de 40 / 45 fps, 30 fps
-  uniformes em telas de 60 Hz, botões de toque para as flechas e o álbum, e duas opções em Compatibilidade do driver:
-  as variáveis do próprio driver e a memória do jogo por arquivo compartilhado para Mali e Xclipse (experimental).
-- **0.3.2:** menos crashes com a câmera do Slate, as sombras vermelhas no Adreno 840 corrigidas, o HUD da proporção
-  livre sem pulos depois da pausa, a luneta com barras e o inventário sem piscar, uma opção para deixar o minimapa
-  embaixo com os controles de toque, e a mira firme ao girar o celular.
-- **0.3.3:** menos crashes em sessões longas na Mali, a grama preta na Mali corrigida, e menos memória usada em
-  celulares com menos de 6 GB de RAM.
-- **0.3.4:** o perfil de economia de RAM agora é ativado automaticamente só em aparelhos com até 4 GB. Os de 6 GB
-  voltam às configurações normais de texturas, buffers e cache; a opção manual continua disponível.
-- **0.4.0:** geração de quadros opcional (LSFG, com o seu próprio `Lossless.dll`), um overlay novo (compacto /
-  detalhado, com gráficos), o FPS não fica mais preso abaixo do normal depois de um menu ou de salvar, e o limite de
-  pipelines no Xclipse e em toda GPU que não é Adreno.
-- **0.4.1:** modo de pouca RAM mais rápido em aparelhos de 4 GB (Galaxy Tab A9+: de ~5 para 11-15 fps no mundo, sem
-  o chão faltando nem as letras piscando nos menus), vibração nos motores do controle ou no do celular, 30 fps quando
-  o celular esquenta demais, o jogo pausado em segundo plano, e telas 4:3 / 16:10 com faixas em vez da imagem
-  espremida.
-- **0.4.2:** mais rápido nos celulares com Turnip em que a GPU esperava pela CPU (Galaxy Tab A9+: de ~15 para ~19 fps
-  no mundo), economia de RAM escolhida em Vídeo (Automático / Ligado / Desligado) e saída Automática em 720p com a
-  economia de RAM ligada.
-- **0.4.3:** a geração de quadros pede ao Android a taxa de tela de que precisa (60 fps x 2: 120 Hz) e passa a
-  funcionar em telas rápidas que o Android deixava a 60 Hz; o menu diz quando nenhum quadro gerado cabe.
-- **0.4.4:** velocidade normal logo depois de um menu (antes ficava ~12 s mais lento depois de cada um), sem ficar
-  muito tempo a 20 fps depois de um engasgo, geração de quadros em GPUs sem descritores nulos (Mali) e um botão
-  para importar o Lossless.dll.
-- **0.4.5:** shaders liberados ao reiniciar o jogo e, na Mali e nas outras GPUs não Adreno, depois de minutos sem
-  uso (#450); FXAA e FSR 1 mais leves; relógio do modo Nativo certo nos MediaTek; o áudio auxiliar e a reverberação
-  3D do jogo (vindos do TOTKDroid).
-- **0.4.6:** a água que perdia a colisão depois de um tempo (#296), velocidade normal 1 s depois de carregar em
-  vez de 10 (#465), controles de toque escondidos por um sensor de digital (#477), sem fechar com os vídeos ou o
-  arquivo da DLC faltando ou danificado, travas mais seguras no modo Nativo na 1.0.0 / 1.6.0, filtro bilinear em
-  GPUs Mali que não o têm para alguns formatos, e pré-aquecimento de pipelines opcional.
-- **0.4.7:** o mapa e o minimapa escuros com a Economia de RAM ligada (#471 #478), a opção Vídeo > Sombras,
-  Taxa de quadros 40 / 45 pela maior taxa da tela, menos esperas por shaders (os urgentes primeiro, um cache da
-  tradução), slots de textura na Mali sem esperas, e um relatório de travamento no log (#401).
-- **0.4.8:** correções para threads do jogo que podiam esperar para sempre (esperas com prazo resistem a uma
-  mudança de hora, uma espera cancelada não parece mais uma trava obtida), um relatório de travamento que mostra
-  onde está a thread principal do jogo (#401), slots de textura sem esperas em toda GPU, e o trabalho de compute
-  na Mali encadeado sem barreiras a mais.
-- **0.4.9:** Configurações > Turnos por núcleo como no Switch (experimental, desligado), para o travamento
-  depois de alguns minutos (#401); um relatório de travamento mais completo; aspecto Livre em telas mais
-  quadradas que 16:9 (#474); e as constantes dos shaders na Mali copiadas só onde mudam.
-- **0.4.10:** uma correção para o travamento depois de alguns minutos na Mali e no driver de fábrica da
-  Qualcomm (#401): o que os shaders gravam volta para a memória do jogo palavra por palavra, sem desfazer o
-  que o próprio jogo escreveu.
-- **0.4.11:** num Adreno 6xx com 8 GB de RAM ou menos, o Automático deixa a memória do jogo fora da GPU, e o
-  jogo não fecha mais depois de alguns minutos por falta de memória na GPU (#520); um pipeline que falha por
-  falta de memória é criado de novo em vez de ficar perdido.
-- **0.4.12:** Configurações > Controles > **Eixos do giroscópio do controle**, para controles cujo giroscópio
-  informa os eixos em outra ordem (#511, #521); **Esperar a tela (FIFO)** na tela inicial, ligado por padrão no
-  Adreno 7xx, onde a imagem congelava enquanto o jogo seguia (#367); o grupo do minimapa em cima não sobe e desce
-  mais nos santuários (#261); Mali: menos mapeamentos de memória criados pelo rastreio de escrita e alvos inteiros de
-  16 / 8 bits desenhados certo; PRs #507, #537 e #480.
-- **0.4.13:** uma correção para o travamento depois de alguns minutos de luta na Mali (#401): o que os shaders gravam
-  volta para a memória do jogo palavra por palavra, sem desfazer o que o próprio jogo escreveu, agora também nas Malis
-  sem a arena de memória global; Mali: leitura direta da imagem desenhada no Automático (#549), render passes
-  clássicos nos drivers r49+ (PR #534) e texturas comprimidas decodificadas em 4 threads (PR #531).
-- **0.5.0:** amiibo (#181): um leitor virtual - com a runa amiibo ativa, toque de novo no botão da runa (ou abra o
-  menu) e escolha a figura em Configurações > Controles > amiibo; cada figura dá seus itens uma vez por dia, e os dados
-  do Lobo Link ficam salvos. Menus: as listas rolam com o dedo, e as configurações do overlay ficam recolhidas.
-- **0.5.1:** um crash com os alvos da Pedra Sheikah (Magnesis, câmera) num ator que já tinha sumido (#415, #596;
-  correção do SavageWindRecomp); o movimento dos controles Nintendo no Android (eixos, relógio, viés do giroscópio;
-  PR #545); o mapa centralizado em 16:9 em telas estreitas, opcional (PR #574); Mali: a thread de espera da GPU ligada
-  por padrão (PR #466). O código do jogo precisa ser compilado de novo uma vez.
-- **0.5.2:** mods de código (#390): mods com pasta `exefs` (patches IPS do código do jogo e módulos extras como o
-  `subsdk6`) agora funcionam, nos modos Recompilado e Nativo - por exemplo, a tradução árabe que forma o próprio texto;
-  mais um crash com os alvos da Pedra Sheikah coberto (#401). O código do jogo precisa ser compilado de novo uma vez.
-- **0.5.3:** Compatibilidade do driver > **Profundidade de 16 bits (sombras)**: D16, D32 ou D24. O Automático dos
-  Huawei Maleoon agora é D24 em vez de D32, que deixava cenas inteiras escuras (#516; o 920C da #240 recusa D16 e D32).
-- **Problemas conhecidos:** a grama baixa só aparece de perto; reflexos da água podem acompanhar a câmera; o fundo
-  do menu de pausa pode ficar preto no driver padrão da Qualcomm; Link pode piscar no primeiro golpe no modo nativo;
-  a chuva cai mais devagar que no console.
-
-> [!IMPORTANT]
-> Como o LAS Recomp, este projeto é feito quase todo com IA (Claude, da Anthropic, pelo Claude Code), dirigido,
-> testado e revisado por um humano.
-
-> [!NOTE]
-> **Nenhum arquivo do jogo ou DLC vem incluído.** Você precisa dos seus próprios arquivos do jogo, obtidos legalmente
-> e extraídos (`exefs` e `romfs`). O app não abre NSP/XCI nem usa `prod.keys`. Não serão dadas instruções de como
-> obter os arquivos.
-
-## Touch Controls Overhaul
-
-Desde a **0.2.12-beta**, enquanto você joga no mundo, os controles de toque mostram o que cada botão faz, com os
-ícones do próprio jogo lidos dos seus arquivos. Os menus do jogo continuam com os botões clássicos.
-
-![Controles de toque no mundo](docs/images/touch-controls-overhaul.jpg)
-
-- **Seu equipamento nos botões:** o ataque, o arco e o escudo mostram o que está equipado, e o poder mostra a runa
-  selecionada (1.6.0, 1.8.2 e 1.9.0).
-- **Leque de runas:** toque no poder para usar a runa; segure para abrir um leque com as suas runas e solte sobre a que
-  quiser.
-- **Gestos:**
-  - **Arco e arremessar:** segure e arraste o mesmo dedo para mirar (com o controle por movimento ligado, mova o celular); a sensibilidade fica em Controles.
-    Enquanto segura, um ✕ cancela o tiro ou o arremesso; com o arco puxado, um botão de flechas troca as flechas.
-  - **Parry:** deslize o dedo sobre o escudo erguido.
-  - **Magnésis e câmera:** com a Magnésis selecionada, uma cruz direcional move o objeto; com a runa da câmera, um
-    botão − abre o álbum.
-  - **Câmera:** arraste em qualquer ponto da metade direita.
-  - **Troca de arma e de escudo:** segure e escolha com um segundo dedo.
-  - **Surf com escudo:** toque duas vezes no escudo e segure.
-- **Minimapa no alto:** com os controles de toque na tela, o minimapa, a hora, a temperatura e o sensor vão para o
-  canto superior direito. Com um controle, ficam no lugar de sempre. Toque duas vezes no minimapa para abrir o mapa; o botão da
-  Sheikah Slate abre a luneta.
-- **Seu próprio layout:** em **Controles**, edite o layout de ação ou o clássico. Arraste os botões, e selecione um
-  para aumentá-lo ou diminuí-lo com **−** e **+**.
-
-![Leque de runas](docs/images/touch-controls-overhaul-runes.jpg)
-
-## Instalando (beta)
-
-1. Baixe o APK em [Releases](https://github.com/mamcjr/BOTWRecompAndroid/releases) e instale (Android 11+, ARM64 e
-   Vulkan). Tenha a sua própria pasta extraída com `exefs` e `romfs`.
-2. Em **Arquivos do jogo**, escolha **Código do jogo**: **Nativo (experimental)** dispensa a compilação no celular;
-   **Recompilado** compila uma vez. Em **Arquivos do jogo**, escolha **Copiar** ou **Usar no lugar** e selecione a pasta
-   extraída. Usar no lugar pede acesso a todos os arquivos do Android; mantenha a pasta no mesmo local. Copiar exige
-   cerca de 16 GB adicionais para os dados do jogo, e o modo Recompilado também precisa de espaço para o código gerado.
-3. Se você possui o Passe de Expansão, instale o `romfs` extraído do DLC em **Configurações > DLC > Instalar DLC**.
-   Para trazer saves, use **Configurações > Saves** para importar um ZIP ou uma pasta de saves de emulador.
-4. Em celulares com Adreno, um driver Mesa Turnip pode ter desempenho melhor que o driver do sistema. Selecione-o em
-   **Configurações > Arquivos > Driver Vulkan**. Se o app informar que o driver Vulkan é antigo ao abrir, toque e
-   segure o ícone do app e escolha **Escolher driver** antes de iniciar o jogo.
-
-Atualizar para a 0.5.3-beta a partir da 0.5.2 não exige compilar o código do jogo; de versões anteriores, exige uma
-vez (a tela inicial pede). Os shaders são compilados novamente uma
-vez, então os primeiros minutos podem ter travadinhas. Para relatar um problema, abra uma
-[issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) com celular, GPU, driver, versão do jogo e um log de
-**Configurações > Arquivos > Salvar um arquivo de log**.
-
-## Testando no Android (desenvolvedores)
-
-Com o Android SDK / NDK, um celular no adb e o seu dump em `Dump/`:
-
-```bash
-cd android/botwrecompandroid && ./gradlew assembleDebug    # o app
-android/build_gamelib.sh Dump/01007EF00011E000/exefs  # o código do jogo (cerca de uma hora)
-android/push_game.sh Dump/01007EF00011E000           # arquivos e código do jogo para o celular
-android/run_boot.sh 120                               # abre o jogo, log em android/out/boot.log
-```
-
-## Apoie o projeto
-
-O BOTWRecompAndroid é um projeto gratuito e independente. Se você gosta dele e quer apoiar seu desenvolvimento, pode
-me apoiar pelo GitHub, pelo Ko-fi, pelo Buy Me a Coffee ou via **Pix**. Esse apoio me ajuda a dedicar tempo à correção de bugs, à melhoria do desempenho e da
-compatibilidade e às próximas versões. O patrocínio é totalmente opcional: não libera recursos exclusivos nem garante
-correções específicas. Relatos de bugs, testes em outros aparelhos e contribuições também ajudam muito.
-
-A meta atual do projeto é adquirir um **POCO X7 Pro (US$ 455)**, um celular de teste equipado com processador MediaTek Dimensity e GPU Mali para facilitar testes locais e otimizar o desempenho dos ports (BOTWRecompAndroid, TOTKDroid, LASRecompAndroid e Swap2-Native). O selo abaixo mostra o total arrecadado somando todas as plataformas; eu atualizo à mão.
-
-[![Meta POCO X7 Pro](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fmamcjr%2FBOTWRecompAndroid%2Fmain%2F.github%2Fdonation-goal.json&query=%24.raised&prefix=%24&color=2EA043&logo=xiaomi&logoColor=white&label=Meta%20POCO%20X7%20Pro&suffix=%20%2F%20%24455)](https://github.com/mamcjr/BOTWRecompAndroid/blob/main/.github/donation-goal.json)
-
-[![Patrocine no GitHub](https://img.shields.io/badge/Patrocine-no%20GitHub-EA4AAA?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/mamcjr)
-[![Ko-fi](https://img.shields.io/badge/Ko--fi-mamcjr-FF5E5B?logo=kofi&logoColor=white)](https://ko-fi.com/mamcjr)
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-mamcjr-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/mamcjr)
-[![Pix](https://img.shields.io/badge/Pix-Chave%20Aleat%C3%B3ria-32BCAD?logo=pix&logoColor=white)](#apoie-o-projeto)
-
-> **Chave Pix (chave aleatória):** `6c326b56-6caf-4c3a-bcf7-1fa8ad2abd16`
+O histórico e as instruções originais estão disponíveis no [README do upstream](https://github.com/mamcjr/BOTWRecompAndroid/blob/main/README.pt-BR.md). Nenhum arquivo do jogo ou DLC é distribuído. Use seus próprios arquivos legalmente obtidos. Consulte [LICENSE](LICENSE) e [NOTICE.md](NOTICE.md).
 
 ## Créditos
 

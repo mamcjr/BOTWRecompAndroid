@@ -1,0 +1,13 @@
+# Profiling e protocolo de validação
+
+Fontes:
+- [Arm Performance Studio](https://developer.arm.com/tools-and-software/arm-performance-studio)
+- [Arm Performance Advisor](https://developer.arm.com/tools-and-software/performance-advisor)
+- [Android Vulkan profiling e captura](https://developer.android.com/games/develop/vulkan/tools-and-advanced-features)
+- [Android Performance Analyzer](https://developer.android.com/blog/posts/introducing-android-performance-analyzer-the-next-evolution-in-profiling-for-android)
+
+Ferramentas: Streamline para contadores e timeline, Mali Offline Compiler para análise estática, AGI/RenderDoc para captura quando suportados, Vulkan validation com best practices para revisão. Disponibilidade de contadores e permissões depende do aparelho e driver.
+
+Protocolo proposto: fixar commit, versão do jogo, save/cena, resolução e refresh; comparar baseline e alteração em pelo menos três repetições. Separar cache frio/quente; medir santuário, mundo aberto, menus e sessão sustentada. Registrar FPS real, tempos p50/p95/p99, GPU/CPU time, RSS/PSS, memória gráfica quando disponível, temperatura e clocks. 30 FPS = orçamento de 33,33 ms; 60 FPS = 16,67 ms. Não misturar FPS gerado e real.
+
+Antes de merge: comparar imagens, logs, estabilidade, memória e comportamento térmico. Não declarar ganho sem resultados reproduzíveis. Registrar limitações e regressões. O dispositivo de referência não representa todas as Mali.

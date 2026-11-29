@@ -8,6 +8,8 @@ plugins {
 val repo: File = rootDir.resolve("../..").canonicalFile
 val deps: File = repo.resolve("android/deps/out")  // android/deps/build_deps.sh
 val gen = layout.buildDirectory.dir("generated/botwrecompandroid")
+val maliExperimental = providers.gradleProperty("botwMaliExperimental").orNull == "true"
+val packageName = if (maliExperimental) "com.botwrecomp.android.mali" else "com.botwrecomp.android"
 // The release key: outside the repository, in ~/.botwrecompandroid/keystore.properties (storeFile, storePassword, keyAlias,
 // keyPassword); without it, release builds are signed with the debug key
 val releaseKey: File = File(System.getProperty("user.home"), ".botwrecompandroid/keystore.properties")
@@ -18,16 +20,19 @@ android {
     ndkVersion = "30.0.16248370"
 
     defaultConfig {
-        applicationId = "com.botwrecomp.android"
+        applicationId = packageName
+        resValue("string", "botw_app_name", if (maliExperimental) "BOTWRecomp Mali Experimental" else "BOTWRecompAndroid")
+        resValue("string", "shortcut_target_package", packageName)
         minSdk = 30
         targetSdk = 36
         versionCode = 56
-        versionName = "0.5.3-beta"
+        versionName = if (maliExperimental) "0.5.3-beta-mali-memory-shadow-mips" else "0.5.3-beta"
         ndk {
             abiFilters += "arm64-v8a"
         }
         externalNativeBuild {
             cmake {
+                arguments += "-DBOTW_MALI_EXPERIMENTAL=${if (maliExperimental) "ON" else "OFF"}"
                 arguments += "-DBOTW_GEN_DIR=${gen.get().asFile.resolve("inc").absolutePath.replace('\\', '/')}"
             }
         }

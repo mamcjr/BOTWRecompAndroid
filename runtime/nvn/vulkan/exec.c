@@ -46,6 +46,9 @@ typedef VkSpan CbwinSpan;
 #include "timing_trace.h"
 #include "object_cache.h"
 #include "dyn_vi.h"
+#ifdef __ANDROID__
+#include "device_compat.h"
+#endif
 #include "../renderer.h"
 #include "../../settings.h"
 #include "../../paths.h"
@@ -136,6 +139,17 @@ static uint64_t submit_seq;  // last submitted
 static uint64_t work_seq;
 static bool game_pending;
 static uint64_t last_submit_ns;  // (begin_pass: LARECOMP_VK_CHUNK_US)
+bool vk_async_on(void);
+bool vk_driver_is_qualcomm(void);
+static long pass_split_us;
+static bool mali_tile_split, mali_tile_stats;
+static bool mali_transient_trim, mali_skip_far_shadow;
+static uint64_t mali_far_shadow_draws;
+static bool mali_mrt_pass, mali_pass_feedback;
+static struct {
+    uint32_t mrt_passes, color_loads, color_clears, ds_loads, ds_clears;
+    uint32_t boundary_submits, timed_splits, mrt_splits, deferrals;
+} mali_tiles;
 #endif
 static pthread_mutex_t seq_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool in_pass;
@@ -1142,9 +1156,9 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     cur_sub = (cur_sub + 1) % SUBS;
     stat_flushes++;
     cum_submits++;
+    g_exec_s = (uint32_t)(SDL_GetTicksNS() / 1000000000ull);  // (Prog.used_s, transient buffer aging)
     ring_retire();
     vk_collect_dead();
-    g_exec_s = (uint32_t)(SDL_GetTicksNS() / 1000000000ull);  // (Prog.used_s)
     pipe_evict();
     prog_evict();
 }
@@ -1261,7 +1275,13 @@ bool vk_low_ram(void) {
 }
 #define CHUNK_SIZE (vk_low_ram() ? 16ull << 20 : 64ull << 20)
 #define RING_KEEP (vk_low_ram() ? 2 : 4)
-typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t size, used, seq, frame; } Chunk;  // frame: last picked
+typedef struct {
+    VkBuffer buf;
+    VmaAllocation mem;
+    uint8_t *ptr;
+    uint64_t size, used, seq, frame;
+    uint32_t used_s;
+} Chunk;
 static Chunk *chunks;
 static int nchunks, active = -1;
 
@@ -1289,7 +1309,40 @@ static int new_chunk(uint64_t size) {
     return nchunks++;
 }
 
-static void ring_retire(void) {}  // chunks are recycled lazily in vk_transient
+static void ring_remove(int i) {
+    vmaDestroyBuffer(g_vk.vma, chunks[i].buf, chunks[i].mem);
+    chunks[i] = chunks[--nchunks];
+    if (active == i) active = -1;
+    else if (active == nchunks) active = i;
+}
+
+static void ring_retire(void) {
+#ifdef __ANDROID__
+    // Age by seconds even at low frame rates. A loading burst can leave the active chunk oversized and the
+    // normal allocator may never visit its slow path again. The submission sequence protects even that chunk.
+    static uint32_t last_check;
+    if (!mali_transient_trim || !nchunks || last_check == g_exec_s) return;
+    last_check = g_exec_s;
+    uint64_t target = CHUNK_SIZE, done = 0, freed = 0;
+    int regular = 0;
+    for (int i = 0; i < nchunks; i++) regular += chunks[i].size <= target;
+    bool checked = false, retired_copybacks = false;
+    for (int i = nchunks - 1; i >= 0; i--) {
+        Chunk *c = &chunks[i];
+        bool usual_size = c->size <= target;
+        if (g_exec_s - c->used_s < 10 || (usual_size && regular <= 2)) continue;
+        if (!checked) { done = vk_completed_seq(); checked = true; }
+        if (c->seq > done) continue;
+        if (!retired_copybacks) { gcopy_retire(done); retired_copybacks = true; }
+        freed += c->size;
+        regular -= usual_size;
+        ring_remove(i);
+    }
+    if (freed)
+        LOG("[mali-ring] retired %llu MiB of idle transient buffers; %d chunks left\n",
+            (unsigned long long)(freed >> 20), nchunks);
+#endif
+}
 
 VkSpan vk_transient(uint64_t size, uint64_t align) {
     if (align < 16) align = 16;
@@ -1300,6 +1353,7 @@ VkSpan vk_transient(uint64_t size, uint64_t align) {
         if (off + size <= c->size) {
             c->used = off + size;
             c->seq = pending;
+            c->used_s = g_exec_s;
             stat_upload_bytes += size;
             return (VkSpan){c->buf, off, c->ptr + off};
         }
@@ -1312,20 +1366,28 @@ VkSpan vk_transient(uint64_t size, uint64_t align) {
     // grew the ring for good, and the app's memory with it - 256 MB steps up to the crash in #131. The first free one
     // is always picked, so after a burst the extra chunks stay unpicked.
     uint64_t now = renderer_present_count();
-    for (int i = nchunks - 1; i >= 0 && nchunks > RING_KEEP; i--) {
-        if (i == active || chunks[i].seq > done || now - chunks[i].frame < 300) continue;
-        vmaDestroyBuffer(g_vk.vma, chunks[i].buf, chunks[i].mem);
-        chunks[i] = chunks[--nchunks];
-        if (active == nchunks) active = i;
+    bool size_aware = false;
+#ifdef __ANDROID__
+    size_aware = mali_transient_trim;
+#endif
+    if (!size_aware) {
+        for (int i = nchunks - 1; i >= 0 && nchunks > RING_KEEP; i--) {
+            if (i == active || chunks[i].seq > done || now - chunks[i].frame < 300) continue;
+            ring_remove(i);
+        }
     }
     int pick = -1;
-    for (int i = 0; i < nchunks; i++)
-        if (i != active && chunks[i].seq <= done && chunks[i].size >= size) { pick = i; break; }
+    for (int i = 0; i < nchunks; i++) {
+        if (i == active || chunks[i].seq > done || chunks[i].size < size) continue;
+        if (pick < 0 || chunks[i].size < chunks[pick].size) pick = i;
+        if (!size_aware) break;
+    }
     if (pick < 0) pick = new_chunk(size > CHUNK_SIZE ? size : CHUNK_SIZE);
     active = pick;
     chunks[pick].used = size;
     chunks[pick].seq = pending;
     chunks[pick].frame = now;
+    chunks[pick].used_s = g_exec_s;
     stat_upload_bytes += size;
     return (VkSpan){chunks[pick].buf, 0, chunks[pick].ptr};
 }
@@ -1864,6 +1926,22 @@ const char *renderer_stats(void) {
         for (int i = 0; i < CMD_COUNT; i++) if (op_counts[i]) LOG(" %d:%llu", i, (unsigned long long)op_counts[i]);
         LOG("\n");
     }
+#ifdef __ANDROID__
+    if (mali_far_shadow_draws) {
+        LOG("[mali-shadow] frame=%llu far_cascade_draws_skipped=%llu\n",
+            (unsigned long long)vk_frame_counter(), (unsigned long long)mali_far_shadow_draws);
+        mali_far_shadow_draws = 0;
+    }
+    if (mali_tile_stats) {
+        LOG("[mali-tiles] frame=%llu passes=%llu mrt=%u color_load=%u color_clear=%u ds_load=%u ds_clear=%u "
+            "boundary_submit=%u timed_split=%u mrt_split=%u deferred_check=%u feedback_copy=%llu inplace_break=%llu\n",
+            (unsigned long long)vk_frame_counter(), (unsigned long long)stat_passes, mali_tiles.mrt_passes,
+            mali_tiles.color_loads, mali_tiles.color_clears, mali_tiles.ds_loads, mali_tiles.ds_clears,
+            mali_tiles.boundary_submits, mali_tiles.timed_splits, mali_tiles.mrt_splits, mali_tiles.deferrals,
+            (unsigned long long)stat_feedback_copies, (unsigned long long)stat_inplace_breaks);
+        memset(&mali_tiles, 0, sizeof mali_tiles);
+    }
+#endif
     int compiles = atomic_exchange(&stat_compiles, 0);
     compiles_before += (uint64_t)compiles;
     skipped_before += stat_skipped;
@@ -2014,8 +2092,34 @@ void vk_exec_init(void) {
 #ifdef __ANDROID__
     extern void vk_memfd_probe(void);
     vk_memfd_probe();  // (LARECOMP_MEMFD_PROBE=1: memfd_probe.c)
+    const char *split_us = getenv("LARECOMP_VK_SPLIT_US");
+    pass_split_us = split_us ? atol(split_us) : vk_driver_is_qualcomm() ? 0 : 3000;
+    bool experiment = false;
+#ifdef BOTW_MALI_EXPERIMENTAL
+    experiment = true;
+#endif
+    bool hold_tiles = experiment;
+    bool explicit_hold = vk_compat_parse_env_bool(getenv("LARECOMP_MALI_TILE_SPLIT"), &hold_tiles);
+    if (vk_driver_is_mali() && (experiment || explicit_hold)) {
+        mali_tile_stats = true;
+        mali_tile_split = hold_tiles && !split_us && pass_split_us > 0 && vk_async_on();
+        LOG("[mali-tiles] policy=%s split_us=%ld eligible_mrt_split_us=%ld explicit_split=%d async=%d rendering=%s\n",
+            mali_tile_split ? "defer" : "baseline", pass_split_us, mali_tile_split ? 2 * pass_split_us : pass_split_us,
+            split_us != NULL, vk_async_on(), g_vk.dyn_render ? "dynamic" : "classic");
+    }
     gcopy_mode = !g_vk.host_import && !getenv("LARECOMP_VK_NO_GCOPY");
     if (gcopy_mode) LOG("[vk] no heap import: shader global memory through CPU copies\n");
+    const char *trim_env = getenv("LARECOMP_MALI_TRANSIENT_TRIM");
+    const char *shadow_env = getenv("LARECOMP_MALI_SKIP_FAR_SHADOW");
+    bool trim = experiment, skip_far = experiment;
+    bool trim_override = vk_compat_parse_env_bool(trim_env, &trim);
+    bool shadow_override = vk_compat_parse_env_bool(shadow_env, &skip_far);
+    if (vk_driver_is_mali() && (experiment || trim_override || shadow_override)) {
+        mali_transient_trim = trim;
+        mali_skip_far_shadow = skip_far && rt_game_version() == 182;
+        LOG("[mali-ring] periodic trim=%d\n", mali_transient_trim);
+        LOG("[mali-shadow] skip far sun cascade=%d (game version %d)\n", mali_skip_far_shadow, rt_game_version());
+    }
     // (for good, without placed memory: the vertex cache and the texture checks fed by write tracking - vc_flush)
     // (nor with an exported file to map there: vk_heap_place turns it on if that fails)
     extern bool vk_heap_file_asked(void);
@@ -2527,8 +2631,10 @@ static void begin_pass(void) {
         }
         extern int vk_ab(const char *what);
         long ch = chunk > 0 && AB("chunk") == 1 ? 500 : chunk;
-        if (ch > 0 && vk_async_on() && last_submit_ns && SDL_GetTicksNS() - last_submit_ns > (uint64_t)ch * 1000 && !no_chunks_now())
+        if (ch > 0 && vk_async_on() && last_submit_ns && SDL_GetTicksNS() - last_submit_ns > (uint64_t)ch * 1000 && !no_chunks_now()) {
+            if (mali_tile_stats) mali_tiles.boundary_submits++;
             renderer_submit();
+        }
     }
 #endif
     if (dl_on == 2) renderer_flush();  // (LARECOMP_VK_DEVLOST_TRACE=2: each pass its own submission)
@@ -2748,6 +2854,24 @@ static void begin_pass(void) {
     if (!vk_begin_rendering(cb, &ri, pass_color, pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
                             (VkSampleCountFlagBits)pass_samples))
         return;
+#ifdef __ANDROID__
+    if (mali_tile_stats) {
+        uint32_t colors = 0;
+        for (uint32_t i = 0; i < pass_ncolor; i++) {
+            if (!ca[i].imageView) continue;
+            colors++;
+            mali_tiles.color_loads += ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
+            mali_tiles.color_clears += ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+        }
+        mali_tiles.ds_loads += (has_d && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) +
+                               (has_s && sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
+        mali_tiles.ds_clears += (has_d && da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) +
+                                (has_s && sa.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+        mali_mrt_pass = colors >= 3 && has_d;
+        mali_pass_feedback = false;
+        mali_tiles.mrt_passes += mali_mrt_pass;
+    }
+#endif
     if (g_debug_frame) pass_dump_b = st.rt.ncolor && st.rt.color[0] ? st.rt.color[0]->backend : NULL;
     pass_dump_layer = ~0u;
     if (g_debug_frame && !pass_dump_b && st.rt.depth && st.rt.depth->backend) {  // depth only (shadow maps)
@@ -7971,10 +8095,31 @@ static void draw(CmdRec *r, bool indexed) {
     draw_(r, indexed);
     PROF_ADD(prof_draw);
 }
+#ifdef __ANDROID__
+static bool mali_far_sun_cascade(const RtState *rt) {
+    const NvnTexture *depth = rt->depth;
+    const NvnTextureView *view = &rt->dview;
+    // BOTW 1.8.2 uses three slices of this D16 array for the sun. Clear commands still run, so the last
+    // slice stays cleared rather than sampling an undefined or stale depth result.
+    return rt->ncolor == 0 && depth && depth->target == 4 && depth->format == 0x32 &&
+           depth->width == 896 && depth->height == 896 && depth->depth == 3 &&
+           depth->levels <= 1 && depth->samples <= 1 && rt->has_dview &&
+           (view->setmask & 2) && view->min_layer == 2 && view->num_layers <= 1 &&
+           (!(view->setmask & 1) || view->base_level == 0) &&
+           (!(view->setmask & 4) || view->format == 0x32);
+}
+#endif
+
 static uint64_t prof_tp_;
 static void draw_(CmdRec *r, bool indexed) {
     if (prof) prof_tp_ = SDL_GetTicksNS();
     if (!st.program) { stat_skipped++; return; }
+#ifdef __ANDROID__
+    if (mali_skip_far_shadow && mali_far_sun_cascade(&st.rt)) {
+        mali_far_shadow_draws++;
+        return;
+    }
+#endif
     ShaderKey vkey = {0}, fkey = {0};
     vkey.glsl = fkey.glsl = 1;
     vkey.flip_y = fkey.flip_y = nvn_window_origin() == 0;
@@ -8365,6 +8510,9 @@ static void draw_(CmdRec *r, bool indexed) {
         gres_premerge((pr->vi->uses_gmem_map ? 1u : 0u) | (pr->fi->uses_gmem_map ? 2u : 0u));  // (before the pass opens)
 #endif
     begin_pass();
+#ifdef __ANDROID__
+    const bool draw_inplace_feedback = ninplace > 0;
+#endif
     ninplace = 0;
     if (!in_pass) { stat_skipped++; return; }
     VkCommandBuffer cb = vk_cmd();
@@ -8897,6 +9045,9 @@ static void draw_(CmdRec *r, bool indexed) {
     // ---- draw
     if (!use_index) vkCmdDraw(cb, count, inst, first, base_inst);
     else vkCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
+#ifdef __ANDROID__
+    if (mali_tile_split && draw_inplace_feedback) mali_pass_feedback = true;
+#endif
     if (g_debug_frame) pick_after_draw();
     pass_written |= draw_w;
     stat_draws++;
@@ -9124,7 +9275,7 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
     uint64_t row, img;
     copy_region_dims(t, dst, &fi, rg, &level, &row, &img);
     if (!fi || !fi->bpb) return;
-    TexBackend *b = vk_tex(t, false);  // prior CPU contents uploaded first
+    TexBackend *b = vk_tex_for_copy(t);  // prior CPU contents uploaded first
     renderer_mark_gpu_owned(t);
     if (b->aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) return;
     if (b->astc_bw) {  // (blocks would need the CPU decode: not seen in the game yet)
@@ -9181,7 +9332,7 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst) {
     uint64_t row, img;
     copy_region_dims(t, src, &fi, rg, &level, &row, &img);
     if (!fi || !fi->bpb || fi->bpb == 3 || row % fi->bpb) return;
-    TexBackend *b = vk_tex(t, false);
+    TexBackend *b = vk_tex_for_copy(t);
     bool depth16_pack = vk_depth16_wide(t->format, b->format);
     float tsx, tsy;
     renderer_texture_scale(t, &tsx, &tsy);
@@ -9262,7 +9413,7 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
     gp_mark(vk_cmd(), "copy texture %ux%u -> %ux%u", st_->width, st_->height, dt->width, dt->height);
     dl_note("copy texture %ux%u f%#x -> %ux%u f%#x (%p -> %p)", st_->width, st_->height, st_->format, dt->width, dt->height,
             dt->format, (void *)st_, (void *)dt);
-    TexBackend *s = vk_tex(st_, false), *d = vk_tex(dt, true);
+    TexBackend *s = vk_tex_for_copy(st_), *d = vk_tex(dt, true);
     renderer_mark_gpu_owned(dt);
     if (renderer_texture_presented(dt) && st_->width == dt->width && st_->height == dt->height) renderer_texture_mark_presented(st_);
     renderer_texture_first_write(dt);
@@ -9847,17 +9998,23 @@ int vk_ab(const char *what) {
 
 static void split_long_pass(void) {
 #ifdef __ANDROID__
-    static long split = -1;
-    if (split < 0) {  // (3 ms by default; not on Qualcomm's driver, as LARECOMP_VK_CHUNK_US)
-        extern bool vk_driver_is_qualcomm(void);
-        const char *e = getenv("LARECOMP_VK_SPLIT_US");
-        split = e ? atol(e) : vk_driver_is_qualcomm() ? 0 : 3000;
-    }
-    extern bool vk_async_on(void);
     static unsigned n;  // (the clock every 32 draws: a clock read per draw showed up in the profile)
-    if (split > 0 && in_pass && !(++n & 31) && AB("split") != 1 && vk_async_on() && last_submit_ns &&
-        SDL_GetTicksNS() - last_submit_ns > (uint64_t)split * 1000 && !no_chunks_now())
-        renderer_submit();
+    if (pass_split_us <= 0 || !in_pass || (++n & 31) || AB("split") == 1 || !vk_async_on() || !last_submit_ns)
+        return;
+    uint64_t elapsed_ns = SDL_GetTicksNS() - last_submit_ns;
+    uint64_t split_ns = (uint64_t)pass_split_us * 1000;
+    if (elapsed_ns <= split_ns || no_chunks_now()) return;
+    // An early submit ends the pass and makes a tiler store and reload its attachments. Give a depth+MRT
+    // pass another interval to reach its real boundary. Keep the earlier submit for in-place feedback.
+    if (mali_tile_split && mali_mrt_pass && !mali_pass_feedback && elapsed_ns < 2 * split_ns) {
+        mali_tiles.deferrals++;
+        return;
+    }
+    if (mali_tile_stats) {
+        mali_tiles.timed_splits++;
+        mali_tiles.mrt_splits += mali_mrt_pass;
+    }
+    renderer_submit();
 #endif
 }
 

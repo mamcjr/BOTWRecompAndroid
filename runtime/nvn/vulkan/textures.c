@@ -19,7 +19,9 @@
 #include "../renderer.h"
 #include "../texpatch.h"
 #ifdef __ANDROID__
+#include "bc_astc_v3.h"
 #include "bc_parallel.h"
+#include "device_compat.h"
 #endif
 
 // ================================================================== formats
@@ -559,7 +561,7 @@ static VkFormat resolve_tex_format(const NvnTexture *t, VkFormat *bc_vf_out, boo
             format_supports(bc_target(vf, &bpp), need)) {
             if (!quiet) {
                 static bool told;
-                if (!told) { told = true; LOG("[vk] no BC textures on this GPU: decoded on the CPU at upload\n"); }
+                if (!told) { told = true; LOG("[vk] unsupported BC textures use a fallback upload format\n"); }
             }
             bc_vf = vf;
             vf = bc_target(vf, &bpp);
@@ -580,6 +582,25 @@ static VkFormat resolve_tex_format(const NvnTexture *t, VkFormat *bc_vf_out, boo
     if (astc_out) *astc_out = astc_used;
     return vf;
 }
+
+#ifdef __ANDROID__
+static bool mali_low_scale_mips(uint32_t target, uint32_t format, int resolution) {
+    if (resolution != RES_Q25 && resolution != RES_Q50) return false;
+    if (target != 1 || !((format >= 0x41 && format <= 0x48) || format == 0x4D || format == 0x4E))
+        return false;  // 2D BC1/2/3/7 only. Keep BC4/5 data and BC6H HDR at full resolution.
+    static int enabled = -1;
+    if (enabled < 0) {
+#ifdef BOTW_MALI_EXPERIMENTAL
+        bool opted_in = true;
+#else
+        bool opted_in = false;
+#endif
+        vk_compat_parse_env_bool(getenv("LARECOMP_MALI_LOW_SCALE_MIPS"), &opted_in);
+        enabled = opted_in && vk_driver_is_mali();
+    }
+    return enabled;
+}
+#endif
 
 static void create_image(NvnTexture *t, TexBackend *b) {
     b->scalable = b->rs_group != RS_NONE;
@@ -660,9 +681,15 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         // at its second level - a quarter of the memory. A 4 GB tablet ran out of memory loading the world with 330 MB
         // of textures on the GPU (Galaxy Tab A9+, 2026-11-08). Not render targets, linear or small ones.
         static int half = -1;
+#ifdef __ANDROID__
+        static bool legacy_override;
+#endif
         if (half < 0) {
             extern bool vk_low_ram(void);
             const char *e = getenv("LARECOMP_HALF_TEXTURES");
+#ifdef __ANDROID__
+            legacy_override = e != NULL;
+#endif
             half = e ? atoi(e) != 0 : vk_low_ram();
             if (half) LOG("[vk] textures from their second level (half size): low RAM\n");
         }
@@ -671,9 +698,22 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         // a shader reads texel by texel - the terrain's heights (R16, 1024x1024x8) at half size left the ground around
         // Link missing (Galaxy Tab A9+, 2026-11-13).
         bool compressed = t->layout.fmt && t->layout.fmt->bw > 1;
-        if (half && compressed && !depthfmt && b->rs_group == RS_NONE && !(t->flags & (8 | 0x50)) && type == VK_IMAGE_TYPE_2D &&
+#ifdef __ANDROID__
+        b->mali_low_scale_mips = false;
+#endif
+        if (compressed && !depthfmt && b->rs_group == RS_NONE && !(t->flags & (8 | 0x50)) && type == VK_IMAGE_TYPE_2D &&
             samples == 1 && levels >= 2 && t->layout.levels >= 2 && tw >= 128 && th >= 128) {
-            tw >>= 1, th >>= 1, levels--, b->skip = 1;
+            bool use_second_level = half;
+#ifdef __ANDROID__
+            if (!half && !legacy_override && !b->bc_astc_v3_disabled && t->addr && !(t->flags & (1 | 0x200)) &&
+                mali_low_scale_mips(t->target, t->format, g_settings.res_mode)) {
+                use_second_level = b->mali_low_scale_mips = true;
+                static unsigned skipped;
+                if ((skipped++ & 255u) == 0)
+                    LOG("[mali-mips] %u sampled images allocated without the top mip\n", skipped);
+            }
+#endif
+            if (use_second_level) tw >>= 1, th >>= 1, levels--, b->skip = 1;
         }
     }
     VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = fixed && twin ? &fl : NULL,
@@ -681,11 +721,34 @@ static void create_image(NvnTexture *t, TexBackend *b) {
                             .extent = {tw, th, depth}, .mipLevels = levels, .arrayLayers = layers,
                             .samples = (VkSampleCountFlagBits)samples, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage,
                             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+#ifdef __ANDROID__
+    b->bc_astc_v3 = false;
+    // Render, linear and sparse textures have other users of their backing bytes. Sampled block-linear assets
+    // can use the encoder until an NVN operation requests the regular backing representation.
+    if (bc_vf && t->addr && !b->bc_astc_v3_disabled && !b->rs_group && !(t->flags & (9 | 0x50 | 0x200))) {
+        VkFormat transcode = vk_bc_astc_v3_format(bc_vf, &ci);
+        if (transcode != VK_FORMAT_UNDEFINED) {
+            ci.format = transcode;
+            ci.usage &= ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            b->bc_astc_v3 = true;
+        }
+    }
+#endif
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
     extern long long vk_mnow(void);
     extern void vk_mgrow_add(int what, long long since);
     long long mg0 = vk_mnow();
     VkResult r = vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, NULL);
+#ifdef __ANDROID__
+    if (b->bc_astc_v3 && r != VK_SUCCESS) {
+        LOG("[bcn-astc-v3] CPU fallback: ASTC image creation failed (%d, %ux%u)\n", r, tw, th);
+        b->bc_astc_v3 = false;
+        b->bc_astc_v3_disabled = true;
+        ci.format = vf;
+        ci.usage = usage;
+        r = vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, NULL);
+    }
+#endif
     vk_mgrow_add(3, mg0);  // (exec.c MG_IMAGE)
     if (r != VK_SUCCESS) {
         LOG("[vk] image creation failed (%d): nvn fmt %#x %ux%ux%u target %u\n", r, t->format, t->width, t->height, t->depth, t->target);
@@ -697,7 +760,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, NULL));
         depthfmt = false;
     }
-    b->format = vf;
+    b->format = ci.format;
     b->width = tw; b->height = th; b->depth = depth; b->layers = layers; b->levels = levels; b->samples = samples;
     b->aspect = depthfmt ? aspect_of(t->format) : VK_IMAGE_ASPECT_COLOR_BIT;
     b->base_type = type == VK_IMAGE_TYPE_1D ? (layers > 1 ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D)
@@ -761,6 +824,16 @@ static void bc_shadow_destroy(TexBackend *b);
 // at layer (3D: slice z); the decoded size. *decode_ns (when given): the decode's time.
 static uint64_t bc_upload_blocks(VkCommandBuffer cb, TexBackend *b, const uint8_t *blocks, uint32_t wb, uint32_t hb,
                                  uint32_t bsize, uint32_t lv, uint32_t layer, uint32_t z, uint64_t *decode_ns) {
+    uint32_t iw = level_w(b, lv), ih = level_h(b, lv);
+    VkBufferImageCopy rg = {.bufferRowLength = wb * 4, .bufferImageHeight = hb * 4,
+                            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lv, layer, 1}, .imageOffset = {0, 0, (int32_t)z},
+                            .imageExtent = {iw < wb * 4 ? iw : wb * 4, ih < hb * 4 ? ih : hb * 4, 1}};
+    vk_dl_note_upload((void *)b->image, rg.imageExtent.width, rg.imageExtent.height, lv);
+    if (b->bc_astc_v3) {
+        vk_bc_astc_v3_upload(cb, b->image, b->bc_vf, blocks, rg);
+        if (decode_ns) *decode_ns = 0;  // the work is recorded here and executed on the GPU
+        return (uint64_t)wb * hb * 16;
+    }
     uint32_t bpp;
     bc_target(b->bc_vf, &bpp);
     uint64_t out_size = bpp ? (uint64_t)wb * 4 * hb * 4 * bpp : (uint64_t)wb * hb * 16;
@@ -786,11 +859,7 @@ static uint64_t bc_upload_blocks(VkCommandBuffer cb, TexBackend *b, const uint8_
         if (decode_ns) *decode_ns = elapsed;
         if (measure_decode) bench_record(BP_BC_NS, elapsed);
     }
-    uint32_t iw = level_w(b, lv), ih = level_h(b, lv);
-    VkBufferImageCopy rg = {.bufferOffset = s.off, .bufferRowLength = wb * 4, .bufferImageHeight = hb * 4,
-                            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lv, layer, 1}, .imageOffset = {0, 0, (int32_t)z},
-                            .imageExtent = {iw < wb * 4 ? iw : wb * 4, ih < hb * 4 ? ih : hb * 4, 1}};
-    vk_dl_note_upload((void *)b->image, rg.imageExtent.width, rg.imageExtent.height, lv);
+    rg.bufferOffset = s.off;
     vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
     return out_size;
 }
@@ -894,23 +963,39 @@ static void live_remove(TexBackend *b) {
     b->reg = 0;
 }
 
-static TexBackend *tex_backend(NvnTexture *t) {
+static void upload_texture(NvnTexture *t, TexBackend *b);
+
+static TexBackend *tex_backend_for(NvnTexture *t, bool regular_bc) {
     TexBackend *b = t->backend;
     if (b) {
-        if (rs_stale(b)) {  // output resolution changed: reallocate
-            destroy_image(b);
+        bool rebuild = false, restore = false;
+#ifdef __ANDROID__
+        if (regular_bc) {
+            b->bc_astc_v3_disabled = true;
+            rebuild = b->bc_astc_v3 || b->mali_low_scale_mips;
+            restore = rebuild && b->uploaded && !b->pending_rgba;
+        }
+#endif
+        if (rebuild || rs_stale(b)) {
+            destroy_image(b);  // already recorded draws can still use the old view until their submission completes
             create_image(t, b);
+            if (restore) upload_texture(t, b);
         }
         return b;
     }
     vk_collect_dead();
     b = calloc(1, sizeof *b);
     b->rs_group = tex_scale_group(t);
+#ifdef __ANDROID__
+    b->bc_astc_v3_disabled = regular_bc;
+#endif
     create_image(t, b);
     t->backend = b;
     live_add(t, b);
     return b;
 }
+
+static TexBackend *tex_backend(NvnTexture *t) { return tex_backend_for(t, false); }
 
 static void texture_snapshot_forget(TexBackend *b);
 
@@ -1441,8 +1526,9 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
 #ifdef __ANDROID__
     // (low RAM: tex_discard) its guest bytes back to the OS: the whole pages inside it, once its
     // contents are in the image (the copies above took them). Not dynamic, linear, drawn-into or restyled ones.
-    if (tex_discard() && tracked && !b->dynamic && !linear && b->rs_group == RS_NONE && !b->gpu_owned && !b->scalable &&
-        b->tp <= 0 && total >= (64u << 10)) {
+    if (tex_discard() && (!(b->bc_astc_v3 || b->mali_low_scale_mips) || tex_discard_mode() != 2) &&
+        tracked && !b->dynamic && !linear &&
+        b->rs_group == RS_NONE && !b->gpu_owned && !b->scalable && b->tp <= 0 && total >= (64u << 10)) {
         uint64_t lo = (t->addr + 0xFFF) & ~0xFFFull, hi = (t->addr + total) & ~0xFFFull;
         bool zero = tex_discard_mode() == 2;
         static int pageout = 1;  // (MADV_PAGEOUT refused once - EINVAL, an older kernel: MADV_COLD from then on)
@@ -1470,8 +1556,11 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
 static void upload_texture(NvnTexture *t, TexBackend *b) { (void)upload_texture_impl(t, b, false); }
 
 TexBackend *vk_tex(NvnTexture *t, bool for_render) {
-    TexBackend *b = tex_backend(t);
-    if (b->pending_rgba) upload_pending(b);
+    TexBackend *b = tex_backend_for(t, for_render);
+    if (b->pending_rgba) {
+        b = tex_backend_for(t, true);
+        upload_pending(b);
+    }
     if (for_render && !b->gpu_owned && t->addr) {  // (LARECOMP_LOG_STALE_UPLOAD: textures uploaded before, over it)
         static int on = -1, n;
         if (on < 0) on = getenv("LARECOMP_LOG_STALE_UPLOAD") != NULL;
@@ -1503,7 +1592,14 @@ TexBackend *vk_tex(NvnTexture *t, bool for_render) {
     return b;
 }
 
-void renderer_mark_gpu_owned(NvnTexture *t) { tex_backend(t)->gpu_owned = true; }
+TexBackend *vk_tex_for_copy(NvnTexture *t) {
+#ifdef __ANDROID__
+    tex_backend_for(t, true);
+#endif
+    return vk_tex(t, false);
+}
+
+void renderer_mark_gpu_owned(NvnTexture *t) { tex_backend_for(t, true)->gpu_owned = true; }
 bool renderer_is_gpu_owned(NvnTexture *t) { return tex_backend(t)->gpu_owned; }
 
 bool renderer_texture_scalable(NvnTexture *t) { return tex_backend(t)->scalable; }
@@ -1619,7 +1715,15 @@ static VkFormat view_format(VkFormat base_fmt, VkFormat bc_vf, VkImageAspectFlag
         VkFormat vf = fmt_of(v->format).vf;
         if (vk_format(t->format) == base_fmt) fmt = vf;  // (fallback images keep their own format)
 #ifdef __ANDROID__
-        else if (bc_vf && is_bc(vf)) { uint32_t bpp; fmt = bc_target(vf, &bpp); }  // (decoded BC: its sRGB / UNORM view)
+        else if (bc_vf && is_bc(vf)) {
+            if (vk_bc_astc_v3_color_format(bc_vf) && vk_bc_astc_v3_is_format(base_fmt)) {
+                VkFormat transcode = vk_bc_astc_v3_color_format(vf);
+                if (transcode) fmt = transcode;
+            } else {
+                uint32_t bpp;
+                fmt = bc_target(vf, &bpp);
+            }
+        }
 #endif
         if (fixed_fmt && fmt != base_fmt && fmt != view_alt) {  // (not in its format list: create_image)
             if (warn) {
@@ -1992,7 +2096,11 @@ void vk_bc_shadows_resolve(NvnTexture *const *targets, const NvnTextureView *vie
 // before the texture becomes the GPU's. BOTW fills its 32x32x32 noise volume on the CPU and draws the mips from it (then
 // compresses it to BC4); never uploaded, it stayed zero - the fast-travel dissolve without its noise.
 void vk_tex_upload_for_mips(NvnTexture *t) {
+#ifdef __ANDROID__
+    TexBackend *b = tex_backend_for(t, true);
+#else
     TexBackend *b = t->backend;
+#endif
     if (b && (b->gpu_owned || b->uploaded)) return;
     static int nlog;
     if (nlog++ < 8) LOG("[vk] %ux%ux%u (nvn %#x) first drawn into at a level past 0: its CPU contents uploaded first\n",
@@ -2006,7 +2114,7 @@ void vk_tex_upload_for_mips(NvnTexture *t) {
 // Called once b->gpu_owned is set so tex_discard leaves guest pages alone; if never uploaded, uses s->upload, and if
 // already sampled (`b->uploaded`) with a subsequent CPU write before becoming gpu_owned, re-uploads in order on s->main.
 bool vk_tex_upload_for_load(NvnTexture *t) {
-    TexBackend *b = tex_backend(t);
+    TexBackend *b = tex_backend_for(t, true);
     extern uint64_t prof_up_ns;
     uint64_t t0 = prof_up_ns != ~0ull ? SDL_GetTicksNS() : 0;
     bool did = upload_texture_impl(t, b, true);
