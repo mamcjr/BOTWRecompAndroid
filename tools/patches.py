@@ -134,59 +134,104 @@ PATCHES_190[0x7000eb4a44] = _persp_matrix_182
 PATCHES_190[0x7000eb4a28] = _persp_get_aspect_182
 
 
-# A stale actor (SavageWindRecomp's, MIT: Revivedx bc6031e, its #391 #393): the game's target manager (the Sheikah
-# Slate's magnesis and camera targets) keeps a pointer to an actor that is already gone. The helper that asks an actor
-# for its link (1.9.0 0x700120bc40: actor + 0x570, then + 0x88) got a freed pointer - here #415 #596, "accessing
-# 0x...3f800570 in the game's code" at main+120bc44: two floats 1.0 where the actor was, plus 0x570 - and one inline copy
-# of it (1.9.0 0x7000dea400, the camera target) an actor whose + 0x570 is null (accessing 0x88). Both now treat such an
-# actor as none: the helper answers 0, the inline copy leaves its function by the path of "no target". An actor, and its
-# link, are in the guest window (rt.h: GUEST_LO .. + 0x320000000; the address below moves with it, gen.py rebase_patch).
-# The link's + 0x88 too, when it isn't null (null already reads as zero there: the null page): #401's 0.5.0 crash had a
-# link inside the window - into the game's code - whose + 0x88 was two instructions (aa1f03e0d65f03c0), and the next
-# function (1.9.0 0x70014c1850) read + 0x760 of that.
-_IN_WINDOW = '(%s - 0x7000000000ull < 0x320000000ull)'
+# A stale actor (SavageWindRecomp's, MIT: Revivedx bc6031e, 3fd31e5 and d13afb5, its #391 #393 #766 #1011 #1130): the
+# game's target manager (the Sheikah Slate's magnesis and camera targets) keeps a pointer to an actor that is already
+# gone. The helper that asks an actor for its link (1.9.0 0x700120bc40: actor + 0x570, then + 0x88) got a freed pointer -
+# here #415 #596, "accessing 0x...3f800570 in the game's code" at main+120bc44: two floats 1.0 where the actor was, plus
+# 0x570 - and one inline copy of it (1.9.0 0x7000dea400, the camera target) an actor whose + 0x570 is null (accessing
+# 0x88). The same two loads sit in a second copy of the helper, in the actor's kind and in four checks of an actor's
+# flag by name, and an AI message goes to a link whose actor is null. All of them now treat such an actor as none.
+# The check is the runtime's rt_actor_link_valid (hle/framepace.c, SavageWind's): the actor, its link (+ 0x570) and the
+# link's + 0x88 each 8-aligned and inside the game's heap. Not only outside the guest window: #401's 0.5.0 crash had a
+# link inside it - into the game's code - whose + 0x88 was two instructions (aa1f03e0d65f03c0).
+# The sites are found by their words (SavageWind's tools/game_sites.py patterns, each unique in 1.9.0 and in 1.8.2:
+# docs/ANALISE-PORTS-2026-11-29.md); runtime/native.c has the same fixes for Native mode.
 
 
-def _stale(reg):  # C: true when the actor in `reg` (or its link, or the link's + 0x88) is no object
-    return ('({ uint64_t sa_ = %s, sl_, so_; !%s || (sl_ = LD64(sa_ + 0x570ull), !%s) || '
-            '((so_ = LD64(sl_ + 0x88ull)) && !%s); })'
-            % (reg, _IN_WINDOW % 'sa_', _IN_WINDOW % 'sl_', _IN_WINDOW % 'so_'))
+def _w(gen, a):
+    return struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
 
 
-def _stale_actor_helper(gen, a):
-    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
-    assert w & 0xff00001f == 0xb4000000, hex(w)  # cbz x0, <ret>
-    nxt = struct.unpack_from('<I', gen.nso.image, a + 4 - gen.base)[0]
-    assert nxt == 0xf942b808, hex(nxt)  # ldr x8, [x0, #0x570]
-    target = a + (((w >> 5) & 0x7ffff) - (1 << 19 if w >> 23 & 1 else 0)) * 4
-    return ('{ extern void rt_stale_actor(void); '
+def _imm19(a, w):  # the target of a cbz / cbnz / b.cond at a
+    return a + (((w >> 5) & 0x7ffff) - (1 << 19 if w >> 23 & 1 else 0)) * 4
+
+
+def _stale_actor_cbz(gen, a, clear_x0):
+    w = _w(gen, a)
+    assert w & 0xff00001f == 0xb4000000, hex(w)  # cbz x0, <none>
+    assert _w(gen, a + 4) == 0xf942b808, hex(_w(gen, a + 4))  # ldr x8, [x0, #0x570]
+    target = _imm19(a, w)
+    clear = 'c->x[0] = 0; ' if clear_x0 else ''
+    return ('{ extern int rt_actor_link_valid(uint64_t); '
             f'if (!c->x[0]) goto L_{target:x}; '
-            f'if ({_stale("c->x[0]")}) '
-            f'{{ rt_stale_actor(); c->x[0] = 0; goto L_{target:x}; }} }}'
+            f'if (!rt_actor_link_valid(c->x[0])) {{ {clear}goto L_{target:x}; }} }}'
             f'  /* {a:#x}: cbz x0 (a stale actor: none; tools/patches.py) */')
 
 
-def _stale_actor_target(gen, a):
-    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
-    assert w == 0xf942ba68, hex(w)  # ldr x8, [x19, #0x570]
-    # the epilogue of "no target": the fall-through of the cbnz x19 that jumps to this code (the function's early exit)
-    exit_at = None
+def _stale_actor_helper(gen, a):  # (answers 0: the cbz's target is the ret)
+    return _stale_actor_cbz(gen, a, True)
+
+
+def _stale_actor_kind(gen, a):  # (the cbz's target answers for no actor itself)
+    return _stale_actor_cbz(gen, a, False)
+
+
+def _stale_target_exit(gen, a):  # the epilogue of "no target": the fall-through of the cbnz x19 that jumps to this code
     for b in range(a - 4, a - 0x80, -4):
-        if struct.unpack_from('<I', gen.nso.image, b - gen.base)[0] & 0xff00001f == 0xb5000013:  # cbnz x19
-            exit_at = b + 4
-            break
-    assert exit_at, 'stale actor target: no cbnz x19 above %#x' % a
-    return ('{ extern void rt_stale_actor(void); '
-            f'if ({_stale("c->x[19]")}) '
-            f'{{ rt_stale_actor(); goto L_{exit_at:x}; }} '
+        if _w(gen, b) & 0xff00001f == 0xb5000013:  # cbnz x19
+            return b + 4
+    raise AssertionError('stale actor target: no cbnz x19 above %#x' % a)
+
+
+def _stale_flag_false(gen, a):  # the nearest `mov w0, wzr; b <epilogue>` of the function: its "no such flag"
+    for d in sorted(range(-0x80, 0x84, 4), key=abs):
+        b = a + d
+        if _w(gen, b) == 0x2a1f03e0 and _w(gen, b + 4) & 0xfc000000 == 0x14000000:  # mov w0, wzr; b
+            return b
+    raise AssertionError('stale actor flag: no "mov w0, wzr; b" near %#x' % a)
+
+
+def _stale_link_load(exit_at, a, what):
+    return ('{ extern int rt_actor_link_valid(uint64_t); '
+            f'if (!rt_actor_link_valid(c->x[19])) goto L_{exit_at:x}; '
             'c->x[8] = LD64(c->x[19] + 0x570ull); }'
-            f'  /* {a:#x}: ldr x8, [x19, #0x570] (a stale camera target: none; tools/patches.py) */')
+            f'  /* {a:#x}: ldr x8, [x19, #0x570] (a stale {what}: none; tools/patches.py) */')
 
 
-PATCHES_190[0x700120bc40] = _stale_actor_helper
-PATCHES_190[0x7000dea400] = _stale_actor_target
-PATCHES_182[0x70010f7eb0] = _stale_actor_helper  # (tools/port_addrs.py from 1.9.0's; 1.6.0 / 1.0.0: no unique match)
-PATCHES_182[0x7000cd7160] = _stale_actor_target
+def _stale_actor_target(gen, a):
+    assert _w(gen, a) == 0xf942ba68, hex(_w(gen, a))  # ldr x8, [x19, #0x570]
+    return _stale_link_load(_stale_target_exit(gen, a), a, 'camera target')
+
+
+def _stale_actor_flag(gen, a):
+    assert _w(gen, a) == 0xf942ba68, hex(_w(gen, a))  # ldr x8, [x19, #0x570]
+    return _stale_link_load(_stale_flag_false(gen, a), a, "actor's flag")
+
+
+def _stale_actor_ai_msg(gen, a):  # an AI message to a link whose actor is null: not sent (the function's false)
+    assert _w(gen, a) == 0xf942f834, hex(_w(gen, a))  # ldr x20, [x1, #0x5f0]
+    assert _w(gen, a + 4) == 0x3900501f, hex(_w(gen, a + 4))  # strb wzr, [x0, #0x14]
+    w = _w(gen, a + 0xc)
+    assert w & 0xff00001f == 0xb4000015, hex(w)  # cbz x21, <false>
+    return (f'{{ if (!c->x[1]) {{ ST8(c->x[0] + 0x14ull, 0); goto L_{_imm19(a + 0xc, w):x}; }} '
+            'c->x[20] = LD64(c->x[1] + 0x5f0ull); }'
+            f'  /* {a:#x}: ldr x20, [x1, #0x5f0] (an AI message to no actor: none; tools/patches.py) */')
+
+
+STALE_ACTOR_SITES = {  # name: (1.9.0, 1.8.2) - runtime/native.c has the same table
+    'helper': (0x700120bc40, 0x70010f7eb0, _stale_actor_helper),
+    'helper2': (0x700120c740, 0x70010f89b0, _stale_actor_helper),
+    'kind': (0x700120ccdc, 0x70010f8f4c, _stale_actor_kind),
+    'target': (0x7000dea400, 0x7000cd7160, _stale_actor_target),
+    'flag': (0x700120c780, 0x70010f89f0, _stale_actor_flag),
+    'flag2': (0x700120c7f0, 0x70010f8a60, _stale_actor_flag),
+    'flag3': (0x700120c80c, 0x70010f8a7c, _stale_actor_flag),
+    'flag4': (0x700120c830, 0x70010f8aa0, _stale_actor_flag),
+    'ai_msg': (0x7000bbb670, 0x7000aa8160, _stale_actor_ai_msg),
+}
+for _a190, _a182, _f in STALE_ACTOR_SITES.values():
+    PATCHES_190[_a190] = _f
+    PATCHES_182[_a182] = _f
 
 
 def patches_for(build_id):

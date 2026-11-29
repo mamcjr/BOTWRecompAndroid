@@ -814,3 +814,7 @@
  "Sombras"},
 {"The game's shadows: of the sun, of Link and of everything around. Off: none are drawn - the picture is flatter and evenly lit, for a little less GPU work each frame; only worth it on a phone at its limit. Applies at once.",
  "As sombras do jogo: do sol, do Link e de tudo ao redor. Desligado: nenhuma é desenhada - a imagem fica mais chapada e iluminada por igual, e a GPU trabalha um pouco menos a cada quadro; só compensa num celular no limite. Vale na hora."},
+{"its own code (exefs modules)",
+ "código próprio (módulos exefs)"},
+{"This mod brings code of its own (exefs subsdk modules) made for the Switch's game code. Most of those, like performance mods (BOTW Optimizer), don't work with the recompiled game and stop it after Play. Turn it on only for a mod made to work here. While it is off, the mod's exefs patches are left out too. Applies when the game starts again (the game code may be built again).",
+ "Este mod traz código próprio (módulos subsdk do exefs) feito para o código do jogo no Switch. A maioria deles, como mods de desempenho (BOTW Optimizer), não funciona com o jogo recompilado e o trava depois de Jogar. Ligue só para um mod feito para funcionar aqui. Enquanto estiver desligado, os patches do exefs do mod também ficam de fora. Vale na próxima vez que o jogo iniciar (o código do jogo pode ser compilado de novo)."},

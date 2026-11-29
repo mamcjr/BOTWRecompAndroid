@@ -2413,7 +2413,10 @@ bool vk_driver_is_radv(void) {
     return r > 0;
 }
 
-// ARM Mali proprietary driver (or vendor 0x13B5 when driverID is unset, e.g. Vulkan 1.1).
+// ARM Mali proprietary driver (or vendor 0x13B5 when driverID is unset, e.g. Vulkan 1.1). ARM's vendor id too: Huawei's
+// Maleoon driver (vendor 0x19e5) reports VK_DRIVER_ID_ARM_PROPRIETARY (driver-id 9) on a GPU of its own, and took
+// Mali's paths - in-place target reads on Automatic among them, after which the 920C crashed in the driver at the next
+// vkCmdBeginRendering whatever the depth format (#240, its four 0.5.3 logs; #301 likely the same).
 bool vk_driver_is_mali(void) {
     static _Atomic int m = -1;
     int cur = atomic_load_explicit(&m, memory_order_relaxed);
@@ -2423,7 +2426,7 @@ bool vk_driver_is_mali(void) {
             VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
             vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
         }
-        cur = (d.driverID == VK_DRIVER_ID_ARM_PROPRIETARY || (!d.driverID && g_vk.props.vendorID == 0x13B5)) ? 1 : 0;
+        cur = g_vk.props.vendorID == 0x13B5 && (d.driverID == VK_DRIVER_ID_ARM_PROPRIETARY || !d.driverID) ? 1 : 0;
         atomic_store_explicit(&m, cur, memory_order_relaxed);
     }
     return cur >= 0 ? cur > 0 : g_vk.props.vendorID == 0x13B5;

@@ -12,6 +12,8 @@
 typedef struct {
     char name[96];  // its folder's name
     bool on;
+    bool modules;   // it brings modules of its own: exefs/subsdk1-9 (code mods: runtime/codemods.h)
+    bool code;      // ...and they're loaded: off unless the player turns them on (mods_code; #602)
 } ModInfo;
 
 // The mods in mods/ (sorted by name), up to max - a folder with romfs/ or exefs/ (code mods: runtime/codemods.h)
@@ -20,6 +22,12 @@ int mods_list(ModInfo *out, int max);
 bool mods_base(const char *name, char *out, size_t cap);
 // Turns one on or off (botwrecompandroid.ini: settings_save after)
 void mods_set(const char *name, bool on);
+// Lets a mod's own modules (exefs/subsdkN) load, or not (botwrecompandroid.ini mods_code: settings_save after). Off by
+// default: most of them are made for the Switch's game code (exlaunch hooks into it - BOTW Optimizer...), and loaded
+// with the recompiled game they stop it after Play (#602, ended at "init subsdk3")
+void mods_set_code(const char *name, bool on);
+// An exefs file name that is an extra module: subsdk1 to subsdk9 (subsdk0 is the game's own)
+bool mods_module_file(const char *file);
 // The game opens its RomFS: the files of the mods that are on, looked up by mods_romfs_override from then on
 void mods_scan(void);
 // Host path of the file replacing RomFS file `path` ("regionUS/USen/message/System.msbt"): the first mod that's on (by

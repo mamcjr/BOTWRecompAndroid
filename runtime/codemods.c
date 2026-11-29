@@ -140,6 +140,10 @@ void codemods_find(const char *main_path, CodeMods *out) {
     char bid[65];
     for (int i = 0; i < 32; i++) snprintf(bid + 2 * i, 3, "%02x", h[0x40 + i]);
     uint64_t hash = 0xcbf29ce484222325ull;
+    // what was left out, logged with the rest (once per change: the start screen asks every frame)
+    char skipped[8][1200];
+    int nskip = 0;
+    uint64_t skip_sig = 0xcbf29ce484222325ull;
     ModInfo m[MODS_MAX];
     int n = mods_list(m, MODS_MAX);
     for (int i = 0; i < n; i++) {
@@ -156,6 +160,22 @@ void codemods_find(const char *main_path, CodeMods *out) {
             if (e->d_name[0] != '.') snprintf(names[nn++], sizeof names[0], "%s", e->d_name);
         closedir(d);
         qsort(names, nn, sizeof names[0], by_str);  // (the same order every time: the fingerprint too)
+        // A mod with modules of its own (subsdkN) only when the player turned its code on (Mods page; #602): most are
+        // made for the Switch's game code - BOTW Optimizer's subsdk3 stopped the game after Play, at "init subsdk3".
+        // Its patches for main are left out with them: they are what jumps into those modules (exlaunch hooks).
+        if (m[i].modules && !m[i].code) {
+            for (int k = 0; k < nn; k++) {
+                const char *f = names[k];
+                bool is_mod = mods_module_file(f);
+                if (!is_mod && !ips_for(f, bid)) continue;
+                skip_sig = fnv(skip_sig, f, strlen(f) + 1);
+                if (nskip < 8)
+                    snprintf(skipped[nskip++], sizeof skipped[0], "%s %s/%s skipped (the mod's own code is off: Mods > %s)",
+                             is_mod ? "module" : "patch", dir, f, m[i].name);
+            }
+            skip_sig = fnv(skip_sig, m[i].name, strlen(m[i].name) + 1);
+            continue;
+        }
         for (int k = 0; k < nn; k++) {
             const char *f = names[k];
             char path[1400];
@@ -164,7 +184,7 @@ void codemods_find(const char *main_path, CodeMods *out) {
                 if (out->nips == CODEMODS_IPS_MAX) { LOG("[codemods] %s: too many patches, left out\n", path); continue; }
                 snprintf(out->ips[out->nips++], sizeof out->ips[0], "%s", path);
                 hash = hash_file(hash, f, path);
-            } else if (!strncmp(f, "subsdk", 6) && isdigit((unsigned char)f[6]) && !f[7] && f[6] != '0') {
+            } else if (mods_module_file(f)) {
                 bool dup = false;
                 for (int j = 0; j < out->nmod; j++) dup |= !strcmp(out->mod_name[j], f);
                 if (dup || out->nmod == CODEMODS_MOD_MAX || !codemods_module_size(path)) {
@@ -182,11 +202,13 @@ void codemods_find(const char *main_path, CodeMods *out) {
     }
     if (out->nips || out->nmod) out->hash = hash ? hash : 1;
     static uint64_t logged = 1;  // (once per change: the start screen asks every frame)
-    if (logged != out->hash) {
-        logged = out->hash;
+    uint64_t now = out->hash ^ (nskip ? skip_sig : 0);
+    if (logged != now) {
+        logged = now;
         LOG("[codemods] %d mods in mods/: %d patches for main, %d modules\n", n, out->nips, out->nmod);
         for (int i = 0; i < out->nips; i++) LOG("[codemods]   patch %s\n", out->ips[i]);
         for (int i = 0; i < out->nmod; i++) LOG("[codemods]   module %s\n", out->mod_path[i]);
+        for (int i = 0; i < nskip; i++) LOG("[codemods] %s\n", skipped[i]);
     }
 }
 #else
