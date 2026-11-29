@@ -3162,6 +3162,8 @@ bool coop_net_env_config(CoopNetConfig *c) {
     const char *code = getenv("SAVAGEWIND_COOP_CODE"), *name = getenv("SAVAGEWIND_COOP_NAME");
     if (code) snprintf(c->code, sizeof c->code, "%s", code);
     if (name) snprintf(c->name, sizeof c->name, "%s", name);
+    const char *room = getenv("SAVAGEWIND_COOP_ROOM");  // (a host's room name in the LAN list: tools/coop_bot -r)
+    if (room && !join) coop_name_clean(room, c->room_name);
     return true;
 }
 

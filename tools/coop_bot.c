@@ -7,8 +7,9 @@
 //     -c  the room code (SAVAGEWIND_COOP_CODE of the host)       -n  the bot's player name (default "Bot")
 //     -f  the player id to copy (default 0: the host)             -x/-z  offset in metres (default 1.5 / 0)
 //     -d  delay in game frames, 30 a second (default 15)          -t  stop after this many seconds (default: never)
-//   coop_bot -H PORT [-c CODE] [-n NAME] [-t SECONDS]: hosts a room and walks a 3 m circle around the origin (area 1),
-//     state only - the bot's own self-test: a second bot joined to it on 127.0.0.1 copies it.
+//   coop_bot -H PORT [-c CODE] [-n NAME] [-r ROOM] [-t SECONDS]: hosts a room and walks a 3 m circle around the origin
+//     (area 1), state only - the bot's own self-test: a second bot joined to it on 127.0.0.1 copies it; a phone on
+//     the same Wi-Fi lists it (under ROOM, else the bot's name) and can join it.
 //   coop_bot -D [-t SECONDS]: only listens for LAN room beacons (default 5 s) and prints the rooms it hears (one line a
 //     second); exit code 0 when at least one was heard, 1 otherwise.
 // A guest whose name another player in the room already uses is refused by the host: the bot prints the reason and
@@ -45,7 +46,7 @@ void plat_multicast_lock(bool on) { (void)on; }
 static double now_s(void) { return plat_now_ns() * 1e-9; }
 
 int main(int argc, char **argv) {
-    const char *peer = NULL, *code = "", *name = "Bot", *host_port = NULL;
+    const char *peer = NULL, *code = "", *name = "Bot", *host_port = NULL, *room = NULL;
     int follow = 0, delay = 15;
     float dx = 1.5f, dz = 0;
     double seconds = 0, hold = 0;
@@ -65,6 +66,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-t")) seconds = atof(v);
         else if (!strcmp(a, "-s")) hold = atof(v);
         else if (!strcmp(a, "-H")) host_port = v;
+        else if (!strcmp(a, "-r")) room = v;
         else { fprintf(stderr, "coop_bot: unknown option %s\n", a); return 2; }
     }
     if (discover) {  // (listen for room beacons only: the co-op network itself does not start)
@@ -102,6 +104,8 @@ int main(int argc, char **argv) {
     }
     setenv("SAVAGEWIND_COOP_CODE", code, 1);
     setenv("SAVAGEWIND_COOP_NAME", name, 1);
+    if (room) setenv("SAVAGEWIND_COOP_ROOM", room, 1);
+    else unsetenv("SAVAGEWIND_COOP_ROOM");
     signal(SIGINT, on_signal), signal(SIGTERM, on_signal);
     coop_net_init();
     if (!coop_net_on()) { fprintf(stderr, "coop_bot: the network did not start\n"); return 1; }
