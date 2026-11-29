@@ -1,0 +1,64 @@
+name: Mali experimental APK
+
+on:
+  push:
+    branches: [mali-optimization]
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: '4'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android build tools
+        run: |
+          sdkmanager --install 'platforms;android-36' 'build-tools;36.0.0' 'ndk;30.0.16248370' 'cmake;3.30.4'
+          echo "ANDROID_NDK_LINUX=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/cmake/3.30.4/bin" >> "$GITHUB_PATH"
+      - name: Cache Android native dependencies
+        id: deps
+        uses: actions/cache@v4
+        with:
+          path: android/deps/out
+          key: android-arm64-ndk30-${{ runner.os }}-${{ hashFiles('android/deps/*.sh', 'android/deps/*.patch', 'android/gen/**') }}
+      - name: Build Android native dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: |
+          bash android/deps/build_deps.sh
+          bash android/deps/build_ffmpeg.sh
+          bash android/deps/build_gen_deps.sh
+      - name: Build experimental APK
+        working-directory: android/botwrecompandroid
+        run: bash gradlew --no-daemon assembleDebug -PbotwMaliExperimental=true
+      - name: Verify APK and record build identity
+        run: |
+          apk=android/botwrecompandroid/app/build/outputs/apk/debug/app-debug.apk
+          dest=mali-apk
+          mkdir "$dest"
+          cp "$apk" "$dest/BOTWRecomp-Mali-experimental.apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
+          unzip -Z1 "$apk" > "$RUNNER_TEMP/mali-apk-files.txt"
+          for entry in lib/arm64-v8a/libmain.so lib/arm64-v8a/libzig.so lib/arm64-v8a/libpymain.so lib/arm64-v8a/libunicorn.so assets/gen.id; do
+            grep -Fx "$entry" "$RUNNER_TEMP/mali-apk-files.txt"
+          done
+          cd "$dest"
+          sha256sum BOTWRecomp-Mali-experimental.apk > SHA256SUMS
+          git rev-parse HEAD > COMMIT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BOTWRecomp-Mali-experimental
+          path: mali-apk/
+          if-no-files-found: error
+          retention-days: 14
