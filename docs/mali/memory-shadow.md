@@ -14,6 +14,10 @@ O corte de mip vale para novas alocações. Ajuste a escala e reabra o processo 
 
 A otimização da terceira cascata parte de uma [identificação já documentada no projeto](../OTIMIZACOES-ADRENO750-2026-11.md). Ela preserva as dimensões físicas e a quantidade de camadas do alvo, de modo que as coordenadas e os descritores usados pelo shader continuam válidos. As outras versões do jogo mantêm as três cascatas.
 
+## APK experimental
+
+O GitHub Actions compilou e verificou a assinatura e os componentes ARM64 do APK `0.5.3-beta-mali-memory-shadow-mips`, no commit `d6ea69905f39d1fe7733369501025500b1473b89`. O ZIP contém o APK, `SHA256SUMS` e `COMMIT`. [Artefato do Actions](https://github.com/VictorGNW/BOTWRecompAndroid/actions/runs/46236248743/artifacts/15299597810).
+
 ## Comparação no aparelho
 
 Mantenha o mesmo save, câmera e configurações com **Sombras ligadas**. Use o mesmo APK em todos os testes. Altere um controle por rodada, iniciando o processo novamente para aplicar:
