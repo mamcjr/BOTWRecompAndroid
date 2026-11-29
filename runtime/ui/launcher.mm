@@ -126,6 +126,18 @@ static std::string tag_label(const std::string &t, bool with_word) {
 static std::string g_update_tag;  // a newer release's tag (g_update_lock)
 static pthread_mutex_t g_update_lock = PTHREAD_MUTEX_INITIALIZER;
 
+#ifdef __ANDROID__
+// This app's releases: "v0.5.3-beta" (its versionName "0.5.3-beta"); -1 for anything else
+static long long app_tag_rank(const std::string &t) {
+    int a, b, c;
+    const char *s = t.c_str() + (t.size() > 1 && t[0] == 'v' ? 1 : 0);
+    if (sscanf(s, "%d.%d.%d", &a, &b, &c) != 3 || a < 0 || b < 0 || c < 0 || b >= 4096 || c >= 4096) return -1;
+    return ((long long)a << 24) + ((long long)b << 12) + c;
+}
+static bool banner_fetch(const std::string &url, const std::string &dst, int max_bytes);  // (below)
+static std::string app_version();
+#endif
+
 static void *update_thread(void *) {
     std::string body;
     if (const char *t = getenv("LARECOMP_UPDATE_TAGS")) {  // (test) "beta_2,v1.0.0": these releases, no network
@@ -135,6 +147,12 @@ static void *update_thread(void *) {
             p = c ? c + 1 : p + strlen(p);
         }
     } else {
+#ifdef __ANDROID__
+        // (the activity's download: no curl on a phone; GitHub's API wants a User-Agent, which it sends)
+        std::string out = std::string(rt_data_root()) + "/cache/releases.json";
+        mkdir((std::string(rt_data_root()) + "/cache").c_str(), 0755);
+        if (!banner_fetch(RELEASES_URL, out, 4 << 20)) return NULL;
+#else
 #ifdef _WIN32
         const char *sr = getenv("SystemRoot");
         std::string curl = std::string(sr ? sr : "C:\\Windows") + "\\System32\\curl.exe";
@@ -147,6 +165,7 @@ static void *update_thread(void *) {
                             "-A", "BOTWRecompAndroid/" LARECOMP_VERSION, RELEASES_URL, NULL};
         PlatProc p = plat_spawn(av, out.c_str(), false);
         if (!p || plat_proc_wait(p, true) != 0) { remove(out.c_str()); return NULL; }
+#endif
         if (FILE *f = fopen(out.c_str(), "rb")) {
             char buf[8192];
             size_t n;
@@ -156,12 +175,19 @@ static void *update_thread(void *) {
         remove(out.c_str());
     }
     std::string best;
+#ifdef __ANDROID__
+    auto rank = app_tag_rank;  // (against this app's own version, not the PC's tags)
+    long long best_rank = app_tag_rank(app_version());
+    if (best_rank < 0) return NULL;  // (a build without a version: nothing to compare)
+#else
+    auto rank = tag_rank;
     long long best_rank = tag_rank(LARECOMP_VERSION);
+#endif
     for (size_t at = 0; (at = body.find("\"tag_name\"", at)) != std::string::npos;) {
         size_t q1 = body.find('"', body.find(':', at) + 1), q2 = q1 == std::string::npos ? q1 : body.find('"', q1 + 1);
         if (q2 == std::string::npos) break;
         std::string tag = body.substr(q1 + 1, q2 - q1 - 1);
-        if (tag_rank(tag) > best_rank) best_rank = tag_rank(tag), best = tag;
+        if (rank(tag) > best_rank) best_rank = rank(tag), best = tag;
         at = q2;
     }
     if (!best.empty()) fprintf(stderr, "[launcher] update available: %s (this build %s)\n", best.c_str(), LARECOMP_VERSION);
@@ -2125,15 +2151,17 @@ static void home_carousel(ImVec2 p, float w, bool draw_only_measure, float *out_
     char title[160];
     snprintf(title, sizeof title, tr("Version %s is available."), tag_label(upd, false).c_str());
     const char *body = tr("See what changed and download the latest version.");
-    if (shown == BANNER) main_h = img_h + 2 * 15 * k + size(F_SESSION) * 1.2f + 7 * k + size(F_BUTTON) * 1.2f;
-    else {
+    // (each slide's own height; the card takes the tallest present, so it doesn't jump when the slides turn, and the
+    // shorter one's content sits in its middle - the preview's justify-content: center)
+    float banner_h = img_h + 2 * 15 * k + size(F_SESSION) * 1.2f + 7 * k + size(F_BUTTON) * 1.2f, update_h;
+    {
         SizeOverride so(10);
-        main_h = pad + size(F_SECTION);
+        update_h = pad + size(F_SECTION);
     }
-    if (shown == UPDATE)
-        main_h += 14 * k + text_size(F_PROMO_TITLE, title, w - 2 * pad, 1.2f).y + 10 * k +
-                  text_size(F_HELP, body, w - 2 * pad, 1.5f).y + 16 * k + 48 * k + pad;
-    main_h = fmaxf(258 * k, main_h);
+    update_h += 14 * k + text_size(F_PROMO_TITLE, title, w - 2 * pad, 1.2f).y + 10 * k +
+                text_size(F_HELP, body, w - 2 * pad, 1.5f).y + 16 * k + 48 * k + pad;
+    main_h = 258 * k;
+    for (int i = 0; i < n; i++) main_h = fmaxf(main_h, slides[i] == BANNER ? banner_h : update_h);
     float nav_h = n > 1 ? 48 * k : 0, h = main_h + nav_h;
     *out_h = h;
     if (draw_only_measure) return;
@@ -2173,7 +2201,7 @@ static void home_carousel(ImVec2 p, float w, bool draw_only_measure, float *out_
         float s = fminf(img_w / g_banner_w, img_h / g_banner_h), bw = g_banner_w * s, bh = g_banner_h * s;
         ImVec2 i0(a.x + (img_w - bw) * 0.5f, a.y + (img_h - bh) * 0.5f);
         dl->AddImage(BANNER_TEXID, i0, ImVec2(i0.x + bw, i0.y + bh));
-        float y = a.y + img_h + 15 * k + (main_h - (img_h + 2 * 15 * k + size(F_SESSION) * 1.2f + 7 * k + size(F_BUTTON) * 1.2f)) * 0.5f;
+        float y = a.y + img_h + 15 * k + (main_h - banner_h) * 0.5f;
         {
             SizeOverride so(13);
             text(dl, F_SESSION, ImVec2(a.x + 18 * k, y), UI_RGBA(0xB7, 0xC7, 0xB7, 0xFF), tr("Made with the community's support"));
@@ -2185,7 +2213,7 @@ static void home_carousel(ImVec2 p, float w, bool draw_only_measure, float *out_
         text(dl, F_BUTTON, ImVec2(a.x + 18 * k, y), col::gold, cta);
         icon(dl, I_ARROW_OUT, ImVec2(a.x + 18 * k + cw + 8 * k + 9 * k, y + size(F_BUTTON) * 0.5f), 18);
     } else {
-        float y = a.y + pad, x = a.x + pad, tw = w - 2 * pad;
+        float y = a.y + pad + (main_h - update_h) * 0.5f, x = a.x + pad, tw = w - 2 * pad;
         {
             SizeOverride so(10);
             y += text(dl, F_SECTION, ImVec2(x, y), col::gold_text, ui_upper(tr("New version")).c_str(), 0, 0, 1.7f);
@@ -2497,10 +2525,9 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
 extern "C" void launcher_run(const char *root) {
     g_root = root;
     g_start_screen = 1;
-    static bool update_checked;  // (once per launch, not again after a "Title screen" reboot)
-#ifdef __ANDROID__
-    update_checked = true;  // (the PC releases: not for this app, and no curl on the phone)
-#endif
+    // (once per launch, not again after a "Title screen" reboot; on Android this app's own releases, for the start
+    // screen's carousel)
+    static bool update_checked;
     if (!update_checked && !getenv("LARECOMP_NO_UPDATE_CHECK")) {
         update_checked = true;
         pthread_t t;
