@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 
-#define COOP_OVERLAY_VERSION "android-p3-1"
+#define COOP_OVERLAY_VERSION "android-p3-2"  // (p3-2: the armor puppets get their real armor's physics: hair and cloth)
 
 // Reads one RomFS file by path ("Pack/TitleBG.pack"); returns malloc'd bytes (*n) or NULL.
 typedef uint8_t *(*CoopRomRead)(void *ud, const char *path, size_t *n);

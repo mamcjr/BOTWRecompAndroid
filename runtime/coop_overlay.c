@@ -703,8 +703,37 @@ done:
 }
 
 // ------------------------------------------------------------------ armor puppet pack (slim: no Actor/AS files)
+// The real armor's physics on its puppet: its PhysicsUser and the files under Actor/Physics/ and Physics/ (the cloth,
+// .hkcl - Link's hair, hoods, capes - and the support bones, .bphyssb), so the hair moves in the wind on the other
+// players' Links as on ours (2026-11-28). No physics, or none to copy: the puppet keeps stole's (none).
+static bool puppet_physics(Err *e, SarcArchive *real, const char *real_name, AampObj *t, SarcArchive *pack) {
+    char path[256];
+    snprintf(path, sizeof path, "Actor/ActorLink/%s.bxml", real_name);
+    SarcFile *f = sarc_find(real, path);
+    Aamp rl = {0};
+    if (!f || !aamp_read(f->data, f->size, &rl)) return true;
+    AampObj *rt = aamp_obj_get(&rl.root, botw_name_hash("LinkTarget"));
+    AampParam *pu = rt ? aamp_param_get(rt, botw_name_hash("PhysicsUser")) : NULL;
+    AampParam *mine = aamp_param_get(t, botw_name_hash("PhysicsUser"));
+    const char *phys = pu && pu->str ? pu->str : "";
+    bool ok = true;
+    snprintf(path, sizeof path, "Actor/Physics/%s.bphysics", phys);
+    if (*phys && strcmp(phys, "Dummy") && mine && sarc_find(real, path)) {
+        ok = aamp_param_set_string(mine, phys) || fail(e, "cannot set PhysicsUser %s", phys);
+        for (int i = 0; ok && i < real->count; i++) {
+            const SarcFile *s = &real->files[i];
+            if (strncmp(s->name, "Actor/Physics/", 14) && strncmp(s->name, "Physics/", 8)) continue;
+            // (Havok data at a page: what alignment the game's own packs give it is not known here, and 4 KB is safe)
+            uint32_t al = strstr(s->name, ".hk") ? 0x1000 : 0;
+            if (!sarc_add(pack, s->name, s->data, s->size, al)) ok = fail(e, "cannot add %s", s->name);
+        }
+    }
+    aamp_free(&rl);
+    return ok;
+}
+
 static bool make_puppet(Err *e, SarcArchive *stole, AampList *slots, const Puppet *p, const uint8_t *aslist,
-                        size_t aslist_n, SarcArchive *pack) {
+                        size_t aslist_n, SarcArchive *real, SarcArchive *pack) {
     bool ok = false;
     Aamp link = {0}, gparam = {0}, models = {0};
     char model_user[128], path[256];
@@ -763,6 +792,7 @@ static bool make_puppet(Err *e, SarcArchive *stole, AampList *slots, const Puppe
         fail(e, "out of memory");
         goto done;
     }
+    if (!p->gear && real && !puppet_physics(e, real, p->real, t, pack)) goto done;
 links:
     snprintf(path, sizeof path, "Actor/ActorLink/%s.bxml", p->name);
     if (!add_aamp_file(e, pack, path, &link)) goto done;
@@ -875,9 +905,24 @@ bool coop_overlay_build(CoopRomRead read, void *ud, const char *out_dir, char *w
         AampList *slots = good ? aamp_list_get(&pm.root, PLAYER_MODELLIST_SLOTS) : NULL;
         if (good && !slots) good = fail(e, "Player_Link.bmodellist has no slot list");
         for (int i = 1; good && i < npups; i++) {
-            SarcArchive pp;
+            SarcArchive pp, real = {0};
             size_t ppn = 0, ppzn = 0;
-            if (!make_puppet(e, &stole, slots, &pups[i], asl->data, asl->size, &pp)) { good = false; break; }
+            // (the real armor's pack, for its physics: in TitleBG.pack or on its own; none found: no physics)
+            uint8_t *real_z = NULL, *real_raw = NULL;
+            size_t real_zn = 0, real_n = 0;
+            bool have_real = false;
+            if (!pups[i].gear && pups[i].real[0]) {
+                char rp[200];
+                snprintf(rp, sizeof rp, "Actor/Pack/%s.sbactorpack", pups[i].real);
+                SarcFile *tf = sarc_find(&title_a, rp);
+                if (tf) real_raw = yaz0_decompress(tf->data, tf->size, &real_n);
+                else if ((real_z = read(ud, rp, &real_zn))) real_raw = yaz0_decompress(real_z, real_zn, &real_n);
+                have_real = real_raw && sarc_read(real_raw, real_n, false, &real);
+            }
+            bool made = make_puppet(e, &stole, slots, &pups[i], asl->data, asl->size, have_real ? &real : NULL, &pp);
+            if (have_real) sarc_free(&real);
+            free(real_raw), free(real_z);
+            if (!made) { good = false; break; }
             uint8_t *raw = sarc_write(&pp, &ppn), *z = raw ? yaz0_store(raw, ppn, &ppzn) : NULL;
             char rel[200];
             snprintf(rel, sizeof rel, "romfs/Actor/Pack/%s.sbactorpack", pups[i].name);

@@ -325,9 +325,30 @@ int main(int argc, char **argv) {
         check("Armor_001_Upper puppet pack opens", praw && sarc_read(praw, pn2, false, &pp));
         printf("  Armor_001_Upper pack: %zu bytes, %d files\n", pn2, pp.count);
         bool noas = true;
-        for (int i = 0; i < pp.count; i++)
+        int nphys = 0;  // (the real armor's physics files, copied since overlay p3-2)
+        for (int i = 0; i < pp.count; i++) {
             if (!strncmp(pp.files[i].name, "Actor/AS/", 9)) noas = false;
-        check("puppet pack has 5 files and no Actor/AS", pp.count == 5 && noas);
+            if (!strncmp(pp.files[i].name, "Actor/Physics/", 14) || !strncmp(pp.files[i].name, "Physics/", 8)) nphys++;
+        }
+        check("puppet pack has 5 files + its physics, and no Actor/AS", pp.count == 5 + nphys && noas);
+        {  // the hair: Armor_Default_Head's PhysicsUser, bphysics and cloth
+            size_t hzn = 0, hn = 0;
+            uint8_t *hz = out_read(out, "romfs/Actor/Pack/Dm_CoopA_Armor_Default_Head.sbactorpack", &hzn);
+            uint8_t *hraw = hz ? yaz0_decompress(hz, hzn, &hn) : NULL;
+            SarcArchive hp = {0};
+            bool hok = hraw && sarc_read(hraw, hn, false, &hp);
+            Aamp hl = {0};
+            bool lok = hok && aamp_file(&hp, "Actor/ActorLink/Dm_CoopA_Armor_Default_Head.bxml", &hl);
+            AampObj *ht = lok ? aamp_obj_get(&hl.root, botw_name_hash("LinkTarget")) : NULL;
+            printf("  hair puppet: %d files, PhysicsUser %s\n", hp.count, ht && pstr(ht, "PhysicsUser") ? pstr(ht, "PhysicsUser") : "?");
+            check("hair puppet has the hair's physics and cloth",
+                  ht && !strcmp(pstr(ht, "PhysicsUser") ?: "", "Armor_Default_Head") &&
+                      sarc_find(&hp, "Actor/Physics/Armor_Default_Head.bphysics") &&
+                      sarc_find(&hp, "Physics/Cloth/Armor_Default/Armor_Default_Head.hkcl"));
+            if (lok) aamp_free(&hl);
+            if (hok) sarc_free(&hp);
+            free(hraw), free(hz);
+        }
         Aamp pk = {0}, pg = {0}, pml = {0};
         check("puppet ActorLink parses", aamp_file(&pp, "Actor/ActorLink/Dm_CoopA_Armor_001_Upper.bxml", &pk));
         AampObj *t = aamp_obj_get(&pk.root, botw_name_hash("LinkTarget"));
