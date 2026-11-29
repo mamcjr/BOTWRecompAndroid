@@ -75,11 +75,34 @@ void rt_coop_lookat(uint64_t cam) {
 // sead::PerspectiveProjection's matrix rebuild (1.9.0 0x7000eb4a44; hle/widescreen.c rt_persp_update): x0 = the
 // projection: near +0x98, far +0x9c, tan(fovy / 2) +0xac, aspect +0xb0. The world camera's is the one with a far plane
 // past 10001 m. Only the object is remembered: its values are read each frame (as the renderer made them).
+// (2026-11-28, names jumping toward the middle of the screen for a frame or two on the POCO: other far projections
+// pass here too - tan(fovy / 2) 0.747, aspect 0.889, against the view's 0.466 and 16:9 - and "the last one seen" was
+// sometimes one of them. The view's is the widest: a projection replaces the remembered one only when it is wider, or
+// when the remembered one has not passed for a second.)
+static volatile uint64_t world_proj_frame;
+// (LARECOMP_COOP_TAGLOG: every projection object with a far plane past 10001 m, how often it passed and its fovy)
+static struct { uint64_t obj; float tan, aspect; unsigned seen; } projseen[6];
+static pthread_mutex_t projseen_lock = PTHREAD_MUTEX_INITIALIZER;
 void rt_coop_persp(uint64_t proj) {
     if (!in_window(proj)) return;
     float nf[2];
     memcpy(nf, (const void *)(uintptr_t)(proj + 0x98), 8);
-    if (nf[1] > 10001.0f) world_proj = proj;
+    if (nf[1] > 10001.0f) {
+        uint64_t cur = world_proj;
+        float a, ca = 0;
+        memcpy(&a, (const void *)(uintptr_t)(proj + 0xb0), 4);
+        if (cur && cur != proj && in_window(cur)) memcpy(&ca, (const void *)(uintptr_t)(cur + 0xb0), 4);
+        if (!cur || cur == proj || !(ca > 0) || a > ca + 0.05f || net_frames - world_proj_frame > 30)
+            world_proj = proj, world_proj_frame = net_frames;
+        pthread_mutex_lock(&projseen_lock);
+        for (int i = 0; i < 6; i++) {
+            if (projseen[i].obj && projseen[i].obj != proj) continue;
+            projseen[i].obj = proj, projseen[i].seen++;
+            memcpy(&projseen[i].tan, (const void *)(uintptr_t)(proj + 0xac), 8);
+            break;
+        }
+        pthread_mutex_unlock(&projseen_lock);
+    }
 }
 
 // (game thread) The player's view: the camera picked in the last finished frame (this frame's may still be coming).
@@ -147,7 +170,7 @@ int coop_name_tags(CoopNameTag *out, int max) {
 // Game thread, after the figures are placed
 // LARECOMP_COOP_TAGLOG=1 (diagnosis, 2026-11-28 names flickering): every 150 frames, how many frames had names and
 // why the others did not (no camera, no projection, a cutscene or menu; per figure: gone, far / behind, off screen).
-static struct { unsigned frames, shown, nocam, noproj, event, gone, far, offscr; float camscore; } tagst;
+static struct { unsigned frames, shown, nocam, noproj, event, gone, far, offscr, fovjump, camjump; float camscore; } tagst;
 static void tags_stat(int n) {
     static int on = -1;
     if (on < 0) on = getenv("LARECOMP_COOP_TAGLOG") && atoi(getenv("LARECOMP_COOP_TAGLOG")) != 0;
@@ -155,8 +178,15 @@ static void tags_stat(int n) {
     tagst.frames++, tagst.shown += n > 0;
     if (tagst.frames < 150) return;
     LOG("[coop] tags: %u frames, names in %u; none: no camera %u, no projection %u, cutscene/menu %u; figures gone %u, "
-        "far/behind %u, off screen %u; camera pick score %.1f m\n", tagst.frames, tagst.shown, tagst.nocam, tagst.noproj,
-        tagst.event, tagst.gone, tagst.far, tagst.offscr, tagst.camscore);
+        "far/behind %u, off screen %u; camera pick score %.1f m; jumps: fovy %u, camera %u\n", tagst.frames, tagst.shown,
+        tagst.nocam, tagst.noproj, tagst.event, tagst.gone, tagst.far, tagst.offscr, tagst.camscore, tagst.fovjump,
+        tagst.camjump);
+    pthread_mutex_lock(&projseen_lock);
+    for (int i = 0; i < 6 && projseen[i].obj; i++)
+        LOG("[coop] tags: far projection %d: %#llx tan(fovy/2) %.3f aspect %.3f, %u updates\n", i,
+            (unsigned long long)projseen[i].obj, projseen[i].tan, projseen[i].aspect, projseen[i].seen);
+    memset(projseen, 0, sizeof projseen);
+    pthread_mutex_unlock(&projseen_lock);
     memset(&tagst, 0, sizeof tagst);
 }
 
@@ -176,6 +206,24 @@ static void tags_frame(uint64_t pinfo) {
         pthread_mutex_unlock(&cam_lock);
     }
     bool show = !off && cam_ok && proj_ok && !ev;
+    {  // (TAGLOG: a sudden change of the fovy or of the camera from one frame to the next - the names jump)
+        static float last_tan, last_eye[3];
+        static uint64_t last_obj;
+        static unsigned jlogs;
+        if (cam_ok && proj_ok && last_tan > 0) {
+            float dt = fabsf(proj[0] - last_tan) / last_tan;
+            float de = sqrtf((eye[0] - last_eye[0]) * (eye[0] - last_eye[0]) + (eye[1] - last_eye[1]) * (eye[1] - last_eye[1]) +
+                             (eye[2] - last_eye[2]) * (eye[2] - last_eye[2]));
+            if (dt > 0.05f) tagst.fovjump++;
+            if (de > 1.0f) tagst.camjump++;
+            if ((dt > 0.05f || de > 1.0f) && jlogs < 40 && getenv("LARECOMP_COOP_TAGLOG")) {
+                jlogs++;
+                LOG("[coop] tags jump: tan(fovy/2) %.3f -> %.3f (object %#llx -> %#llx), eye moved %.2f m (pick score %.1f)\n",
+                    last_tan, proj[0], (unsigned long long)last_obj, (unsigned long long)world_proj, de, tagst.camscore);
+            }
+        }
+        if (cam_ok && proj_ok) last_tan = proj[0], memcpy(last_eye, eye, sizeof last_eye), last_obj = world_proj;
+    }
     if (show) {
         f[0] = at[0] - eye[0], f[1] = at[1] - eye[1], f[2] = at[2] - eye[2];
         float fl = sqrtf(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
