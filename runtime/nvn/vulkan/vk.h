@@ -136,6 +136,7 @@ typedef struct TexBackend {
     VkFormat bc_vf;  // (Android) a BC format the GPU lacks (Mali): decoded on upload into b->format (textures.c)
 #ifdef __ANDROID__
     bool bc_astc_v3, bc_astc_v3_disabled;  // experimental sampled allocation, or committed to the regular BC fallback
+    bool mali_low_scale_mips;  // restore the top mip before any guest-visible copy or render use
 #endif
     struct BcShadow *bc_shadow;  // (bc_vf) drawn into through a view of the block's size: the blocks (textures.c)
     VkFormat view_alt;  // (a render target made without MUTABLE_FORMAT: textures.c rt_formats) the one other format its

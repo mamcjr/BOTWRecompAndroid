@@ -21,6 +21,7 @@
 #ifdef __ANDROID__
 #include "bc_astc_v3.h"
 #include "bc_parallel.h"
+#include "device_compat.h"
 #endif
 
 // ================================================================== formats
@@ -582,6 +583,25 @@ static VkFormat resolve_tex_format(const NvnTexture *t, VkFormat *bc_vf_out, boo
     return vf;
 }
 
+#ifdef __ANDROID__
+static bool mali_low_scale_mips(uint32_t target, uint32_t format, int resolution) {
+    if (resolution != RES_Q25 && resolution != RES_Q50) return false;
+    if (target != 1 || !((format >= 0x41 && format <= 0x48) || format == 0x4D || format == 0x4E))
+        return false;  // 2D BC1/2/3/7 only. Keep BC4/5 data and BC6H HDR at full resolution.
+    static int enabled = -1;
+    if (enabled < 0) {
+#ifdef BOTW_MALI_EXPERIMENTAL
+        bool opted_in = true;
+#else
+        bool opted_in = false;
+#endif
+        vk_compat_parse_env_bool(getenv("LARECOMP_MALI_LOW_SCALE_MIPS"), &opted_in);
+        enabled = opted_in && vk_driver_is_mali();
+    }
+    return enabled;
+}
+#endif
+
 static void create_image(NvnTexture *t, TexBackend *b) {
     b->scalable = b->rs_group != RS_NONE;
     b->sx = g_rs[b->rs_group][0];
@@ -661,9 +681,15 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         // at its second level - a quarter of the memory. A 4 GB tablet ran out of memory loading the world with 330 MB
         // of textures on the GPU (Galaxy Tab A9+, 2026-11-08). Not render targets, linear or small ones.
         static int half = -1;
+#ifdef __ANDROID__
+        static bool legacy_override;
+#endif
         if (half < 0) {
             extern bool vk_low_ram(void);
             const char *e = getenv("LARECOMP_HALF_TEXTURES");
+#ifdef __ANDROID__
+            legacy_override = e != NULL;
+#endif
             half = e ? atoi(e) != 0 : vk_low_ram();
             if (half) LOG("[vk] textures from their second level (half size): low RAM\n");
         }
@@ -672,9 +698,22 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         // a shader reads texel by texel - the terrain's heights (R16, 1024x1024x8) at half size left the ground around
         // Link missing (Galaxy Tab A9+, 2026-11-13).
         bool compressed = t->layout.fmt && t->layout.fmt->bw > 1;
-        if (half && compressed && !depthfmt && b->rs_group == RS_NONE && !(t->flags & (8 | 0x50)) && type == VK_IMAGE_TYPE_2D &&
+#ifdef __ANDROID__
+        b->mali_low_scale_mips = false;
+#endif
+        if (compressed && !depthfmt && b->rs_group == RS_NONE && !(t->flags & (8 | 0x50)) && type == VK_IMAGE_TYPE_2D &&
             samples == 1 && levels >= 2 && t->layout.levels >= 2 && tw >= 128 && th >= 128) {
-            tw >>= 1, th >>= 1, levels--, b->skip = 1;
+            bool use_second_level = half;
+#ifdef __ANDROID__
+            if (!half && !legacy_override && !b->bc_astc_v3_disabled && t->addr && !(t->flags & (1 | 0x200)) &&
+                mali_low_scale_mips(t->target, t->format, g_settings.res_mode)) {
+                use_second_level = b->mali_low_scale_mips = true;
+                static unsigned skipped;
+                if ((skipped++ & 255u) == 0)
+                    LOG("[mali-mips] %u sampled images allocated without the top mip\n", skipped);
+            }
+#endif
+            if (use_second_level) tw >>= 1, th >>= 1, levels--, b->skip = 1;
         }
     }
     VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = fixed && twin ? &fl : NULL,
@@ -929,15 +968,15 @@ static void upload_texture(NvnTexture *t, TexBackend *b);
 static TexBackend *tex_backend_for(NvnTexture *t, bool regular_bc) {
     TexBackend *b = t->backend;
     if (b) {
-        bool decode_bc = false, restore = false;
+        bool rebuild = false, restore = false;
 #ifdef __ANDROID__
         if (regular_bc) {
             b->bc_astc_v3_disabled = true;
-            decode_bc = b->bc_astc_v3;
-            restore = decode_bc && b->uploaded && !b->pending_rgba;
+            rebuild = b->bc_astc_v3 || b->mali_low_scale_mips;
+            restore = rebuild && b->uploaded && !b->pending_rgba;
         }
 #endif
-        if (decode_bc || rs_stale(b)) {
+        if (rebuild || rs_stale(b)) {
             destroy_image(b);  // already recorded draws can still use the old view until their submission completes
             create_image(t, b);
             if (restore) upload_texture(t, b);
@@ -1487,7 +1526,8 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
 #ifdef __ANDROID__
     // (low RAM: tex_discard) its guest bytes back to the OS: the whole pages inside it, once its
     // contents are in the image (the copies above took them). Not dynamic, linear, drawn-into or restyled ones.
-    if (tex_discard() && (!b->bc_astc_v3 || tex_discard_mode() != 2) && tracked && !b->dynamic && !linear &&
+    if (tex_discard() && (!(b->bc_astc_v3 || b->mali_low_scale_mips) || tex_discard_mode() != 2) &&
+        tracked && !b->dynamic && !linear &&
         b->rs_group == RS_NONE && !b->gpu_owned && !b->scalable && b->tp <= 0 && total >= (64u << 10)) {
         uint64_t lo = (t->addr + 0xFFF) & ~0xFFFull, hi = (t->addr + total) & ~0xFFFull;
         bool zero = tex_discard_mode() == 2;
