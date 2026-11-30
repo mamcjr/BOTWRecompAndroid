@@ -104,6 +104,8 @@ static struct Obj {
     uint64_t free_until_ns, free_rest_ns;  // released there: our copy flies by itself until it rests (or then)
     uint64_t driven_ns;     // when we last put it where the other player has it (following)
     uint64_t kill_ns;       // broken because the other player's broke: removed by force if still here then
+    uint64_t sm_ns;         // (obj_smooth) when the other player's last sample was taken, its rotation, how fast it turns
+    float sm_rot[4], sm_w[3];
     bool stasis;            // our Stasis holds it (we own it and send COOP_OBJ_STASIS)
     bool frozen_there;      // the other player's Stasis holds it: our copy is fixed at their pose
     bool magne;             // our Magnesis holds it
@@ -204,6 +206,50 @@ static void obj_put(Cpu *c, struct Obj *o, const float pos[3], const float rot[4
     obj_quat_mtx(rot, pos, m);
     obj_rb_transform(c, o->rb, m);
     obj_rb_linvel(c, o->rb, vel);
+}
+
+// The copy of an object another player moves: their samples come about 20 times a second, our frames 30 or 60. The
+// rotation goes on at the turning speed of their last two samples, and what is left of the last position's and
+// rotation's error goes away over about 0.1 s instead of in one jump (a rock seen to slide: the user, 2026-11-30). Not for
+// hinged parts, nor beyond OBJ_SMOOTH_M (put there at once, as before). SAVAGEWIND_COOP_OBJSMOOTH=0: off.
+#define OBJ_SMOOTH_M 2.5f
+static void obj_quat_mul(const float a[4], const float b[4], float o[4]) {
+    float r[4] = {a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1], a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+                  a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3], a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]};
+    memcpy(o, r, sizeof r);
+}
+static void obj_smooth(struct Obj *o, const CoopObject *ro, const float pos[3], float to[3], float rot[4], float lead, uint64_t now) {
+    static int on = -1;
+    memcpy(rot, ro->rot, 16);
+    if (!obj_sw("SAVAGEWIND_COOP_OBJSMOOTH", &on) || o->hinged) return;
+    uint64_t at = now - (uint64_t)(lead * 1e9f);
+    double dt = o->sm_ns ? (double)(int64_t)(at - o->sm_ns) / 1e9 : 0;
+    if (!o->sm_ns || dt > 0.5 || dt < 0) {  // (the first look)
+        memcpy(o->sm_rot, ro->rot, 16), memset(o->sm_w, 0, sizeof o->sm_w), o->sm_ns = at;
+    } else if (dt > 0.02) {  // a new sample: how fast it turns
+        float inv[4] = {-o->sm_rot[0], -o->sm_rot[1], -o->sm_rot[2], o->sm_rot[3]}, d[4];
+        obj_quat_mul(ro->rot, inv, d);
+        if (d[3] < 0) d[0] = -d[0], d[1] = -d[1], d[2] = -d[2], d[3] = -d[3];
+        float s = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), ang = 2 * atan2f(s, d[3]);
+        for (int k = 0; k < 3; k++) o->sm_w[k] = s > 1e-5f ? d[k] / s * ang / (float)dt : 0;
+        memcpy(o->sm_rot, ro->rot, 16), o->sm_ns = at;
+    }
+    float w = sqrtf(o->sm_w[0] * o->sm_w[0] + o->sm_w[1] * o->sm_w[1] + o->sm_w[2] * o->sm_w[2]);
+    if (w > 0.01f && w < 40 && lead > 0) {
+        float h = w * lead / 2, q[4] = {o->sm_w[0] / w * sinf(h), o->sm_w[1] / w * sinf(h), o->sm_w[2] / w * sinf(h), cosf(h)};
+        obj_quat_mul(q, ro->rot, rot);
+    }
+    float fdt = o->driven_ns && now - o->driven_ns < 200000000ull ? (float)(now - o->driven_ns) / 1e9f : 0;
+    float err = obj_dist(pos, to);
+    if (fdt <= 0 || !(err < OBJ_SMOOTH_M)) return;  // (just taken up, or far: there at once)
+    float k = 1 - expf(-fdt / 0.045f);
+    for (int i = 0; i < 3; i++) to[i] = pos[i] + (to[i] - pos[i]) * k;
+    const float *cur = (const float *)(uintptr_t)(o->body + 0x1d0);
+    float dot = cur[0] * rot[0] + cur[1] * rot[1] + cur[2] * rot[2] + cur[3] * rot[3], n = 0;
+    for (int i = 0; i < 4; i++) rot[i] = cur[i] + ((dot < 0 ? -rot[i] : rot[i]) - cur[i]) * k, n += rot[i] * rot[i];
+    n = sqrtf(n);
+    if (!(n > 0.1f)) { memcpy(rot, ro->rot, 16); return; }
+    for (int i = 0; i < 4; i++) rot[i] /= n;
 }
 
 // ---- which actors
@@ -834,9 +880,10 @@ static void objects_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
                 o->matched = true, o->have_put = false;
             } else {
                 o->matched = false;
-                float to[3];
+                float to[3], rot[4];
                 for (int k = 0; k < 3; k++) to[k] = ro.pos[k] + ro.vel[k] * lead;
-                obj_put(c, o, to, ro.rot, ro.vel);
+                obj_smooth(o, &ro, pos, to, rot, lead, now);
+                obj_put(c, o, to, rot, ro.vel);
                 o->driven_ns = now;
                 // (where it should be at our next look: it moves along that velocity until then)
                 for (int k = 0; k < 3; k++) o->put[k] = to[k] + ro.vel[k] * (1.0f / 30.0f);
@@ -859,6 +906,12 @@ static void objects_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
             memset(o->vel, 0, sizeof o->vel);
         if (!(obj_dist(o->vel, obj_zero) <= OBJ_VEL_MAX)) memset(o->vel, 0, sizeof o->vel);
         memcpy(o->last, pos, 12), o->last_ns = now;
+        static int trace = -1;  // LARECOMP_COOP_OBJTRACE=1: where each copy the other player moves is, every frame
+        if (env_off_once("LARECOMP_COOP_OBJTRACE", &trace) && o->owner == 2 && theirs && o->driven_ns + 200000000ull > now) {
+            const float *q = (const float *)(uintptr_t)(o->body + 0x1d0);
+            LOG("[coop] trace %u %.4f pos %.3f %.3f %.3f rot %.4f %.4f %.4f %.4f theirs %.3f %.3f %.3f age %.3f\n", o->hash,
+                (double)now / 1e9, pos[0], pos[1], pos[2], q[0], q[1], q[2], q[3], ro.pos[0], ro.pos[1], ro.pos[2], (double)age);
+        }
         if (o->owner == 1 && obj_dist(o->vel, obj_zero) > 0.05f) o->moved_ns = now;
         // Three frames after our player let go of it: its release pose and velocity (a throw's velocity shows in the
         // samples only two frames after the hold ended)

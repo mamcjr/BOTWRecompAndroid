@@ -412,6 +412,24 @@ static void bot_own_object(int follow, uint32_t hash) {
     CoopObject o = {.hash = hash, .gen = 50, .flags = COOP_OBJ_OWNED, .rot = {0, 0, 0, 1}};
     o.pos[0] = base[0] + 4 * sinf(a * 0.5f), o.pos[1] = base[1] + 1.5f, o.pos[2] = base[2] + 4 * cosf(a * 0.5f);
     o.vel[0] = 2 * cosf(a * 0.5f), o.vel[2] = -2 * sinf(a * 0.5f);
+    static int frozen = -1;
+    int fr = getenv("COOP_OBJ_STASIS") && fmodf(a, 14) < 7;  // (7 s held by its Stasis, 7 s moved)
+    if (fr) {
+        o.pos[0] = base[0], o.pos[1] = base[1] + 1.5f, o.pos[2] = base[2] + 4;
+        o.vel[0] = o.vel[1] = o.vel[2] = 0, o.flags |= COOP_OBJ_STASIS;
+    }
+    if (fr != frozen) frozen = fr, printf("coop_bot: object %u %s\n", hash, fr ? "frozen by Stasis" : "moved"), fflush(stdout);
+    if (getenv("COOP_OBJ_ROLL")) {  // (rolls 10 m to a stop and back, turning as a 1.2 m ball does)
+        float t = fmodf(a, 14), u = fmodf(t, 7), d = 0, v = 0;
+        if (u < 5) d = 10 * (1 - (1 - u / 5) * (1 - u / 5)), v = 4 * (1 - u / 5);
+        else d = 10;
+        if (t >= 7) d = 10 - d, v = -v;
+        float h = d / 1.2f / 2;  // (half its angle, round z: it moves along x)
+        o.flags = COOP_OBJ_OWNED;
+        o.pos[0] = base[0] + d - 5, o.pos[1] = base[1] + 1.3f, o.pos[2] = base[2] + 4;
+        o.vel[0] = v, o.vel[1] = o.vel[2] = 0;
+        o.rot[0] = o.rot[1] = 0, o.rot[2] = sinf(-h), o.rot[3] = cosf(h);
+    }
     coop_net_set_objects(&o, 1);
 }
 static void bot_objects(void) {
