@@ -92,6 +92,7 @@ uint32_t fs_save_loads(void) { return bot_loads; }
 void rt_request_reboot(int kind) { (void)kind, reboot_asked = true; }
 int rt_game_version(void) { return 190; }
 bool rt_coop_wanted(void) { return true; }
+uint64_t rt_coop_world_ns(void) { return 1; }
 uint8_t *fs_romfs_original(const char *path, size_t *size) {
     char p[1200];
     snprintf(p, sizeof p, "%s/%s", getenv("COOP_ROMFS") ? getenv("COOP_ROMFS") : ".", path);

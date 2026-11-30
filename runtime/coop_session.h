@@ -42,10 +42,14 @@ typedef struct {
     int percent;     // DOWNLOADING
     char host[COOP_NAME_LEN];  // whose world ("" unknown)
     bool connected;  // the host is heard
+    bool waiting;    // (ASKING) the host isn't in its world yet: asked once it is
 } CoopSessionStatus;
 void coop_session_status(CoopSessionStatus *out);
 bool coop_session_enter(void);   // a connected guest: the host's world (false: not now, see the error)
 void coop_session_cancel(void);  // while it downloads
+// A guest whose host is not in its world yet (its title or loading screen) waits on its own title screen: the game does
+// not get A and + then (hle/input.c), and a notice says why (ui/coop_draw.mm). Any thread.
+bool coop_session_hold(void);
 void coop_session_leave(void);   // back to the own world (reboots once the game's save is written)
 
 // What to tell the player once (a toast): seq grows with each
@@ -84,6 +88,7 @@ uint8_t *fs_romfs_original(const char *path, size_t *size);
 void rt_request_reboot(int kind);
 int rt_game_version(void);
 bool rt_coop_wanted(void);
+uint64_t rt_coop_world_ns(void);  // coop.c: when our Link was last in a world (0: not in this boot)
 
 #ifdef __cplusplus
 }

@@ -23,6 +23,7 @@
 //   matrix (sead::Matrix34f, 3 rows of 4 floats, translation in the 4th column) at +0x398, a second copy at +0x3d0.
 //   The area: the current map's type and name (SafeStrings at 0x7001dae3a0 / 0x7001dae3d8, their text at +8).
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1224,6 +1225,8 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     }
 }
 
+static atomic_uint_fast64_t world_ns;  // when our Link was last in a world (0: not in this boot)
+uint64_t rt_coop_world_ns(void) { return atomic_load_explicit(&world_ns, memory_order_relaxed); }
 void rt_coop_frame(Cpu *c) {
     static int init;
     static const char *spawn;
@@ -1244,6 +1247,7 @@ void rt_coop_frame(Cpu *c) {
         if (coop_net_on()) coop_net_set_hour(-1);
         return;
     }
+    atomic_store_explicit(&world_ns, plat_now_ns(), memory_order_relaxed);
     if (spawn) p0_frame(c, spawn, pinfo, p);
     if (coop_net_on()) {
         uint64_t t0 = plat_now_ns();
@@ -1255,6 +1259,7 @@ void rt_coop_frame(Cpu *c) {
 }
 
 RT_ON_RESET(coop_reset) {
+    atomic_store(&world_ns, 0);
     memset(&p0, 0, sizeof p0);
     memset(fig, 0, sizeof fig);
     for (int i = 0; i < FIGURES; i++) fig[i].pid = -1;

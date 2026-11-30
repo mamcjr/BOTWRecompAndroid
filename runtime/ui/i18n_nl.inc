@@ -1035,6 +1035,8 @@
  "Betreden herstart het spel: sla eerst op. Alleen verbinden: iedereen speelt in zijn eigen wereld en ziet alleen de anderen."},
 {"Receiving the world... %d%%",
  "Wereld ontvangen... %d%%"},
+{"Waiting for %s to enter the world...",
+ "Wachten tot %s in de wereld is..."},
 {"Asking the host for its world...",
  "De host om zijn wereld vragen..."},
 {"Preparing your Link...",

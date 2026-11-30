@@ -1035,6 +1035,8 @@
  "Das Betreten startet das Spiel neu: Speichere vorher. Nur verbinden: Alle spielen in ihrer eigenen Welt und sehen die anderen nur."},
 {"Receiving the world... %d%%",
  "Welt wird empfangen... %d%%"},
+{"Waiting for %s to enter the world...",
+ "Warten, bis %s in der Welt ist..."},
 {"Asking the host for its world...",
  "Der Gastgeber wird nach seiner Welt gefragt..."},
 {"Preparing your Link...",

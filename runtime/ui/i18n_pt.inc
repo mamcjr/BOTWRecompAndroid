@@ -1278,6 +1278,8 @@
  "Entrar reinicia o jogo: salve antes. Só conectar: cada um joga no próprio mundo e apenas vê os outros."},
 {"Receiving the world... %d%%",
  "Recebendo o mundo... %d%%"},
+{"Waiting for %s to enter the world...",
+ "Esperando %s entrar no mundo..."},
 {"Asking the host for its world...",
  "Pedindo o mundo ao anfitrião..."},
 {"Preparing your Link...",

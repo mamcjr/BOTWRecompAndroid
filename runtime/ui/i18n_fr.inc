@@ -1035,6 +1035,8 @@
  "Entrer redémarre le jeu : sauvegardez d'abord. Juste se connecter : chacun joue dans son propre monde et voit seulement les autres."},
 {"Receiving the world... %d%%",
  "Réception du monde... %d%%"},
+{"Waiting for %s to enter the world...",
+ "En attente de l'entrée de %s dans le monde..."},
 {"Asking the host for its world...",
  "Demande du monde à l'hôte..."},
 {"Preparing your Link...",

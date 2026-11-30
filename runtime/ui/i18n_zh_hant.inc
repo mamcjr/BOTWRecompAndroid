@@ -1035,6 +1035,8 @@
  "進入會重新啟動遊戲，請先存檔。僅連線：各自在自己的世界遊玩，只能看到其他人。"},
 {"Receiving the world... %d%%",
  "正在接收世界... %d%%"},
+{"Waiting for %s to enter the world...",
+ "正在等待%s進入世界..."},
 {"Asking the host for its world...",
  "正在向主機要求世界..."},
 {"Preparing your Link...",

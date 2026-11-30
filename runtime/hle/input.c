@@ -549,6 +549,7 @@ void input_frame(uint64_t frame) {
     script_ry = ry;
 }
 
+extern bool coop_session_hold(void);    // coop_session.c
 extern bool menu_input_captured(void);  // runtime/ui/menu.mm: overlay menu or name entry up (it has the keys / pad)
 
 // Buttons held right now (keyboard, gamepad, test script), independent of whether the game polls (movies).
@@ -609,6 +610,7 @@ static void fill_state(Cpu *c) {
     if (ry > 16000) b |= 1ull << 21;
     if (rx > 16000) b |= 1ull << 22;
     if (ry < -16000) b |= 1ull << 23;
+    if (coop_session_hold()) b &= ~(1ull << BTN_A | 1ull << BTN_PLUS);  // (a co-op guest's title screen: the host isn't in its world)
     *(uint64_t *)(s + 8) = b;
     static uint64_t last_b;
     if (b != last_b && getenv("LARECOMP_INPUT")) LOG("[input] id %#x buttons %#llx (sampling %lld, lr %llx)\n", id, (unsigned long long)b, (long long)sampling, c->x[30]);

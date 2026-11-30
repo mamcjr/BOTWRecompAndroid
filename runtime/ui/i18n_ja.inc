@@ -1035,6 +1035,8 @@
  "入るとゲームが再起動します。先にセーブしてください。接続だけする場合は、それぞれが自分の世界で遊び、ほかの人の姿が見えるだけです。"},
 {"Receiving the world... %d%%",
  "世界を受信中... %d%%"},
+{"Waiting for %s to enter the world...",
+ "%sが世界に入るのを待っています..."},
 {"Asking the host for its world...",
  "ホストに世界を要求しています..."},
 {"Preparing your Link...",

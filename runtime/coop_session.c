@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -189,6 +190,21 @@ void coop_session_notice(CoopSessionNotice *out) {
     pthread_mutex_lock(&m);
     *out = notice;
     pthread_mutex_unlock(&m);
+}
+static atomic_bool hold;  // coop_session_hold, as of the worker's last turn
+bool coop_session_hold(void) { return atomic_load(&hold); }
+static bool host_in_world(void) {
+    CoopState s;
+    double age = 0;
+    uint64_t session;
+    return coop_net_on() && !coop_net_is_host() && coop_net_get_host(&s, &age, &session) && age < 3 && (s.flags & COOP_FLAG_IN_WORLD);
+}
+// (a guest with no world up: rt_coop_world_ns, coop.c, is when it last had one)
+static void hold_tick(uint64_t now) {
+    uint64_t world = rt_coop_world_ns();
+    bool guest = active || (coop_net_on() && !coop_net_is_host());
+    bool h = guest && (!world || now - world > 1000000000ull) && !host_in_world() && !getenv("LARECOMP_COOP_NO_HOLD");
+    if (h != atomic_exchange(&hold, h)) LOG("[coop] session: %s\n", h ? "the host is not in its world yet: waiting" : "waiting no more");
 }
 static void set_state(int state, int error) {
     pthread_mutex_lock(&m);
@@ -417,13 +433,21 @@ static bool prepare(Ini *next, int *error) {
     free(a), free(b), free(game);
     return ok;
 }
+static bool wait_shown(bool on) {
+    pthread_mutex_lock(&m);
+    st.waiting = on;
+    pthread_mutex_unlock(&m);
+    return on;
+}
 static void enter_tick(void) {
     pthread_mutex_lock(&m);
     bool go = want_enter, cancel = want_cancel;
     int state = st.state;
     want_enter = want_cancel = false;
     pthread_mutex_unlock(&m);
+    static bool waiting;  // (the host's world is asked for once the host is in it)
     if (cancel && (state == COOP_SES_ASKING || state == COOP_SES_DOWNLOADING)) {
+        if (waiting) waiting = wait_shown(false);
         coop_net_fetch_cancel();
         set_state(COOP_SES_OFF, 0);
         return;
@@ -434,8 +458,18 @@ static void enter_tick(void) {
         return;
     }
     if (go && state == COOP_SES_OFF) {
-        if (!coop_net_fetch_world()) { set_state(COOP_SES_OFF, COOP_SES_E_NOT_CONNECTED); return; }
+        waiting = wait_shown(true);
         set_state(COOP_SES_ASKING, 0);
+        return;
+    }
+    if (state == COOP_SES_ASKING && waiting) {
+        if (!(coop_net_on() && (coop_net_players(20.0) & 1))) {
+            waiting = wait_shown(false);
+            set_state(COOP_SES_OFF, COOP_SES_E_LOST);
+        } else if (host_in_world()) {
+            waiting = wait_shown(false);
+            if (!coop_net_fetch_world()) set_state(COOP_SES_OFF, COOP_SES_E_NOT_CONNECTED);
+        }
         return;
     }
     if (state != COOP_SES_ASKING && state != COOP_SES_DOWNLOADING) return;
@@ -546,6 +580,7 @@ void coop_session_tick(void) {
         } else enter_tick();
     }
     auto_tick(now);
+    hold_tick(now);
     pthread_mutex_unlock(&turn);
 }
 static void *worker(void *arg) {

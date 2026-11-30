@@ -628,6 +628,8 @@ void enter_card(const CoopSessionStatus &st) {
         return;
     }
     if (st.state == COOP_SES_DOWNLOADING) snprintf(line, sizeof line, tr("Receiving the world... %d%%"), st.percent);
+    else if (st.state == COOP_SES_ASKING && st.waiting)
+        snprintf(line, sizeof line, tr("Waiting for %s to enter the world..."), host_name(st));
     else
         snprintf(line, sizeof line, "%s",
                  tr(st.state == COOP_SES_ASKING ? "Asking the host for its world..."

@@ -1035,6 +1035,8 @@
  "들어가면 게임이 다시 시작되니 먼저 세이브하세요. 연결만 하면 각자 자기 세계에서 플레이하며 다른 사람의 모습만 보입니다."},
 {"Receiving the world... %d%%",
  "세계를 받는 중... %d%%"},
+{"Waiting for %s to enter the world...",
+ "%s 님이 세계에 들어오기를 기다리는 중..."},
 {"Asking the host for its world...",
  "호스트에게 세계를 요청하는 중..."},
 {"Preparing your Link...",

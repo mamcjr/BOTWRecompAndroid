@@ -90,6 +90,9 @@ static void arrows_draw(ImDrawList *dl, float W, float H) {
     }
 }
 
+// A guest on its title screen while the host isn't in its world (coop_session_hold)
+extern "C" bool framepace_on_title(void);
+static bool hold_now(void) { return coop_session_hold() && framepace_on_title(); }
 // A co-op session's news (runtime/coop_session.c), over the game for 8 s from the moment it can be seen
 static const double NOTICE_S = 8;
 static unsigned notice_seq;
@@ -100,6 +103,14 @@ static bool notice_now(CoopSessionNotice *n) {
     double now = SDL_GetTicks() / 1000.0;
     if (n->seq != notice_seq) notice_seq = n->seq, notice_at = now;
     return now - notice_at < NOTICE_S;
+}
+static void toast_draw(const char *line, float a, ImVec2 d);
+static void hold_draw(ImVec2 d) {
+    CoopSessionStatus st;
+    coop_session_status(&st);
+    char line[400];
+    snprintf(line, sizeof line, tr("Waiting for %s to enter the world..."), st.host[0] ? st.host : tr("the host"));
+    toast_draw(line, 1, d);
 }
 static void notice_draw(const CoopSessionNotice &n, ImVec2 d) {
     static const char *const texts[COOP_SES_N_COUNT] = {
@@ -113,8 +124,11 @@ static void notice_draw(const CoopSessionNotice &n, ImVec2 d) {
     };
     char line[400];
     snprintf(line, sizeof line, tr(texts[n.kind]), n.host[0] ? n.host : tr("the host"));
+    toast_draw(line, (float)fmin(1.0, (NOTICE_S - (SDL_GetTicks() / 1000.0 - notice_at)) / 0.4), d);
+}
+static void toast_draw(const char *line, float a, ImVec2 d) {
     ui::frame_begin(d.y);
-    float a = (float)fmin(1.0, (NOTICE_S - (SDL_GetTicks() / 1000.0 - notice_at)) / 0.4), k = ui::k;
+    float k = ui::k;
     if (a <= 0) return;
     ImVec2 ts = ui::text_size(ui::F_VALUE, line, fminf(620 * k, d.x * 0.8f)), sz(ts.x + 48 * k, ts.y + 30 * k);
     ImVec4 in = ui::insets();
@@ -127,7 +141,7 @@ static void notice_draw(const CoopSessionNotice &n, ImVec2 d) {
 // Something to draw now? (menu_render skips the ImGui frame when nothing wants one)
 extern "C" bool coop_draw_pending(void) {
     CoopSessionNotice n;
-    return coop_name_tags(NULL, 0) > 0 || coop_map_arrows(NULL, 0) > 0 || notice_now(&n);
+    return coop_name_tags(NULL, 0) > 0 || coop_map_arrows(NULL, 0) > 0 || hold_now() || notice_now(&n);
 }
 
 // Inside an ImGui frame (between NewFrame and Render); the game thread's snapshots drawn on the background list.
@@ -149,5 +163,6 @@ extern "C" void coop_draw_overlay(void) {
     tags_draw(dl, d.x, d.y);
     arrows_draw(dl, d.x, d.y);
     CoopSessionNotice n;
-    if (notice_now(&n)) notice_draw(n, d);
+    if (hold_now()) hold_draw(d);
+    else if (notice_now(&n)) notice_draw(n, d);
 }
