@@ -743,6 +743,14 @@ typedef struct { int fd; char path[1100]; bool save; } HostFile;
 // the game at its next present only once that save is committed (nvn/objects.c nvn_background), so Android killing
 // the app in the background doesn't cut a save in half. A save not committed within 20 s doesn't hold it up longer.
 static uint64_t save_dirty_ns;  // (__atomic_*)
+// How many times the game has read a save's game_data.sav: a save load (the co-op's shared progress, coop_share.inc)
+static uint32_t save_loads;  // (__atomic_*)
+uint32_t fs_save_loads(void) { return __atomic_load_n(&save_loads, __ATOMIC_RELAXED); }
+static void save_read(const HostFile *f, int64_t off, int64_t size) {
+    size_t n = strlen(f->path);
+    if (!f->save || off || n < 14 || strcmp(f->path + n - 14, "/game_data.sav")) return;
+    LOG("[save] the game reads %s, %lld bytes (load %u)\n", f->path, (long long)size, __atomic_add_fetch(&save_loads, 1, __ATOMIC_RELAXED));
+}
 static void save_dirty(bool save) { if (save) __atomic_store_n(&save_dirty_ns, plat_now_ns() | 1, __ATOMIC_RELAXED); }
 bool fs_save_pending(void) {
     uint64_t t = __atomic_load_n(&save_dirty_ns, __ATOMIC_RELAXED);
@@ -778,6 +786,7 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         uint64_t bench_read_t = bench_clock();
         ssize_t n = pread(f->fd, (void *)(uintptr_t)b->addr, (size_t)size, off);
         bench_io_done(BP_FILE_NS, BP_FILE_BYTES, bench_read_t, n > 0 ? (uint64_t)n : 0);
+        save_read(f, off, size);
         if (strstr(f->path, "savedata")) {
             LOG("[save] read %s off %lld size %lld -> guest %llx\n", f->path, (long long)off, (long long)size, (unsigned long long)b->addr);
         }

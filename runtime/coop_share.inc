@@ -947,8 +947,52 @@ static void world_flags(uint64_t now) {
 
 static void share_flags_reset(void) { flag_n = 0, pouch_prev_n = -1, acq.open = false; }
 
+// A save load (the pause menu's Load, a game over). The player's position and actor stay in place through it, so neither
+// shows it; it sets the flags of the save while the old scene is still up and the game turns more on (the DLC quests'
+// _Ready) about 9 s later, and all of them went out as just earned, the save's whole pouch as a chest's items (POCO,
+// 2026-11-29). So from the game's read of game_data.sav nothing is compared, sent or applied (the events wait in the
+// queue) until the scene has been off the screen and back for 3 s. One never followed by a load: 20 s.
+#define SHARE_AWAY_FRAMES 45
+#define SHARE_BACK_NS 3000000000ull
+#define SHARE_NO_LOAD_NS 20000000000ull
+static bool share_loading(uint64_t now) {
+    extern uint32_t fs_save_loads(void);
+    extern uint64_t vk_scene_frame(void), renderer_present_count(void);
+    static uint32_t loads_seen;
+    static uint64_t read_ns, back_ns;
+    static bool away;
+    uint32_t loads = fs_save_loads();
+    if (loads != loads_seen) {
+        LOG("[coop] share: the game reads a save: nothing shared until the world is back%s%s\n",
+            acq.open ? ", dropped: " : "", acq.open ? acq.w.flag : "");
+        loads_seen = loads, read_ns = now, back_ns = 0, away = false;
+        memset(&chest_mine, 0, sizeof chest_mine);
+        share_flags_reset();
+    }
+    if (!read_ns) return false;
+    uint64_t seen = vk_scene_frame(), frame = renderer_present_count();
+    bool scene = seen && frame - seen < 20;
+    if (!away) {
+        if (!seen || frame - seen >= SHARE_AWAY_FRAMES) away = true;
+        else if (now - read_ns > SHARE_NO_LOAD_NS) {
+            LOG("[coop] share: no load followed: sharing again\n");
+            read_ns = 0;
+        }
+    } else if (!scene) {
+        back_ns = 0;
+    } else if (!back_ns) {
+        back_ns = now;
+    } else if (now - back_ns > SHARE_BACK_NS) {
+        LOG("[coop] share: the world is back %.1f s after the read: sharing again\n", (now - read_ns) * 1e-9);
+        read_ns = 0;
+    }
+    if (!read_ns) share_flags_reset();
+    return read_ns != 0;
+}
+
 // (rt_coop_frame: no world: loading, or the title screen)
 static void share_not_in_world(void) {
+    if (share_world_since) share_flags_reset();
     share_world_since = 0;
     local_chest_open_ns = 0;
 }
@@ -980,6 +1024,7 @@ static void share_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
         bool kick;
         if (chest_as_name(as_layer_name(as_layer_rec(pa, 0, 0)), &kick)) local_chest_open_ns = now;
     }
+    if (share_loading(now)) return;
     if (!share_on() || !enemies_ready()) {  // (the events still wait in the queue while we load; with sharing off drop them)
         uint16_t type;
         int len, origin;
