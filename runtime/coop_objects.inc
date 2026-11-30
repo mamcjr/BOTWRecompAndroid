@@ -625,6 +625,8 @@ static void objects_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
         obj_look_ns = now + (obj_budget > 0 ? 1000000000ull : 100000000ull);
         if (obj_n > said_max) {
             OBJ_LOG("[coop] objects: %d shared objects known (+%d)\n", obj_n, obj_n - before);
+            for (int i = before; i < obj_n && getenv("LARECOMP_COOP_OBJLOG"); i++)  // (for the bot's -o)
+                LOG("[coop] objects: %s %u at %.1f %.1f %.1f\n", objs[i].name, objs[i].hash, objs[i].last[0], objs[i].last[1], objs[i].last[2]);
             said_max = obj_n;
         }
     }

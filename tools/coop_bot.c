@@ -364,6 +364,51 @@ static void bot_arrow_hit(int follow, int power) {
     printf("coop_bot: enemy arrow of %d at the phone's Link%s\n", power, ok ? "" : " (not sent)");
     fflush(stdout);
 }
+//   -Y S: every S seconds an ice block of the bot's 4 m from the phone's Link, gone after half of that
+//   -o HASH: the bot owns that object (a hash the phone logs) and moves it round 4 m from the phone's Link
+//   -B S (host): after S seconds a red evening, 10 s later the blood moon's count goes up
+static void bot_ice(int follow, double every) {
+    static double next, gone;
+    static CoopIce ice;
+    double t = now_s();
+    if (gone && t >= gone) {
+        ice.kind = COOP_ICE_GONE, gone = 0;
+        printf("coop_bot: ice block gone%s\n", coop_net_send_event(COOP_EV_ICE, &ice, sizeof ice) ? "" : " (not sent)"), fflush(stdout);
+    }
+    if (t < next) return;
+    next = t + every;
+    CoopState r;
+    double age = 0;
+    coop_net_view(follow);
+    bool ok = coop_net_get_remote(&r, &age) && age < 2;
+    coop_net_view(-1);
+    if (!ok || coop_net_my_id() <= 0) return;
+    static uint32_t count;
+    memset(&ice, 0, sizeof ice);
+    ice.id = COOP_ICE_ID | (uint32_t)coop_net_my_id() << 26 | ++count;
+    ice.area = r.area, ice.kind = COOP_ICE_CREATE;
+    ice.m[0] = ice.m[5] = ice.m[10] = 1;
+    ice.m[3] = r.pos[0] + 4, ice.m[7] = r.pos[1], ice.m[11] = r.pos[2];
+    gone = t + every / 2;
+    printf("coop_bot: ice block%s\n", coop_net_send_event(COOP_EV_ICE, &ice, sizeof ice) ? "" : " (not sent)"), fflush(stdout);
+}
+static void bot_own_object(int follow, uint32_t hash) {
+    static float base[3];
+    static bool have;
+    static double t0;
+    CoopState r;
+    double age = 0;
+    coop_net_view(follow);
+    bool ok = coop_net_get_remote(&r, &age) && age < 2;
+    coop_net_view(-1);
+    if (!ok) return;
+    if (!have) memcpy(base, r.pos, sizeof base), t0 = now_s(), have = true;
+    float a = (float)(now_s() - t0);
+    CoopObject o = {.hash = hash, .gen = 50, .flags = COOP_OBJ_OWNED, .rot = {0, 0, 0, 1}};
+    o.pos[0] = base[0] + 4 * sinf(a * 0.5f), o.pos[1] = base[1] + 1.5f, o.pos[2] = base[2] + 4 * cosf(a * 0.5f);
+    o.vel[0] = 2 * cosf(a * 0.5f), o.vel[2] = -2 * sinf(a * 0.5f);
+    coop_net_set_objects(&o, 1);
+}
 static void bot_objects(void) {
     static CoopObject mine[COOP_OBJ_MAX];
     static double moved_at[COOP_OBJ_MAX], since[COOP_OBJ_MAX];
@@ -533,6 +578,8 @@ int main(int argc, char **argv) {
     char enemy_mode = 0;
     int enemy_hit = 0, host_weather = -1, arrow_hit = 0, horse_as = 0;
     bool objects = false;
+    double ice_every = 0, moon_at = 0;
+    uint32_t own_hash = 0;
     bool discover = false, start_only = false;
     double leave_s = 0;
     int earn = 0, exit_code = 0;
@@ -570,6 +617,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-M")) mirror = atoi(v) != 0;
         else if (!strcmp(a, "-g")) arrow_hit = atoi(v);
         else if (!strcmp(a, "-J")) horse_as = atoi(v);
+        else if (!strcmp(a, "-Y")) ice_every = atof(v);
+        else if (!strcmp(a, "-o")) own_hash = (uint32_t)strtoul(v, NULL, 0);
+        else if (!strcmp(a, "-B")) moon_at = atof(v);
         else if (!strcmp(a, "-O")) objects = atoi(v) != 0;
         else if (!strcmp(a, "-I")) peer = v;
         else if (!strcmp(a, "-S")) setenv("SAVAGEWIND_COOP_STUN", v, 1), inet_on = true;
@@ -651,6 +701,13 @@ int main(int argc, char **argv) {
             float a = (float)(frames % 180) / 180.0f * 6.2831853f;
             r.pos[0] = 3 * cosf(a), r.pos[2] = 3 * sinf(a), r.yaw = -a * 57.29578f, r.speed = 3.1f, r.area = 1;
             if (world_dir) r.flags = COOP_FLAG_IN_WORLD;
+            if (moon_at > 0) {
+                double mt = now_s() - start;
+                r.moon_day = mt >= moon_at && mt < moon_at + 10 ? COOP_MOON_DAY_ON : COOP_MOON_DAY_OFF;
+                r.bloodmoon = mt >= moon_at + 10 ? 1 : 0;
+                static uint16_t said;
+                if (r.bloodmoon != said) said = r.bloodmoon, printf("coop_bot: blood moon %u\n", said), fflush(stdout);
+            }
             if (host_weather >= 0 && host_weather < COOP_WEATHER_TYPES) r.weather = (uint8_t)(host_weather + 1);
             coop_net_set_local(&r);
             if (host_hour >= 0) coop_net_set_hour((float)host_hour);
@@ -661,6 +718,8 @@ int main(int argc, char **argv) {
         if (mirror && !host_port && !horse_as) bot_mirror(follow);
         if (arrow_hit > 0 && !host_port) bot_arrow_hit(follow, arrow_hit);
         if (objects && !host_port) bot_objects();
+        if (own_hash && !host_port) bot_own_object(follow, own_hash);
+        if (ice_every > 0 && !host_port) bot_ice(follow, ice_every);
         bot_internet(host_port != NULL, now_s() - start);
         if (!bot_session(host_port != NULL, leave_s, earn, now_s() - start, &exit_code)) break;
         coop_net_view(follow);
