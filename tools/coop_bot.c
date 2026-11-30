@@ -388,7 +388,12 @@ static void bot_ice(int follow, double every) {
     ice.id = COOP_ICE_ID | (uint32_t)coop_net_my_id() << 26 | ++count;
     ice.area = r.area, ice.kind = COOP_ICE_CREATE;
     ice.m[0] = ice.m[5] = ice.m[10] = 1;
-    ice.m[3] = r.pos[0] + 4, ice.m[7] = r.pos[1], ice.m[11] = r.pos[2];
+    float d[3] = {4, 0, 0};
+    if (getenv("COOP_ICE_SCAN")) {  // (water is somewhere east: 80 spots, one after the other)
+        int n = (int)(count - 1) % 80;
+        d[0] = 10 + 5 * (n % 5), d[1] = -3 - 2 * (n / 20), d[2] = -20 + 10 * (n / 5 % 4);
+    }
+    ice.m[3] = r.pos[0] + d[0], ice.m[7] = r.pos[1] + d[1], ice.m[11] = r.pos[2] + d[2];
     gone = t + every / 2;
     printf("coop_bot: ice block%s\n", coop_net_send_event(COOP_EV_ICE, &ice, sizeof ice) ? "" : " (not sent)"), fflush(stdout);
 }
