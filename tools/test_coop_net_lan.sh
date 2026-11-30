@@ -17,7 +17,7 @@ SAVAGEWIND_COOP_BEACON_TO=127.0.0.1 "$BOT" -H $PORT -c $CODE -n Host -t 40 >/tmp
 HP=$!
 sleep 2
 "$BOT" -D -t 5 >/tmp/lan_disc.log 2>&1
-grep -q "room \"Host\" at 127.0.0.1:$PORT, 1/8 players, code needed, same build" /tmp/lan_disc.log && check "discovery lists the room" ok || check "discovery lists the room" no
+grep -q "room \"Host\" at 127.0.0.1:$PORT, 1/4 players, code needed, same build" /tmp/lan_disc.log && check "discovery lists the room" ok || check "discovery lists the room" no
 
 "$BOT" 127.0.0.1:$PORT -c $CODE -n host -t 8 >/tmp/lan_g_dup_host.log 2>&1; rc=$?
 [ $rc = 3 ] && grep -q "already in use" /tmp/lan_g_dup_host.log && check "guest named like the host is refused" ok || check "guest named like the host is refused (rc=$rc)" no

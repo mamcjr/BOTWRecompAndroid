@@ -113,6 +113,42 @@ bool lan_address(char *out, size_t cap) {
     return true;
 }
 
+// ------------------------------------------------------------------------------------------------------ internet
+// A private / link-local / loopback address (the same network), as opposed to a public one, a VPN (100.64.0.0/10) or a
+// name: the game then plays over the internet and uses mobile data when the phone is not on Wi-Fi.
+bool addr_is_lan(const char *host) {
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (sscanf(host, "%u.%u.%u.%u", &a, &b, &c, &d) == 4)
+        return a == 10 || a == 127 || (a == 192 && b == 168) || (a == 172 && b >= 16 && b <= 31) || (a == 169 && b == 254);
+    if (strchr(host, ':')) return !strncasecmp(host, "fe80", 4) || !strncasecmp(host, "fc", 2) || !strncasecmp(host, "fd", 2) || !strcmp(host, "::1");
+    return false;
+}
+// The pasted text holds an invite code ("BOTW-...")?
+bool has_invite_prefix(const char *text) {
+    std::string low = text ? text : "";
+    std::transform(low.begin(), low.end(), low.begin(), [](unsigned char ch) { return (char)tolower(ch); });
+    return low.find("botw-") != std::string::npos;
+}
+bool g_peer_invite;    // we joined with an invite code
+bool g_peer_internet;  // ...or with an address that is not on this network: the data notice
+bool g_want_reply;     // "Copy reply code" was pressed: copy it as soon as this device's address is known
+const char *cand_name(int kind) {
+    return kind == COOP_CAND_LAN ? "the same network" : kind == COOP_CAND_IPV6 ? "IPv6" : "the internet";
+}
+// This device's other addresses (a VPN's, an IPv6), cached for a few seconds
+int local_extras(CoopLocalAddr *out, int max) {
+    static CoopLocalAddr cache[8];
+    static int n;
+    static Uint64 at;
+    static bool fresh;
+    Uint64 now = SDL_GetTicks();
+    if (!fresh || now - at > 3000) fresh = true, at = now, n = coop_net_local_addrs(cache, 8);
+    int m = 0;
+    for (int i = 0; i < n && m < max; i++)
+        if (cache[i].kind != COOP_ADDR_LAN) out[m++] = cache[i];
+    return m;
+}
+
 }  // namespace
 
 bool coop_link_parse(const char *text, char *addr, size_t addr_cap, int *port, char *code, size_t code_cap) {
@@ -139,7 +175,19 @@ bool coop_link_parse(const char *text, char *addr, size_t addr_cap, int *port, c
         s.erase(slash);
     }
     int p = 0;
+    bool v6 = false;  // "[2001:db8::1]:47000", or an IPv6 literal without brackets (no port then)
     size_t colon = s.rfind(':');
+    if (!s.empty() && s[0] == '[') {
+        size_t close = s.find(']');
+        if (close == std::string::npos) return false;
+        std::string rest = s.substr(close + 1);
+        s = s.substr(1, close - 1);
+        v6 = true;
+        if (!rest.empty()) {
+            if (rest[0] != ':') return false;
+            colon = s.size(), s += rest;  // (the port is parsed below from what follows that colon)
+        } else colon = std::string::npos;
+    } else if (std::count(s.begin(), s.end(), ':') >= 2) v6 = true, colon = std::string::npos;
     if (colon != std::string::npos) {
         std::string ps = s.substr(colon + 1);
         if (ps.empty() || ps.size() > 5) return false;
@@ -149,7 +197,11 @@ bool coop_link_parse(const char *text, char *addr, size_t addr_cap, int *port, c
         s.erase(colon);
     }
     if (s.empty() || s.size() >= 100 || cd.size() >= code_cap || s.size() >= addr_cap) return false;
-    for (char c : s) if (!host_char((unsigned char)c)) return false;
+    if (v6) {
+        for (char c : s) if (!isxdigit((unsigned char)c) && c != ':' && c != '.') return false;
+    } else {
+        for (char c : s) if (!host_char((unsigned char)c)) return false;
+    }
     snprintf(addr, addr_cap, "%s", s.c_str());
     snprintf(code, code_cap, "%s", cd.c_str());
     if (port) *port = p;
@@ -223,24 +275,34 @@ bool start_net(const CoopNetConfig &cfg, const char *name) {
 void do_join(void) {
     char name[COOP_NAME_LEN];
     if (!clean_name(name)) return say("Type a nickname first.");
-    char addr[128], code[64];
+    char addr[128], code[64], invite[160];
     int port = 0;
-    if (!coop_link_parse(g_join, addr, sizeof addr, &port, code, sizeof code))
-        return say("Could not read this address. Use IP, IP:port or a botwcoop:// link.");
-    if (!port) port = kDefaultPort;
-    if (code[0]) snprintf(g_join_code, sizeof g_join_code, "%s", code);  // (a link carries its password)
     CoopNetConfig cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.mode = COOP_MODE_JOIN;
     cfg.port = 0;
-    snprintf(cfg.peer, sizeof cfg.peer, "%s:%d", addr, port);
-    snprintf(cfg.code, sizeof cfg.code, "%s", g_join_code);
+    bool by_invite = coop_net_invite_normalize(g_join, invite, sizeof invite);  // (an invite code: its addresses are probed)
+    if (by_invite) {
+        snprintf(cfg.peer, sizeof cfg.peer, "%s", invite);
+        addr[0] = 0;
+    } else {
+        if (has_invite_prefix(g_join)) return say("This invite code is not valid. Ask the host to copy it again.");
+        if (!coop_link_parse(g_join, addr, sizeof addr, &port, code, sizeof code))
+            return say("Could not read this address. Use IP, IP:port, [IPv6]:port, an invite code or a botwcoop:// link.");
+        if (!port) port = kDefaultPort;
+        if (code[0]) snprintf(g_join_code, sizeof g_join_code, "%s", code);  // (a link carries its password)
+        if (strchr(addr, ':')) snprintf(cfg.peer, sizeof cfg.peer, "[%s]:%d", addr, port);  // (an IPv6 literal)
+        else snprintf(cfg.peer, sizeof cfg.peer, "%s:%d", addr, port);
+    }
+    snprintf(cfg.code, sizeof cfg.code, "%s", g_join_code);  // (an invite carries the room's password: empty here is fine)
     snprintf(cfg.name, sizeof cfg.name, "%s", name);
     g_name_taken = false;
     if (!start_net(cfg, name)) return;
     g_joining = true;
-    snprintf(g_peer, sizeof g_peer, "%s", cfg.peer);
-    snprintf(g_settings.coop_addr, sizeof g_settings.coop_addr, "%s", cfg.peer);
+    g_peer_invite = by_invite, g_want_reply = false;
+    g_peer_internet = by_invite || !addr_is_lan(addr);
+    snprintf(g_peer, sizeof g_peer, "%s", by_invite ? tr("Invite code") : cfg.peer);
+    if (!by_invite) snprintf(g_settings.coop_addr, sizeof g_settings.coop_addr, "%s", cfg.peer);  // (an invite is for one session)
     settings_save();
 }
 
@@ -263,6 +325,7 @@ void do_host(void) {
     g_name_taken = false;
     if (!start_net(cfg, name)) return;
     g_joining = false;
+    g_peer_invite = g_peer_internet = g_want_reply = false;
     g_hosted_port = port;
     settings_save();
 }
@@ -347,11 +410,19 @@ void rooms_section(void) {
 
 void join_section(void) {
     opt_section("Join a room");
-    if (opt_text("Address or link", g_join, sizeof g_join, "192.168.1.4:47000 or a link",
-                 "The host's address (IP or IP:port), or the invite link the host copied (botwcoop://...).")) {
+    if (opt_text("Address or link", g_join, sizeof g_join, "192.168.1.4:47000, a link or an invite code",
+                 "The host's address (IP, IP:port or [IPv6]:port), the invite link the host copied (botwcoop://...) or an "
+                 "invite code (BOTW-...).")) {
         char a[128], c[64];
         int p;
         if (coop_link_parse(g_join, a, sizeof a, &p, c, sizeof c) && c[0]) snprintf(g_join_code, sizeof g_join_code, "%s", c);
+    }
+    {   // (a address that is not on this network: the game then uses mobile data)
+        char a[128], c[64], inv[160];
+        int p;
+        bool internet = coop_net_invite_normalize(g_join, inv, sizeof inv) ||
+                        (g_join[0] && coop_link_parse(g_join, a, sizeof a, &p, c, sizeof c) && !addr_is_lan(a));
+        if (internet) opt_info("Data use", "Over the internet the game uses mobile data: roughly 0.3 to 1 GB per hour on each device.");
     }
     opt_text("Password", g_join_code, sizeof g_join_code, "None",
              "The room's password, if the host set one. Leave it empty for an open room.", OPT_TEXT_PASSWORD);
@@ -360,10 +431,13 @@ void join_section(void) {
     ui::actions_next("Paste invite", ui::B_SECONDARY, ui::I_COPY);
     if (ui::button("Paste invite", ui::B_SECONDARY, ui::I_COPY)) {
         char *clip = SDL_HasClipboardText() ? SDL_GetClipboardText() : NULL;
-        char a[128], c[64];
+        char a[128], c[64], inv[160];
         int p = 0;
-        if (clip && coop_link_parse(clip, a, sizeof a, &p, c, sizeof c)) {
-            if (p) snprintf(g_join, sizeof g_join, "%s:%d", a, p);
+        if (clip && coop_net_invite_normalize(clip, inv, sizeof inv)) {  // (an invite code, from a message with other text)
+            snprintf(g_join, sizeof g_join, "%s", inv);
+            g_msg.clear();
+        } else if (clip && coop_link_parse(clip, a, sizeof a, &p, c, sizeof c)) {
+            if (p) snprintf(g_join, sizeof g_join, strchr(a, ':') ? "[%s]:%d" : "%s:%d", a, p);
             else snprintf(g_join, sizeof g_join, "%s", a);
             if (c[0]) snprintf(g_join_code, sizeof g_join_code, "%s", c);
             g_msg.clear();
@@ -402,6 +476,104 @@ void create_section(void) {
     ui::actions_end();
 }
 
+// "Play over the internet" (runtime/coop_stun.inc): the host asks a public STUN server for its address and copies an
+// invite code; a guest that joined with one sees how the connection goes and can copy a reply code for the host.
+void internet_section(bool host) {
+    CoopInternetStatus st;
+    coop_net_internet_status(&st);
+    char line[200], code[256];
+    if (g_want_reply && st.state == COOP_INET_READY && coop_net_reply(code, sizeof code)) {  // (the reply code the guest asked for)
+        g_want_reply = false;
+        SDL_SetClipboardText(code);
+        ui::toast("Reply code copied. Send it back to the host.");
+    }
+    if (g_want_reply && st.state == COOP_INET_FAILED) {
+        g_want_reply = false;
+        say("Not found: the STUN server did not answer. Check the connection.");
+    }
+    opt_section("Play over the internet");
+    if (host) {
+        if (st.state == COOP_INET_IDLE) {
+            if (opt_button("Get invite code",
+                           "Asks a public STUN server (Cloudflare) for this device's address and makes an invite code with it. "
+                           "The code contains your IP address: send it only to friends.",
+                           "Get code", ui::S_COPY))
+                coop_net_internet(true);
+        } else {
+            opt_info("Internet status", st.state == COOP_INET_ASKING ? "Asking for this device's address..."
+                                      : st.state == COOP_INET_READY ? "Ready: copy the invite code and send it to your friends."
+                                                                    : "Not found: the STUN server did not answer. Check the connection.");
+            bool have = st.state != COOP_INET_ASKING && coop_net_invite(code, sizeof code);
+            if (!have) opt_disable_next();
+            if (opt_button("Copy invite code",
+                           "Copies the code with your addresses, port and password. Friends paste it in Join a room. It "
+                           "contains your IP address: send it only to friends.",
+                           "Copy", ui::S_COPY) && have) {
+                SDL_SetClipboardText(code);
+                ui::toast("Invite code copied.");
+            }
+            if (opt_button("Paste reply code",
+                           "If a friend can't connect with the invite code, they send a reply code back. Paste it here so this "
+                           "device opens the way to them too.",
+                           "Paste", ui::S_COPY)) {
+                char *clip = SDL_HasClipboardText() ? SDL_GetClipboardText() : NULL;
+                if (clip && coop_net_accept_reply(clip)) ui::toast("Reply code accepted: connecting to your friend...");
+                else say("That is not a reply code. Ask your friend to copy it again.");
+                if (clip) SDL_free(clip);
+            }
+            if (st.punch_s > 0) {
+                snprintf(line, sizeof line, tr("Opening the way to your friend... %d s"), st.punch_s);
+                opt_info("Connection", line);
+            }
+        }
+        CoopLocalAddr extra[4];
+        int m = local_extras(extra, 4), port = g_hosted_port ? g_hosted_port : g_settings.coop_port;
+        for (int i = 0; i < m; i++) {  // (every address of this device: the VPN's and the IPv6, each to copy)
+            bool v6 = extra[i].kind == COOP_ADDR_IPV6;
+            char full[110];
+            snprintf(full, sizeof full, v6 ? "[%s]:%d" : "%s:%d", extra[i].addr, port);
+            if (opt_action(v6 ? "IPv6 address" : "VPN address (Tailscale)", full,
+                           v6 ? "Press to copy. Friends with IPv6 type this to join." : "Press to copy. Friends on the same VPN type this to join.")) {
+                SDL_SetClipboardText(full);
+                ui::toast("Address copied.");
+            }
+        }
+        if (st.nat_hard) {
+            opt_group_end();
+            ui::notice("A direct connection probably won't work on this network: use Tailscale or the same Wi-Fi.");
+            return;
+        }
+    } else if (g_peer_invite) {
+        if (st.probe == COOP_PROBE_PROBING || st.probe == COOP_PROBE_TIMEOUT) {
+            if (st.probe == COOP_PROBE_TIMEOUT) snprintf(line, sizeof line, "%s", tr("The host has not answered for 20 s. Still trying."));
+            else snprintf(line, sizeof line, tr("Looking for the host... %d s"), st.probe_s);
+        } else if (st.probe == COOP_PROBE_CONNECTED)
+            snprintf(line, sizeof line, tr("Connected through %s (%d ms)"), tr(cand_name(st.via)), st.rtt_ms < 0 ? 0 : st.rtt_ms);
+        else line[0] = 0;
+        if (line[0]) opt_info("Invite code", line);
+        if (opt_button("Copy reply code",
+                       "If it doesn't connect, send this code back to the host. This asks a public STUN server (Cloudflare) for "
+                       "this device's address, and the code contains your IP address.",
+                       "Copy", ui::S_COPY)) {
+            if (st.state == COOP_INET_IDLE) coop_net_internet(true);
+            if (coop_net_reply(code, sizeof code) && st.state == COOP_INET_READY) {
+                SDL_SetClipboardText(code);
+                ui::toast("Reply code copied. Send it back to the host.");
+            } else {
+                g_want_reply = true;
+                ui::toast("Asking for this device's address...");
+            }
+        }
+        if (st.nat_hard) {
+            opt_group_end();
+            ui::notice("A direct connection probably won't work on this network: use Tailscale or the same Wi-Fi.");
+            return;
+        }
+    }
+    if (g_peer_internet && !host) opt_info("Data use", "Over the internet the game uses mobile data: roughly 0.3 to 1 GB per hour on each device.");
+    opt_group_end();
+}
+
 void room_section(void) {
     CoopLobbyEntry lobby[COOP_MAX_PLAYERS];
     int n = coop_net_lobby(lobby, COOP_MAX_PLAYERS);
@@ -438,6 +610,7 @@ void room_section(void) {
     } else {
         opt_info("Connection", n > 1 ? "Connected" : "Connecting...");
     }
+    if (host || g_peer_invite || g_peer_internet) internet_section(host);
     opt_section("Players");
     for (int i = 0; i < n; i++) {
         const CoopLobbyEntry &p = lobby[i];
@@ -466,6 +639,7 @@ void room_section(void) {
                     "Leave and restart", true) == 1) {
         coop_net_stop();
         g_joining = false;
+        g_peer_invite = g_peer_internet = g_want_reply = false;
         g_msg.clear();
         rt_request_reboot(kRebootGame);
     }

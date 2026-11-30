@@ -928,3 +928,51 @@ bool coop_net_send_event_to(int pid, uint16_t type, const void *data, int len);
 // (60) Host: player state / AS tree / ragdoll pose relayed to a guest far from their sender (another area, or farther
 // than COOP_RELAY_FAR_M) at a lower rate (state 10 a second, tree and pose 4). SAVAGEWIND_COOP_RELAYRATE=0: always all.
 #define COOP_RELAY_FAR_M 200.0f
+
+// (BOTWRecompAndroid, 2026-11-30) Co-op over the internet, with no server of ours (runtime/coop_stun.inc, coop_wire.inc).
+// The game socket is IPv6 dual stack when it can be, every datagram is packed and at most 1200 B on the wire, and a guest
+// can join by an invite code: the host's public / IPv6 / LAN addresses, probed in parallel. The only outside contact is
+// one public STUN request (default stun.cloudflare.com:3478, a second one for the NAT type), made only after
+// coop_net_internet(true) (the player asked for internet play).
+//   SAVAGEWIND_COOP_STUN=host:port, SAVAGEWIND_COOP_STUN2=host:port ("off": none)   the STUN servers
+//   SAVAGEWIND_COOP_PLAIN=1      send the old unpacked datagrams only (an unpacked peer is answered plain anyway)
+//   SAVAGEWIND_COOP_V4ONLY=1     an AF_INET socket, as before IPv6
+// A join address (CoopNetConfig.peer) may be "1.2.3.4:47000", "host:47000", "[2001:db8::1]:47000", or an invite code
+// ("BOTW-..."); an invite carries the room code too, used when CoopNetConfig.code is empty.
+enum { COOP_INET_IDLE, COOP_INET_ASKING, COOP_INET_READY, COOP_INET_FAILED };
+enum { COOP_PROBE_NONE, COOP_PROBE_PROBING, COOP_PROBE_CONNECTED, COOP_PROBE_TIMEOUT };
+enum { COOP_CAND_NONE, COOP_CAND_PUBLIC4, COOP_CAND_IPV6, COOP_CAND_LAN };  // by preference (the larger kind wins)
+typedef struct {
+    int state;           // COOP_INET_*: the STUN question
+    char pub4[48];       // "203.0.113.5:47000": our public IPv4 address and port as the STUN server saw them ("" unknown)
+    char pub6[64];       // "[2001:db8::1]:47000": our global IPv6 address ("" none)
+    char lan4[48];       // "192.168.1.5:47000": our LAN address ("" none)
+    bool nat_hard;       // the two STUN servers saw different ports (a symmetric NAT: a direct connection will not work)
+    bool nat_unknown;    // the second server did not answer: the NAT type is not known
+    int probe;           // COOP_PROBE_*: a guest joining by invite code (probing / connected / no answer for 20 s)
+    int via;             // COOP_CAND_* it connected through
+    int rtt_ms;          // that candidate's round trip (-1 none)
+    int probe_s;         // seconds since the probing started
+    int punch_s;         // (host) seconds left of sending probes to a reply code's addresses (0: none)
+    unsigned changed;    // how many times our public address changed under us (an invite made before is stale)
+} CoopInternetStatus;
+void coop_net_internet(bool on);  // start / stop asking STUN for our public address (needs / uses the game socket)
+void coop_net_internet_servers(const char *stun1, const char *stun2);  // "host[:port]" each (NULL: keep; "": the default; "off": none), before coop_net_internet(true)
+void coop_net_internet_status(CoopInternetStatus *out);
+// The invite code of this room ("BOTW-XXXXX-..."): the addresses above and the room code. false: not hosting, or no
+// address known yet. The code contains this player's IP address: for friends only.
+bool coop_net_invite(char *out, size_t cap);
+bool coop_net_reply(char *out, size_t cap);  // a guest's own addresses as a reply code for the host (false: none known yet)
+bool coop_net_accept_reply(const char *text);  // host: send probes to a reply code's addresses for 30 s (opens our NAT for that guest)
+bool coop_net_is_invite(const char *text);  // text looks like an invite or reply code (starts with "BOTW-", checksum right)
+typedef struct { int kind; char addr[64]; int port; } CoopInviteCand;
+typedef struct { bool reply; int n; CoopInviteCand c[6]; char code[33]; } CoopInvite;
+bool coop_net_invite_parse(const char *text, CoopInvite *out);  // false: not a valid code (spaces, dashes, case do not matter)
+bool coop_net_invite_normalize(const char *text, char *out, size_t cap);  // a code found in pasted text, as "BOTW-XXXXX-XXXXX-..." (false: none valid)
+enum { COOP_ADDR_LAN = 1, COOP_ADDR_VPN, COOP_ADDR_IPV6 };  // a Wi-Fi / LAN address, a 100.64.0.0/10 VPN one (Tailscale), a global IPv6
+typedef struct { int kind; char addr[64]; } CoopLocalAddr;
+int coop_net_local_addrs(CoopLocalAddr *out, int max);  // this device's addresses (no port), LAN first; count
+int coop_net_port(void);  // the room's / our UDP port while running (else 0)
+// Bytes handed to the sender (datagrams as built) and sent on the wire (tags and headers included), frames sent, and
+// received frames refused or timed out: to see what packing gains.
+void coop_net_wire_stats(uint64_t *plain_bytes, uint64_t *wire_bytes, uint32_t *frames, uint32_t *rx_dropped);

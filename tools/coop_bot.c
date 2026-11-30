@@ -27,6 +27,15 @@
 //     second); exit code 0 when at least one was heard, 1 otherwise.
 // A guest whose name another player in the room already uses is refused by the host: the bot prints the reason and
 // exits with code 3.
+// Over the internet (runtime/coop_stun.inc; no server of ours: only a public STUN server, asked after -U / -S):
+//     -U         ask the default STUN servers (Cloudflare, Google) for this bot's public address; -S HOST:PORT / -S2 HOST:PORT:
+//                use these STUN servers instead (-S implies -U). As a host the bot prints "coop_bot: invite BOTW-...", as a
+//                guest "coop_bot: reply BOTW-..." (what to send back to the host if the invite alone does not connect).
+//     -I CODE    join with the host's invite code (same as the positional address: an invite is an address)
+//     -R FILE    host: accept a guest's reply code (the file is read every second; "-R -": lines of stdin): sends probes to
+//                the guest's addresses for 30 s so both NATs open at once
+//   Every 5 s the bot also prints "wire: ..." (datagram bytes as built / sent, and frames). SAVAGEWIND_COOP_PLAIN=1 sends
+//   the old unpacked form; SAVAGEWIND_COOP_V4ONLY=1 an AF_INET socket.
 // Build and run (Linux / WSL): sh tools/coop_bot.sh 192.168.1.4 -c P1TESTE
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
@@ -34,7 +43,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "../runtime/coop_net.h"
 
@@ -140,13 +151,132 @@ static void share_load(const char *path) {
     printf("coop_bot: %s: %d acquisitions to play back\n", path, play_n);
     fflush(stdout);
 }
+// ---- -M / -g / -O: the rest of the other player's game, for a phone that hosts and a bot that copies it
+//   -M 1: the copied player's horse, remote bombs, arrows in flight, bomb blasts and ice blocks come back as the bot's own,
+//         moved by the -x / -z offset (one phone sees what it does done by the other player)
+//   -g N: an enemy's arrow of power N "hits" the phone's Link every 6 s (AREAFX kind 4)
+//   -O 1: every object the phone knows as its own is claimed 2 s after it was last moved, and goes round a 1 m circle
+static bool mirror;
+static float mirror_dx, mirror_dz;
+static void mirror_event(uint16_t type, const uint8_t *data, int len) {
+    uint8_t d[COOP_EVENT_DATA];
+    memcpy(d, data, (size_t)len);
+    float *pos = NULL;
+    const char *what = "";
+    if (type == COOP_EV_ARROW_FLY && len == (int)sizeof(CoopArrowFly)) {
+        CoopArrowFly *a = (CoopArrowFly *)d;
+        a->id ^= 0x40000000u, pos = a->pos, what = a->flags == COOP_ARROW_FLY_SHOT ? "arrow shot" : "arrow stop";
+    } else if (type == COOP_EV_AREAFX && len == (int)sizeof(CoopAreaFx) && d[0] == COOP_AREAFX_BOMB) {
+        pos = ((CoopAreaFx *)d)->pos, what = "bomb blast";
+    } else if (type == COOP_EV_ICE && len == (int)sizeof(CoopIce)) {
+        CoopIce *i = (CoopIce *)d;
+        i->id = (i->id & ~0x40000000u) ^ 0x00100000u;  // (ours: not the host's bit)
+        i->m[3] += mirror_dx, i->m[11] += mirror_dz;
+        what = i->kind == COOP_ICE_CREATE ? "ice block" : "ice block gone";
+    } else return;
+    if (pos) pos[0] += mirror_dx, pos[2] += mirror_dz;
+    bool ok = coop_net_send_event(type, d, len);
+    printf("coop_bot: mirrored %s%s\n", what, ok ? "" : " (not sent)");
+    fflush(stdout);
+}
+// -J N: the bot rides a made-up horse (GameRomHorse01 with mane, saddle and reins) playing horse AS N (50 = Wait, 35 = Move_Gear2)
+static void bot_horse(const CoopState *s, int as) {
+    CoopHorse h;
+    memset(&h, 0, sizeof h);
+    h.flags = COOP_HORSE_SHOWN | COOP_HORSE_RIDDEN | COOP_HORSE_REL_SADDLE | COOP_HORSE_HAND_L | COOP_HORSE_HAND_R;
+    snprintf(h.body, sizeof h.body, "GameRomHorse01");
+    snprintf(h.mane, sizeof h.mane, "Horse_Link_Mane");
+    snprintf(h.saddle, sizeof h.saddle, "GameRomHorseSaddle_00");
+    snprintf(h.reins, sizeof h.reins, "GameRomHorseReins_00");
+    float a = s->yaw * 0.017453293f, c = cosf(a), n = sinf(a);
+    const float m[12] = {c, 0, n, s->pos[0], 0, 1, 0, s->pos[1], -n, 0, c, s->pos[2]};
+    memcpy(h.mtx, m, sizeof h.mtx);
+    const float r[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    memcpy(h.rel, r, sizeof h.rel);
+    h.as[0] = (uint8_t)as, h.seq[0] = 1;
+    coop_net_set_horse(&h);
+}
+static void bot_mirror(int follow) {
+    CoopHorse h;
+    CoopBomb b[COOP_BOMBS];
+    double age = 0;
+    coop_net_view(follow);
+    bool hh = coop_net_remote_horse(&h, &age) && age < 2 && h.flags, hb = coop_net_remote_bombs(b, &age) && age < 2;
+    coop_net_view(-1);
+    if (hh) h.mtx[3] += mirror_dx, h.mtx[11] += mirror_dz;
+    coop_net_set_horse(hh ? &h : NULL);
+    if (hb) for (int i = 0; i < COOP_BOMBS; i++) if (b[i].kind) b[i].pos[0] += mirror_dx, b[i].pos[2] += mirror_dz;
+    coop_net_set_bombs(b, hb ? COOP_BOMBS : 0);
+}
+static void bot_arrow_hit(int follow, int power) {
+    static double next;
+    if (now_s() < next) return;
+    next = now_s() + 6;
+    CoopState r;
+    double age = 0;
+    coop_net_view(follow);
+    bool ok = coop_net_get_remote(&r, &age) && age < 2;
+    coop_net_view(-1);
+    if (!ok) return;
+    CoopAreaFx fx = {.kind = COOP_AREAFX_FOE_ARROW, .damage = (int16_t)power, .dir = {1, 0, 0}};
+    memcpy(fx.pos, r.pos, sizeof fx.pos);
+    fx.pos[1] += 1;
+    ok = coop_net_send_event_to(follow, COOP_EV_AREAFX, &fx, sizeof fx);
+    printf("coop_bot: enemy arrow of %d at the phone's Link%s\n", power, ok ? "" : " (not sent)");
+    fflush(stdout);
+}
+static void bot_objects(void) {
+    static CoopObject mine[COOP_OBJ_MAX];
+    static double moved_at[COOP_OBJ_MAX], since[COOP_OBJ_MAX];
+    static float base[COOP_OBJ_MAX][3];
+    static bool own[COOP_OBJ_MAX];
+    static int n;
+    CoopObject got[64];
+    double t = now_s();
+    int m = coop_net_remote_objects(got, 64, 3.0);
+    for (int i = 0; i < m; i++) {
+        int k = 0;
+        while (k < n && mine[k].hash != got[i].hash) k++;
+        if (k == n) {
+            if (n == COOP_OBJ_MAX) continue;
+            mine[n] = got[i], since[n] = t, moved_at[n] = t, own[n] = false, n++;
+            printf("coop_bot: object %u from the phone at %.1f %.1f %.1f\n", got[i].hash, got[i].pos[0], got[i].pos[1], got[i].pos[2]);
+            fflush(stdout);
+            continue;
+        }
+        if (own[k]) continue;
+        float d = fabsf(got[i].pos[0] - mine[k].pos[0]) + fabsf(got[i].pos[1] - mine[k].pos[1]) + fabsf(got[i].pos[2] - mine[k].pos[2]);
+        if (d > 0.02f) moved_at[k] = t;
+        mine[k] = got[i];
+        if (t - moved_at[k] > 2) {
+            own[k] = true, since[k] = t;
+            memcpy(base[k], got[i].pos, sizeof base[k]);
+            mine[k].gen++;
+            printf("coop_bot: object %u claimed\n", mine[k].hash);
+            fflush(stdout);
+        }
+    }
+    CoopObject out[COOP_OBJ_MAX];
+    int o = 0;
+    for (int k = 0; k < n; k++) {
+        if (!own[k]) continue;
+        if (t - since[k] > 12) { own[k] = false, moved_at[k] = t; continue; }  // (let go: it rests where it is)
+        float a = (float)(t - since[k]);
+        mine[k].pos[0] = base[k][0] + sinf(a), mine[k].pos[2] = base[k][2] + 1 - cosf(a);
+        mine[k].flags |= COOP_OBJ_OWNED;
+        out[o++] = mine[k];
+    }
+    coop_net_set_objects(out, o);
+}
+
 static void bot_share(void) {
     static double next;
     uint16_t type;
     int len, origin;
     uint8_t data[COOP_EVENT_DATA];
-    if (!share_rec && !share_play) return;
+    if (!share_rec && !share_play && !mirror) return;
     while (coop_net_next_event_from(&type, data, &len, &origin)) {
+        if (mirror) mirror_event(type, data, len);
         if (type == COOP_EV_WORLD && len == (int)sizeof(CoopEvWorld)) {
             CoopEvWorld w;
             memcpy(&w, data, sizeof w);
@@ -194,19 +324,83 @@ static void bot_share(void) {
     }
 }
 
+// ---- -U / -S / -R: the internet part (invite and reply codes, status changes printed once each)
+static bool inet_on;
+static const char *reply_src;  // -R: a file, or "-" for stdin
+static void bot_internet(bool host, double t) {
+    static double next, next_reply;
+    static char last_status[512], last_code[512], last_reply[512];
+    if (inet_on && t >= next) {
+        next = t + 1;
+        CoopInternetStatus st;
+        coop_net_internet_status(&st);
+        static const char *const st_name[] = {"idle", "asking", "ready", "failed"};
+        static const char *const pr_name[] = {"-", "probing", "connected", "no answer yet"};
+        static const char *const via_name[] = {"-", "public IPv4", "IPv6", "LAN"};
+        char line[512];
+        snprintf(line, sizeof line, "STUN %s, public %s, IPv6 %s, LAN %s, NAT %s", st_name[st.state], st.pub4[0] ? st.pub4 : "?",
+                 st.pub6[0] ? st.pub6 : "none", st.lan4[0] ? st.lan4 : "?", st.nat_hard ? "hard (symmetric)" : st.nat_unknown ? "unknown" : "ok");
+        if (st.probe) {
+            char more[128];
+            snprintf(more, sizeof more, ", probing: %s via %s %d ms", pr_name[st.probe], via_name[st.via], st.rtt_ms);
+            strncat(line, more, sizeof line - strlen(line) - 1);
+        }
+        if (st.punch_s) {
+            char more[64];
+            snprintf(more, sizeof more, ", punching %d s", st.punch_s);
+            strncat(line, more, sizeof line - strlen(line) - 1);
+        }
+        if (strcmp(line, last_status)) printf("coop_bot: %s\n", line), snprintf(last_status, sizeof last_status, "%s", line);
+        if (st.state == COOP_INET_READY || st.state == COOP_INET_FAILED) {
+            char code[256];
+            bool ok = host ? coop_net_invite(code, sizeof code) : coop_net_reply(code, sizeof code);
+            if (ok && strcmp(code, last_code)) {
+                printf("coop_bot: %s %s\n", host ? "invite" : "reply", code);
+                snprintf(last_code, sizeof last_code, "%s", code);
+            }
+        }
+        fflush(stdout);
+    }
+    if (reply_src && host) {  // (the guest's reply code, from a file or stdin)
+        char buf[512] = "";
+        if (!strcmp(reply_src, "-")) {
+            fd_set fds;
+            struct timeval tv = {0, 0};
+            FD_ZERO(&fds);
+            FD_SET(0, &fds);
+            if (select(1, &fds, NULL, NULL, &tv) > 0 && !fgets(buf, sizeof buf, stdin)) reply_src = NULL;
+        } else if (t >= next_reply) {
+            next_reply = t + 1;
+            FILE *f = fopen(reply_src, "r");
+            if (f) {
+                size_t n = fread(buf, 1, sizeof buf - 1, f);
+                buf[n] = 0;
+                fclose(f);
+            }
+        }
+        if (strstr(buf, "BOTW-") && strcmp(buf, last_reply)) {
+            snprintf(last_reply, sizeof last_reply, "%s", buf);
+            printf("coop_bot: reply code %s\n", coop_net_accept_reply(buf) ? "accepted: probing the guest's addresses" : "refused");
+            fflush(stdout);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     const char *peer = NULL, *code = "", *name = "Bot", *host_port = NULL, *room = NULL;
     int follow = 0, delay = 15;
     float dx = 1.5f, dz = 0;
     double seconds = 0, hold = 0, host_hour = -1;
     char enemy_mode = 0;
-    int enemy_hit = 0, host_weather = -1;
+    int enemy_hit = 0, host_weather = -1, arrow_hit = 0, horse_as = 0;
+    bool objects = false;
     bool discover = false;
     const char *rec_path = NULL, *play_path = NULL;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (a[0] != '-') { peer = a; continue; }
         if (!strcmp(a, "-D")) { discover = true; continue; }
+        if (!strcmp(a, "-U")) { inet_on = true; continue; }
         if (!v) { fprintf(stderr, "coop_bot: %s needs a value\n", a); return 2; }
         i++;
         if (!strcmp(a, "-c")) code = v;
@@ -226,6 +420,14 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-W")) host_weather = atoi(v);
         else if (!strcmp(a, "-w")) rec_path = v;
         else if (!strcmp(a, "-p")) play_path = v;
+        else if (!strcmp(a, "-M")) mirror = atoi(v) != 0;
+        else if (!strcmp(a, "-g")) arrow_hit = atoi(v);
+        else if (!strcmp(a, "-J")) horse_as = atoi(v);
+        else if (!strcmp(a, "-O")) objects = atoi(v) != 0;
+        else if (!strcmp(a, "-I")) peer = v;
+        else if (!strcmp(a, "-S")) setenv("SAVAGEWIND_COOP_STUN", v, 1), inet_on = true;
+        else if (!strcmp(a, "-S2")) setenv("SAVAGEWIND_COOP_STUN2", v, 1);
+        else if (!strcmp(a, "-R")) reply_src = v;
         else { fprintf(stderr, "coop_bot: unknown option %s\n", a); return 2; }
     }
     if (discover) {  // (listen for room beacons only: the co-op network itself does not start)
@@ -256,8 +458,8 @@ int main(int argc, char **argv) {
     }
     if (host_port) setenv("SAVAGEWIND_COOP_PORT", host_port, 1), unsetenv("SAVAGEWIND_COOP_PEER");
     else {
-        char peer_s[80];
-        snprintf(peer_s, sizeof peer_s, strchr(peer, ':') ? "%s" : "%s:47000", peer);
+        char peer_s[160];
+        snprintf(peer_s, sizeof peer_s, strchr(peer, ':') || coop_net_is_invite(peer) ? "%s" : "%s:47000", peer);
         setenv("SAVAGEWIND_COOP_PEER", peer_s, 1);
         unsetenv("SAVAGEWIND_COOP_PORT");
     }
@@ -270,6 +472,7 @@ int main(int argc, char **argv) {
     if (!coop_net_on()) { fprintf(stderr, "coop_bot: the network did not start\n"); return 1; }
     if (rec_path && !(share_rec = fopen(rec_path, "ab"))) { fprintf(stderr, "coop_bot: cannot write %s\n", rec_path); return 2; }
     if (play_path) share_load(play_path), share_play = true;
+    if (inet_on) coop_net_internet(true);
 
     // 30 frames a second, like the game: the copied player's state goes into a ring, the bot sends the one `delay`
     // frames old (the copied player's AS tree with it, so its animation stays in step with its position)
@@ -290,7 +493,12 @@ int main(int argc, char **argv) {
             if (host_hour >= 0) coop_net_set_hour((float)host_hour);
             if (enemy_mode == 'r' || enemy_mode == 'f' || enemy_mode == 'c') bot_enemies(enemy_mode, enemy_hit, now_s() - start);
         }
+        mirror_dx = dx, mirror_dz = dz;
         bot_share();
+        if (mirror && !host_port && !horse_as) bot_mirror(follow);
+        if (arrow_hit > 0 && !host_port) bot_arrow_hit(follow, arrow_hit);
+        if (objects && !host_port) bot_objects();
+        bot_internet(host_port != NULL, now_s() - start);
         coop_net_view(follow);
         bool have = coop_net_get_remote(&r, &age) && age < 3.0;
         bool tree = have && coop_net_remote_astree(&t, &tage) && tage < 3.0;
@@ -315,6 +523,7 @@ int main(int argc, char **argv) {
             memset(&s.stasisfx, 0, sizeof s.stasisfx);
             coop_net_set_local(&s);
             if (hist_tree[j]) coop_net_set_astree(&hist_t[j]);
+            if (horse_as > 0) bot_horse(&s, horse_as);
             held = s, held_ok = true, held_tree = hist_tree[j];
             if (held_tree) held_t = hist_t[j];
         }
@@ -331,6 +540,11 @@ int main(int argc, char **argv) {
             coop_net_stats(&sent, &received, &known);
             printf("coop_bot: player %d, players %#x, copying player %d: %s, sent %u, received %u\n", id,
                    coop_net_players(3.0), follow, have ? (tree ? "state + AS" : "state only") : "not heard", sent, received);
+            uint64_t plain_b, wire_b;
+            uint32_t frames, dropped;
+            coop_net_wire_stats(&plain_b, &wire_b, &frames, &dropped);
+            printf("coop_bot: wire: %llu bytes of datagrams as built, %llu bytes sent (%u frames), %u frames refused\n",
+                   (unsigned long long)plain_b, (unsigned long long)wire_b, frames, dropped);
             fflush(stdout);
             said = now_s();
         }

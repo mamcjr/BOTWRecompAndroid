@@ -4,7 +4,11 @@
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 BIN=${BIN:-/tmp/coop_bot_bin}
-if [ ! -x "$BIN" ] || [ "$HERE/coop_bot.c" -nt "$BIN" ] || [ "$HERE/../runtime/coop_net.c" -nt "$BIN" ]; then
+stale=0
+for f in "$HERE/coop_bot.c" "$HERE/../runtime/coop_net.c" "$HERE/../runtime/coop_net.h" "$HERE/../runtime/coop_wire.inc" "$HERE/../runtime/coop_stun.inc"; do
+    [ "$f" -nt "$BIN" ] && stale=1
+done
+if [ ! -x "$BIN" ] || [ $stale = 1 ]; then
     clang -std=gnu11 -O1 -g -Wall -D_GNU_SOURCE -I"$HERE/../runtime" -o "$BIN" \
         "$HERE/coop_bot.c" "$HERE/../runtime/coop_net.c" -lpthread -lm
 fi

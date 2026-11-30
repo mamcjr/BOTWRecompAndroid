@@ -11,6 +11,9 @@
 //   SAVAGEWIND_COOP_SIM=<delay ms>[,<jitter ms>[,<loss %>]]   (tests only) a bad network on the receiving side:
 //                                    each packet is lost with that chance, else held for delay +- jitter ms (so
 //                                    some arrive out of order), e.g. 150,50,10. Set it on both sides for both ways.
+//   (BOTWRecompAndroid, 2026-11-30: coop_wire.inc, coop_stun.inc, see coop_net.h) SAVAGEWIND_COOP_PLAIN=1 the old unpacked
+//                                    datagrams; _V4ONLY=1 an AF_INET socket; _STUN / _STUN2=host:port the STUN servers;
+//                                    tests only: _WIRE_FRAG=<bytes> smaller frames, _DROP_PACKED=1 behave like an old peer.
 //
 // A thread sends the local snapshot (written by the game thread, coop_net_set_local) 20 times a second and keeps the
 // newest valid packet from the peer (coop_net_get_remote). Packets carry a sequence number; older ones are dropped.
@@ -23,6 +26,8 @@ typedef SOCKET CoopSocket;
 #define coop_close closesocket
 #else
 #include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <netdb.h>
 #include <sys/socket.h>
@@ -501,14 +506,165 @@ static void code_key_derive(const char *code, uint64_t *out0, uint64_t *out1) {
 }
 static void code_key_init(const char *code) { code_key_derive(code, &code_k0, &code_k1); }
 static void tag_put(unsigned char *p, uint64_t t) { for (int i = 0; i < 8; i++) p[i] = (unsigned char)(t >> (8 * i)); }
-// Send one datagram with its tag (the size seen by the receiver: len + COOP_TAG).
+
+// ---- (BOTWRecompAndroid, 2026-11-30) IPv6. The game socket is AF_INET6 and dual stack when it can be (a v4-mapped peer is
+// an ordinary sockaddr_in again), and everything else in this file keeps using struct sockaddr_in: a true IPv6 peer is
+// stood for by a synthetic one, 240.0.0.0/8 (reserved, never routed) + an index into this "address book", whose entry
+// holds the real sockaddr_in6. Entries are made only for addresses whose datagram carried a right tag, or that we
+// ourselves aim at (a peer, a probe candidate); the least recently used goes first, never one a connection still uses.
+// Only raw_sendto() below turns a synthetic address back, so every sendto on the game socket goes through it.
+static bool sock_v6;  // the game socket is AF_INET6 (dual stack)
+#define BOOK_N 64
+#define BOOK_PREFIX 0xf0000000u
+static struct { bool used; struct sockaddr_in6 a; uint64_t stamp; } book[BOOK_N];
+static uint64_t book_clock;
+static pthread_mutex_t book_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t book_live_mask(void);  // (below: the entries a connection or a probe uses; takes locks: not under `lock`)
+static bool addr_synth(const struct sockaddr_in *a) { return (ntohl(a->sin_addr.s_addr) & 0xff000000u) == BOOK_PREFIX; }
+// the synthetic address of a true IPv6 peer (live: bit per entry that must stay); false: the book is full of live ones
+static bool book_add(const struct sockaddr_in6 *a6, uint64_t live, struct sockaddr_in *out) {
+    pthread_mutex_lock(&book_lock);
+    int slot = -1, free_i = -1, lru = -1;
+    for (int i = 0; i < BOOK_N && slot < 0; i++) {
+        if (!book[i].used) { if (free_i < 0) free_i = i; continue; }
+        if (book[i].a.sin6_port == a6->sin6_port && book[i].a.sin6_scope_id == a6->sin6_scope_id &&
+            !memcmp(&book[i].a.sin6_addr, &a6->sin6_addr, 16)) slot = i;
+        else if (!((live >> i) & 1) && (lru < 0 || book[i].stamp < book[lru].stamp)) lru = i;
+    }
+    if (slot < 0) slot = free_i >= 0 ? free_i : lru;
+    if (slot < 0) { pthread_mutex_unlock(&book_lock); return false; }
+    if (!book[slot].used || memcmp(&book[slot].a.sin6_addr, &a6->sin6_addr, 16) || book[slot].a.sin6_port != a6->sin6_port ||
+        book[slot].a.sin6_scope_id != a6->sin6_scope_id) {
+        book[slot].a = *a6;
+        book[slot].a.sin6_flowinfo = 0;
+        book[slot].used = true;
+    }
+    book[slot].stamp = ++book_clock;
+    memset(out, 0, sizeof *out);
+    out->sin_family = AF_INET;
+    out->sin_port = a6->sin6_port;  // (the real port too, so two peers behind one address differ as before)
+    out->sin_addr.s_addr = htonl(BOOK_PREFIX | (uint32_t)(slot + 1));
+    pthread_mutex_unlock(&book_lock);
+    return true;
+}
+static bool book_get(const struct sockaddr_in *syn, struct sockaddr_in6 *out) {
+    if (!addr_synth(syn)) return false;
+    uint32_t i = (ntohl(syn->sin_addr.s_addr) & 0xffffffu) - 1;
+    bool ok = false;
+    pthread_mutex_lock(&book_lock);
+    if (i < BOOK_N && book[i].used) *out = book[i].a, book[i].stamp = ++book_clock, ok = true;
+    pthread_mutex_unlock(&book_lock);
+    return ok;
+}
+static void book_clear(void) {
+    pthread_mutex_lock(&book_lock);
+    memset(book, 0, sizeof book);
+    pthread_mutex_unlock(&book_lock);
+}
+static void v4_to_mapped(const struct sockaddr_in *a, struct sockaddr_in6 *o) {
+    memset(o, 0, sizeof *o);
+    o->sin6_family = AF_INET6, o->sin6_port = a->sin_port;
+    memset(&o->sin6_addr, 0, 10);
+    ((uint8_t *)&o->sin6_addr)[10] = ((uint8_t *)&o->sin6_addr)[11] = 0xff;
+    memcpy((uint8_t *)&o->sin6_addr + 12, &a->sin_addr, 4);
+}
+// What a received source address stands for in the rest of this file (add: make a book entry for a true IPv6 one,
+// only after its tag was right). false: not representable.
+static bool addr_from_storage(const struct sockaddr_storage *ss, bool add, struct sockaddr_in *out) {
+    if (ss->ss_family == AF_INET) { memcpy(out, ss, sizeof *out); return true; }
+    if (ss->ss_family != AF_INET6) return false;
+    const struct sockaddr_in6 *a6 = (const struct sockaddr_in6 *)ss;
+    if (IN6_IS_ADDR_V4MAPPED(&a6->sin6_addr)) {
+        memset(out, 0, sizeof *out);
+        out->sin_family = AF_INET, out->sin_port = a6->sin6_port;
+        memcpy(&out->sin_addr, (const uint8_t *)&a6->sin6_addr + 12, 4);
+        return true;
+    }
+    return add && book_add(a6, book_live_mask(), out);
+}
+// "1.2.3.4:47000" or "[2001:db8::1]:47000": the real address (a rotating buffer, for the log)
+static const char *addr_str(const struct sockaddr_in *a) {
+    static _Thread_local char buf[4][80];
+    static _Thread_local unsigned k;
+    char *b = buf[k++ & 3], ip[INET6_ADDRSTRLEN] = "?";
+    struct sockaddr_in6 a6;
+    if (book_get(a, &a6)) {
+        inet_ntop(AF_INET6, &a6.sin6_addr, ip, sizeof ip);
+        snprintf(b, sizeof buf[0], "[%s]:%u", ip, (unsigned)ntohs(a6.sin6_port));
+    } else {
+        inet_ntop(AF_INET, &a->sin_addr, ip, sizeof ip);
+        snprintf(b, sizeof buf[0], "%s:%u", ip, (unsigned)ntohs(a->sin_port));
+    }
+    return b;
+}
+static const char *storage_str(const struct sockaddr_storage *ss) {  // (an address not in the book yet: the log of a refused datagram)
+    static _Thread_local char b[80];
+    char ip[INET6_ADDRSTRLEN] = "?";
+    if (ss->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *a6 = (const struct sockaddr_in6 *)ss;
+        inet_ntop(AF_INET6, &a6->sin6_addr, ip, sizeof ip);
+        snprintf(b, sizeof b, "[%s]:%u", ip, (unsigned)ntohs(a6->sin6_port));
+    } else {
+        const struct sockaddr_in *a4 = (const struct sockaddr_in *)ss;
+        inet_ntop(AF_INET, &a4->sin_addr, ip, sizeof ip);
+        snprintf(b, sizeof b, "%s:%u", ip, (unsigned)ntohs(a4->sin_port));
+    }
+    return b;
+}
+// The one place that sends on the game socket (all of it: datagrams, probes, STUN, the LAN beacon).
+static int raw_sendto_ss(CoopSocket s, const void *buf, int len, const struct sockaddr_storage *to) {
+    if (!sock_v6) {
+        if (to->ss_family != AF_INET) return -1;
+        return (int)sendto(s, (const char *)buf, len, 0, (const struct sockaddr *)to, sizeof(struct sockaddr_in));
+    }
+    struct sockaddr_in6 a6;
+    if (to->ss_family == AF_INET) v4_to_mapped((const struct sockaddr_in *)to, &a6);
+    else memcpy(&a6, to, sizeof a6);
+    return (int)sendto(s, (const char *)buf, len, 0, (const struct sockaddr *)&a6, sizeof a6);
+}
+static int raw_sendto(CoopSocket s, const void *buf, int len, const struct sockaddr_in *to) {
+    struct sockaddr_storage ss;
+    memset(&ss, 0, sizeof ss);
+    struct sockaddr_in6 a6;
+    if (addr_synth(to)) {
+        if (!book_get(to, &a6)) return -1;  // (evicted, or never ours)
+        memcpy(&ss, &a6, sizeof a6);
+    } else memcpy(&ss, to, sizeof *to);
+    return raw_sendto_ss(s, buf, len, &ss);
+}
+
+#include "coop_wire.inc"
+static uint64_t wire_tx_plain, wire_tx_wire;  // bytes handed to coop_sendto, bytes sent (tags included)
+static uint32_t wire_tx_msgs, wire_tx_frames;
+static uint16_t wire_next_id;
+static int rx_wire_n;  // the datagram being handled arrived in this many bytes (an answer must not be larger)
+// Send one datagram with its tag. Packed and, when still above WIRE_LIMIT, in fragments (coop_wire.inc), unless the
+// peer speaks the old plain form (then: len + COOP_TAG bytes, as before). Returns len, or -1.
 static int coop_sendto(CoopSocket s, const void *buf, int len, const struct sockaddr_in *to) {
-    unsigned char w[2048];
-    if (len < 0 || len + COOP_TAG > (int)sizeof w) return -1;
-    memcpy(w, buf, (size_t)len);
-    tag_put(w + len, siphash24(code_k0, code_k1, w, (size_t)len));
-    int r = (int)sendto(s, (const char *)w, len + COOP_TAG, 0, (const struct sockaddr *)to, sizeof *to);
-    return r == len + COOP_TAG ? len : r;
+    if (len < 1 || len > (int)MAX_DATAGRAM) return -1;
+    uint64_t now = plat_now_ns();
+    wire_tx_plain += (uint64_t)len, wire_tx_msgs++;
+    if (wire_send_plain(to->sin_addr.s_addr, to->sin_port, now)) {
+        unsigned char w[MAX_DATAGRAM + COOP_TAG];
+        memcpy(w, buf, (size_t)len);
+        tag_put(w + len, siphash24(code_k0, code_k1, w, (size_t)len));
+        wire_tx_wire += (uint64_t)len + COOP_TAG, wire_tx_frames++;
+        return raw_sendto(s, w, len + COOP_TAG, to) == len + COOP_TAG ? len : -1;
+    }
+    WireOut o;
+    if (!wire_encode(buf, len, ++wire_next_id, &o)) return -1;
+    bool ok = true;
+    for (int i = 0; i < o.n; i++) {
+        unsigned char w[WIRE_LIMIT];
+        memcpy(w, o.buf[i], (size_t)o.len[i]);
+        tag_put(w + o.len[i], siphash24(code_k0, code_k1, w, (size_t)o.len[i]));
+        wire_tx_wire += (uint64_t)o.len[i] + COOP_TAG, wire_tx_frames++;
+        ok &= raw_sendto(s, w, o.len[i] + COOP_TAG, to) == o.len[i] + COOP_TAG;
+    }
+    return ok ? len : -1;
+}
+void coop_net_wire_stats(uint64_t *plain_bytes, uint64_t *wire_bytes, uint32_t *frames, uint32_t *rx_dropped) {
+    *plain_bytes = wire_tx_plain, *wire_bytes = wire_tx_wire, *frames = wire_tx_frames, *rx_dropped = wire_rx_dropped;
 }
 // The received datagram's length without its tag, or -1 when the tag is wrong (another join code, or not ours).
 static int tag_check(const unsigned char *w, int n) {
@@ -2221,6 +2377,28 @@ static void sim_release(void) {
     }
 }
 
+static bool stun_rx(const unsigned char *w, int n, const struct sockaddr_storage *from);  // (coop_stun.inc)
+static bool probe_rx(const unsigned char *w, int m, const struct sockaddr_in *from);
+static void inet_tick(uint64_t now);
+
+// A datagram whose tag was right (n bytes on the wire, m without the tag): a probe, or a plain / packed / fragment
+// frame that becomes the old plain datagram handle_datagram has always taken.
+static void rx_datagram(const unsigned char *wire, int m, int n, struct sockaddr_in from) {
+    if (probe_rx(wire, m, &from)) return;
+    uint64_t now = plat_now_ns();
+    bool packed = wire_is_frame(wire, m);
+    static int drop_packed = -1;  // (tests only: this side behaves like a build from before packing, which drops frames)
+    if (drop_packed < 0) drop_packed = getenv("SAVAGEWIND_COOP_DROP_PACKED") && !strcmp(getenv("SAVAGEWIND_COOP_DROP_PACKED"), "1");
+    if (packed && drop_packed) return;
+    wire_form_seen(from.sin_addr.s_addr, from.sin_port, packed, now);
+    rx_wire_n = n;
+    if (packed) {
+        unsigned char plain[MAX_DATAGRAM + 1];
+        int r = wire_rx(wire, m, from.sin_addr.s_addr, from.sin_port, now, plain, (int)MAX_DATAGRAM);
+        if (r > 0 && !sim_hold(plain, r, &from)) handle_datagram(plain, r, from);
+    } else if (!sim_hold(wire, m, &from)) handle_datagram(wire, m, from);
+}
+
 static void *net_thread(void *arg) {
     (void)arg;
     uint32_t seq = 0;
@@ -2237,36 +2415,45 @@ static void *net_thread(void *arg) {
         if (select((int)sock + 1, &fds, NULL, NULL, &tv) > 0) {
             // An extra byte distinguishes an oversized UDP datagram on POSIX too.
             unsigned char wire[MAX_DATAGRAM + COOP_TAG + 1];  // (the largest kind + its tag; +1 spots an oversized one)
-            struct sockaddr_in from;
-            socklen_t fl = sizeof from;
-            int n = (int)recvfrom(sock, (char *)wire, sizeof wire, 0, (struct sockaddr *)&from, &fl);
+            struct sockaddr_storage fs;
+            socklen_t fl = sizeof fs;
+            int n = (int)recvfrom(sock, (char *)wire, sizeof wire, 0, (struct sockaddr *)&fs, &fl);
+            if (n > 0 && stun_rx(wire, n, &fs)) {
+                // (a STUN answer: looked at before the tag, it has none)
+            } else {
             int m = n > 0 ? tag_check(wire, n) : -1;
             if (n > 0 && m < 0) {
                 // (protocol 53) not our join code: dropped. An older build (no tag) is still told apart by its
                 // protocol number (handle_datagram only logs that and returns); anything else gets one line per 10 s.
+                // (The plain magics are looked at here, as before: a packed frame "SWCZ" has no old-build form.)
                 code_rejected++;
                 uint32_t magic;
+                struct sockaddr_in from;
                 if (n >= 8 && (memcpy(&magic, wire, 4), magic == COOP_MAGIC || magic == COOP_ENEMY_MAGIC ||
                                magic == COOP_EVENT_MAGIC || magic == COOP_OBJ_MAGIC || magic == COOP_ASTREE_MAGIC ||
-                               magic == COOP_POSE_MAGIC) && wire[4] != COOP_VERSION && wire[4] < 53)
+                               magic == COOP_POSE_MAGIC) && wire[4] != COOP_VERSION && wire[4] < 53 &&
+                    addr_from_storage(&fs, false, &from))
                     handle_datagram(wire, n, from);
                 else {
                     static uint64_t said_ns;
                     uint64_t t = plat_now_ns();
                     if (!said_ns || t - said_ns > 10000000000ull) {
                         said_ns = t;
-                        char ip[INET_ADDRSTRLEN] = "?";
-                        inet_ntop(AF_INET, &from.sin_addr, ip, sizeof ip);
-                        LOG("[coop] ignored messages from %s:%u: not the same join code (both players must type the "
-                            "same code, or both none) (%u so far)\n", ip, (unsigned)ntohs(from.sin_port), code_rejected);
+                        LOG("[coop] ignored messages from %s: not the same join code (both players must type the "
+                            "same code, or both none) (%u so far)\n", storage_str(&fs), code_rejected);
                     }
                 }
-            } else if (n > 0 && !sim_hold(wire, m, &from)) handle_datagram(wire, m, from);
+            } else if (n > 0) {
+                struct sockaddr_in from;
+                if (addr_from_storage(&fs, true, &from)) rx_datagram(wire, m, n, from);
+            }
+            }
         }
         sim_release();
         now = plat_now_ns();
         if (now < next_send) continue;
         next_send = now + SEND_INTERVAL_MS * 1000000ull;
+        inet_tick(now);
         send_local(&seq);
         send_names(now);
         send_beacon(now);
@@ -2301,7 +2488,9 @@ static bool host_confirm(const struct sockaddr_in *from, const CoopPacket *p, ui
     uint64_t cookie = challenge_cookie(from, p->session, bucket);
     if (p->challenge && (p->challenge == cookie ||
         (bucket && p->challenge == challenge_cookie(from, p->session, bucket - 1)))) return true;
-    if (cookie) {
+    // (An answer to an address that was not confirmed yet may never be larger than the request: no amplification.
+    // The simulated network holds datagrams, so the size of the one being handled is not known then.)
+    if (cookie && (sim.on || wire_size_one((int)sizeof(CoopChallenge), wire_send_plain(from->sin_addr.s_addr, from->sin_port, now)) <= rx_wire_n)) {
         CoopChallenge reply = {.magic = COOP_CHALLENGE_MAGIC, .version = COOP_VERSION,
                                .session = p->session, .cookie = cookie};
         coop_sendto(sock, &reply, sizeof reply, from);
@@ -2402,6 +2591,16 @@ static int world_link_from(const struct sockaddr_in *from, uint64_t session, uin
 // host: a valid state packet from `from`: the guest's id (a new guest gets the lowest free one; -1: no room or a
 // retired session). The first guest is the partner; another becomes the partner only after the partner was silent
 // for 5 s (the old partner keeps its id: back, it is an extra guest).
+// (BOTWRecompAndroid) A room holds 4 players (a phone's memory, GPU and Wi-Fi); the wire has ids for 8.
+// SAVAGEWIND_COOP_PLAYERS=<2..8> (tests).
+static int room_max(void) {
+    static int n = -1;
+    if (n < 0) {
+        const char *e = getenv("SAVAGEWIND_COOP_PLAYERS");
+        n = e && atoi(e) >= 2 && atoi(e) <= COOP_MAX_PLAYERS ? atoi(e) : 4;
+    }
+    return n;
+}
 static int host_admit(const struct sockaddr_in *from, const CoopPacket *p, uint64_t now) {
     uint64_t session = p->session;
     for (int g = 1; g < COOP_MAX_PLAYERS; g++)  // (an extra guest silent for long: its id is free again)
@@ -2422,20 +2621,19 @@ static int host_admit(const struct sockaddr_in *from, const CoopPacket *p, uint6
         break;
     }
     if (pid < 0) {
-        for (int g = 1; g < COOP_MAX_PLAYERS && pid < 0; g++)
+        for (int g = 1; g < room_max() && pid < 0; g++)
             if (!conn[g].used) pid = g;
         if (pid < 0) {
             static uint64_t said_ns;
             if (!said_ns || now - said_ns > 10000000000ull)
-                said_ns = now, LOG("[coop] %s:%d wants to join: already %d players, no room\n", inet_ntoa(from->sin_addr),
-                                   ntohs(from->sin_port), COOP_MAX_PLAYERS);
+                said_ns = now, LOG("[coop] %s wants to join: already %d players, no room\n", addr_str(from), room_max());
             return -1;
         }
         conn[pid].used = true, conn[pid].addr = *from, conn[pid].session = session, conn[pid].last_ns = now;
         conn[pid].restarted_ns = 0;
         view_reset(pid);
         link_reset(pid), names_forget(pid);  // (58: a new guest's world data starts empty)
-        LOG("[coop] player %d joined from %s:%d\n", pid, inet_ntoa(from->sin_addr), ntohs(from->sin_port));
+        LOG("[coop] player %d joined from %s\n", pid, addr_str(from));
     } else if (conn[pid].session != session) {  // (the guest restarted: same address, new session)
         if (conn[pid].restarted_ns && now - conn[pid].restarted_ns < 2000000000ull) return -1;
         retire(conn[pid].session);
@@ -2443,7 +2641,7 @@ static int host_admit(const struct sockaddr_in *from, const CoopPacket *p, uint6
         view_reset(pid);
         if (pid == partner_pid) peer_session = session;
         if (link_world(pid)) link_new_session(pid);  // (58: two players: world_reset, as before)
-        LOG("[coop] peer %s:%d new session (player %d)\n", inet_ntoa(from->sin_addr), ntohs(from->sin_port), pid);
+        LOG("[coop] peer %s new session (player %d)\n", addr_str(from), pid);
     }
     if (!conn_recent(pid, now) || !views[pid].at_ns || (int32_t)(p->seq - views[pid].seq) > 0)
         conn[pid].last_ns = now;
@@ -2599,8 +2797,7 @@ static void send_refuse(const struct sockaddr_in *to, uint64_t guest_session, in
 }
 // (host, lock held) Guest g's name is taken: tell it, forget it, and never admit that session again.
 static void host_refuse_name(int g) {
-    LOG("[coop] player %d (%s:%d) refused: the name \"%s\" is already in use\n", g, inet_ntoa(conn[g].addr.sin_addr),
-        ntohs(conn[g].addr.sin_port), names[g]);
+    LOG("[coop] player %d (%s) refused: the name \"%s\" is already in use\n", g, addr_str(&conn[g].addr), names[g]);
     uint64_t session = conn[g].session;
     send_refuse(&conn[g].addr, session, COOP_REFUSE_NAME_TAKEN);
     refused_session[refused_next++ % REFUSED_KEEP] = session;
@@ -2757,11 +2954,9 @@ static void handle_datagram(const unsigned char *wire, int n, struct sockaddr_in
         uint64_t now = plat_now_ns();
         if (!said_ns || now - said_ns > 10000000000ull) {
             said_ns = now;
-            char ip[INET_ADDRSTRLEN] = "?";
-            inet_ntop(AF_INET, &from.sin_addr, ip, sizeof ip);
-            LOG("[coop] %s:%u runs co-op protocol %u, this build has %u: both PCs need the same co-op build "
+            LOG("[coop] %s runs co-op protocol %u, this build has %u: both PCs need the same co-op build "
                 "(send the new SavageWind-Coop.zip and run Co-op Setup.bat again)\n",
-                ip, (unsigned)ntohs(from.sin_port), (unsigned)wire[4], (unsigned)COOP_VERSION);
+                addr_str(&from), (unsigned)wire[4], (unsigned)COOP_VERSION);
         }
         return;
     }
@@ -2912,7 +3107,7 @@ static void handle_datagram(const unsigned char *wire, int n, struct sockaddr_in
                 for (int i = 0; i < COOP_MAX_PLAYERS; i++) view_reset(i);
                 world_reset();
                 my_id = -1, players_mask = 0;
-                LOG("[coop] peer %s:%d new session\n", inet_ntoa(from.sin_addr), ntohs(from.sin_port));
+                LOG("[coop] peer %s new session\n", addr_str(&from));
             }
             if (p.session == peer_session) {
                 if (p.origin == 0) {
@@ -3237,18 +3432,7 @@ void coop_net_init(void) {
     if (coop_net_start(&c)) env_driven = true;
 }
 
-// An IPv4 address, or a host name that resolves to one (a guest's peer)
-static bool resolve_v4(const char *host, struct in_addr *out) {
-    if (inet_pton(AF_INET, host, out) == 1) return true;
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_DGRAM;
-    if (getaddrinfo(host, NULL, &hints, &res) || !res) return false;
-    *out = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
-    freeaddrinfo(res);
-    return true;
-}
+#include "coop_stun.inc"
 
 static void reap_refused(void);
 bool coop_net_start(const CoopNetConfig *cfg) {
@@ -3281,23 +3465,31 @@ bool coop_net_start(const CoopNetConfig *cfg) {
 #endif
     int port = cfg->port;
     have_peer = false;
+    // The host's address: "<ip>[:<port>]", a name, "[<ipv6>]:<port>", or an invite code (a list of candidates to probe)
+    struct sockaddr_storage peer_ss;
+    Invite invite;
+    bool by_invite = false;
+    memset(&peer_ss, 0, sizeof peer_ss);
     if (*peer_s) {
-        char host[128];
-        snprintf(host, sizeof host, "%s", peer_s);
-        char *colon = strrchr(host, ':');
-        int pport = colon ? atoi(colon + 1) : 47000;
-        if (colon) *colon = 0;
-        memset(&peer, 0, sizeof peer);
-        peer.sin_family = AF_INET;
-        peer.sin_port = htons((uint16_t)pport);
-        if (!resolve_v4(host, &peer.sin_addr)) {
-            LOG("[coop] SAVAGEWIND_COOP_PEER: \"%s\" is not an IPv4 address\n", host);
-            snprintf(start_error, sizeof start_error, "\"%.100s\" is not an address", host);
-            return false;
+        if (coop_net_is_invite(peer_s)) {
+            by_invite = invite_from_text(peer_s, &invite) && !invite.reply;
+            if (!by_invite) {
+                snprintf(start_error, sizeof start_error, "that is a reply code, not an invite code");
+                return false;
+            }
+        } else {
+            char host[128];
+            int pport;
+            if (!split_hostport(peer_s, host, sizeof host, &pport, 47000) || !resolve_any(host, &peer_ss)) {
+                LOG("[coop] SAVAGEWIND_COOP_PEER: \"%.100s\" is not an address\n", peer_s);
+                snprintf(start_error, sizeof start_error, "\"%.100s\" is not an address", peer_s);
+                return false;
+            }
+            if (peer_ss.ss_family == AF_INET) ((struct sockaddr_in *)&peer_ss)->sin_port = htons((uint16_t)pport);
+            else ((struct sockaddr_in6 *)&peer_ss)->sin6_port = htons((uint16_t)pport);
         }
-        have_peer = true;
     }
-    host_mode = !have_peer;
+    host_mode = !*peer_s;
     enemy_generation = host_mode ? local.bloodmoon : 0;
     guest_challenge = 0;
     if (host_mode && !random_bytes(challenge_key, sizeof challenge_key)) {
@@ -3318,6 +3510,7 @@ bool coop_net_start(const CoopNetConfig *cfg) {
     }
     const char *open_room = getenv("SAVAGEWIND_COOP_OPEN");
     const char *code = cfg->code + strspn(cfg->code, " \t");
+    if (by_invite && !*code) code = invite.code;  // (an invite carries the room code)
     size_t code_len = strlen(code);
     while (code_len && strchr(" \t\r\n", code[code_len - 1])) code_len--;
     snprintf(room_code, sizeof room_code, "%.*s", (int)code_len, code);
@@ -3335,18 +3528,64 @@ bool coop_net_start(const CoopNetConfig *cfg) {
     code_key_init(room_code);
     sim_init();
     coop_net_set_name(cfg->name);
-    sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (sock == COOP_BAD_SOCKET) { LOG("[coop] no UDP socket\n"); snprintf(start_error, sizeof start_error, "no UDP socket"); return false; }
-    if (bind(sock, (struct sockaddr *)&a, sizeof a)) {
-        LOG("[coop] cannot listen on UDP port %d\n", port);
-        snprintf(start_error, sizeof start_error, "UDP port %d is in use", port);
+    // IPv6 dual stack unless the room is for this PC / one interface only (or SAVAGEWIND_COOP_V4ONLY=1)
+    sock_v6 = false;
+    sock = COOP_BAD_SOCKET;
+    const char *v4only = getenv("SAVAGEWIND_COOP_V4ONLY");
+    if (!cfg->loopback && !(host_mode && bind_ip && *bind_ip) && !(v4only && !strcmp(v4only, "1"))) {
+        CoopSocket s6 = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+        if (s6 != COOP_BAD_SOCKET) {
+            int off = 0;
+            struct sockaddr_in6 b6;
+            memset(&b6, 0, sizeof b6);
+            b6.sin6_family = AF_INET6, b6.sin6_port = htons((uint16_t)port);  // (in6addr_any)
+            if (setsockopt(s6, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&off, sizeof off) == 0 &&
+                bind(s6, (struct sockaddr *)&b6, sizeof b6) == 0)
+                sock = s6, sock_v6 = true;
+            else coop_close(s6);
+        }
+    }
+    if (!sock_v6) {
+        sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (sock == COOP_BAD_SOCKET) { LOG("[coop] no UDP socket\n"); snprintf(start_error, sizeof start_error, "no UDP socket"); return false; }
+        if (bind(sock, (struct sockaddr *)&a, sizeof a)) {
+            LOG("[coop] cannot listen on UDP port %d\n", port);
+            snprintf(start_error, sizeof start_error, "UDP port %d is in use", port);
+            coop_close(sock);
+            sock = COOP_BAD_SOCKET;
+            return false;
+        }
+    }
+    struct sockaddr_storage bound;
+    socklen_t addr_len = sizeof bound;
+    if (!getsockname(sock, (struct sockaddr *)&bound, &addr_len))
+        port = ntohs(bound.ss_family == AF_INET6 ? ((struct sockaddr_in6 *)&bound)->sin6_port : ((struct sockaddr_in *)&bound)->sin_port);
+    // the host's address as the rest of the file sees it (a true IPv6 one: a book entry), or the invite's candidates
+    wire_plain_env = getenv("SAVAGEWIND_COOP_PLAIN") && !strcmp(getenv("SAVAGEWIND_COOP_PLAIN"), "1");
+    wire_frag_max = WIRE_FRAG_MAX;
+    if (getenv("SAVAGEWIND_COOP_WIRE_FRAG")) {  // (tests only)
+        int f = atoi(getenv("SAVAGEWIND_COOP_WIRE_FRAG"));
+        if (f >= 16 && f <= WIRE_FRAG_MAX) wire_frag_max = f;
+    }
+    memset(wire_form, 0, sizeof wire_form), memset(wire_asm, 0, sizeof wire_asm);
+    book_clear();
+    bool peer_ok = true;
+    if (by_invite) {
+        peer_ok = probe_begin(&invite);
+        if (!peer_ok) snprintf(start_error, sizeof start_error, "this invite has no address this network can reach");
+    } else if (*peer_s) {
+        memset(&peer, 0, sizeof peer);
+        if (peer_ss.ss_family == AF_INET) peer = *(struct sockaddr_in *)&peer_ss;
+        else if (sock_v6) peer_ok = book_add((struct sockaddr_in6 *)&peer_ss, 0, &peer);
+        else peer_ok = false, snprintf(start_error, sizeof start_error, "this network has no IPv6");
+        have_peer = peer_ok;
+    }
+    if (!peer_ok) {
         coop_close(sock);
-        sock = COOP_BAD_SOCKET;
+        sock = COOP_BAD_SOCKET, sock_v6 = false;
         return false;
     }
-    socklen_t addr_len = sizeof a;
-    if (!getsockname(sock, (struct sockaddr *)&a, &addr_len)) port = ntohs(a.sin_port);
-    local_join_port = host_mode && (a.sin_addr.s_addr == htonl(INADDR_ANY) ||
+    local_join_port = host_mode && (sock_v6 || a.sin_addr.s_addr == htonl(INADDR_ANY) ||
                       a.sin_addr.s_addr == htonl(INADDR_LOOPBACK)) ? port : 0;
     split_room = cfg->loopback;
     bound_port = port;
@@ -3368,7 +3607,8 @@ bool coop_net_start(const CoopNetConfig *cfg) {
     running = true;
     // (coop-upnp) a host others reach from the internet: the router is asked to forward the port (background)
     if (host_mode && !split_room && (ntohl(a.sin_addr.s_addr) >> 24) != 127) coop_upnp_start(port);
-    LOG("[coop] UDP port %d, peer %s, %s\n", port, have_peer ? peer_s : "(waiting for one)",
+    LOG("[coop] UDP port %d%s, peer %s, %s\n", port, sock_v6 ? " (IPv6 + IPv4)" : "",
+        by_invite ? "(invite code: probing its addresses)" : have_peer ? peer_s : "(waiting for one)",
         room_code[0] ? "join code set" : "no join code");
     if (local_name[0]) LOG("[coop] our name: \"%s\"\n", local_name);
     return true;
@@ -3384,7 +3624,8 @@ void coop_net_stop(void) {
     pthread_mutex_lock(&lock);
     running = false, env_driven = false, beacon_ok = false, refuse_pending = false;
     coop_close(sock);
-    sock = COOP_BAD_SOCKET;
+    sock = COOP_BAD_SOCKET, sock_v6 = false;
+    inet_stop();
     retire(peer_session);
     for (int g = 0; g < COOP_MAX_PLAYERS; g++) retire(conn[g].session), view_reset(g);
     memset(conn, 0, sizeof conn);
@@ -3441,9 +3682,9 @@ static void send_beacon(uint64_t now) {
     if (ok) {
         uint8_t m = players_now(now);
         for (int i = 0; i < COOP_MAX_PLAYERS; i++) players += (m >> i) & 1;
-        ok = players < COOP_MAX_PLAYERS;
+        ok = players < room_max();
         b.magic = COOP_BEACON_MAGIC, b.version = COOP_VERSION, b.players = (uint8_t)players;
-        b.max_players = COOP_MAX_PLAYERS, b.flags = room_code[0] ? COOP_BEACON_CODE : 0;
+        b.max_players = (uint8_t)room_max(), b.flags = room_code[0] ? COOP_BEACON_CODE : 0;
         b.port = (uint16_t)bound_port;
         memcpy(b.name, room_name[0] ? room_name : local_name, COOP_NAME_LEN);  // (the same field: older listeners show it too)
     }
@@ -3451,10 +3692,10 @@ static void send_beacon(uint64_t now) {
     if (!ok) return;
     struct sockaddr_in to = {0};
     to.sin_family = AF_INET, to.sin_port = htons(COOP_DISCOVERY_PORT), to.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-    sendto(sock, (const char *)&b, sizeof b, 0, (const struct sockaddr *)&to, sizeof to);
+    raw_sendto(sock, &b, (int)sizeof b, &to);  // (a dual-stack socket: through ::ffff:255.255.255.255)
     const char *extra = getenv("SAVAGEWIND_COOP_BEACON_TO");
     if (extra && *extra && inet_pton(AF_INET, extra, &to.sin_addr) == 1)
-        sendto(sock, (const char *)&b, sizeof b, 0, (const struct sockaddr *)&to, sizeof to);
+        raw_sendto(sock, &b, (int)sizeof b, &to);
 }
 
 typedef struct {
