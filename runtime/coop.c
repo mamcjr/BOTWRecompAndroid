@@ -1210,6 +1210,7 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     arrows_frame(c, pinfo, p), shots_frame(c, pinfo, p);  // (after the figures: they are the targets)
     tags_frame(pinfo);
     revive_frame(pinfo, p, area);
+    arrive_frame(pinfo, p, area);
     map_frame(c, pinfo, area);
     if (net_frames % 300 == 0) {
         uint32_t sent = 0, received = 0;

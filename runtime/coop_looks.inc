@@ -300,10 +300,51 @@ static uint64_t player_pos_cell(uint64_t pinfo) {
     return 0;
 }
 
-static void revive_reset(void) { memset(&rev, 0, sizeof rev); }
+// (coop_enemies.inc) The save being loaded is the one after our player's death
+static bool revive_reloading(void) { return rev.pending; }
+
+// A guest that comes into the world inside the host's Link (the host stood where it had saved) goes beside it, 1.5 m away:
+// behind, each player at another side. LARECOMP_COOP_NO_ARRIVE=1: off.
+#define ARRIVE_IN_M 1.0f
+static struct { bool armed; uint64_t since_ns, armed_ns; } arrive;
+static bool load_on;  // (coop_world.inc)
+static void arrive_frame(uint64_t pinfo, const float me[3], uint32_t area) {
+    static int off = -1;
+    if (off < 0) off = env_off("LARECOMP_COOP_NO_ARRIVE");
+    if (!arrive.armed || off) return;
+    uint64_t now = plat_now_ns();
+    if (!arrive.armed_ns) arrive.armed_ns = now;
+    int id = coop_net_my_id();
+    if (coop_net_is_host() || rev.pending || now - arrive.armed_ns > 20000000000ull) { arrive.armed = false; return; }
+    CoopState r;
+    double age = 0;
+    coop_net_view(0);
+    bool ok = id > 0 && coop_net_get_remote(&r, &age) && age < 1.0 && (r.flags & COOP_FLAG_IN_WORLD) && r.area == area &&
+              isfinite(r.pos[0]) && isfinite(r.pos[1]) && isfinite(r.pos[2]) && isfinite(r.yaw);
+    coop_net_view(-1);
+    uint64_t pa = LD64(pinfo + PINFO_PLAYER);
+    const char *as = in_window(pa) ? as_layer_name(as_layer_rec(pa, 0, 0)) : "";
+    if (!ok || !as[0] || load_on || framepace_in_event()) { arrive.since_ns = 0; return; }
+    if (!arrive.since_ns) arrive.since_ns = now;
+    if (now - arrive.since_ns < 500000000ull) return;
+    arrive.armed = false;
+    float dx = me[0] - r.pos[0], dy = me[1] - r.pos[1], dz = me[2] - r.pos[2];
+    if (dx * dx + dy * dy + dz * dz > ARRIVE_IN_M * ARRIVE_IN_M) return;
+    static const float side[3] = {180, 120, -120};  // (degrees from the host's facing, by player)
+    float a = (r.yaw + side[(id - 1) % 3]) * 3.14159265f / 180.0f;
+    float to[3] = {r.pos[0] + 1.5f * sinf(a), r.pos[1] + 0.5f, r.pos[2] + 1.5f * cosf(a)};
+    uint64_t cell = player_pos_cell(pinfo);
+    if (cell) memcpy((void *)(uintptr_t)cell, to, 12);
+    LOG("[coop] arrive: beside the host at %.1f %.1f %.1f%s\n", to[0], to[1], to[2], cell ? "" : " (could not move Link)");
+}
+
+static void revive_reset(void) { memset(&rev, 0, sizeof rev), memset(&arrive, 0, sizeof arrive), arrive.armed = true; }
 
 // (no player: a load is running) the reload after a death has begun
-static void revive_world_gone(void) { if (rev.pending) rev.gone = true; }
+static void revive_world_gone(void) {
+    if (rev.pending) rev.gone = true;
+    arrive.armed = true, arrive.since_ns = arrive.armed_ns = 0;
+}
 
 // (net_frame) Our Link is dead (from the death to the reload after Continue): no figures then.
 static bool revive_holding(void) { return rev.dead; }

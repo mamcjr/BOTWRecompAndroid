@@ -686,9 +686,17 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
         int hurt = 0;
         for (int i = 0; i < enemy_count; i++) hurt += enemies[i].own != 0;
         enemies_release_all();
-        memset(enemies, 0, sizeof enemies);
-        enemy_count = 0;
-        if (hurt) LOG("[coop] enemies: a save is being loaded: our damage to %d of them forgotten\n", hurt);
+        // The reload after our player's death, with another player still in the world: kept, so that what we hurt or
+        // killed is the same here as in theirs (with the totals forgotten only our own enemies were whole again: POCO +
+        // S23, 2026-11-30). The enemies that come back get their life from the totals (below).
+        static int off = -1;
+        if (!env_off_once("LARECOMP_COOP_NO_DEATHKEEP", &off) && revive_reloading() && coop_net_players(5.0)) {
+            if (hurt) LOG("[coop] enemies: the reload after our death: our damage to %d of them kept\n", hurt);
+        } else {
+            memset(enemies, 0, sizeof enemies);
+            enemy_count = 0;
+            if (hurt) LOG("[coop] enemies: a save is being loaded: our damage to %d of them forgotten\n", hurt);
+        }
     }
     if (load_on) {
         coop_net_set_enemies(none, 0);

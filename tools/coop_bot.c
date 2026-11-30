@@ -724,7 +724,16 @@ int main(int argc, char **argv) {
             memset(&r, 0, sizeof r);
             float a = (float)(frames % 180) / 180.0f * 6.2831853f;
             r.pos[0] = 3 * cosf(a), r.pos[2] = 3 * sinf(a), r.yaw = -a * 57.29578f, r.speed = 3.1f, r.area = 1;
-            if (world_dir) r.flags = COOP_FLAG_IN_WORLD;
+            r.flags = COOP_FLAG_IN_WORLD;  // (else a phone's guest waits for it on its title screen)
+            const char *at = getenv("COOP_HOST_AT");  // "x,y,z": it stands there, in the overworld
+            if (at && sscanf(at, "%f,%f,%f", &r.pos[0], &r.pos[1], &r.pos[2]) == 3) {
+                uint32_t crc = ~0u;
+                for (const char *c = "MainField"; *c; c++) {
+                    crc ^= (uint8_t)*c;
+                    for (int k = 0; k < 8; k++) crc = crc >> 1 ^ (0xedb88320u & -(crc & 1));
+                }
+                r.area = ~crc, r.yaw = 0, r.speed = 0;
+            }
             if (moon_at > 0) {
                 double mt = now_s() - start;
                 r.moon_day = mt >= moon_at && mt < moon_at + 10 ? COOP_MOON_DAY_ON : COOP_MOON_DAY_OFF;
