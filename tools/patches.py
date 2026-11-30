@@ -234,6 +234,62 @@ for _a190, _a182, _f in STALE_ACTOR_SITES.values():
     PATCHES_182[_a182] = _f
 
 
+# The touch controls' direct camera (runtime/hle/touch_cam.c; SavageWindRecomp's mouse camera, MIT: its tools/patches.py
+# _cam_*, its sites found by its tools/game_sites.py patterns, each unique in 1.9.0 and in 1.8.2). Every camera action
+# reads the right stick through one function; while a finger has the camera the runtime answers it (rt_cam_stick: the
+# finger's degrees in the frame over the frame's length, linear, not clamped). The chase-like cameras square the pitch
+# part once more, which the runtime leaves out for the finger (rt_cam_pitch); the bow's and a held item's scale it
+# differently from the yaw (rt_cam_pitch_scale). The game's Camera X-axis / Y-axis options (Inverted) turn the stick
+# around on the way, so the runtime is told them where the cameras' controller tests them (rt_cam_reverse).
+# runtime/native.c has the same sites for Native mode.
+def _cam_stick(gen, a):
+    assert _w(gen, a) == 0xd100c3ff, hex(_w(gen, a))  # sub sp, sp, #0x30
+    return ('{ extern int rt_cam_stick(uint64_t); if (rt_cam_stick(c->x[0])) return; c->sp -= 0x30; }'
+            f'  /* {a:#x}: sub sp, sp, #0x30 (camera stick input; tools/patches.py) */')
+
+
+def _cam_pitch(gen, a):  # the pitch part squared with its sign: s1 or s3, by s0's sign
+    assert _w(gen, a) == 0x1e208803 and _w(gen, a - 4) == 0x1e200801, hex(_w(gen, a))  # fnmul s3, s0, s0; fmul s1, s0, s0
+    return ('{ extern int rt_cam_pitch(float *); uint32_t u = (uint32_t)c->v[0]; float y; memcpy(&y, &u, 4); '
+            'if (rt_cam_pitch(&y)) { memcpy(&u, &y, 4); c->v[1] = c->v[3] = u; } '
+            'else { y = -(y * y); memcpy(&u, &y, 4); c->v[3] = u; } }'
+            f'  /* {a:#x}: fnmul s3, s0, s0 (camera pitch; tools/patches.py) */')
+
+
+def _cam_pitch_aim(gen, a):  # latStickScale through the pointer just loaded; lngStickScale's pointer is the next one
+    assert _w(gen, a) == 0xbd400101, hex(_w(gen, a))  # ldr s1, [x8]
+    w = next(_w(gen, a - 4 * i) for i in range(1, 5) if _w(gen, a - 4 * i) & 0xffc003ff == 0xf9400268)  # ldr x8, [x19, #n]
+    lng = ((w >> 10) & 0xfff) * 8 + 8
+    return ('{ extern uint32_t rt_cam_pitch_scale(uint32_t, uint32_t); '
+            f'c->v[1] = rt_cam_pitch_scale(LD32(c->x[8]), LD32(LD64(c->x[19] + {lng:#x}ull))); }}'
+            f'  /* {a:#x}: ldr s1, [x8] (camera: latStickScale; tools/patches.py) */')
+
+
+def _cam_reverse(axis):
+    def patch(gen, a):
+        w = _w(gen, a)
+        assert w == 0x36000080 and _w(gen, a - 4) >> 26 == 0x25, hex(w)  # bl <the option's getter>; tbz w0, #0, +16
+        return (f'{{ extern void rt_cam_reverse(int, int); rt_cam_reverse({axis}, (int)(c->x[0] & 1)); '
+                f'if (!(c->x[0] & 1)) goto L_{a + 16:x}; }}'
+                f'  /* {a:#x}: tbz w0, #0 (camera {"XY"[axis]}-axis option; tools/patches.py) */')
+    return patch
+
+
+CAMERA_SITES = {  # name: (1.9.0, 1.8.2) - runtime/native.c has the same table
+    'stick': (0x7000d57fe0, 0x7000c44d10, _cam_stick),
+    'pitch_chase': (0x7000bf5334, 0x7000ae1c84, _cam_pitch),
+    'pitch_surf': (0x7000c1a52c, 0x7000b06e7c, _cam_pitch),
+    'pitch_wakeboard': (0x7000c22104, 0x7000b0ea54, _cam_pitch),
+    'pitch_aim': (0x7000bf0bfc, 0x7000add54c, _cam_pitch_aim),
+    'pitch_item': (0x7000bf2c0c, 0x7000adf55c, _cam_pitch_aim),
+    'reverse_x': (0x7000d17028, 0x7000c03d98, _cam_reverse(0)),
+    'reverse_y': (0x7000d17040, 0x7000c03db0, _cam_reverse(1)),
+}
+for _a190, _a182, _f in CAMERA_SITES.values():
+    PATCHES_190[_a190] = _f
+    PATCHES_182[_a182] = _f
+
+
 def patches_for(build_id):
     """The patches for a module, by its build id (sdk and anything unknown: none)."""
     return {BUILD_1_0_0: PATCHES, BUILD_1_6_0: PATCHES_160, BUILD_1_8_2: PATCHES_182, BUILD_1_9_0: PATCHES_190}.get(build_id[:32], {})

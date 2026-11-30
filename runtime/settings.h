@@ -106,6 +106,11 @@ typedef struct {
     // area a whole half of the screen
     bool touch_drag_camera, touch_sticks_hidden, touch_half_areas;
     float touch_drag_sens;
+    // The direct camera (hle/touch_cam.c): a drag turns the camera by its travel instead of tilting the stick, at
+    // touch_cam_sens (1: half the screen's width is half a turn), the pitch at touch_cam_sens_y of that,
+    // and touch_cam_aim of both while aiming (the bow, a throw, the scope)
+    bool touch_cam_direct;
+    float touch_cam_sens, touch_cam_sens_y, touch_cam_aim;
     float stick_deadzone;  // a controller's sticks: a round dead zone (share of the travel, 0-0.4), rescaled past it
                            // (hle/input.c): worn sticks that drift. 0: the game's own only
     int vibration;         // a controller's rumble from the game's vibration (hle/input.c), % (0: off; 100 by default)

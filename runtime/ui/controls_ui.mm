@@ -11,6 +11,7 @@
 extern "C" {
 #include "../input_bind.h"
 #include "../settings.h"
+#include "../touch_cam.h"
 }
 
 static void cell(int dev, int slot, int fam, int cap_dev, int cap_slot, int ms_left) {
@@ -89,10 +90,11 @@ static void touch_layout_draw(void) {
     hint("While playing in the world, buttons drawn as what they do (attack, jump, the bow...) instead of A, B, ZR. The "
          "game's menus keep the classic buttons. Edit the layout while playing to move them.");
     if (icons) {  // (the bow and throw buttons' drag: ui/touch_controls.mm recompute)
-        float as = (g_settings.touch_aim_sens > 0.1f ? g_settings.touch_aim_sens : 1.0f) * 100;
+        float *aim = touch_cam_supported() && g_settings.touch_cam_direct ? &g_settings.touch_cam_aim : &g_settings.touch_aim_sens;
+        float as = (*aim > 0.1f ? *aim : 1.0f) * 100;
         ImGui::TextUnformatted(tr("Aim sensitivity (bow, throw)"));
         ImGui::SetNextItemWidth(-1);
-        if (ImGui::SliderFloat("##AimSens", &as, 25, 200, "%.0f%%")) g_settings.touch_aim_sens = as / 100;
+        if (ImGui::SliderFloat("##AimSens", &as, 25, 200, "%.0f%%")) *aim = as / 100;
         if (ImGui::IsItemDeactivatedAfterEdit()) settings_save();
         if (ImGui::Checkbox(tr("Simple controls in talks"), &g_settings.touch_talk)) settings_save();
         hint("In a conversation only the stick, A and B stay on the screen. Off: all the buttons stay.");
@@ -104,7 +106,26 @@ static void touch_layout_draw(void) {
     if (ImGui::Checkbox(tr("Camera by dragging"), &g_settings.touch_drag_camera)) settings_save();
     hint("The camera turns while a finger moves on the right half of the screen and stops when it stops, as in phone "
          "shooters, instead of a stick held to one side.");
-    if (g_settings.touch_drag_camera || g_settings.touch_scheme == 1) {  // (the action layout's camera drags too: #199)
+    bool drags = g_settings.touch_drag_camera || g_settings.touch_scheme == 1;  // (the action layout's camera drags too: #199)
+    bool direct = touch_cam_supported();
+    if (drags && direct) {  // (hle/touch_cam.c)
+        if (ImGui::Checkbox(tr("Direct camera"), &g_settings.touch_cam_direct)) settings_save();
+        hint("The camera follows the finger: how far it moves is how far the camera turns, with no delay or top speed. Off: "
+             "the drag moves the right stick.");
+        direct = g_settings.touch_cam_direct;
+        float sx = g_settings.touch_cam_sens * 100, sy = g_settings.touch_cam_sens_y * 100;
+        if (direct) {
+            ImGui::TextUnformatted(tr("Camera sensitivity"));
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::SliderFloat("##CamSens", &sx, 25, 400, "%.0f%%")) g_settings.touch_cam_sens = sx / 100;
+            if (ImGui::IsItemDeactivatedAfterEdit()) settings_save();
+            ImGui::TextUnformatted(tr("Vertical sensitivity"));
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::SliderFloat("##CamSensY", &sy, 25, 200, "%.0f%%")) g_settings.touch_cam_sens_y = sy / 100;
+            if (ImGui::IsItemDeactivatedAfterEdit()) settings_save();
+        }
+    }
+    if (drags && !direct) {
         float sens = g_settings.touch_drag_sens * 100;
         ImGui::TextUnformatted(tr("Drag sensitivity"));
         ImGui::SetNextItemWidth(-1);
