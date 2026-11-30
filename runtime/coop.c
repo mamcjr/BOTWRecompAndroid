@@ -167,6 +167,10 @@ static uint32_t local_area(void) {
 
 // Creates `name` at pos now (game thread). The registers are the caller's: kept as they were.
 static uint64_t create_mem;  // guest block reused by every creation
+// A creation blocks the game while its files load: a whole figure at once was 280 ms (S23, 2026-11-30). The figures and
+// their puppets are made while this frame's creations took less than 4 ms (spawn_turn), the rest in the next frames.
+static uint64_t spawn_spent_ns;
+static bool spawn_turn(void) { return spawn_spent_ns < 4000000; }
 static uint64_t spawn_now(Cpu *c, const char *name, const float pos[3]) {
     if (!create_mem) create_mem = (uint64_t)(uintptr_t)hle_alloc(0x400);
     uint64_t m = create_mem, params = m + 0x40, key = m + 0x140, vpos = m + 0x160, vname = m + 0x180;
@@ -177,6 +181,7 @@ static uint64_t spawn_now(Cpu *c, const char *name, const float pos[3]) {
     uint64_t creator = in_window(cs) ? LD64(cs) : 0;
     uint64_t hp = in_window(hs) ? LD64(hs) : 0, heap = in_window(hp) ? LD64(hp + 0x28) : 0;
     if (!in_window(creator) || !in_window(heap)) return 0;  // (the world isn't up yet)
+    uint64_t t0 = plat_now_ns();
     Cpu saved = *c;
     ST64(params, LD64(G(A_PARAMS_VT_SLOT)) + 0x10);
     ST64(params + 8, 0);
@@ -189,9 +194,11 @@ static uint64_t spawn_now(Cpu *c, const char *name, const float pos[3]) {
     guest_call(c, G(A_PARAMS_ADD));
     c->x[0] = creator, c->x[1] = vname, c->x[2] = heap, c->x[3] = params, c->x[4] = 0, c->x[5] = 0;
     guest_call(c, G(A_CREATE_NOW));
-    uint64_t actor = c->x[0];
+    uint64_t actor = c->x[0], took = plat_now_ns() - t0;
     *c = saved;
-    LOG("[coop] create %s at %.1f %.1f %.1f -> actor %llx\n", name, pos[0], pos[1], pos[2], (unsigned long long)actor);
+    spawn_spent_ns += took;
+    LOG("[coop] create %s at %.1f %.1f %.1f -> actor %llx (%.1f ms)\n", name, pos[0], pos[1], pos[2],
+        (unsigned long long)actor, took / 1e6);
     return in_window(actor) ? actor : 0;
 }
 
@@ -814,7 +821,7 @@ static void gear_frame(Cpu *c, int f, const CoopState *r, uint64_t pinfo) {
         if (alive && strcmp(p->name, want)) despawn_now(c, p->o.actor), alive = false;
         if (!alive) {
             memset(&p->o, 0, sizeof p->o), p->name[0] = 0, p->frames = 0;
-            if (!want[0] || net_frames < p->retry_frame) continue;
+            if (!want[0] || net_frames < p->retry_frame || !spawn_turn()) continue;
             owned_set(&p->o, spawn_now(c, want, fig[f].pos), pinfo);
             p->retry_frame = net_frames + (p->o.actor ? 10 : 60);  // (no player makes ours create every frame)
             if (!p->o.actor) continue;
@@ -845,7 +852,7 @@ static bool armor_frame(Cpu *c, int f, const CoopState *r, uint64_t pinfo) {  //
         if (!alive) {
             if (p->o.actor || p->name[0]) changed = true;
             memset(&p->o, 0, sizeof p->o), p->name[0] = 0, p->frames = 0;
-            if (!want[0] || net_frames < p->retry_frame) continue;
+            if (!want[0] || net_frames < p->retry_frame || !spawn_turn()) continue;
             owned_set(&p->o, spawn_now(c, want, fig[f].pos), pinfo);
             p->retry_frame = net_frames + (p->o.actor ? 10 : 60);
             if (!p->o.actor) continue;
@@ -1095,6 +1102,7 @@ static void figure_animate(Cpu *c, int f, bool resync) {
 
 static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     net_frames++;
+    spawn_spent_ns = 0;
     uint32_t area = local_area();
     // what we send
     CoopState s;
@@ -1175,7 +1183,7 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
             }
             // (nor more than one figure of a player a second: a sender switching its area would make ours create each frame)
             static uint32_t made_frame[32];
-            if (net_frames < fig[f].retry_frame || (made_frame[pid] && net_frames - made_frame[pid] < 30)) continue;
+            if (net_frames < fig[f].retry_frame || !spawn_turn() || (made_frame[pid] && net_frames - made_frame[pid] < 30)) continue;
             made_frame[pid] = net_frames;
             owned_set(&fig[f].o, spawn_now(c, figure_actor(), r.pos), pinfo);
             if (!fig[f].o.actor) { fig[f].retry_frame = net_frames + 60; continue; }
