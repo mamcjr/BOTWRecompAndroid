@@ -1059,9 +1059,15 @@ static void take_events(int L, const CoopEventPacket *p) {
     int drop = 0;
     while (drop < w->out_count && (int32_t)(p->ack - w->out[drop].id) >= 0) drop++;
     if (drop) memmove(w->out, w->out + drop, sizeof *w->out * (size_t)(w->out_count -= drop));
+    static int evlog = -1;
+    if (evlog < 0) evlog = getenv("LARECOMP_COOP_EVLOG") && *getenv("LARECOMP_COOP_EVLOG") != '0';
     for (int i = 0; i < p->count && i < EVENTS_PER_PACKET; i++) {
         const CoopEvent *e = &p->e[i];
+        if (evlog && e->id != w->in_last + 1 && e->id > w->in_last)
+            LOG("[coop] events: link %d: id %u skipped, expected %u (type %u, len %u)\n", L, e->id, w->in_last + 1,
+                e->type & 0xff, e->len);
         if (e->id != w->in_last + 1 || e->len > COOP_EVENT_DATA) continue;  // (old resend, or a gap)
+        if (evlog) LOG("[coop] events: link %d: id %u type %u len %u taken\n", L, e->id, e->type & 0xff, e->len);
         if (in_count == EVENT_QUEUE) break;                                 // (full: not acknowledged, comes again)
         w->in_last = e->id;
         uint16_t type = e->type & 0xff;

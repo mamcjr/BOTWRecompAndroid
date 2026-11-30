@@ -18,6 +18,11 @@
 //     -A AS      the AS the bot sends while it runs them (default Walk: they walk the circle facing their way)
 //     -k N       the bot "hits" every loaded enemy for N each 5 s (the phone's enemies lose that life and die)
 //     -T HOUR    the host's hour (0..24) for the phone's clock; -W TYPE the host's weather (0..8)
+//   With -H or joined as a guest, shared chests, items and progress (runtime/coop_share.inc), one phone is enough:
+//     -w FILE    records every world event (EV_WORLD: a flag that turned on and where; EV_ITEM: items that came with it) the
+//                phone sends, appended to FILE (raw type, length, data), and prints it
+//     -p FILE    plays a recording back: each acquisition once, when the phone's Link is within 30 m of where it was got
+//                (same area): the phone sets the flag, opens the chest and gets the items. -w and -p can be used together.
 //   coop_bot -D [-t SECONDS]: only listens for LAN room beacons (default 5 s) and prints the rooms it hears (one line a
 //     second); exit code 0 when at least one was heard, 1 otherwise.
 // A guest whose name another player in the room already uses is refused by the host: the bot prints the reason and
@@ -110,6 +115,85 @@ static void bot_enemies(char mode, int hit, double t) {
     }
 }
 
+// ---- -w / -p: the other player's side of shared chests, items and progress (runtime/coop_share.inc: EV_WORLD, then one
+// EV_ITEM per item). -w FILE records what the phone sends (raw type, length and data, appended) and prints it; -p FILE
+// plays a recording back: each acquisition once, when the partner's Link is within 30 m of its position in the same area.
+_Static_assert(sizeof(CoopEvWorld) == 116 && sizeof(CoopEvItem) == 68, "EV_WORLD / EV_ITEM wire format");
+#define BOT_ACQ 256
+#define BOT_ACQ_ITEMS 8
+static FILE *share_rec;
+static struct { CoopEvWorld w; CoopEvItem it[BOT_ACQ_ITEMS]; int n; bool sent; } play[BOT_ACQ];
+static int play_n;
+static bool share_play;
+static void share_load(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "coop_bot: cannot read %s\n", path); exit(2); }
+    uint16_t hdr[2];
+    uint8_t data[COOP_EVENT_DATA];
+    while (fread(hdr, sizeof hdr, 1, f) == 1 && hdr[1] <= COOP_EVENT_DATA && fread(data, 1, hdr[1], f) == hdr[1]) {
+        if (hdr[0] == COOP_EV_WORLD && hdr[1] == sizeof(CoopEvWorld) && play_n < BOT_ACQ)
+            memcpy(&play[play_n++].w, data, sizeof(CoopEvWorld));
+        else if (hdr[0] == COOP_EV_ITEM && hdr[1] == sizeof(CoopEvItem) && play_n && play[play_n - 1].n < BOT_ACQ_ITEMS)
+            memcpy(&play[play_n - 1].it[play[play_n - 1].n++], data, sizeof(CoopEvItem));
+    }
+    fclose(f);
+    printf("coop_bot: %s: %d acquisitions to play back\n", path, play_n);
+    fflush(stdout);
+}
+static void bot_share(void) {
+    static double next;
+    uint16_t type;
+    int len, origin;
+    uint8_t data[COOP_EVENT_DATA];
+    if (!share_rec && !share_play) return;
+    while (coop_net_next_event_from(&type, data, &len, &origin)) {
+        if (type == COOP_EV_WORLD && len == (int)sizeof(CoopEvWorld)) {
+            CoopEvWorld w;
+            memcpy(&w, data, sizeof w);
+            w.flag[sizeof w.flag - 1] = 0;
+            printf("coop_bot: from player %d: flag %s at %.1f %.1f %.1f, hashid %u, area %08x\n", origin, w.flag, w.pos[0],
+                   w.pos[1], w.pos[2], w.hashid, w.area);
+        } else if (type == COOP_EV_ITEM && len == (int)sizeof(CoopEvItem)) {
+            CoopEvItem it;
+            memcpy(&it, data, sizeof it);
+            it.name[sizeof it.name - 1] = 0;
+            printf("coop_bot:   item %s x%d\n", it.name, it.count);
+        } else {
+            continue;
+        }
+        if (share_rec) {
+            uint16_t hdr[2] = {type, (uint16_t)len};
+            fwrite(hdr, sizeof hdr, 1, share_rec), fwrite(data, 1, (size_t)len, share_rec), fflush(share_rec);
+        }
+        fflush(stdout);
+    }
+    double t = now_s();
+    int pid = coop_net_partner_id();
+    if (!share_play || pid < 0 || t < next) return;
+    next = t + 0.25;
+    CoopState r;
+    double age = 0;
+    coop_net_view(pid);
+    bool ok = coop_net_get_remote(&r, &age) && age < 2.0;
+    coop_net_view(-1);
+    if (!ok) return;
+    for (int i = 0; i < play_n; i++) {
+        if (play[i].sent) continue;
+        const CoopEvWorld *w = &play[i].w;
+        float dx = w->pos[0] - r.pos[0], dy = w->pos[1] - r.pos[1], dz = w->pos[2] - r.pos[2];
+        if (r.area != w->area || sqrtf(dx * dx + dy * dy + dz * dz) > 30.0f) continue;
+        bool sent = coop_net_send_event(COOP_EV_WORLD, w, (int)sizeof *w);
+        for (int k = 0; k < play[i].n && sent; k++) sent = coop_net_send_event(COOP_EV_ITEM, &play[i].it[k], (int)sizeof play[i].it[k]);
+        if (!sent) continue;  // (no peer yet or the queue is full: tried again)
+        play[i].sent = true;
+        printf("coop_bot: sent %s at %.1f %.1f %.1f (partner %.0f m away), %d item%s:", w->flag, w->pos[0], w->pos[1], w->pos[2],
+               sqrtf(dx * dx + dy * dy + dz * dz), play[i].n, play[i].n == 1 ? "" : "s");
+        for (int k = 0; k < play[i].n; k++) printf(" %s x%d", play[i].it[k].name, play[i].it[k].count);
+        printf("\n");
+        fflush(stdout);
+    }
+}
+
 int main(int argc, char **argv) {
     const char *peer = NULL, *code = "", *name = "Bot", *host_port = NULL, *room = NULL;
     int follow = 0, delay = 15;
@@ -118,6 +202,7 @@ int main(int argc, char **argv) {
     char enemy_mode = 0;
     int enemy_hit = 0, host_weather = -1;
     bool discover = false;
+    const char *rec_path = NULL, *play_path = NULL;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (a[0] != '-') { peer = a; continue; }
@@ -139,6 +224,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-k")) enemy_hit = atoi(v);
         else if (!strcmp(a, "-T")) host_hour = atof(v);
         else if (!strcmp(a, "-W")) host_weather = atoi(v);
+        else if (!strcmp(a, "-w")) rec_path = v;
+        else if (!strcmp(a, "-p")) play_path = v;
         else { fprintf(stderr, "coop_bot: unknown option %s\n", a); return 2; }
     }
     if (discover) {  // (listen for room beacons only: the co-op network itself does not start)
@@ -181,6 +268,8 @@ int main(int argc, char **argv) {
     signal(SIGINT, on_signal), signal(SIGTERM, on_signal);
     coop_net_init();
     if (!coop_net_on()) { fprintf(stderr, "coop_bot: the network did not start\n"); return 1; }
+    if (rec_path && !(share_rec = fopen(rec_path, "ab"))) { fprintf(stderr, "coop_bot: cannot write %s\n", rec_path); return 2; }
+    if (play_path) share_load(play_path), share_play = true;
 
     // 30 frames a second, like the game: the copied player's state goes into a ring, the bot sends the one `delay`
     // frames old (the copied player's AS tree with it, so its animation stays in step with its position)
@@ -201,6 +290,7 @@ int main(int argc, char **argv) {
             if (host_hour >= 0) coop_net_set_hour((float)host_hour);
             if (enemy_mode == 'r' || enemy_mode == 'f' || enemy_mode == 'c') bot_enemies(enemy_mode, enemy_hit, now_s() - start);
         }
+        bot_share();
         coop_net_view(follow);
         bool have = coop_net_get_remote(&r, &age) && age < 3.0;
         bool tree = have && coop_net_remote_astree(&t, &tage) && tage < 3.0;

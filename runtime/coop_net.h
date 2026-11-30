@@ -852,6 +852,22 @@ bool coop_pose_ok(const CoopPose *p);                          // (the receiver'
 // (protocol 12) Reliable events (items, chests, flags): delivered once, in order, while both sessions live.
 // Resent every packet until the peer acknowledges them.
 #define COOP_EVENT_DATA 116
+// (P5, runtime/coop_share.inc; the reference's EV_WORLD / EV_ITEM, runtime/coop/world.inc) A game flag that turned on
+// where the sender stood (a chest opened, a placed item picked up, a shrine / tower / quest flag) and, after it, one
+// event per item that reached the sender's pouch with it. The receiver, within the share radius in the same area, sets
+// the flag and gets the items. area: crc32 of the sender's area text (as CoopState.area).
+#define COOP_EV_WORLD 1
+#define COOP_EV_ITEM 2
+typedef struct {
+    float pos[3];
+    uint32_t hashid;  // the placed actor's map HashId (0: a named progress flag)
+    char flag[96];
+    uint32_t area;
+} CoopEvWorld;
+typedef struct {
+    int32_t count;
+    char name[64];
+} CoopEvItem;
 // Protocol 99: addressed shrine events.
 #define COOP_EV_SHRINE_RIDE 37
 #define COOP_EV_SHRINE_DOOR 38
