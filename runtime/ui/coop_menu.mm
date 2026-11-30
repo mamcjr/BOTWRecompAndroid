@@ -6,7 +6,9 @@
 //   - not in a room: Rooms on this network (cards; a locked one asks its password in place: coop_net_discover), Join a
 //     room (address or link + password), Create a room (room name, port, password), or
 //   - in a room: its name, address, password, an invite link to copy, the players (ping), Leave (asks first: the game
-//     restarts).
+//     restarts). A guest is offered the host's world first (runtime/coop_session.c: "Enter X's world", or "Just connect").
+// In the host's world (this boot plays the session's save) the page says so, also while the network reconnects, and Leave
+// brings the Link home.
 // The room's name travels in the LAN beacon's name field (coop_net.c: older builds put the host's nickname there).
 // Threads: everything here runs on the UI's thread, inside the menu's frame.
 #include "coop_menu.h"
@@ -36,11 +38,10 @@
 
 extern "C" {
 #include "../coop_net.h"
+#include "../coop_session.h"
 #include "../paths.h"
 #include "../settings.h"
-bool rt_coop_wanted(void);        // (coop.c: the overlay is built in this run; must be fixed at boot)
-void rt_request_reboot(int kind);  // (main.c) 1: RT_REBOOT_GAME, the game again at once
-}
+}  // (rt_coop_wanted, rt_request_reboot: coop_session.h)
 
 namespace {
 
@@ -129,6 +130,7 @@ bool has_invite_prefix(const char *text) {
     std::transform(low.begin(), low.end(), low.begin(), [](unsigned char ch) { return (char)tolower(ch); });
     return low.find("botw-") != std::string::npos;
 }
+bool g_just_connect;   // this room: everyone in the own world, the host's world is not offered again
 bool g_peer_invite;    // we joined with an invite code
 bool g_peer_internet;  // ...or with an address that is not on this network: the data notice
 bool g_want_reply;     // "Copy reply code" was pressed: copy it as soon as this device's address is known
@@ -298,7 +300,7 @@ void do_join(void) {
     snprintf(cfg.name, sizeof cfg.name, "%s", name);
     g_name_taken = false;
     if (!start_net(cfg, name)) return;
-    g_joining = true;
+    g_joining = true, g_just_connect = false;
     g_peer_invite = by_invite, g_want_reply = false;
     g_peer_internet = by_invite || !addr_is_lan(addr);
     snprintf(g_peer, sizeof g_peer, "%s", by_invite ? tr("Invite code") : cfg.peer);
@@ -574,11 +576,114 @@ void internet_section(bool host) {
     opt_group_end();
 }
 
+// ------------------------------------------------------------------------------------------------------ the host's world
+const char *session_error(int e) {
+    switch (e) {
+    case COOP_SES_E_NOT_CONNECTED: return "Not connected to the host yet. Wait a moment and try again.";
+    case COOP_SES_E_NO_ANSWER: return "The host did not send its world. Both devices need the same version of this app.";
+    case COOP_SES_E_LOST: return "The connection to the host was lost. Try again.";
+    case COOP_SES_E_HOST_NO_SAVE: return "The host has no save to share yet. Ask them to save the game once.";
+    case COOP_SES_E_HOST_IN_SESSION: return "The host is playing in someone else's world.";
+    case COOP_SES_E_HOST_ERROR: return "The host's device could not read its save.";
+    case COOP_SES_E_HOST_PLACE: return "The host's last save is in a place guests can't enter. Ask them to save in the open world.";
+    case COOP_SES_E_OWN_SAVE: return "You have no save of your own yet. Save your game once first.";
+    case COOP_SES_E_DAMAGED: return "The host's world arrived damaged or is of another game version. Try again.";
+    case COOP_SES_E_GAME_FILES: return "The game files could not be read on this device.";
+    case COOP_SES_E_DISK: return "The session could not be written. Check the free space of this device.";
+    default: return "It did not work. Try again.";
+    }
+}
+// "%s's world" texts: the host's name, or "the host" while unknown
+const char *host_name(const CoopSessionStatus &st) { return st.host[0] ? st.host : tr("the host"); }
+
+// A connected guest, in its own world: the host's world, or just the connection. True: the card took the place of the
+// room's own "Connection" line.
+void enter_card(const CoopSessionStatus &st) {
+    char line[300];
+    if (st.state == COOP_SES_OFF) {
+        snprintf(line, sizeof line, tr("Enter %s's world"), host_name(st));
+        ui_sheikah_heading(line, 1);
+        ui::notice("Your save stays as it is. You bring your Link, as of your last save, with hearts, stamina, items and armor. "
+                   "What your Link earns comes back with you when you leave. Progress in the world (shrines, towers, quests, "
+                   "chests) stays with the host.");
+        if (st.error) ui::notice(session_error(st.error), true);
+        ImGui::Dummy(ImVec2(0, 6 * ui::k));
+        ui::actions_begin();
+        ui::actions_next("Just connect", ui::B_SECONDARY);
+        if (ui::button("Just connect", ui::B_SECONDARY)) g_just_connect = true;
+        ui::actions_next("Enter this world", ui::B_PRIMARY, ui::I_ARROW_RIGHT);
+        if (ui::button("Enter this world", ui::B_PRIMARY, ui::I_ARROW_RIGHT, true, !st.connected)) coop_session_enter();
+        ui::actions_end();
+        ImGui::Dummy(ImVec2(0, 10 * ui::k));
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        float h = ui::text(ImGui::GetWindowDrawList(), ui::F_HELP, p, ui::col::text_secondary,
+                           tr("Entering restarts the game: save first. Just connect: everyone plays in their own world and only "
+                              "sees the others."), ImGui::GetContentRegionAvail().x, 1.5f);
+        ImGui::Dummy(ImVec2(0, h));
+        return;
+    }
+    if (st.state == COOP_SES_DOWNLOADING) snprintf(line, sizeof line, tr("Receiving the world... %d%%"), st.percent);
+    else
+        snprintf(line, sizeof line, "%s",
+                 tr(st.state == COOP_SES_ASKING ? "Asking the host for its world..."
+                    : st.state == COOP_SES_PREPARING ? "Preparing your Link..." : "Ready: the game restarts now."));
+    char title[300];
+    snprintf(title, sizeof title, tr("Enter %s's world"), host_name(st));
+    opt_section(title);
+    opt_info("World", line);
+    opt_group_end();
+    if (st.state == COOP_SES_ASKING || st.state == COOP_SES_DOWNLOADING) {
+        ui::actions_begin();
+        ui::actions_next("Cancel", ui::B_SECONDARY);
+        if (ui::button("Cancel", ui::B_SECONDARY)) coop_session_cancel();
+        ui::actions_end();
+    }
+}
+// In the host's world: the banner, and the way home. (The network may be reconnecting: then there is no room to show.)
+void session_banner(const CoopSessionStatus &st) {
+    char line[300];
+    snprintf(line, sizeof line, tr("You are in %s's world"), host_name(st));
+    opt_section(line);
+    opt_info("World", st.state == COOP_SES_LEAVING ? "Leaving: the game restarts as soon as it has saved."
+                      : st.connected ? "Connected" : "Reconnecting to the host...",
+             "Your own save waits untouched. What your Link earns here comes back with you; the world's progress stays with the host.");
+    opt_group_end();
+}
+void session_leave_button(const CoopSessionStatus &st) {
+    ui::actions_begin();
+    ui::actions_next("Leave this world", ui::B_DANGER);
+    if (ui::button("Leave this world", ui::B_DANGER, ui::I_NONE, false, st.state == COOP_SES_LEAVING)) ImGui::OpenPopup("##leave_world");
+    ui::actions_end();
+    {
+        ImGui::Dummy(ImVec2(0, 10 * ui::k));
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        float h = ui::text(ImGui::GetWindowDrawList(), ui::F_HELP, p, ui::col::text_secondary,
+                           tr("Save before leaving: what your Link earned up to the last save made here goes home."),
+                           ImGui::GetContentRegionAvail().x, 1.5f);
+        ImGui::Dummy(ImVec2(0, h));
+    }
+    if (ui::confirm("##leave_world", "Leave this world?",
+                    "The game restarts in your own world. You keep your Link's hearts, stamina, items, armor, rupees and horses, as of "
+                    "the last save made here, in a new save of yours. Shrines, towers, quests and chests of this world stay with the "
+                    "host. Your earlier saves stay.",
+                    "Leave and restart", true) == 1) {
+        g_joining = false;
+        g_peer_invite = g_peer_internet = g_want_reply = g_just_connect = false;
+        g_msg.clear();
+        coop_session_leave();
+    }
+}
+
 void room_section(void) {
+    CoopSessionStatus ses;
+    coop_session_status(&ses);
     CoopLobbyEntry lobby[COOP_MAX_PLAYERS];
     int n = coop_net_lobby(lobby, COOP_MAX_PLAYERS);
     if (n < 0) n = 0;
     bool host = coop_net_is_host();
+    bool in_world = ses.state == COOP_SES_IN || ses.state == COOP_SES_LEAVING;
+    if (in_world) session_banner(ses);
+    else if (!host && (ses.state != COOP_SES_OFF || (ses.connected && !g_just_connect))) enter_card(ses);
     opt_section("Room");
     const char *rn = host ? coop_net_room_name() : g_join_room;
     if (rn && *rn) opt_info("Room name", rn);
@@ -623,7 +728,12 @@ void room_section(void) {
         ImGui::PopID();
     }
     opt_group_end();
+    if (in_world) return session_leave_button(ses);
     ui::actions_begin();
+    if (!host && g_just_connect) {
+        ui::actions_next("Enter the host's world", ui::B_SECONDARY);
+        if (ui::button("Enter the host's world", ui::B_SECONDARY)) g_just_connect = false;
+    }
     ui::actions_next("Leave room", ui::B_DANGER);
     if (ui::button("Leave room", ui::B_DANGER)) ImGui::OpenPopup("##leave");
     ui::actions_end();
@@ -637,9 +747,10 @@ void room_section(void) {
     }
     if (ui::confirm("##leave", "Leave the room?", "The game restarts. Progress since the last save is lost.",
                     "Leave and restart", true) == 1) {
+        coop_session_cancel();
         coop_net_stop();
         g_joining = false;
-        g_peer_invite = g_peer_internet = g_want_reply = false;
+        g_peer_invite = g_peer_internet = g_want_reply = g_just_connect = false;
         g_msg.clear();
         rt_request_reboot(kRebootGame);
     }
@@ -691,7 +802,7 @@ void coop_menu_draw(float scale, bool in_game) {
     opt_group_end();
 
     bool on = coop_net_on();
-    if (g_joining && !on) {  // a guest's network stopped: refused (the nickname) or the start failed
+    if (g_joining && !on && !coop_session_active()) {  // a guest's network stopped: refused (the nickname) or the start failed
         g_joining = false;
         if (coop_net_name_taken()) g_name_taken = true;
         else if (coop_net_error()[0]) {
@@ -709,6 +820,12 @@ void coop_menu_draw(float scale, bool in_game) {
     if (on) {
         coop_menu_leave();
         room_section();
+    } else if (coop_session_active()) {  // (in the host's world, the network not up yet)
+        coop_menu_leave();
+        CoopSessionStatus ses;
+        coop_session_status(&ses);
+        session_banner(ses);
+        session_leave_button(ses);
     } else if (!g_settings.coop_enabled) {
         coop_menu_leave();
         ImGui::Dummy(ImVec2(0, 18 * ui::k));

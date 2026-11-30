@@ -11,10 +11,15 @@
 
 #include "imgui.h"
 #include <SDL3/SDL.h>
+#include <stdio.h>
 #include <stdlib.h>
+
+#include "i18n.h"
+#include "ui_theme.h"
 
 extern "C" {
 #include "../coop_net.h"
+#include "../coop_session.h"
 }
 
 // The tag colours (a light version of the player's colour, readable on the sky and the grass) and the arrow fills
@@ -85,8 +90,45 @@ static void arrows_draw(ImDrawList *dl, float W, float H) {
     }
 }
 
+// A co-op session's news (runtime/coop_session.c), over the game for 8 s from the moment it can be seen
+static const double NOTICE_S = 8;
+static unsigned notice_seq;
+static double notice_at;
+static bool notice_now(CoopSessionNotice *n) {
+    coop_session_notice(n);
+    if (!n->kind) return false;
+    double now = SDL_GetTicks() / 1000.0;
+    if (n->seq != notice_seq) notice_seq = n->seq, notice_at = now;
+    return now - notice_at < NOTICE_S;
+}
+static void notice_draw(const CoopSessionNotice &n, ImVec2 d) {
+    static const char *const texts[COOP_SES_N_COUNT] = {
+        "",
+        "You are in %s's world. Choose Continue on the title screen.",
+        "You are back in your own world, with what your Link earned in %s's world.",
+        "You are back in your own world. Nothing changed in %s's world.",
+        "The game closed while you were in %s's world. Your Link is back in your own save.",
+        "What your Link earned in %s's world could not be put in your save. It is kept, and tried again at the next start.",
+        "The connection to %s was lost. You can wait, or leave from the Multiplayer page.",
+    };
+    char line[400];
+    snprintf(line, sizeof line, tr(texts[n.kind]), n.host[0] ? n.host : tr("the host"));
+    ui::frame_begin(d.y);
+    float a = (float)fmin(1.0, (NOTICE_S - (SDL_GetTicks() / 1000.0 - notice_at)) / 0.4), k = ui::k;
+    if (a <= 0) return;
+    ImVec2 ts = ui::text_size(ui::F_VALUE, line, fminf(620 * k, d.x * 0.8f)), sz(ts.x + 48 * k, ts.y + 30 * k);
+    ImVec4 in = ui::insets();
+    ImVec2 p((d.x - sz.x) * 0.5f, in.y + 24 * k);
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    dl->AddRectFilled(p, ImVec2(p.x + sz.x, p.y + sz.y), ui::alpha(ui::col::toast_fill, a), 12 * k);
+    ui::text(dl, ui::F_VALUE, ImVec2(p.x + 24 * k, p.y + 15 * k), ui::alpha(ui::col::toast_text, a), line, ts.x + 1);
+}
+
 // Something to draw now? (menu_render skips the ImGui frame when nothing wants one)
-extern "C" bool coop_draw_pending(void) { return coop_name_tags(NULL, 0) > 0 || coop_map_arrows(NULL, 0) > 0; }
+extern "C" bool coop_draw_pending(void) {
+    CoopSessionNotice n;
+    return coop_name_tags(NULL, 0) > 0 || coop_map_arrows(NULL, 0) > 0 || notice_now(&n);
+}
 
 // Inside an ImGui frame (between NewFrame and Render); the game thread's snapshots drawn on the background list.
 extern "C" void coop_draw_overlay(void) {
@@ -106,4 +148,6 @@ extern "C" void coop_draw_overlay(void) {
     ImDrawList *dl = ImGui::GetBackgroundDrawList();
     tags_draw(dl, d.x, d.y);
     arrows_draw(dl, d.x, d.y);
+    CoopSessionNotice n;
+    if (notice_now(&n)) notice_draw(n, d);
 }

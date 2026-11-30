@@ -5,11 +5,16 @@ set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 BIN=${BIN:-/tmp/coop_bot_bin}
 stale=0
-for f in "$HERE/coop_bot.c" "$HERE/../runtime/coop_net.c" "$HERE/../runtime/coop_net.h" "$HERE/../runtime/coop_wire.inc" "$HERE/../runtime/coop_stun.inc"; do
+for f in "$HERE/coop_bot.c" "$HERE/../runtime/coop_net.c" "$HERE/../runtime/coop_net.h" "$HERE/../runtime/coop_wire.inc" "$HERE/../runtime/coop_stun.inc" \
+    "$HERE/../runtime/coop_xfer.inc" "$HERE/../runtime/coop_session.c" "$HERE/../runtime/coop_session.h" "$HERE/../runtime/coop_save.c" \
+    "$HERE/../runtime/coop_save.h" "$HERE/../runtime/botw_formats.c"; do
     [ "$f" -nt "$BIN" ] && stale=1
 done
 if [ ! -x "$BIN" ] || [ $stale = 1 ]; then
-    clang -std=gnu11 -O1 -g -Wall -D_GNU_SOURCE -I"$HERE/../runtime" -o "$BIN" \
-        "$HERE/coop_bot.c" "$HERE/../runtime/coop_net.c" -lpthread -lm
+    # (BOT_CFLAGS: e.g. the sanitizers)
+    # shellcheck disable=SC2086
+    clang -std=gnu11 -O1 -g -Wall -D_GNU_SOURCE ${BOT_CFLAGS:-} -I"$HERE/../runtime" -o "$BIN" \
+        "$HERE/coop_bot.c" "$HERE/../runtime/coop_net.c" "$HERE/../runtime/coop_session.c" "$HERE/../runtime/coop_save.c" \
+        "$HERE/../runtime/botw_formats.c" -lpthread -lm
 fi
 exec "$BIN" "$@"

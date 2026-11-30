@@ -26,6 +26,7 @@ typedef SOCKET CoopSocket;
 #define coop_close closesocket
 #else
 #include <arpa/inet.h>
+#include <poll.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -571,14 +572,14 @@ static void v4_to_mapped(const struct sockaddr_in *a, struct sockaddr_in6 *o) {
 // What a received source address stands for in the rest of this file (add: make a book entry for a true IPv6 one,
 // only after its tag was right). false: not representable.
 static bool addr_from_storage(const struct sockaddr_storage *ss, bool add, struct sockaddr_in *out) {
-    if (ss->ss_family == AF_INET) { memcpy(out, ss, sizeof *out); return true; }
+    if (ss->ss_family == AF_INET) { memcpy(out, ss, sizeof *out); return !addr_synth(out); }  // (240/8: ours, above)
     if (ss->ss_family != AF_INET6) return false;
     const struct sockaddr_in6 *a6 = (const struct sockaddr_in6 *)ss;
     if (IN6_IS_ADDR_V4MAPPED(&a6->sin6_addr)) {
         memset(out, 0, sizeof *out);
         out->sin_family = AF_INET, out->sin_port = a6->sin6_port;
         memcpy(&out->sin_addr, (const uint8_t *)&a6->sin6_addr + 12, 4);
-        return true;
+        return !addr_synth(out);
     }
     return add && book_add(a6, book_live_mask(), out);
 }
@@ -675,8 +676,11 @@ static int tag_check(const unsigned char *w, int n) {
 }
 static uint32_t code_rejected;  // (tests, log)
 _Static_assert(MAX_DATAGRAM + COOP_TAG <= 2048, "coop_sendto's buffer holds the largest datagram and its tag");
-typedef struct Retired { uint64_t session; struct Retired *next; } Retired;
-static Retired *retired; // process lifetime: never accept delayed packets from a replaced session
+// Process lifetime: never accept delayed packets from a replaced session (the last ones; a list that grew with every join
+// and refusal let anyone with the room's code fill the memory and slow every packet)
+#define RETIRED_N 256
+static uint64_t retired[RETIRED_N];
+static unsigned retired_next;
 
 static bool magbeam_ok(const CoopPacket *p) {
     if (!(p->flags & COOP_FLAG_MAGBEAM))
@@ -729,7 +733,7 @@ static bool packet_valid(const CoopPacket *p) {
 }
 
 static bool session_retired(uint64_t session) {
-    for (Retired *r = retired; r; r = r->next) if (r->session == session) return true;
+    for (int i = 0; i < RETIRED_N; i++) if (session && retired[i] == session) return true;
     return false;
 }
 
@@ -737,10 +741,7 @@ static bool adopt_session(uint64_t session) {
     if (peer_session == session) return true;
     if (session_retired(session)) return false;
     if (peer_session) {
-        Retired *r = malloc(sizeof *r);
-        if (!r) return false;
-        *r = (Retired){peer_session, retired};
-        retired = r;
+        retired[retired_next++ % RETIRED_N] = peer_session;
     }
     peer_session = session;
     return true;
@@ -1225,6 +1226,9 @@ static void take_events(int L, const CoopEventPacket *p) {
         if (e->id != w->in_last + 1 || e->len > COOP_EVENT_DATA) continue;  // (old resend, or a gap)
         if (evlog) LOG("[coop] events: link %d: id %u type %u len %u taken\n", L, e->id, e->type & 0xff, e->len);
         if (in_count == EVENT_QUEUE) break;                                 // (full: not acknowledged, comes again)
+        int waiting = 0;  // (one player's events never fill the queue for the others)
+        for (int k = 0; k < in_count; k++) waiting += in_events[k].type >> 8 == (host_mode ? L : e->type >> 8);
+        if (waiting >= EVENT_QUEUE / 2) break;
         w->in_last = e->id;
         uint16_t type = e->type & 0xff;
         int target = host_mode ? e->type >> 8 : 0;  // (60) a guest's event for another player only: passed on
@@ -1380,6 +1384,7 @@ static void take_remote_objects(int L, const CoopObjPacket *p) {
         CoopObject o = p->o[i];
         if (host_mode) o.pid = (uint8_t)L;
         if (!coop_object_ok(&o) || (!host_mode && my_id > 0 && o.pid == my_id)) continue;
+        if (host_mode && (o.flags & COOP_OBJ_RAIL)) continue;  // (the lifts are the host's)
         if (!(o.flags & COOP_OBJ_RAIL)) {
             float norm2 = 0;
             for (int k = 0; k < 4; k++) norm2 += o.rot[k] * o.rot[k];
@@ -2040,7 +2045,9 @@ static bool finite_pos(const CoopEnemyDamage *e) {
         if (!(e->pos[i] > -100000.0f && e->pos[i] < 100000.0f)) return false;
     for (int i = 0; i < 4; i++)
         if (!(e->rot[i] >= -1.01f && e->rot[i] <= 1.01f)) return false;
-    return true;
+    float n2 = 0;  // (a rotation: it goes into the physics body as it is)
+    for (int i = 0; i < 4; i++) n2 += e->rot[i] * e->rot[i];
+    return n2 > 0.8f && n2 < 1.2f;
 }
 
 // (lock held) Link L's totals: keep the largest seen per enemy (totals only grow within a session). Positions: keep
@@ -2377,6 +2384,9 @@ static void sim_release(void) {
     }
 }
 
+static void xfer_tick(uint64_t now);  // (coop_xfer.inc)
+static void xfer_stop(void);
+static bool random_bytes(void *out, size_t n);
 static bool stun_rx(const unsigned char *w, int n, const struct sockaddr_storage *from);  // (coop_stun.inc)
 static bool probe_rx(const unsigned char *w, int m, const struct sockaddr_in *from);
 static void inet_tick(uint64_t now);
@@ -2399,8 +2409,31 @@ static void rx_datagram(const unsigned char *wire, int m, int n, struct sockaddr
     } else if (!sim_hold(wire, m, &from)) handle_datagram(wire, m, from);
 }
 
+#ifdef __ANDROID__
+void plat_wifi_lock(bool on) __attribute__((weak));  // runtime/platform/android.c (not in tools/coop_bot)
+#endif
+static void net_wifi_lock(bool on) {
+#ifdef __ANDROID__
+    if (plat_wifi_lock) plat_wifi_lock(on);
+#else
+    (void)on;
+#endif
+}
+static bool sock_wait(CoopSocket s, long ms) {  // (poll: an app with over 1024 descriptors open would overrun an fd_set)
+#ifdef _WIN32
+    fd_set fds;
+    FD_ZERO(&fds);
+    FD_SET(s, &fds);
+    struct timeval tv = {ms / 1000, (ms % 1000) * 1000};
+    return select((int)s + 1, &fds, NULL, NULL, &tv) > 0;
+#else
+    struct pollfd f = {.fd = s, .events = POLLIN};
+    return poll(&f, 1, (int)ms) > 0;
+#endif
+}
 static void *net_thread(void *arg) {
     (void)arg;
+    net_wifi_lock(true);
     uint32_t seq = 0;
     uint64_t next_send = 0;
     while (!stop_req && !refuse_pending) {
@@ -2408,11 +2441,7 @@ static void *net_thread(void *arg) {
         uint64_t now = plat_now_ns(), until = next_send, held = sim_next();
         if (held && held < until) until = held;
         long wait_ms = until > now ? (long)((until - now + 999999) / 1000000) : 0;
-        fd_set fds;
-        FD_ZERO(&fds);
-        FD_SET(sock, &fds);
-        struct timeval tv = {wait_ms / 1000, (wait_ms % 1000) * 1000};
-        if (select((int)sock + 1, &fds, NULL, NULL, &tv) > 0) {
+        if (sock_wait(sock, wait_ms)) {
             // An extra byte distinguishes an oversized UDP datagram on POSIX too.
             unsigned char wire[MAX_DATAGRAM + COOP_TAG + 1];  // (the largest kind + its tag; +1 spots an oversized one)
             struct sockaddr_storage fs;
@@ -2451,6 +2480,7 @@ static void *net_thread(void *arg) {
         }
         sim_release();
         now = plat_now_ns();
+        xfer_tick(now);
         if (now < next_send) continue;
         next_send = now + SEND_INTERVAL_MS * 1000000ull;
         inet_tick(now);
@@ -2458,6 +2488,7 @@ static void *net_thread(void *arg) {
         send_names(now);
         send_beacon(now);
     }
+    net_wifi_lock(false);
     return NULL;
 }
 
@@ -2476,7 +2507,14 @@ static bool conn_recent(int g, uint64_t now) {
 // Stateless challenge, keyed separately from the room code. The address, UDP port and client session
 // must match the original request. Accept two time buckets so a reply can cross a bucket boundary.
 static uint64_t challenge_cookie(const struct sockaddr_in *from, uint64_t session, uint64_t bucket) {
-    uint64_t data[] = {session, bucket, (uint64_t)from->sin_addr.s_addr << 16 | from->sin_port};
+    // (an IPv6 peer by its real address: its book slot may be another's by the time the cookie comes back)
+    uint64_t data[6] = {session, bucket, (uint64_t)from->sin_addr.s_addr << 16 | from->sin_port, 0, 0, 0};
+    struct sockaddr_in6 a6;
+    if (addr_synth(from)) {
+        if (!book_get(from, &a6)) return 0;
+        data[2] = (uint64_t)a6.sin6_port, data[5] = a6.sin6_scope_id;
+        memcpy(&data[3], &a6.sin6_addr, 16);
+    }
     return siphash24(challenge_key[0], challenge_key[1], (const unsigned char *)data, sizeof data);
 }
 static bool host_confirm(const struct sockaddr_in *from, const CoopPacket *p, uint64_t now) {
@@ -2486,7 +2524,7 @@ static bool host_confirm(const struct sockaddr_in *from, const CoopPacket *p, ui
 
     uint64_t bucket = now / CHALLENGE_BUCKET_NS;
     uint64_t cookie = challenge_cookie(from, p->session, bucket);
-    if (p->challenge && (p->challenge == cookie ||
+    if (p->challenge && cookie && (p->challenge == cookie ||
         (bucket && p->challenge == challenge_cookie(from, p->session, bucket - 1)))) return true;
     // (An answer to an address that was not confirmed yet may never be larger than the request: no amplification.
     // The simulated network holds datagrams, so the size of the one being handled is not known then.)
@@ -2521,8 +2559,7 @@ static void link_new_session(int pid) {
 }
 static void retire(uint64_t session) {
     if (!session || session_retired(session)) return;
-    Retired *r = malloc(sizeof *r);
-    if (r) *r = (Retired){session, retired}, retired = r;
+    retired[retired_next++ % RETIRED_N] = session;
 }
 // host: the ids connected now (bit 0: the host)
 static uint8_t players_now(uint64_t now) {
@@ -2617,10 +2654,16 @@ static int host_admit(const struct sockaddr_in *from, const CoopPacket *p, uint6
     for (int g = 1; g < COOP_MAX_PLAYERS; g++) {
         if (!conn[g].used || conn[g].session != session || g == pid) continue;
         if (pid >= 0) return -1;  // never let two slots represent the same session
+        if (p->echo != local_session) return -1;  // (only who hears us may move a guest's slot to another address)
         pid = g, conn[g].addr = *from, conn[g].last_ns = now;  // the guest's router changed its mapping
         break;
     }
     if (pid < 0) {
+        // (at most 4 joins a second: a loop of joins and refusals costs a lock and log lines each)
+        static uint64_t join_ns;
+        static int join_n;
+        if (now - join_ns > 1000000000ull) join_ns = now, join_n = 0;
+        if (++join_n > 4) return -1;
         for (int g = 1; g < room_max() && pid < 0; g++)
             if (!conn[g].used) pid = g;
         if (pid < 0) {
@@ -2944,11 +2987,13 @@ int coop_net_lobby(CoopLobbyEntry *out, int max) {
     return n;
 }
 
+#include "coop_xfer.inc"
 
 static void handle_datagram(const unsigned char *wire, int n, struct sockaddr_in from) {
     // A co-op packet of another protocol version (the other PC runs an older or newer build): say so in the log,
     // every 10 s at most - otherwise nothing at all happens and the players cannot tell why.
     uint32_t magic;
+    if (n >= 4 && (memcpy(&magic, wire, 4), magic == COOP_XFER_MAGIC)) { xfer_rx(wire, n, &from); return; }  // (the host's world)
     if (n >= 8 && (memcpy(&magic, wire, 4), magic == COOP_MAGIC || magic == COOP_ENEMY_MAGIC || magic == COOP_EVENT_MAGIC || magic == COOP_OBJ_MAGIC || magic == COOP_ASTREE_MAGIC || magic == COOP_POSE_MAGIC || magic == COOP_NAME_MAGIC || magic == COOP_FAUNA_MAGIC) && wire[4] != COOP_VERSION) {
         static uint64_t said_ns;
         uint64_t now = plat_now_ns();
@@ -3384,6 +3429,7 @@ bool coop_net_env_config(CoopNetConfig *c) {
 }
 
 static bool env_driven;
+static CoopNetConfig last_config;  // (coop_net_config)
 static char room_code[sizeof ((CoopNetConfig *)0)->code];
 static int local_join_port;
 static bool beacon_ok;  // (host) announce the room on the LAN: not a loopback / split-screen room
@@ -3452,6 +3498,8 @@ bool coop_net_start(const CoopNetConfig *cfg) {
 #else
     local_session = plat_now_ns() ^ ((uint64_t)getpid() << 32);
 #endif
+    uint64_t session_rnd = 0;  // (hard to guess too: it is what the others echo to show they hear us)
+    if (random_bytes(&session_rnd, sizeof session_rnd)) local_session ^= session_rnd;
     if (!local_session) local_session = 1;
 #ifdef _WIN32
     static bool wsa_up;
@@ -3605,6 +3653,7 @@ bool coop_net_start(const CoopNetConfig *cfg) {
         return false;
     }
     running = true;
+    last_config = *cfg;
     // (coop-upnp) a host others reach from the internet: the router is asked to forward the port (background)
     if (host_mode && !split_room && (ntohl(a.sin_addr.s_addr) >> 24) != 127) coop_upnp_start(port);
     LOG("[coop] UDP port %d%s, peer %s, %s\n", port, sock_v6 ? " (IPv6 + IPv4)" : "",
@@ -3626,8 +3675,12 @@ void coop_net_stop(void) {
     coop_close(sock);
     sock = COOP_BAD_SOCKET, sock_v6 = false;
     inet_stop();
-    retire(peer_session);
-    for (int g = 0; g < COOP_MAX_PLAYERS; g++) retire(conn[g].session), view_reset(g);
+    xfer_stop();
+    // (2026-11-30: nothing stays retired. The next start has a session of its own, which every datagram must echo, and a
+    // host asks a new guest for its challenge: delayed packets are refused anyway - while the same host, or the same guest,
+    // is met again after a reboot in this process, and was refused for good.)
+    memset(retired, 0, sizeof retired);
+    for (int g = 0; g < COOP_MAX_PLAYERS; g++) view_reset(g);
     memset(conn, 0, sizeof conn);
     world_reset();
     have_peer = false, host_mode = false, peer_session = 0;
@@ -3639,6 +3692,21 @@ void coop_net_stop(void) {
     room_code[0] = 0;
     pthread_mutex_unlock(&lock);
     LOG("[coop] network stopped (left the co-op session)\n");
+}
+
+// What the network was started with; a guest's `peer_addr`: the host's address it found (an invite: the one that answered).
+bool coop_net_config(CoopNetConfig *out, char *peer_addr, size_t cap) {
+    pthread_mutex_lock(&lock);
+    bool ok = running;
+    if (ok) {
+        *out = last_config;
+        out->port = bound_port;
+        snprintf(out->code, sizeof out->code, "%s", room_code);
+        memcpy(out->name, local_name, sizeof out->name);
+        snprintf(peer_addr, cap, "%s", !host_mode && have_peer ? addr_str(&peer) : "");
+    }
+    pthread_mutex_unlock(&lock);
+    return ok;
 }
 
 // ---- (BOTWRecompAndroid, 2026-11-28) a guest the host refused: stop the network, say why
@@ -3742,11 +3810,7 @@ static void disc_take(const unsigned char *w, int n, const struct sockaddr_in *f
 static void *disc_thread(void *arg) {
     (void)arg;
     while (!disc_stop) {
-        fd_set fds;
-        FD_ZERO(&fds);
-        FD_SET(disc_sock, &fds);
-        struct timeval tv = {0, 200000};
-        if (select((int)disc_sock + 1, &fds, NULL, NULL, &tv) <= 0) continue;
+        if (!sock_wait(disc_sock, 200)) continue;
         unsigned char w[128];
         struct sockaddr_in from;
         socklen_t fl = sizeof from;

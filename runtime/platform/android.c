@@ -97,6 +97,19 @@ void plat_multicast_lock(bool on) {
     (*env)->DeleteLocalRef(env, act);
 }
 
+// Wi-Fi lock (BOTWRecompAndroidActivity.setWifiLock) while a co-op room is on. From coop_net.c's own thread.
+void plat_wifi_lock(bool on) {
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject act = (jobject)SDL_GetAndroidActivity();
+    if (!env || !act) return;
+    jclass c = (*env)->GetObjectClass(env, act);
+    jmethodID m = (*env)->GetStaticMethodID(env, c, "setWifiLock", "(Z)V");
+    if (m) (*env)->CallStaticVoidMethod(env, c, m, (jboolean)on);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->DeleteLocalRef(env, c);
+    (*env)->DeleteLocalRef(env, act);
+}
+
 // The fastest refresh rate the screen offers at its current resolution (BOTWRecompAndroidActivity.maxRefreshRate;
 // SDL registers only the current mode): 0 unknown.
 float plat_max_refresh_hz(void) {

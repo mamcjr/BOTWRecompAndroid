@@ -976,3 +976,28 @@ int coop_net_port(void);  // the room's / our UDP port while running (else 0)
 // Bytes handed to the sender (datagrams as built) and sent on the wire (tags and headers included), frames sent, and
 // received frames refused or timed out: to see what packing gains.
 void coop_net_wire_stats(uint64_t *plain_bytes, uint64_t *wire_bytes, uint32_t *frames, uint32_t *rx_dropped);
+
+// (BOTWRecompAndroid, 2026-11-30) The host's world for a guest (runtime/coop_xfer.inc): two byte strings (a: at most 2 MB,
+// b: 64 KB; what they are is coop_session.c's business), fetched by the guest when it asks, compressed, hashed, rate-limited
+// (SAVAGEWIND_COOP_XFER_KBPS, per guest; default 1024). Any thread.
+enum { COOP_FETCH_IDLE, COOP_FETCH_ASKING, COOP_FETCH_LOADING, COOP_FETCH_DONE, COOP_FETCH_FAILED };
+enum { COOP_WORLD_OK, COOP_WORLD_NO_ANSWER, COOP_WORLD_LOST, COOP_WORLD_DAMAGED, COOP_WORLD_MEMORY,
+       // the host's refusals
+       COOP_WORLD_HOST_FIRST, COOP_WORLD_HOST_NO_SAVE = COOP_WORLD_HOST_FIRST, COOP_WORLD_HOST_IN_SESSION, COOP_WORLD_HOST_ERROR,
+       COOP_WORLD_HOST_LAST = COOP_WORLD_HOST_ERROR };
+typedef struct { int state, error; uint32_t done, total; } CoopFetchStatus;  // (bytes on the wire)
+// Host: a guest asked and what is offered may be old: read the save and answer with one of the three below.
+bool coop_net_offer_wanted(void);
+bool coop_net_offer_world(const void *a, size_t an, const void *b, size_t bn, uint64_t *id);  // id: the world's new id
+bool coop_net_offer_same(void);          // what was offered is still the newest (false: nothing was)
+void coop_net_offer_refuse(int reason);  // COOP_WORLD_HOST_*
+// Host: guest pid plays in our world: the id of the world it fetched, its count of save loads, its network session
+bool coop_net_guest_world(int pid, uint64_t *id, uint32_t *epoch, uint64_t *session);
+// Guest
+bool coop_net_fetch_world(void);  // false: not a connected guest, or one is being fetched
+void coop_net_fetch_status(CoopFetchStatus *out);
+bool coop_net_fetch_take(uint8_t **a, size_t *an, uint8_t **b, size_t *bn, uint64_t *id);  // once DONE: malloc'd, the caller's
+void coop_net_fetch_cancel(void);
+void coop_net_session_set(uint64_t id, uint32_t epoch);  // the world we play in (0: our own), told to the host
+// What the network was started with (port: the one bound, code: the room's); peer_addr: a guest's host, "ip:port" ("" unknown)
+bool coop_net_config(CoopNetConfig *out, char *peer_addr, size_t cap);

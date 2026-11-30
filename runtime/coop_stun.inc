@@ -679,7 +679,7 @@ static void probe_send(const struct sockaddr_in *to, int kind, uint64_t nonce, u
     if (sock == COOP_BAD_SOCKET) return;
     CoopProbe p;
     memset(&p, 0, sizeof p);
-    p.magic = PROBE_MAGIC, p.version = COOP_VERSION, p.kind = (uint8_t)kind, p.nonce = nonce, p.t_ns = t_ns, p.session = local_session;
+    p.magic = PROBE_MAGIC, p.version = COOP_VERSION, p.kind = (uint8_t)kind, p.nonce = nonce, p.t_ns = t_ns;  // (session: 0; nobody needs ours)
     unsigned char w[sizeof p + COOP_TAG];
     memcpy(w, &p, sizeof p);
     tag_put(w + sizeof p, siphash24(code_k0, code_k1, w, sizeof p));
@@ -691,7 +691,7 @@ static bool cand_sockaddr(const Cand *c, struct sockaddr_in *out) {
     if (c->kind != COOP_CAND_IPV6) {
         out->sin_family = AF_INET, out->sin_port = htons(c->port);
         memcpy(&out->sin_addr, c->addr, 4);
-        return true;
+        return !addr_synth(out);  // (240.0.0.0/8 stands for our own address book)
     }
     if (!sock_v6) return false;
     struct sockaddr_in6 a6;

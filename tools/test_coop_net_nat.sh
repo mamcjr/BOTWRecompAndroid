@@ -1,7 +1,7 @@
 #!/bin/bash
 # End-to-end tests of co-op over the internet with network namespaces (needs root: Linux / WSL, ip, nft, python3, clang):
 #   wsl -d Ubuntu-26.04 -u root -e bash -lc 'bash /mnt/d/Projetos/Jogos/Android/BOTWRecomp/tools/test_coop_net_nat.sh'
-#   bash tools/test_coop_net_nat.sh [case ...]     cases: loopback6 interop broadcast mtu frag nat_easy nat_noreply nat_sym v6fw
+#   bash tools/test_coop_net_nat.sh [case ...]     cases: loopback6 interop broadcast mtu frag nat_easy nat_noreply nat_sym v6fw session
 #
 #   h (host phone) -- rh (router: NAT + firewall) -- core ("the internet", two STUN servers) -- rg -- g (guest phone)
 # The NATs are nftables masquerade (the source port kept when it can be: one mapping for every destination, as home NATs
@@ -221,10 +221,10 @@ STUNARGS="-S 192.0.2.10:3478 -S2 192.0.2.20:3478"
 run_pair() {
     local name=$1 hns=$2 gns=$3 use_reply=$4 stunargs=$5
     rm -f $W/reply.txt $W/host.log $W/guest.log; : > $W/reply.txt
-    ip netns exec cn_$hns $BOT -H 47000 -c "ROOM$$" -n Host $stunargs -R $W/reply.txt -t 50 >$W/host.log 2>&1 & PIDS="$PIDS $!"
+    ip netns exec cn_$hns $BOT -H 47000 -c "ROOM$$" -n Host $stunargs -R $W/reply.txt ${HOST_X:-} -t 50 >$W/host.log 2>&1 & PIDS="$PIDS $!"
     wait_for $W/host.log "invite BOTW-" 15 || { check "$name: the host made an invite code" no; return 1; }
     local code=$(grep -o "invite BOTW-[A-Z2-7-]*" $W/host.log | tail -1 | cut -d' ' -f2)
-    ip netns exec cn_$gns $BOT -I "$code" -n Guest $stunargs -t 45 >$W/guest.log 2>&1 & PIDS="$PIDS $!"
+    ip netns exec cn_$gns $BOT -I "$code" -n Guest $stunargs ${GUEST_X:-} -t 45 >$W/guest.log 2>&1 & PIDS="$PIDS $!"
     wait_for $W/guest.log "reply BOTW-" 15 || { echo "   (the guest made no reply code)"; }
     if [ "$use_reply" = yes ]; then
         local reply=$(grep -o "reply BOTW-[A-Z2-7-]*" $W/guest.log | tail -1 | cut -d' ' -f2)
@@ -308,7 +308,29 @@ case_v6fw() {
     stop_all; teardown
 }
 
-CASES=${*:-"loopback6 interop broadcast mtu frag nat_easy nat_noreply nat_sym v6fw"}
+# ---------------------------------------------------------------- 7. the host's world through both NATs (coop_session.c)
+case_session() {
+    echo "== session: a guest behind a NAT enters the host's world, and rejoins through the same hole after its reboot"
+    local repo=$HERE/..
+    export COOP_ROMFS=${ROMFS:-$repo/Dump/01007EF00011E000_v182/romfs} COOP_TABLE=$W/table.bin
+    rm -rf $W/ses; mkdir -p $W/ses/out
+    cp -r "${HOST_SAVE:-$repo/build/issue333-reporter-save}" $W/ses/host; cp -r "${GUEST_SAVE:-$repo/backup-saves-2026-11-01/v190-save_0}" $W/ses/guest
+    nat_topology easy easy
+    ip netns exec cn_core $STUN 192.0.2.10:3478 192.0.2.20:3478 >$W/stun.log 2>&1 & PIDS="$PIDS $!"
+    sleep 1
+    HOST_X="-V $W/ses/host" GUEST_X="-v $W/ses/guest $W/ses/out -e 5 -L 14"
+    run_pair session h g yes "$STUNARGS"
+    wait_for $W/guest.log "session: left" 30
+    grep -h "world fetched" $W/guest.log | sed 's/^/   /'
+    grep -q "session: entered" $W/guest.log && check "session: the world came through both NATs" ok || check "session: the world came through both NATs" no
+    grep -h "rejoined the host" $W/guest.log | sed 's/^/   /'
+    grep -q "rejoined the host" $W/guest.log && grep -q "new session (player 1)" $W/host.log && check "session: rejoined through the same hole" ok || check "session: rejoined through the same hole" no
+    grep -q "session: left (host" $W/guest.log && check "session: left and merged" ok || check "session: left and merged" no
+    HOST_X= GUEST_X=
+    stop_all; teardown
+}
+
+CASES=${*:-"loopback6 interop broadcast mtu frag nat_easy nat_noreply nat_sym v6fw session"}
 for c in $CASES; do
     stop_all
     case_$c

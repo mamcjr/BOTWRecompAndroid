@@ -944,7 +944,7 @@ static void rails_frame(Cpu *c, uint64_t now) {
         double age;
         bool have = r->hash && coop_net_remote_object(r->hash, &h, &age);
         uint64_t ai = rail_ai(r->actor), ch = ai ? rail_child(ai) : 0;
-        if (!have || !(h.flags & COOP_OBJ_RAIL) || age > 0.5) continue;
+        if (!have || !(h.flags & COOP_OBJ_RAIL) || h.pid != 0 || age > 0.5) continue;  // (only the host runs the lifts)
         if (!ch) continue;
         // (the host's rail coordinates are written into our lift's AI: only accept ones inside our own rail - point
         // count at rail +0x18, the rail at AI +0x60 - and a sane wait time, so a bad packet can only be ignored)
@@ -962,6 +962,7 @@ static void rails_frame(Cpu *c, uint64_t now) {
         uint8_t gdir = LD8(ai + 0x74), hdir = (uint8_t)h.rot[2];
         bool same_leg = fabsf(gd - h.rot[1]) < 0.01f && gdir == hdir;
         float target[3] = {h.pos[0] + h.vel[0] * (float)age, h.pos[1] + h.vel[1] * (float)age, h.pos[2] + h.vel[2] * (float)age};
+        if (cop_dist3(mine, target) > 80) continue;
         if (gmove && !hmove && fabsf(gc - h.rot[0]) < 0.01f && cop_dist3(mine, h.pos) < 1.5f) {
             // our lift left the point the host still waits at (a few frames early): held there until the host's goes
             memcpy((void *)(uintptr_t)(ch + 0x30), h.pos, 12);

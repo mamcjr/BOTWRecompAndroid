@@ -555,7 +555,8 @@ static bool horse_pup_need(Cpu *c, int f, uint64_t pinfo, Pup *p, const char *wa
         if (!want[0] || quiet || *made || net_frames < p->retry_frame) return false;
         owned_set(&p->o, spawn_now(c, want, fig[f].pos), pinfo);
         *made = true;
-        if (!p->o.actor) { p->retry_frame = net_frames + 60; return false; }
+        p->retry_frame = net_frames + (p->o.actor ? 20 : 60);  // (no player makes ours create every frame)
+        if (!p->o.actor) return false;
         memcpy(p->name, want, 48);
         LOG("[coop] player %d: horse puppet %s made\n", fig[f].pid, want);
     }

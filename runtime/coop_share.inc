@@ -26,6 +26,9 @@
 // Flag **} at +0x08, a flag's value is bit 0 of +0xb and its name's crc32 (zlib's, as crc32_text) at +0xc; setBool helper
 // 0x7000bc162c(mgr + 0xbb0, bool, SafeString *name, 1, 1). Pouch: *(0x7001e18570), item list (OffsetList) at +0x68,
 // item = node - 8, +0x18 type, +0x20 value, name char* +0x30; add 0x7000e81250(SafeString *name, int count).
+// Sessions (coop_session.h: a guest playing in the host's world): a world flag is everybody's, wherever they are - the
+// host takes the flags of guests too far away to share, and sends all that turn on to them (the flag only, no items).
+#include "coop_session.h"
 #define A_GDT_MGR 0x7001e3b188ull
 #define A_GDT_SET_BOOL_EX 0x7000bc162cull
 #define A_GDT_SET_S32_EX 0x7000d3b46cull
@@ -67,8 +70,11 @@ static uint32_t chest_early_sent_crc;
 static uint64_t chest_early_sent_ns;
 static struct { uint32_t crc; uint64_t at_ns; } applied[64];  // flags we set for the peer (not ours to send back)
 static int applied_next;
-static bool peer_world_taken;  // the last EV_WORLD from the peer was taken here (its EV_ITEMs follow it)
-static bool peer_world_chest;  // ... and it was a chest (its EV_ITEMs get the pick-up panel)
+static struct {  // per sender
+    bool taken;  // its last EV_WORLD was taken here (its EV_ITEMs follow it)
+    bool chest;  // ... and it was a chest (its EV_ITEMs get the pick-up panel)
+    int items;   // EV_ITEMs taken since (at most ACQ_ITEMS, what a sender sends)
+} peer_w[COOP_MAX_PLAYERS];
 static uint64_t world_mem;     // guest scratch: SafeString + text (reset on reboot)
 static uint64_t share_world_since;  // when the world came up (0: loading); nothing is touched in the first 3 s
 static uint64_t local_chest_open_ns;  // when our Link last played the chest-opening AS (GetTreasurebox_Unlock / _Kick)
@@ -404,6 +410,7 @@ static void acq_send(void) {
         snprintf(list + strlen(list), sizeof list - strlen(list), " %s x%d", acq.items[i].name, acq.items[i].count);
     LOG("[coop] share: %s at %.1f %.1f %.1f, items:%s%s\n", acq.w.flag, acq.w.pos[0], acq.w.pos[1], acq.w.pos[2],
         acq.n ? list : " none", ok ? "" : " (NOT sent: no peer or queue full)");
+    coop_session_world_flag(&acq.w, 0);  // (after it: the items of those nearby go first)
 }
 
 static bool share_despawn(Cpu *c, uint64_t actor) {  // (the game's own removal: false if it was already gone)
@@ -701,7 +708,7 @@ static void chest_mine_pouch(uint64_t now, const struct PouchCount *cur, int cn)
         int32_t before = 0;
         for (int j = 0; j < pouch_prev_n; j++)
             if (!strcmp(pouch_prev[j].name, cur[i].name)) before = pouch_prev[j].count;
-        gain = cur[i].count > before && strncmp(cur[i].name, "Item_Cook_", 10);  // (no enemy-loot rule here yet: drops)
+        gain = cur[i].count > before && strncmp(cur[i].name, "Item_Cook_", 10) && !drops_owns_gain(cur[i].name, now);
     }
     if (!gain) return;
     acq_send();
@@ -775,7 +782,10 @@ static void give_shared_item(Cpu *c, const char *name, int count) {
     // item that does not fit. SAVAGEWIND_COOP_FULLDROP=0: off.
     if (now_has <= had && !strncmp(name, "Weapon_", 7) && share_sw("SAVAGEWIND_COOP_FULLDROP")) {
         float p[3];
-        if (player_pos(p)) {
+        static uint64_t drop_ns;
+        uint64_t now = plat_now_ns();
+        if (player_pos(p) && now - drop_ns > 1000000000ull) {  // (at most one a second, whatever the others send)
+            drop_ns = now;
             p[1] += 1.0f;
             uint64_t a = spawn_now(c, name, p);
             LOG("[coop] share from the other player: %s did not fit in the pouch: put on the ground here (%s)\n", name,
@@ -784,17 +794,83 @@ static void give_shared_item(Cpu *c, const char *name, int count) {
     }
 }
 
+// (sessions) A flag of the one world, without its items. Into the flag diff's baseline too: not ours to send.
+static void share_flag_only(Cpu *c, const EvWorld *w, int origin) {
+    uint64_t mgr = LD64(G(A_GDT_MGR)), tp = in_window(mgr) ? LD64(mgr + 0xc00) : 0;
+    if (!in_window(tp) || (chest_mine.a && !strcmp(chest_mine.flag, w->flag))) return;  // (our own chest scene sets its flag)
+    uint32_t count = LD32(tp + 0x08), crc = crc_of(w->flag);
+    uint64_t ptrs = LD64(tp + 0x10);
+    for (uint32_t i = 0; i < count && i < FLAG_MAX && in_window(ptrs); i++) {
+        uint64_t f = LD64(ptrs + 8ull * i);
+        if (!in_window(f) || LD32(f + 0xc) != crc) continue;
+        if (LD8(f + 0xb) & 1) return;
+        gdt_set_bool(c, w->flag, true);
+        if (i < (uint32_t)flag_n) flag_val[i] = 1;
+        uint64_t a = w->hashid ? find_by_hashid(w->hashid) : 0;
+        if (a && strstr(w->flag, "_TBox_")) {
+            if (!chest_early_was(a)) chest_lid_open(c, a);
+        } else if (a) share_despawn(c, a);
+        LOG("[coop] share: %s set (player %d, elsewhere in this world)%s\n", w->flag, origin, a ? ", its actor too" : "");
+        return;
+    }
+}
+
+// What another player may name: the game's own actor / flag alphabet
+static bool share_text_ok(const char *s) {
+    size_t n = 0;
+    for (; s[n]; n++)
+        if (!((s[n] >= 'A' && s[n] <= 'Z') || (s[n] >= 'a' && s[n] <= 'z') || (s[n] >= '0' && s[n] <= '9') || s[n] == '_')) return false;
+    return n >= 3;
+}
+// A flag a sender's game can have sent: one we know here, or a placed thing's "<area kind>_..._<its HashId>"
+static bool share_flag_ok(const EvWorld *w) {
+    if (!share_text_ok(w->flag)) return false;
+    uint32_t crc = crc_of(w->flag);
+    for (int k = 0; k < named_n; k++)
+        if (named[k].crc == crc) return true;
+    if (!w->hashid || (strncmp(w->flag, "MainField_", 10) && strncmp(w->flag, "CDungeon_", 9) &&
+                       strncmp(w->flag, "MainFieldDungeon_", 17))) return false;
+    char tail[16];
+    int t = snprintf(tail, sizeof tail, "_%u", w->hashid), n = (int)strlen(w->flag);
+    return n > t && !strcmp(w->flag + n - t, tail);
+}
+static bool share_item_ok(const char *name) {
+    static const char *const kinds[] = {"Item_", "Armor_", "Obj_", "Animal_Insect_", "PlayerStole2", "Get_", "BeeHome", "Electric_Relic",
+                                        "NormalArrow", "FireArrow", "IceArrow", "ElectricArrow", "BombArrow_A", "AncientArrow", "KeySmall"};
+    if (!share_text_ok(name)) return false;
+    if (!strncmp(name, "Weapon_", 7)) {  // (a real one: the overlay has a puppet of every weapon)
+        char puppet[48];
+        gear_puppet(COOP_GEAR_SHIELD, name, puppet);  // (as a shield: no stand-in sword for an unknown name)
+        return puppet[0] != 0;
+    }
+    for (size_t i = 0; i < sizeof kinds / sizeof *kinds; i++)
+        if (!strncmp(name, kinds[i], strlen(kinds[i]))) return true;
+    return false;
+}
+
 // ---- a peer's event (game thread)
-static void share_event(Cpu *c, uint16_t type, const uint8_t *data, int len) {
+static void share_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin) {
+    if (origin < 0 || origin >= COOP_MAX_PLAYERS) return;
     if (type == EV_WORLD && len == (int)sizeof(EvWorld)) {
         EvWorld w;
         memcpy(&w, data, sizeof w);
         w.flag[sizeof w.flag - 1] = 0;
-        peer_world_chest = false;
+        peer_w[origin].chest = false, peer_w[origin].items = 0;
+        if (!share_flag_ok(&w)) {
+            static unsigned logs;
+            if (logs++ < 20) LOG("[coop] share: player %d sent a flag that is not a shared one: ignored\n", origin);
+            peer_w[origin].taken = false;
+            return;
+        }
         for (int i = 0; i < 3; i++)
-            if (!isfinite(w.pos[i]) || fabsf(w.pos[i]) > 100000.0f) { peer_world_taken = false; return; }
+            if (!isfinite(w.pos[i]) || fabsf(w.pos[i]) > 100000.0f) { peer_w[origin].taken = false; return; }
         if (!strncmp(w.flag, "Open_Dungeon", 12) || !strncmp(w.flag, "Enter_Dungeon", 13)) {  // (shrine entrance: later slice)
-            peer_world_taken = false;
+            peer_w[origin].taken = false;
+            return;
+        }
+        if (!w.area) {  // (the host's journal)
+            peer_w[origin].taken = false;
+            if (share_in_world() && coop_session_flag_only(&w, origin)) share_flag_only(c, &w, origin);
             return;
         }
         // (the area the flag turned on in, sent with it: the other player may have left it since, e.g. a shrine's clear
@@ -811,8 +887,13 @@ static void share_event(Cpu *c, uint16_t type, const uint8_t *data, int len) {
                             (!strncmp(w.flag, "Clear_Dungeon", 13) || !strncmp(w.flag, "CompleteTreasure_Dungeon", 24) ||
                              (w.hashid && !strncmp(w.flag, "CDungeon_TBox_", 14)));  // (a shrine's chests: as its treasure)
         float dist_check = (!w.hashid && fabsf(dy) < 120.0f) ? d_xz : d;
-        peer_world_taken = share_in_world() && same_area && (dist_check < share_radius() || whole_shrine);
-        if (!peer_world_taken) {
+        peer_w[origin].taken = share_in_world() && same_area && (dist_check < share_radius() || whole_shrine);
+        if (!peer_w[origin].taken && share_in_world() && coop_session_flag_only(&w, origin)) {  // (a guest in our world, far away)
+            share_flag_only(c, &w, origin);
+            coop_session_world_flag(&w, origin);
+            return;
+        }
+        if (!peer_w[origin].taken) {
             // A chest opened by a player too far away for its items: still opened here (flag set, our copy locked), its
             // items not given. SAVAGEWIND_COOP_CHESTFAR=0: left closed here.
             if (w.hashid && strstr(w.flag, "_TBox_") && same_area && share_in_world() &&
@@ -835,7 +916,7 @@ static void share_event(Cpu *c, uint16_t type, const uint8_t *data, int len) {
         // (by us, or shared earlier): its items are not given again. The same for a shrine's clear (our own closing
         // scene already gave our spirit orb).
         if ((w.hashid || !strncmp(w.flag, "Clear_Dungeon", 13)) && gdt_get_bool(w.flag) == 1) {
-            peer_world_taken = false;
+            peer_w[origin].taken = false;
             LOG("[coop] share from the other player: %s - already taken here too (both took it): items not given twice\n",
                 w.flag);
             return;
@@ -847,14 +928,16 @@ static void share_event(Cpu *c, uint16_t type, const uint8_t *data, int len) {
             plat_now_ns() - local_chest_open_ns < 10000000000ull) {
             uint64_t chest = find_by_hashid(w.hashid);
             if (chest && we_open_chest_at(chest)) {
-                peer_world_taken = false;
+                peer_w[origin].taken = false;
                 LOG("[coop] share from the other player: %s - we are opening it ourselves right now: chest left alone, "
                     "their items not given\n", w.flag);
                 return;
             }
         }
-        peer_world_chest = w.hashid && strstr(w.flag, "_TBox_");
+        peer_w[origin].chest = w.hashid && strstr(w.flag, "_TBox_");
+        bool was_off = gdt_get_bool(w.flag) == 0;  // (-1: the game has no such flag)
         gdt_set_bool(c, w.flag, true);
+        coop_session_world_flag(&w, origin);
         applied[applied_next].crc = crc_of(w.flag), applied[applied_next].at_ns = plat_now_ns();
         applied_next = (applied_next + 1) % 64;
         // A placed item / weapon the other player picked up: gone here too (its actor; the flag keeps it gone).
@@ -877,7 +960,7 @@ static void share_event(Cpu *c, uint16_t type, const uint8_t *data, int len) {
         // A Korok found together: our "Koroks found" total (HiddenKorok_Number, the album / map count) goes up too.
         // SAVAGEWIND_COOP_KOROKCOUNT=0: off.
         int32_t kn = 0;
-        if (strstr(w.flag, "_Npc_HiddenKorok") && share_sw("SAVAGEWIND_COOP_KOROKCOUNT") &&
+        if (was_off && strstr(w.flag, "_Npc_HiddenKorok") && share_sw("SAVAGEWIND_COOP_KOROKCOUNT") &&
             gdt_get_s32("HiddenKorok_Number", &kn) && kn >= 0 && kn < 900) {
             bool ok = gdt_set_s32(c, "HiddenKorok_Number", kn + 1);
             LOG("[coop] korok: Koroks found %d -> %d%s\n", kn, kn + 1, ok ? "" : " (set refused)");
@@ -890,7 +973,12 @@ static void share_event(Cpu *c, uint16_t type, const uint8_t *data, int len) {
         EvItem it;
         memcpy(&it, data, sizeof it);
         it.name[sizeof it.name - 1] = 0;
-        if (!peer_world_taken || it.count <= 0 || it.count > 999) return;
+        if (!peer_w[origin].taken || it.count <= 0 || it.count > 999 || ++peer_w[origin].items > ACQ_ITEMS) return;
+        if (!share_item_ok(it.name)) {
+            static unsigned logs;
+            if (logs++ < 20) LOG("[coop] share: player %d sent an item name that is not one: ignored\n", origin);
+            return;
+        }
         // A shared spirit orb that arrives while we are in a shrine waits until we leave it (or 3 min): our own closing
         // scene may give us one meanwhile, then the shared one is not given. SAVAGEWIND_COOP_ORBWAIT=0: off.
         char area[96];
@@ -903,10 +991,15 @@ static void share_event(Cpu *c, uint16_t type, const uint8_t *data, int len) {
         }
         int32_t had = pouch_count_of(it.name);
         give_shared_item(c, it.name, it.count);
-        if (peer_world_chest && pouch_count_of(it.name) != had && share_sw("SAVAGEWIND_COOP_GETDEMO")) getdemo_push(it.name);
+        if (peer_w[origin].chest && pouch_count_of(it.name) != had && share_sw("SAVAGEWIND_COOP_GETDEMO")) getdemo_push(it.name);
     }
 }
 
+static bool share_own_crc(uint32_t crc) {
+    for (int k = 0; k < named_n; k++)
+        if (named[k].crc == crc) return coop_session_own_flag(named[k].name);
+    return false;
+}
 // The bool flags that turned on since the last look: one of ours opens an acquisition.
 static void world_flags(uint64_t now) {
     uint64_t mgr = LD64(G(A_GDT_MGR)), tp = in_window(mgr) ? LD64(mgr + 0xc00) : 0;
@@ -920,7 +1013,7 @@ static void world_flags(uint64_t now) {
         uint8_t v = in_window(f) ? (LD8(f + 0xb) & 1) : 0;
         if (!baseline && v && !flag_val[i]) {
             uint32_t crc = LD32(f + 0xc);
-            bool ours = true;
+            bool ours = coop_net_is_host() || !share_own_crc(crc);  // (a guest's paraglider, runes: its Link's, not the world's)
             for (int k = 0; k < 64; k++)
                 if (applied[k].crc == crc && now - applied[k].at_ns < 30000000000ull) ours = false;
             const struct Named *nm = NULL;
@@ -980,7 +1073,7 @@ static void share_reset(void) {
     getdemo_n = 0;
     world_mem = pickup_win_mem = 0;
     share_world_since = local_chest_open_ns = 0;
-    peer_world_taken = peer_world_chest = false;
+    memset(peer_w, 0, sizeof peer_w);
     chest_early_sent_crc = 0;
 }
 
@@ -1042,7 +1135,8 @@ static void share_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
         uint8_t data[COOP_EVENT_DATA];
         for (int i = 0; i < 8 && coop_net_next_event_from(&type, data, &len, &origin); i++) {
             if (getenv("LARECOMP_COOP_EVLOG")) LOG("[coop] share: event type %u len %d from player %d\n", type, len, origin);
-            share_event(c, type, data, len);
+            share_event(c, type, data, len, origin);
+            drops_event(c, type, data, len), story_event(c, type, data, len, origin);
             arrows_event(c, type, data, len, origin), shots_event(c, type, data, len, origin);
             if (type == COP_EV_SWITCH || type == COP_EV_SWITCH_HIT) switches_event(type, data, len, origin);
             else if (type == COOP_EV_WATERPUZ) water_event(data, len);
@@ -1077,7 +1171,7 @@ static void share_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
             int32_t before = 0;
             for (int j = 0; j < pouch_prev_n; j++)
                 if (!strcmp(pouch_prev[j].name, cur[i].name)) before = pouch_prev[j].count;
-            if (cur[i].count <= before || !strncmp(cur[i].name, "Item_Cook_", 10)) continue;  // (cooked food: ours)
+            if (cur[i].count <= before || !strncmp(cur[i].name, "Item_Cook_", 10) || drops_owns_gain(cur[i].name, now)) continue;  // (cooked food, and what was dropped: ours)
             int k = 0;
             while (k < acq.n && strcmp(acq.items[k].name, cur[i].name)) k++;
             if (k == acq.n) {

@@ -409,6 +409,16 @@ static uint64_t as_inst_last[AS_N];
 static uint16_t as_idx_last[AS_N];
 static uint8_t as_seq[AS_N];
 
+// (coop_avatar.inc, coop_drops.inc, coop_story.inc)
+static void avx_publish(Cpu *c, uint64_t pa, CoopState *s);
+static void avx_tree_publish(uint64_t pa, CoopAsTree *t);
+static bool avx_eat_frame(Cpu *c, int f, const CoopAsTree *t);
+static void avx_frame(Cpu *c, int f, uint64_t pinfo);
+static void avx_drop(Cpu *c, int f, uint64_t pinfo);
+static bool drops_owns_gain(const char *name, uint64_t now);
+static void drops_event(Cpu *c, uint16_t type, const uint8_t *data, int len);
+static void story_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin);
+static bool story_calm_hide(int f, const float pos[3]);
 static void astree_send(uint64_t pinfo) {
     uint64_t pa = LD64(pinfo + PINFO_PLAYER);
     if (!in_window(pa) || !astree_names_load()) return;
@@ -423,6 +433,7 @@ static void astree_send(uint64_t pinfo) {
         as_idx_last[i] = idx, as_inst_last[i] = inst;
         t.as[i] = idx, t.seq[i] = as_seq[i];
     }
+    avx_tree_publish(pa, &t);
     coop_net_set_astree(&t);
 }
 
@@ -771,6 +782,7 @@ static void outfit_apply(Cpu *c, int f) {  // (body shown, then each piece hides
 
 static void horse_drop(Cpu *c, int f, uint64_t pinfo);
 static void pups_drop(Cpu *c, int f, uint64_t pinfo) {
+    avx_drop(c, f, pinfo);
     horse_drop(c, f, pinfo);
     for (int i = 0; i < COOP_ARMOR_SLOTS; i++) {
         if (owned_alive(&fig[f].pup[i].o, pinfo)) despawn_now(c, fig[f].pup[i].o.actor);
@@ -804,7 +816,8 @@ static void gear_frame(Cpu *c, int f, const CoopState *r, uint64_t pinfo) {
             memset(&p->o, 0, sizeof p->o), p->name[0] = 0, p->frames = 0;
             if (!want[0] || net_frames < p->retry_frame) continue;
             owned_set(&p->o, spawn_now(c, want, fig[f].pos), pinfo);
-            if (!p->o.actor) { p->retry_frame = net_frames + 60; continue; }
+            p->retry_frame = net_frames + (p->o.actor ? 10 : 60);  // (no player makes ours create every frame)
+            if (!p->o.actor) continue;
             memcpy(p->name, want, sizeof want);
         }
         p->frames++;
@@ -834,7 +847,8 @@ static bool armor_frame(Cpu *c, int f, const CoopState *r, uint64_t pinfo) {  //
             memset(&p->o, 0, sizeof p->o), p->name[0] = 0, p->frames = 0;
             if (!want[0] || net_frames < p->retry_frame) continue;
             owned_set(&p->o, spawn_now(c, want, fig[f].pos), pinfo);
-            if (!p->o.actor) { p->retry_frame = net_frames + 60; continue; }
+            p->retry_frame = net_frames + (p->o.actor ? 10 : 60);
+            if (!p->o.actor) continue;
             memcpy(p->name, want, sizeof want);
         }
         if (++p->frames == 6) ready = changed = true;  // (its AS controller and model are up by then)
@@ -1029,6 +1043,7 @@ static void figure_animate(Cpu *c, int f, bool resync) {
         play_all(c, f, as_names[idx], i / COOP_AS_LAYERS, i % COOP_AS_LAYERS);
         if (i == 0 || i == COOP_AS_LAYERS) fig[f].idle = NULL;  // (the body played again: its idle clip too, if any)
     }
+    if (avx_eat_frame(c, f, &t)) return;  // (eating from the menu: its own clips)
     idle_frame(c, f, &t);
     ended_guard(c, f);
     // A layer of the avatar or a puppet playing some other AS than its player's gets it again (upstream: an AS event
@@ -1074,6 +1089,9 @@ static void figure_animate(Cpu *c, int f, bool resync) {
 #include "coop_horse.inc"
 #include "coop_arrows.inc"
 #include "coop_shots.inc"
+#include "coop_drops.inc"
+#include "coop_story.inc"
+#include "coop_avatar.inc"
 
 static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     net_frames++;
@@ -1097,6 +1115,7 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     memcpy(s.armor, my_armor, sizeof s.armor);
     if (in_window(pa) && !getenv("LARECOMP_COOP_NO_GEAR")) gear_read(c, pa, &s);
     runes_publish(&s);
+    if (in_window(pa)) avx_publish(c, pa, &s);
     coop_net_set_local(&s);
     astree_send(pinfo);
     load_frame();                    // (a save load: coop_world.inc)
@@ -1104,6 +1123,8 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     horse_publish(c, pinfo, area);
     enemies_frame(c, pinfo, p);      // (shared enemies: coop_enemies.inc)
     share_frame(c, pinfo, p);        // (shared chests, items and progress: coop_share.inc; after the figures' AS of last frame)
+    drops_frame(c);                  // (items dropped by a player: coop_drops.inc)
+    story_frame_all(c, pinfo, p);    // (shrine doors, cutscenes: coop_story.inc)
     // the others: a figure each, in our area, fresh within 3 s; none while our Link is dead (the game over screen and
     // the reload after Continue unload every actor - see revive_holding)
     uint32_t players = coop_net_players(3.0);
@@ -1152,7 +1173,10 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
                 static unsigned quick_logs;
                 if (quick_logs++ < 8) LOG("[coop] player %d: figure gone within a second; next try in 2 s\n", pid);
             }
-            if (net_frames < fig[f].retry_frame) continue;
+            // (nor more than one figure of a player a second: a sender switching its area would make ours create each frame)
+            static uint32_t made_frame[32];
+            if (net_frames < fig[f].retry_frame || (made_frame[pid] && net_frames - made_frame[pid] < 30)) continue;
+            made_frame[pid] = net_frames;
             owned_set(&fig[f].o, spawn_now(c, figure_actor(), r.pos), pinfo);
             if (!fig[f].o.actor) { fig[f].retry_frame = net_frames + 60; continue; }
             fig[f].born = net_frames;
@@ -1160,13 +1184,17 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
             memset(fig[f].as, 0, sizeof fig[f].as), memset(fig[f].seq, 0, sizeof fig[f].seq), fig[f].idle = NULL;
             if (fig[f].avatar) show_body(c, fig[f].o.actor);
         }
-        write_mtx(fig[f].o.actor + ACTOR_MTX, r.pos, r.yaw);
-        write_mtx(fig[f].o.actor + ACTOR_MTX2, r.pos, r.yaw);
+        float vp[3];
+        memcpy(vp, r.pos, sizeof vp);
+        if (story_calm_hide(f, vp)) vp[1] -= STORY_PARK_M;  // (it is in the cutscene our Link is in)
+        write_mtx(fig[f].o.actor + ACTOR_MTX, vp, r.yaw);
+        write_mtx(fig[f].o.actor + ACTOR_MTX2, vp, r.yaw);
         memcpy(fig[f].pos, r.pos, sizeof fig[f].pos), fig[f].yaw = r.yaw;
         horse_frame(c, f, pinfo);
         bool resync = armor_frame(c, f, &r, pinfo);
         gear_frame(c, f, &r, pinfo);
         figure_animate(c, f, resync);
+        avx_frame(c, f, pinfo);
     }
     switches_frame(c, pinfo), water_frame(c, pinfo);      // (after the figures: doors read their AS)
     objects_frame(c, pinfo, p), runes_frame(c, pinfo, p);
@@ -1204,6 +1232,7 @@ void rt_coop_frame(Cpu *c) {
     if (!pinfo) {  // (loading, or the title screen)
         revive_world_gone(), map_not_in_world(), tags_store(NULL, 0), enemies_not_in_world(), share_not_in_world(), horse_not_in_world();
         arrows_not_in_world(), shots_not_in_world(), cop_not_in_world(), objects_not_in_world(), runes_not_in_world();
+        drops_not_in_world(), story_not_in_world(), avx_not_in_world();
         if (coop_net_on()) coop_net_set_hour(-1);
         return;
     }
@@ -1226,4 +1255,5 @@ RT_ON_RESET(coop_reset) {
     memset(as_inst_last, 0, sizeof as_inst_last), memset(as_idx_last, 0, sizeof as_idx_last);
     looks_reset(), map_reset(), world_reset(), enemies_reset(), share_reset(), horse_reset(), arrows_reset(), shots_reset();
     switches_reset(), water_reset(), objects_reset(), runes_reset();
+    drops_reset(), story_reset(), avx_reset();
 }

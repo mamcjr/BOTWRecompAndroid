@@ -206,6 +206,7 @@ static void boot(const char *root) {
     loader_load(exefs);
     { extern void settings_load(void); settings_load(); }
     { extern void benchmark_boot(void); benchmark_boot(); }
+    { extern void coop_session_boot(void); coop_session_boot(); }  // (which save the game mounts: coop_session.c)
     kernel_init();
     if (!native_on()) dispatch_init();
     native_prepare();

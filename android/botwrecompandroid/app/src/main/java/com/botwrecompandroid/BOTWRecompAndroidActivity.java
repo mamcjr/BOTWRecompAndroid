@@ -1340,6 +1340,33 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         }
     }
 
+    // Co-op (runtime/coop_net.c net_thread): Wi-Fi power save adds 100-300 ms spikes to the other players' packets. Held
+    // while a room is on; low-latency mode (API 29) works only with the app in front and the screen on.
+    private static android.net.wifi.WifiManager.WifiLock wifiLock;
+
+    public static synchronized void setWifiLock(boolean on) {
+        BOTWRecompAndroidActivity a = self;
+        if (a == null) return;
+        try {
+            if (on) {
+                if (wifiLock == null) {
+                    android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager)
+                        a.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                    if (wm == null) return;
+                    int mode = android.os.Build.VERSION.SDK_INT >= 29 ? android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                                                                      : android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                    wifiLock = wm.createWifiLock(mode, "botwrecomp-coop");
+                    wifiLock.setReferenceCounted(false);
+                }
+                if (!wifiLock.isHeld()) wifiLock.acquire();
+            } else if (wifiLock != null && wifiLock.isHeld()) {
+                wifiLock.release();
+            }
+        } catch (Throwable t) {
+            Log.w("BOTWRecompAndroid", "setWifiLock: " + t);
+        }
+    }
+
     public static void vibrateDevice(int amplitude, int ms) {
         BOTWRecompAndroidActivity a = self;
         if (a == null) return;

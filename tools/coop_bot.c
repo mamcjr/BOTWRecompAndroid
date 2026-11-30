@@ -36,6 +36,16 @@
 //                the guest's addresses for 30 s so both NATs open at once
 //   Every 5 s the bot also prints "wire: ..." (datagram bytes as built / sent, and frames). SAVAGEWIND_COOP_PLAIN=1 sends
 //   the old unpacked form; SAVAGEWIND_COOP_V4ONLY=1 an AF_INET socket.
+// The host's world for a guest (runtime/coop_session.c, coop_save.c, coop_xfer.inc: the app's own code). Saves are only read,
+// except the guest's own in ROOT (use a copy); the game's files (COOP_ROMFS=<an extracted RomFS>) only for the save format.
+//     -V DIR     host: offers the newest save of the save folder DIR (as the game mounts it: slots 0..7), and turns on a world
+//                flag (MapTower_NN) every 4 s, sent to the guests who play in its world
+//     -v ROOT OUT   guest: enters the host's world once connected: its own save ROOT, the session made in OUT/session (OUT
+//                must exist); the "reboot" into it is done in place, and the bot rejoins the host
+//     -e N       guest: in the session its Link earns N rupees (the session's save is edited)
+//     -L SECONDS guest: leaves after that long in the session: the "reboot" back merges into ROOT; then the bot exits (code 0
+//                merged, 4 not)
+//     -K         with -v: only the next app start's part (after a kill): merges what is pending, says so and exits
 // Build and run (Linux / WSL): sh tools/coop_bot.sh 192.168.1.4 -c P1TESTE
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
@@ -48,6 +58,7 @@
 #include <unistd.h>
 
 #include "../runtime/coop_net.h"
+#include "../runtime/coop_session.h"
 
 #define DELAY_MAX 300
 static CoopState hist[DELAY_MAX + 1];
@@ -68,6 +79,127 @@ void plat_multicast_lock(bool on);
 void plat_multicast_lock(bool on) { (void)on; }
 #endif
 static double now_s(void) { return plat_now_ns() * 1e-9; }
+
+// ---- -V / -v: the runtime around coop_session.c
+static bool reboot_asked, save_busy;
+bool fs_save_lock(void) { return !save_busy; }
+void fs_save_unlock(void) {}
+bool fs_save_pending(void) { return save_busy; }
+int fs_save_slot(void) { return -1; }
+uint32_t fs_save_commits(uint64_t *ns) { if (ns) *ns = 0; return 1; }
+static uint32_t bot_loads;
+uint32_t fs_save_loads(void) { return bot_loads; }
+void rt_request_reboot(int kind) { (void)kind, reboot_asked = true; }
+int rt_game_version(void) { return 190; }
+bool rt_coop_wanted(void) { return true; }
+uint8_t *fs_romfs_original(const char *path, size_t *size) {
+    char p[1200];
+    snprintf(p, sizeof p, "%s/%s", getenv("COOP_ROMFS") ? getenv("COOP_ROMFS") : ".", path);
+    FILE *f = fopen(p, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    rewind(f);
+    uint8_t *d = n > 0 ? malloc((size_t)n) : NULL;
+    if (d && fread(d, 1, (size_t)n, f) != (size_t)n) free(d), d = NULL;
+    fclose(f);
+    if (d) *size = (size_t)n;
+    return d;
+}
+static const char *world_dir, *guest_root, *guest_out;
+static char bot_table[1100];
+static long rupees(const char *root, long add) {  // the newest slot's CurrentRupee, changed by add (-1: no save)
+    CoopSaveTable t;
+    char p[1300];
+    if (!coop_save_table_load(bot_table, &t)) return -1;
+    int slot = coop_save_newest_slot(&t, root, -1);
+    const CoopSaveFlag *f = coop_save_flag(&t.game, "CurrentRupee");
+    long v = -1;
+    snprintf(p, sizeof p, "%s/%d/game_data.sav", root, slot);
+    FILE *fp = slot >= 0 && f ? fopen(p, "r+b") : NULL;
+    int32_t x;
+    if (fp && !fseek(fp, 16 + 8 * (long)f->first, SEEK_SET) && fread(&x, 4, 1, fp) == 1) {
+        v = x;
+        if (add) x = (int32_t)(v += add), fseek(fp, 16 + 8 * (long)f->first, SEEK_SET), fwrite(&x, 4, 1, fp);
+    }
+    if (fp) fclose(fp);
+    coop_save_table_free(&t);
+    return v;
+}
+static void say_notice(void) {
+    static unsigned seen;
+    static const char *const names[COOP_SES_N_COUNT] = {"", "entered", "left", "left, nothing changed", "kept after a kill", "NOT merged", "host lost"};
+    CoopSessionNotice n;
+    coop_session_notice(&n);
+    if (n.seq == seen) return;
+    seen = n.seq;
+    printf("coop_bot: session: %s (host \"%s\")\n", names[n.kind], n.host);
+    fflush(stdout);
+}
+// each frame; false: the bot is done (*code)
+static bool bot_session(bool host, double leave_s, int earn, double t, int *code) {
+    static double next, flag_at = 2, in_at;
+    static int flag_n, said = -1, said_err;
+    static bool asked, left, earned, up_said;
+    if (!world_dir && !guest_root) return true;
+    if (t >= next) next = t + 0.1, coop_session_tick();
+    if (host) {
+        if (t >= flag_at) {
+            flag_at = t + 4;
+            CoopEvWorld w;
+            memset(&w, 0, sizeof w);
+            snprintf(w.flag, sizeof w.flag, "MapTower_%02d", flag_n++ % 15 + 1);
+            w.area = 1;
+            coop_session_world_flag(&w, 0);
+            printf("coop_bot: session: flag %s on\n", w.flag);
+            fflush(stdout);
+        }
+        return true;
+    }
+    CoopSessionStatus s;
+    coop_session_status(&s);
+    say_notice();
+    if (s.state != said || s.error != said_err) {
+        static const char *const st[] = {"off", "asking", "downloading", "preparing", "ready", "in", "leaving"};
+        printf("coop_bot: session: %s%s%.0d, host \"%s\"\n", st[s.state], s.error ? ", error " : "", s.error, s.host);
+        fflush(stdout);
+        said = s.state, said_err = s.error;
+    }
+    if (!asked && s.connected && t > 2) asked = coop_session_enter();
+    if (asked && s.error) { *code = 4; return false; }
+    if (reboot_asked) {  // (main.c: teardown, boot)
+        reboot_asked = false;
+        left = s.state == COOP_SES_LEAVING;
+        coop_session_boot();
+        bot_loads++;  // (the game reads the save it loads)
+        say_notice();
+        if (coop_session_active()) in_at = t, up_said = false, printf("coop_bot: session: the game's save is %s/save_0\n", coop_session_save_dir());
+        fflush(stdout);
+        if (left) {
+            CoopSessionNotice n;
+            coop_session_notice(&n);
+            printf("coop_bot: session: own save: %ld rupees\n", rupees(guest_root, 0));
+            *code = n.kind == COOP_SES_N_LEFT || n.kind == COOP_SES_N_LEFT_SAME ? 0 : 4;
+            return false;
+        }
+    }
+    if (!coop_session_active()) return true;
+    if (s.connected && !up_said && t - in_at > 0.5) {
+        up_said = true;
+        printf("coop_bot: session: rejoined the host %.1f s after the reboot\n", t - in_at);
+        fflush(stdout);
+    }
+    if (earn && !earned && t - in_at > 1) {
+        char root[1100];
+        snprintf(root, sizeof root, "%s/save_0", coop_session_save_dir());
+        long was = rupees(root, 0);
+        earned = true;
+        printf("coop_bot: session: own save %ld rupees, session %ld -> %ld\n", rupees(guest_root, 0), was, rupees(root, earn));
+        fflush(stdout);
+    }
+    if (leave_s > 0 && t - in_at > leave_s) coop_session_leave();
+    return true;
+}
 
 // ---- -E: the other player's side of the shared enemies (the bot hosts, the phone is its partner guest)
 #define BOT_ENEMIES 64
@@ -394,13 +526,21 @@ int main(int argc, char **argv) {
     char enemy_mode = 0;
     int enemy_hit = 0, host_weather = -1, arrow_hit = 0, horse_as = 0;
     bool objects = false;
-    bool discover = false;
+    bool discover = false, start_only = false;
+    double leave_s = 0;
+    int earn = 0, exit_code = 0;
     const char *rec_path = NULL, *play_path = NULL;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (a[0] != '-') { peer = a; continue; }
         if (!strcmp(a, "-D")) { discover = true; continue; }
         if (!strcmp(a, "-U")) { inet_on = true; continue; }
+        if (!strcmp(a, "-K")) { start_only = true; continue; }
+        if (!strcmp(a, "-v")) {
+            if (i + 2 >= argc) { fprintf(stderr, "coop_bot: -v needs a save folder and an output folder\n"); return 2; }
+            guest_root = argv[++i], guest_out = argv[++i];
+            continue;
+        }
         if (!v) { fprintf(stderr, "coop_bot: %s needs a value\n", a); return 2; }
         i++;
         if (!strcmp(a, "-c")) code = v;
@@ -428,7 +568,22 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-S")) setenv("SAVAGEWIND_COOP_STUN", v, 1), inet_on = true;
         else if (!strcmp(a, "-S2")) setenv("SAVAGEWIND_COOP_STUN2", v, 1);
         else if (!strcmp(a, "-R")) reply_src = v;
+        else if (!strcmp(a, "-V")) world_dir = v;
+        else if (!strcmp(a, "-e")) earn = atoi(v);
+        else if (!strcmp(a, "-L")) leave_s = atof(v);
         else { fprintf(stderr, "coop_bot: unknown option %s\n", a); return 2; }
+    }
+    if (world_dir || guest_root) {
+        snprintf(bot_table, sizeof bot_table, "%s", getenv("COOP_TABLE") ? getenv("COOP_TABLE") : "/tmp/coop_bot_save_table.bin");
+        coop_session_paths(guest_root ? guest_root : world_dir, guest_out ? guest_out : "/tmp/coop_bot_session", bot_table);
+        coop_session_boot();  // (an app start: what a killed run left is merged back here)
+        say_notice();
+        if (start_only) {
+            CoopSessionNotice n;
+            coop_session_notice(&n);
+            printf("coop_bot: session: own save: %ld rupees\n", rupees(guest_root ? guest_root : world_dir, 0));
+            return n.kind == COOP_SES_N_FAILED ? 4 : 0;
+        }
     }
     if (discover) {  // (listen for room beacons only: the co-op network itself does not start)
         double span = seconds > 0 ? seconds : 5, t0 = now_s();
@@ -488,6 +643,7 @@ int main(int argc, char **argv) {
             memset(&r, 0, sizeof r);
             float a = (float)(frames % 180) / 180.0f * 6.2831853f;
             r.pos[0] = 3 * cosf(a), r.pos[2] = 3 * sinf(a), r.yaw = -a * 57.29578f, r.speed = 3.1f, r.area = 1;
+            if (world_dir) r.flags = COOP_FLAG_IN_WORLD;
             if (host_weather >= 0 && host_weather < COOP_WEATHER_TYPES) r.weather = (uint8_t)(host_weather + 1);
             coop_net_set_local(&r);
             if (host_hour >= 0) coop_net_set_hour((float)host_hour);
@@ -499,6 +655,7 @@ int main(int argc, char **argv) {
         if (arrow_hit > 0 && !host_port) bot_arrow_hit(follow, arrow_hit);
         if (objects && !host_port) bot_objects();
         bot_internet(host_port != NULL, now_s() - start);
+        if (!bot_session(host_port != NULL, leave_s, earn, now_s() - start, &exit_code)) break;
         coop_net_view(follow);
         bool have = coop_net_get_remote(&r, &age) && age < 3.0;
         bool tree = have && coop_net_remote_astree(&t, &tage) && tage < 3.0;
@@ -557,5 +714,5 @@ int main(int argc, char **argv) {
         } else if (wait < -1) next = now_s();
     }
     coop_net_stop();
-    return 0;
+    return exit_code;
 }
