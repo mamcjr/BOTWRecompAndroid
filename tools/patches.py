@@ -240,12 +240,20 @@ for _a190, _a182, _f in STALE_ACTOR_SITES.values():
 # finger's degrees in the frame over the frame's length, linear, not clamped). The chase-like cameras square the pitch
 # part once more, which the runtime leaves out for the finger (rt_cam_pitch); the bow's and a held item's scale it
 # differently from the yaw (rt_cam_pitch_scale). The game's Camera X-axis / Y-axis options (Inverted) turn the stick
-# around on the way, so the runtime is told them where the cameras' controller tests them (rt_cam_reverse).
+# around on the way, so the runtime is told them where the cameras' controller tests them (rt_cam_reverse), and the Camera
+# speed option where the cameras take it, at its function's end (rt_cam_speed: taken out of the finger's turn).
 # runtime/native.c has the same sites for Native mode.
 def _cam_stick(gen, a):
     assert _w(gen, a) == 0xd100c3ff, hex(_w(gen, a))  # sub sp, sp, #0x30
     return ('{ extern int rt_cam_stick(uint64_t); if (rt_cam_stick(c->x[0])) return; c->sp -= 0x30; }'
             f'  /* {a:#x}: sub sp, sp, #0x30 (camera stick input; tools/patches.py) */')
+
+
+def _cam_speed(gen, a):
+    assert _w(gen, a) == 0x9100c3ff and _w(gen, a + 4) == 0xd65f03c0, hex(_w(gen, a))  # add sp, sp, #0x30; ret
+    return ('{ extern void rt_cam_speed(float); uint32_t u = (uint32_t)c->v[0]; float s; memcpy(&s, &u, 4); '
+            'rt_cam_speed(s); c->sp += 0x30; }'
+            f'  /* {a:#x}: add sp, sp, #0x30 (camera speed option, s0; tools/patches.py) */')
 
 
 def _cam_pitch(gen, a):  # the pitch part squared with its sign: s1 or s3, by s0's sign
@@ -277,6 +285,7 @@ def _cam_reverse(axis):
 
 CAMERA_SITES = {  # name: (1.9.0, 1.8.2) - runtime/native.c has the same table
     'stick': (0x7000d57fe0, 0x7000c44d10, _cam_stick),
+    'speed': (0x7000d59cc4, 0x7000c469f4, _cam_speed),
     'pitch_chase': (0x7000bf5334, 0x7000ae1c84, _cam_pitch),
     'pitch_surf': (0x7000c1a52c, 0x7000b06e7c, _cam_pitch),
     'pitch_wakeboard': (0x7000c22104, 0x7000b0ea54, _cam_pitch),

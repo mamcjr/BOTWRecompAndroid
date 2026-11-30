@@ -114,6 +114,12 @@ int main(void) {
     touch_cam_move(3, 4), frame(1), frame(1);
     near_(yaw, 3, "x back"), near_(pitch, -4, "y still inverted");
     rt_cam_reverse(1, 0), touch_cam_hold(false);
+    // the game's Camera speed option at its fastest: the same turn (its cameras turn 1.5 times as far for the answer)
+    settle();
+    rt_cam_speed(NAN), rt_cam_speed(2.4f);
+    touch_cam_hold(true), touch_cam_move(30, 12), frame(1), frame(1);
+    near_(yaw * 1.5, 30, "fast yaw"), near_(pitch * 1.5, 12, "fast pitch");
+    rt_cam_speed(1.6f), touch_cam_hold(false);
     // the aiming cameras' pitch scale: the yaw's while the finger aims
     settle();
     assert(rt_cam_pitch_scale(1, 2) == 1);

@@ -276,6 +276,8 @@ int rt_cam_stick(uint64_t out);
 int rt_cam_pitch(float *y);
 uint32_t rt_cam_pitch_scale(uint32_t lat, uint32_t lng);
 void rt_cam_reverse(int axis, int inverted);
+void rt_cam_speed(float s);
+static int fix_cam_speed(Cpu *c) { float s; memcpy(&s, &c->v[0], 4); rt_cam_speed(s); return 0; }  // (its end: s0)
 static int fix_cam_stick(Cpu *c) { return rt_cam_stick(c->x[0]) ? 2 : 0; }  // (the function's first instruction)
 static int fix_cam_pitch(Cpu *c) {  // fnmul s3, s0, s0 (fmul s1, s0, s0 just above)
     float y;
@@ -594,6 +596,7 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {182, 0x70010f8aa0, 0x70010f8a28, 0xf942ba68, fix_stale_link, "stale actor: flag4"},
     {182, 0x7000aa8160, 0x7000aa81b0, 0xf942f834, fix_stale_ai_msg, "stale actor: ai_msg"},
     {182, 0x7000c44d10, 0, 0xd100c3ff, fix_cam_stick, "camera stick input"},
+    {182, 0x7000c469f4, 0, 0x9100c3ff, fix_cam_speed, "camera speed option"},
     {182, 0x7000ae1c84, 0, 0x1e208803, fix_cam_pitch, "camera pitch: chase"},
     {182, 0x7000b06e7c, 0, 0x1e208803, fix_cam_pitch, "camera pitch: shield surfing"},
     {182, 0x7000b0ea54, 0, 0x1e208803, fix_cam_pitch, "camera pitch: wakeboard"},
@@ -615,6 +618,7 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {190, 0x700120c830, 0x700120c7b8, 0xf942ba68, fix_stale_link, "stale actor: flag4"},
     {190, 0x7000bbb670, 0x7000bbb6c0, 0xf942f834, fix_stale_ai_msg, "stale actor: ai_msg"},
     {190, 0x7000d57fe0, 0, 0xd100c3ff, fix_cam_stick, "camera stick input"},
+    {190, 0x7000d59cc4, 0, 0x9100c3ff, fix_cam_speed, "camera speed option"},
     {190, 0x7000bf5334, 0, 0x1e208803, fix_cam_pitch, "camera pitch: chase"},
     {190, 0x7000c1a52c, 0, 0x1e208803, fix_cam_pitch, "camera pitch: shield surfing"},
     {190, 0x7000c22104, 0, 0x1e208803, fix_cam_pitch, "camera pitch: wakeboard"},

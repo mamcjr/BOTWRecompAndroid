@@ -13,7 +13,10 @@
 //     the yaw (rt_cam_pitch_scale). The finger's two axes turn alike.
 //   - The game's Camera X-axis / Y-axis options (Inverted) are applied on the way to the stick, which the finger goes
 //     around: rt_cam_reverse is told them, the finger's motion turns around alike.
-// Each camera's own speed stays (the bow's 0.7, its zoom's, the scope's), and so does the game's Camera speed option.
+//   - The game's Camera speed option (0.8 to 2.4, 1.6 by default; 1.9.0 0x7000d59c60) is told to rt_cam_speed and taken
+//     out: the finger has its own sensitivity, and the same one whatever that option is (2026-11-30, the POCO with the
+//     option at its fastest: every swipe turned exactly 1.5 times what was asked).
+// Each camera's own speed stays (the bow's 0.7, its zoom's, the scope's).
 // The hooks: tools/patches.py (Recompiled) and runtime/native.c (Native); 1.8.2 and 1.9.0. Everything else that reads
 // the right stick still gets the drag's tilt (ui/touch_controls.mm drag_frame): the map, the menus, the rune wheel,
 // and the cameras too wherever the hooks aren't there (touch_cam_live).
@@ -33,7 +36,8 @@
 #include "../touch_cam.h"
 
 #define CAM_YAW_PER_PITCH 1.78
-#define CAM_DEG_PER_TILT (1.6 * CAM_YAW_PER_PITCH)
+#define CAM_SPEED 1.6f
+#define CAM_DEG_PER_TILT (CAM_SPEED * CAM_YAW_PER_PITCH)
 // (CameraChase's pitch, unsquared, turns 2.0892 degrees a 30th of a second for 1; SavageWind's measurement)
 #define CAM_PITCH_LINEAR ((float)(CAM_DEG_PER_TILT / (2.0892 * CAM_YAW_PER_PITCH)))
 #define LIVE_NS 250000000ull
@@ -50,6 +54,7 @@ static _Atomic uint64_t aim_ns;      // the last time an aiming camera ran (rt_c
 static _Atomic uint32_t reads;       // ... how many since the last game frame
 static _Atomic bool mine;            // the finger gives this frame's camera input ...
 static _Atomic float in_x, in_y;     // ... this one
+static _Atomic float speed = CAM_SPEED;  // the game's Camera speed option, as the cameras took it last
 static _Atomic int reversed;         // the game's Camera X-axis / Y-axis options: Inverted (bits 0 / 1)
 
 bool touch_cam_supported(void) { return !g_game_version || g_game_version == 182 || g_game_version == 190; }
@@ -124,7 +129,7 @@ void touch_cam_frame(float ratio) {
     uint64_t t = plat_now_ns(), lg = let_go_ns;
     bool own = on() && (finger || any || (lg && t - lg < LINGER_NS));
     if (own) {
-        double k = 1 / (CAM_DEG_PER_TILT * (ratio > 0.05f ? ratio : 0.05f));
+        double k = 1 / (CAM_DEG_PER_TILT * (ratio > 0.05f ? ratio : 0.05f)) * (CAM_SPEED / speed);
         in_x = (float)(owed[0] * k);
         in_y = (float)(owed[1] * k * CAM_YAW_PER_PITCH);
     }
@@ -164,6 +169,11 @@ int rt_cam_stick(uint64_t out) {
 void rt_cam_reverse(int axis, int inverted) {
     if (inverted) atomic_fetch_or(&reversed, 1 << axis);
     else atomic_fetch_and(&reversed, ~(1 << axis));
+}
+
+// The game's Camera speed option, each time a camera takes it
+void rt_cam_speed(float s) {
+    if (s > 0.1f && s < 10) speed = s;  // (not NaN)
 }
 
 // The chase-like cameras' pitch input, to be squared (0) or, the finger's, scaled (1)
