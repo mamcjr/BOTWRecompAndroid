@@ -1,8 +1,8 @@
 // Part of runtime/coop.c (included there, same translation unit): the host's time of day and weather for every player.
 // Ported from SavageWind-Coop (github.com/Jaumjvrs/SavageWind-Coop, MIT, Copyright (c) 2026 Revivedx and the Savage
 // Wind Recomp contributors): runtime/coop/world.inc (time_frame) and runtime/coop/weather.inc (environment_publish,
-// coop_weather_frame, weather_for_local_temperature). Not yet: the blood moon and the host's weather kept over its game
-// over (both need the running event's name, which hle/framepace.c doesn't keep yet), lightning.
+// coop_weather_frame, weather_for_local_temperature). Also weather.inc's blood moon. Not yet:
+// the host's weather kept over its game over, lightning.
 //
 // Time: every player publishes its hour (the enemy datagram's `hour`); a guest more than TIME_DRIFT off the host's sets
 // its clock to the host's, through the time manager's mNewTime (the game applies it on its next update - what
@@ -74,6 +74,42 @@ static void time_frame(void) {
     if (logs++ < 20) LOG("[coop] time: %.2f h -> the host's %.2f h\n", hour, theirs);
 }
 
+// ---- a save load (the pause menu's Load, a game over). Link's position and actor stay in place through it, so neither
+// shows it: the save's flags and pouch come in while the old scene is still up, its enemies wake and go, and the game sets
+// more flags (the DLC quests' _Ready) about 9 s later. It starts with the game's read of game_data.sav (fs.c; saving does
+// not read it) and is over once the scene has been off the screen and back for 3 s; one that never comes: 20 s.
+#define LOAD_AWAY_FRAMES 45
+#define LOAD_BACK_NS 3000000000ull
+#define LOAD_NONE_NS 20000000000ull
+static uint32_t load_count;  // loads seen (a change: one starts)
+static bool load_on;         // one is going on
+static void load_frame(void) {
+    extern uint32_t fs_save_loads(void);
+    extern uint64_t vk_scene_frame(void), renderer_present_count(void);
+    static uint64_t read_ns, back_ns;
+    static bool away;
+    uint64_t now = plat_now_ns();
+    uint32_t loads = fs_save_loads();
+    if (loads != load_count) {
+        LOG("[coop] load: the game reads a save\n");
+        load_count = loads, load_on = true, read_ns = now, back_ns = 0, away = false;
+    }
+    if (!load_on) return;
+    uint64_t seen = vk_scene_frame(), frame = renderer_present_count();
+    bool scene = seen && frame - seen < 20;
+    if (!away) {
+        if (!seen || frame - seen >= LOAD_AWAY_FRAMES) away = true;
+        else if (now - read_ns > LOAD_NONE_NS) load_on = false, LOG("[coop] load: none followed the read\n");
+    } else if (!scene) {
+        back_ns = 0;
+    } else if (!back_ns) {
+        back_ns = now;
+    } else if (now - back_ns > LOAD_BACK_NS) {
+        load_on = false;
+        LOG("[coop] load: the world is back, %.1f s after the read\n", (now - read_ns) * 1e-9);
+    }
+}
+
 // ---- weather
 static uint8_t weather_published, weather_followed, weather_source;
 
@@ -141,4 +177,156 @@ static void weather_frame(Cpu *c) {
     weather_source = want ? host.weather : 0;
 }
 
-static void world_reset(void) { weather_published = weather_followed = weather_source = 0; }
+// ---- blood moon (weather.inc bloodmoon_*): the host's days and nights decide. Its red evening (the game flag behind
+// TimeMgr's day handle) is mirrored on a guest, whose own schedule is held just below its threshold; the cutscene is
+// counted by the host (a serial in its state) and each guest asks the game for its own when the count goes up. The
+// damage totals of shared enemies start again with it (enemies_generation). SAVAGEWIND_COOP_BLOODMOON=0: off.
+#define A_BLOODMOON_REQUEST 0x7001425c5cull
+#define A_BLOODMOON_DAY_GET 0x7001426c34ull
+#define A_BLOODMOON_DAY_SET 0x700064af38ull
+#define A_MOON_GDT_MGR 0x7001e3b188ull  // (coop_share.inc's A_GDT_MGR)
+#define MOON_TIMER 0xc8
+#define MOON_DAY_HANDLE 0x11c
+#define MOON_GATE_HANDLE 0x128  // (a midnight-only gate flag handle)
+#define MOON_REQUEST 0x14a
+#define MOON_DAY_CACHED 0x152
+#define MOON_SCHEDULE_THRESHOLD 2520.0f
+static void enemies_generation(uint16_t serial);
+static uint16_t moon_serial;  // (host) the count sent
+static struct {
+    bool active;
+    uint16_t serial;
+    uint8_t pending;
+    uint64_t requested_ns, session, prohibit_tm;
+    uint32_t prohibit_handle;
+} moon;
+
+static bool moon_on(void) {
+    static int on = -1;
+    if (on < 0) on = !(getenv("SAVAGEWIND_COOP_BLOODMOON") && !strcmp(getenv("SAVAGEWIND_COOP_BLOODMOON"), "0"));
+    return on;
+}
+static uint64_t moon_tm(void) {
+    uint64_t tm = time_mgr(world_mgr());
+    return tm && in_window(tm + MOON_DAY_CACHED) ? tm : 0;
+}
+static bool moon_day_get(Cpu *c, uint64_t tm) {
+    Cpu saved = *c;
+    c->x[0] = tm;
+    guest_call(c, G(A_BLOODMOON_DAY_GET));
+    bool day = (c->x[0] & 1) != 0;
+    *c = saved;
+    return day;
+}
+// (host) Into the state we send
+static void moon_publish(Cpu *c, CoopState *s) {
+    if (!coop_net_is_host()) return;
+    s->bloodmoon = moon_serial;
+    s->moon_day = COOP_MOON_DAY_UNKNOWN;
+    uint64_t tm = moon_tm();
+    if (!moon_on() || !tm || !in_window(LD64(G(A_MOON_GDT_MGR))) || LD32(tm + MOON_DAY_HANDLE) == UINT32_MAX) return;
+    s->moon_day = !moon.active && moon_day_get(c, tm) ? COOP_MOON_DAY_ON : COOP_MOON_DAY_OFF;
+}
+static void moon_follow_day(Cpu *c, uint64_t tm, bool want) {
+    *(volatile uint8_t *)(uintptr_t)(tm + MOON_REQUEST) = 0;
+    volatile float *timer = (volatile float *)(uintptr_t)(tm + MOON_TIMER);
+    if (*timer >= MOON_SCHEDULE_THRESHOLD - 1.0f) *timer = MOON_SCHEDULE_THRESHOLD - 1.0f;
+    uint64_t gdt = LD64(G(A_MOON_GDT_MGR));
+    uint32_t handle = LD32(tm + MOON_DAY_HANDLE);
+    if (!in_window(gdt) || handle == UINT32_MAX) return;
+    bool controlled = moon.prohibit_tm == tm && LD32(tm + MOON_GATE_HANDLE) == handle;
+    bool day = moon_day_get(c, tm);
+    if (day != want) {
+        Cpu saved = *c;
+        c->x[0] = gdt, c->x[1] = want, c->x[2] = handle;
+        guest_call(c, G(A_BLOODMOON_DAY_SET));
+        *c = saved;
+        if (want && !moon_day_get(c, tm)) return;
+    }
+    *(volatile uint8_t *)(uintptr_t)(tm + MOON_DAY_CACHED) = want;
+    if (want && !controlled) {
+        // The guest's own midnight request is blocked: one of the midnight gate's flag handles (read only by the
+        // midnight rollover) points at the mirrored day flag while that is true; put back before the host's cutscene.
+        moon.prohibit_tm = tm;
+        moon.prohibit_handle = LD32(tm + MOON_GATE_HANDLE);
+        ST32(tm + MOON_GATE_HANDLE, handle);
+        LOG("[coop] blood moon: the host's red evening here\n");
+    } else if (!want && controlled) {
+        ST32(tm + MOON_GATE_HANDLE, moon.prohibit_handle);
+        moon.prohibit_tm = 0;
+        LOG("[coop] blood moon: the host's red evening over\n");
+    } else if (!want && day) {
+        LOG("[coop] blood moon: our own schedule held back (the host decides)\n");
+    }
+}
+static void moon_release_day(Cpu *c) {
+    if (!moon.prohibit_tm) return;
+    uint64_t tm = moon_tm();
+    if (tm == moon.prohibit_tm) moon_follow_day(c, tm, false);
+    else if (tm) moon.prohibit_tm = 0;
+}
+static void moon_frame(Cpu *c) {
+    extern const char *framepace_event_name(void);
+    extern bool framepace_in_event(void);
+    bool on = moon_on(), host = coop_net_is_host();
+    bool active = !strcmp(framepace_event_name(), "Demo011_0");
+    if (active && !moon.active) {
+        if (host && on) {
+            enemies_generation(++moon_serial);
+            LOG("[coop] blood moon: host cutscene started (%u)\n", moon_serial);
+        } else if (moon.requested_ns && moon.pending) {
+            --moon.pending;
+            enemies_generation(moon.serial);
+            LOG("[coop] blood moon: guest cutscene started (%u waiting)\n", moon.pending);
+        }
+        moon.requested_ns = 0;
+    }
+    if (moon.active && !active) LOG("[coop] blood moon: cutscene ended\n");
+    moon.active = active;
+    if (host) {
+        moon_release_day(c);
+        return;
+    }
+    CoopState state;
+    uint64_t session;
+    double age;
+    if (!coop_net_get_host(&state, &age, &session)) {
+        moon_release_day(c);
+    } else {
+        if (session != moon.session) {
+            moon.session = session, moon.serial = state.bloodmoon;
+            moon.pending = 0, moon.requested_ns = 0;
+            enemies_generation(state.bloodmoon);
+        }
+        uint16_t delta = state.bloodmoon - moon.serial;
+        if (delta && delta < 0x8000) {
+            moon.serial = state.bloodmoon;
+            // (one revival covers the moons missed while away; one more when a request is already loading)
+            if (on) {
+                moon.pending = moon.requested_ns ? 2 : 1;
+                LOG("[coop] blood moon: the host's cutscene (%u)\n", state.bloodmoon);
+            } else {
+                enemies_generation(state.bloodmoon);
+            }
+        }
+        uint64_t tm = moon_tm();
+        if (on && tm && !active && !load_on)
+            moon_follow_day(c, tm, age < 1.0 && state.moon_day == COOP_MOON_DAY_ON && !moon.pending && in_overworld());
+        else if (!on) moon_release_day(c);
+    }
+    if (!on || !moon.pending || load_on || !in_overworld() || framepace_in_event()) return;
+    uint64_t now = plat_now_ns(), tm = moon_tm();
+    if (!tm || (moon.requested_ns && now - moon.requested_ns < 15000000000ull)) return;
+    moon.requested_ns = now;
+    *(volatile float *)(uintptr_t)(tm + MOON_TIMER) = 0.0f;
+    Cpu saved = *c;
+    guest_call(c, G(A_BLOODMOON_REQUEST));
+    *c = saved;
+    LOG("[coop] blood moon: the game's cutscene asked for\n");
+}
+
+// (the serial belongs to the network session, which outlives a reboot of the game)
+static void world_reset(void) {
+    weather_published = weather_followed = weather_source = 0;
+    memset(&moon, 0, sizeof moon);
+}

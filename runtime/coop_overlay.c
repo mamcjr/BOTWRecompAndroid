@@ -179,6 +179,9 @@ static bool file_exists(const char *dir, const char *rel) {
 #define F_STR "coop_astrings.txt"
 #define F_ARM "coop_armor.txt"
 #define F_GEAR "coop_gear.txt"
+#define F_HORSE "coop_horse.txt"
+#define F_WPOWER "coop_weapon_power.txt"
+#define F_EPOWER "coop_enemy_power.txt"
 #define F_VER "coop_overlay_version.txt"
 
 bool coop_overlay_ready(const char *out_dir) {
@@ -192,7 +195,8 @@ bool coop_overlay_ready(const char *out_dir) {
     buf[n] = 0;
     if (strcmp(buf, COOP_OVERLAY_VERSION "\n")) return false;
     return file_exists(out_dir, F_PACK) && file_exists(out_dir, F_INFO) && file_exists(out_dir, F_RSTB) &&
-           file_exists(out_dir, F_TREE) && file_exists(out_dir, F_STR) && file_exists(out_dir, F_ARM) && file_exists(out_dir, F_GEAR);
+           file_exists(out_dir, F_TREE) && file_exists(out_dir, F_STR) && file_exists(out_dir, F_ARM) && file_exists(out_dir, F_GEAR) &&
+           file_exists(out_dir, F_HORSE) && file_exists(out_dir, F_WPOWER) && file_exists(out_dir, F_EPOWER);
 }
 
 // ------------------------------------------------------------------ AAMP helpers
@@ -494,11 +498,12 @@ done:
 // ------------------------------------------------------------------ puppets
 // An actor this overlay adds: the avatar (index 0 of the list make_actorinfo returns) and one puppet per armor.
 // gear: a weapon / shield / bow / slate / glider puppet (no player AS); keep_model: the glider, which keeps Dm_PlayerStole2's model.
-typedef struct { char name[96], folder[96], unit[96], real[96], model_user[96]; bool gear, keep_model; } Puppet;
+typedef struct { char name[96], folder[96], unit[96], real[96], model_user[96]; bool gear, keep_model, horse; } Puppet;  // (horse: real = the horse actor)
 
 static int puppet_cmp(const void *a, const void *b) {
     const Puppet *x = a, *y = b;
-    if (x->gear != y->gear) return x->gear ? 1 : -1;  // armor puppets first, then the gear
+    int gx = x->horse ? 2 : x->gear, gy = y->horse ? 2 : y->gear;
+    if (gx != gy) return gx - gy;  // armor puppets first, then the gear, then the horses
     return strcmp(x->name, y->name);
 }
 
@@ -545,6 +550,61 @@ static void puppet_set(Puppet *p, const char *name, const char *folder, const ch
     snprintf(p->real, sizeof p->real, "%s", real);
 }
 
+// ------------------------------------------------------------------ names of the actors worth a look (from ActorInfo)
+typedef struct { char **v; int n, cap; } NameList;
+static bool names_add(NameList *l, const char *s) {
+    if (l->n == l->cap) {
+        int nc = l->cap ? l->cap * 2 : 128;
+        char **nv = realloc(l->v, (size_t)nc * sizeof *nv);
+        if (!nv) return false;
+        l->v = nv, l->cap = nc;
+    }
+    if (!(l->v[l->n] = dup(s))) return false;
+    l->n++;
+    return true;
+}
+static void names_free(NameList *l) {
+    for (int i = 0; i < l->n; i++) free(l->v[i]);
+    free(l->v);
+    memset(l, 0, sizeof *l);
+}
+static bool word_chars(const char *s) {
+    for (; *s; s++)
+        if (!((*s >= '0' && *s <= '9') || (*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') || *s == '_')) return false;
+    return true;
+}
+// The horse actors a player can ride and their parts (the lengths are what runtime/coop_horse.inc can send:
+// CoopHorse.body 23, mane 31, saddle / reins 23 characters). 0 not a horse actor, 1 body, 2 mane, 3 saddle, 4 reins.
+static int horse_kind(const char *n) {
+    size_t len = strlen(n);
+    if (!word_chars(n)) return 0;
+    if (!strncmp(n, "GameRomHorseSaddle_", 19)) return len < 24 ? 3 : 0;
+    if (!strncmp(n, "GameRomHorseReins_", 18)) return len < 24 ? 4 : 0;
+    if (!strncmp(n, "GameRomHorse", 12)) return len < 24 ? 1 : 0;
+    if (!strncmp(n, "Horse_Link_Mane", 15) && !strstr(n, "Grabbed") && (!n[15] || n[15] == '_')) return len < 32 ? 2 : 0;
+    return 0;
+}
+// The body whose AS list and AnmTarget an accessory plays (horse_body_for of the reference)
+static const char *horse_body_for(const char *acc) {
+    if (strstr(acc, "00L")) return "GameRomHorse00L";
+    if (strstr(acc, "00S")) return "GameRomHorse00S";
+    return "GameRomHorse01";
+}
+static bool is_power_weapon(const char *n) {  // Weapon_(Sword|Lsword|Spear|Bow)_<digits>
+    static const char *kinds[] = {"Sword_", "Lsword_", "Spear_", "Bow_"};
+    if (strncmp(n, "Weapon_", 7)) return false;
+    for (size_t k = 0; k < sizeof kinds / sizeof kinds[0]; k++) {
+        size_t kl = strlen(kinds[k]);
+        if (strncmp(n + 7, kinds[k], kl)) continue;
+        const char *d = n + 7 + kl;
+        if (!*d) return false;
+        for (; *d; d++)
+            if (*d < '0' || *d > '9') return false;
+        return true;
+    }
+    return false;
+}
+
 // ------------------------------------------------------------------ ActorInfo
 static const char *node_str(BymlNode *h, const char *key) {
     BymlNode *n = byml_hash_get(h, key);
@@ -568,7 +628,8 @@ static int find_actor(BymlNode *acts, const char *name) {
 
 // Adds the Dm_CoopLinkE and armor puppet entries to the decompressed ActorInfo; *out is the new (uncompressed) BYML.
 // *list_out (malloc'd, *np entries): [0] the avatar, then the puppets sorted by name (the hair puppet included).
-static bool make_actorinfo(Err *e, const uint8_t *src, size_t n, Puppet **list_out, int *np, uint8_t **out, size_t *out_n) {
+static bool make_actorinfo(Err *e, const uint8_t *src, size_t n, Puppet **list_out, int *np, NameList *weapons, NameList *enemies,
+                           uint8_t **out, size_t *out_n) {
     Byml info;
     bool ok = false;
     Puppet *list = NULL;
@@ -579,6 +640,21 @@ static bool make_actorinfo(Err *e, const uint8_t *src, size_t n, Puppet **list_o
         acts->v.arr.n != hashes->v.arr.n) {
         fail(e, "ActorInfo has no matching Actors / Hashes");
         goto done;
+    }
+    // the horses (body, mane, saddle, reins) with a model, and the names whose attack power the runtime reads
+    for (int i = 0; i < acts->v.arr.n; i++) {
+        BymlNode *a = &acts->v.arr.items[i];
+        const char *nm = node_str(a, "name"), *bf = node_str(a, "bfres"), *mm = node_str(a, "mainModel");
+        if (!nm) continue;
+        if (is_power_weapon(nm) && !names_add(weapons, nm)) { fail(e, "out of memory"); goto done; }
+        if (!strncmp(nm, "Enemy_", 6) && strlen(nm) < 80 && !names_add(enemies, nm)) { fail(e, "out of memory"); goto done; }
+        if (!horse_kind(nm) || !bf || !mm || !*bf || !*mm) continue;
+        Puppet *np_ = puppet_push(&list, &cnt, &cap);
+        if (!np_) { fail(e, "out of memory"); goto done; }
+        char pn[96];
+        snprintf(pn, sizeof pn, "Dm_CoopH_%s", nm);
+        puppet_set(np_, pn, bf, mm, nm);
+        np_->horse = true;
     }
     // the puppets: every armor piece with a model, then Link's hair (the "no head armor" actor)
     for (int i = 0; i < acts->v.arr.n; i++) {
@@ -616,6 +692,27 @@ static bool make_actorinfo(Err *e, const uint8_t *src, size_t n, Puppet **list_o
             {"Dm_CoopSword", "Weapon_Sword_001", "Weapon_Sword_001", "Weapon_Sword_001", "CoopSword"},
             {"Dm_CoopW_Slate", "Item_Conductor", "Item_Conductor", "Item_Conductor", "CoopW_Slate"},
             {"Dm_CoopGlider", "", "", "", ""},
+            // carried props (protocol 21) and the arrows on the string / enemy shots (build_overlay.py carried_props)
+            {"Dm_CoopW_RemoteBomb", "Item_RemoteBomb", "Item_RemoteBomb", "", "CoopW_RemoteBomb"},
+            {"Dm_CoopW_RemoteBombCube", "Item_RemoteBombCube", "Item_RemoteBombCube", "", "CoopW_RemoteBombCube"},
+            {"Dm_CoopW_RemoteBomb2", "Item_RemoteBomb", "Item_RemoteBomb", "", "CoopW_RemoteBomb2"},
+            {"Dm_CoopW_RemoteBombCube2", "Item_RemoteBombCube", "Item_RemoteBombCube", "", "CoopW_RemoteBombCube2"},
+            {"Dm_CoopW_Barrel", "Obj_Barrel_A", "Obj_Barrel_A", "", "CoopW_Barrel"},
+            {"Dm_CoopW_BarrelBomb", "Obj_BarrelBomb_A", "Obj_BarrelBomb_A_01", "", "CoopW_BarrelBomb"},
+            {"Dm_CoopW_Pot", "Obj_Pot_A", "Obj_Pot_A_01", "", "CoopW_Pot"},
+            {"Dm_CoopW_KorokStone", "FldObj_KorokStone_A", "FldObj_KorokStone_A_03", "", "CoopW_KorokStone"},
+            {"Dm_CoopW_FldObj_KorokStoneLift_A_01", "FldObj_KorokStone_A", "FldObj_KorokStone_A_03", "",
+             "CoopW_FldObj_KorokStoneLift_A_01"},
+            {"Dm_CoopW_NormalArrow", "Weapon_Arrow_001", "Weapon_Arrow_001", "", "CoopW_NormalArrow"},
+            {"Dm_CoopW_BombArrow_A", "Weapon_Arrow_002", "Weapon_Arrow_002", "", "CoopW_BombArrow_A"},
+            {"Dm_CoopW_ElectricArrow", "Weapon_Arrow_004", "Weapon_Arrow_004", "", "CoopW_ElectricArrow"},
+            {"Dm_CoopW_FireArrow", "Weapon_Arrow_005", "Weapon_Arrow_005", "", "CoopW_FireArrow"},
+            {"Dm_CoopW_IceArrow", "Weapon_Arrow_006", "Weapon_Arrow_006", "", "CoopW_IceArrow"},
+            {"Dm_CoopW_AncientArrow", "Weapon_Arrow_007", "Weapon_Arrow_007", "", "CoopW_AncientArrow"},
+            {"Dm_CoopW_OctRock", "Enemy_Octarock", "Octarock_Rock", "", "CoopW_OctRock"},
+            {"Dm_CoopW_OctRockSnow", "Enemy_Octarock", "Octarock_RockSnow", "", "CoopW_OctRockSnow"},
+            {"Dm_CoopW_RockWeapon", "Obj_Rock_Weapon", "Rock_Weapon", "", "CoopW_RockWeapon"},
+            {"Dm_CoopW_GiantRock", "Enemy_Giant", "Enemy_Giant_Stone", "", "CoopW_GiantRock"},
         };
         for (size_t k = 0; k < sizeof extra / sizeof extra[0]; k++) {
             Puppet *np_ = puppet_push(&list, &cnt, &cap);
@@ -663,6 +760,17 @@ static bool make_actorinfo(Err *e, const uint8_t *src, size_t n, Puppet **list_o
             static const char *const keys[] = {"aabbMin", "aabbMax", "boundingForTraverse"};
             for (size_t k = 0; pl >= 0 && k < sizeof keys / sizeof keys[0]; k++) {
                 BymlNode *dst = byml_hash_get(&entry, keys[k]), *src = byml_hash_get(&acts->v.arr.items[pl], keys[k]);
+                BymlNode tmp = {0};
+                if (!dst || !src || !byml_node_clone(&tmp, src)) continue;
+                byml_node_free(dst);
+                *dst = tmp;
+            }
+        }
+        if (p->horse) {  // (the real horse's bounds, as the reference)
+            int ri = find_actor(acts, p->real);
+            static const char *const keys[] = {"aabbMin", "aabbMax", "boundingForTraverse"};
+            for (size_t k = 0; ri >= 0 && k < sizeof keys / sizeof keys[0]; k++) {
+                BymlNode *dst = byml_hash_get(&entry, keys[k]), *src = byml_hash_get(&acts->v.arr.items[ri], keys[k]);
                 BymlNode tmp = {0};
                 if (!dst || !src || !byml_node_clone(&tmp, src)) continue;
                 byml_node_free(dst);
@@ -826,6 +934,334 @@ static bool rstb_add_pack(Rstb *t, const char *actor, size_t pack_n, const SarcA
     return true;
 }
 
+// ------------------------------------------------------------------ horse puppet packs
+// Dm_CoopH_<real>: a physics-free NPC puppet (AI DemoDummy) with the real horse actor's model and the horse BODY's AS
+// list and AS files, so it plays the horse's own AS sent by the other game (runtime/coop_horse.inc). Mane, saddle and
+// reins are separate actors in the game (bound to the horse's skeleton in code): each puppet gets the body's AnmTarget
+// (slots) and AS list. A mane also gets the mane's own Collar* AS (the coat colour). Port of make_horse_pack and
+// cloth_physics of build_overlay.py; an accessory keeps its cloth (the mane, tail, reins sway) as a cloth-only copy of
+// its physics.
+static const char *aamp_str(AampObj *o, const char *name) {
+    AampParam *p = o ? aamp_param_get(o, botw_name_hash(name)) : NULL;
+    return p && p->str ? p->str : NULL;
+}
+
+// The puppet's cloth: a cloth-only copy of the real actor's physics (rigid bodies, ragdoll, controller and contacts
+// off), under its own name, and the cloth files. A puppet with PhysicsUser Dummy hangs stiff. Best effort: no cloth, no change.
+static void horse_cloth(SarcArchive *rp, AampObj *real_lt, AampObj *t, SarcArchive *pack) {
+    const char *pu = aamp_str(real_lt, "PhysicsUser");
+    char path[256], own[128];
+    Aamp pio = {0};
+    if (!pu || !*pu || !strcmp(pu, "Dummy") || strlen(pu) > 100) return;
+    snprintf(path, sizeof path, "Actor/Physics/%s.bphysics", pu);
+    SarcFile *f = sarc_find(rp, path);
+    if (!f || !aamp_read(f->data, f->size, &pio)) goto done;
+    AampList *ps = aamp_list_get(&pio.root, botw_name_hash("ParamSet"));
+    AampObj *flags = ps && ps->nobjs ? &ps->objs[0] : NULL;
+    AampParam *uc = flags ? aamp_param_get(flags, botw_name_hash("use_cloth")) : NULL;
+    if (!uc || uc->type != AAMP_BOOL || !uc->data || !uc->data[0] || !aamp_list_get(ps, botw_name_hash("Cloth"))) goto done;
+    static const char *const off[] = {"use_rigid_body_set_num", "use_ragdoll", "use_support_bone", "use_character_controller",
+                                      "use_contact_info", "use_edge_rigid_body_num"};
+    for (size_t k = 0; k < sizeof off / sizeof off[0]; k++) {
+        AampParam *p = aamp_param_get(flags, botw_name_hash(off[k]));
+        if (!p) continue;
+        if (p->type == AAMP_BOOL) aamp_param_set_bool(p, false);
+        else if (p->type == AAMP_INT || p->type == AAMP_U32) aamp_param_set_int(p, 0);
+    }
+    uint32_t cloth = botw_name_hash("Cloth");
+    int keep = 0;
+    for (int i = 0; i < ps->nlists; i++) {  // (every list but Cloth goes)
+        if (ps->lists[i].name == cloth) ps->lists[keep++] = ps->lists[i];
+        else aamp_list_free_contents(&ps->lists[i]);
+    }
+    ps->nlists = keep;
+    snprintf(own, sizeof own, "CoopH_%s", pu);
+    AampParam *mine = aamp_param_get(t, botw_name_hash("PhysicsUser"));
+    if (!mine || !aamp_param_set_string(mine, own)) goto done;
+    size_t n;
+    uint8_t *d = aamp_write(&pio, &n);
+    if (!d) { aamp_param_set_string(mine, "Dummy"); goto done; }
+    snprintf(path, sizeof path, "Actor/Physics/%s.bphysics", own);
+    bool ok = sarc_add(pack, path, d, n, 0);
+    free(d);
+    for (int i = 0; ok && i < rp->count; i++)
+        if (!strncmp(rp->files[i].name, "Physics/Cloth/", 14))
+            ok = sarc_add(pack, rp->files[i].name, rp->files[i].data, rp->files[i].size, strstr(rp->files[i].name, ".hk") ? 0x1000 : 0);
+    if (!ok) aamp_param_set_string(mine, "Dummy");  // (the cloth is not all there: stiff, as without)
+done:
+    aamp_free(&pio);
+}
+
+// The body's AS list plus the mane's Collar* defines and anim resources (sorted by name: the game binary-searches them)
+static bool horse_mane_aslist(Err *e, SarcArchive *bp, const char *body_as, SarcArchive *rp, const char *real_as, Aamp *out) {
+    Aamp ml = {0};
+    char path[256];
+    AsRow *rows = NULL;
+    int nrows = 0;
+    bool ok = false;
+    snprintf(path, sizeof path, "Actor/ASList/%s.baslist", body_as);
+    if (!aamp_from_sarc(e, bp, path, out)) return false;
+    snprintf(path, sizeof path, "Actor/ASList/%s.baslist", real_as);
+    if (!aamp_from_sarc(e, rp, path, &ml)) goto done;
+    AampList *reses = need_list(e, &out->root, "AddReses"), *mres = aamp_list_get(&ml.root, botw_name_hash("AddReses"));
+    AampList *defs = need_list(e, &out->root, "ASDefines"), *mdefs = aamp_list_get(&ml.root, botw_name_hash("ASDefines"));
+    if (!reses || !defs) goto done;
+    uint32_t anim = botw_name_hash("Anim");
+    for (int i = 0; mres && i < mres->nobjs; i++) {
+        AampParam *ma = aamp_param_get(&mres->objs[i], anim);
+        bool have = false;
+        for (int j = 0; ma && ma->str && j < reses->nobjs && !have; j++) {
+            AampParam *a = aamp_param_get(&reses->objs[j], anim);
+            have = a && a->str && !strcmp(a->str, ma->str);
+        }
+        if (have || !ma) continue;
+        AampObj tmp = {0};
+        char key[32];
+        snprintf(key, sizeof key, "AddRes_%d", reses->nobjs);
+        if (!aamp_obj_clone(&tmp, &mres->objs[i])) { fail(e, "out of memory"); goto done; }
+        AampObj *no = aamp_list_add_obj(reses, botw_name_hash(key));
+        if (!no) { fail(e, "out of memory"); goto done; }
+        *no = tmp;
+        no->name = botw_name_hash(key);
+    }
+    rows = calloc((size_t)(defs->nobjs + (mdefs ? mdefs->nobjs : 0) + 1), sizeof *rows);
+    if (!rows) { fail(e, "out of memory"); goto done; }
+    for (int pass = 0; pass < 2; pass++) {
+        AampList *src = pass ? mdefs : defs;
+        for (int i = 0; src && i < src->nobjs; i++) {
+            const char *nm = aamp_str(&src->objs[i], "Name"), *fn = aamp_str(&src->objs[i], "Filename");
+            if (!nm || !fn || (pass && strncmp(nm, "Collar", 6))) continue;
+            bool dup_name = false;
+            for (int j = 0; j < nrows && !dup_name; j++) dup_name = !strcmp(rows[j].name, nm);
+            if (dup_name) continue;
+            rows[nrows].name = dup(nm), rows[nrows].file = dup(fn);
+            nrows++;
+            if (!rows[nrows - 1].name || !rows[nrows - 1].file) { fail(e, "out of memory"); goto done; }
+        }
+    }
+    qsort(rows, (size_t)nrows, sizeof *rows, row_cmp);
+    aamp_list_clear_objs(defs);
+    for (int i = 0; i < nrows; i++) {
+        char key[32];
+        snprintf(key, sizeof key, "ASDefine_%d", i);
+        AampObj *o = aamp_list_add_obj(defs, botw_name_hash(key));
+        if (!o || !aamp_obj_add_string(o, botw_name_hash("Name"), AAMP_STRING64, rows[i].name) ||
+            !aamp_obj_add_string(o, botw_name_hash("Filename"), AAMP_STRING64, rows[i].file)) {
+            fail(e, "out of memory");
+            goto done;
+        }
+    }
+    ok = true;
+done:
+    for (int i = 0; i < nrows; i++) free(rows[i].name), free(rows[i].file);
+    free(rows);
+    aamp_free(&ml);
+    if (!ok) aamp_free(out);
+    return ok;
+}
+
+// real: the horse actor's pack (rp); body: the pack whose AS list it plays (bp; the same pack for a body)
+static bool make_horse_pack(Err *e, SarcArchive *stole, const char *real, SarcArchive *rp, const char *body, SarcArchive *bp,
+                            SarcArchive *pack) {
+    bool ok = false;
+    Aamp rl = {0}, bl = {0}, link = {0}, gparam = {0}, models = {0}, bm = {0}, aslist = {0};
+    char path[300], name[112], own_model[112], own_as[240];
+    snprintf(name, sizeof name, "Dm_CoopH_%s", real);
+    snprintf(path, sizeof path, "Actor/ActorLink/%s.bxml", real);
+    if (!aamp_from_sarc(e, rp, path, &rl)) goto done;
+    snprintf(path, sizeof path, "Actor/ActorLink/%s.bxml", body);
+    if (!aamp_from_sarc(e, bp, path, &bl)) goto done;
+    AampObj *rt = need_obj(e, &rl.root, "LinkTarget"), *bt = need_obj(e, &bl.root, "LinkTarget");
+    const char *model_user = aamp_str(rt, "ModelUser"), *real_as = aamp_str(rt, "ASUser"), *as_user = aamp_str(bt, "ASUser"),
+               *body_model = aamp_str(bt, "ModelUser");
+    if (!model_user || !as_user || !body_model || !real_as) { fail(e, "no ModelUser / ASUser in the ActorLink"); goto done; }
+    bool accessory = strcmp(real, body) != 0, mane = accessory && !strncmp(real, "Horse_Link_Mane", 15);
+    snprintf(own_model, sizeof own_model, "CoopH_%s", real);
+    if (mane) snprintf(own_as, sizeof own_as, "CoopH_%s_%s", as_user, real);
+    else snprintf(own_as, sizeof own_as, "CoopH_%s", as_user);
+
+    sarc_init(pack);
+    pack->hash_mul = stole->hash_mul;
+    SarcFile *f = sarc_find(stole, "Actor/AIProgram/DemoDummy.baiprog");
+    if (!f) { fail(e, "stole pack has no DemoDummy.baiprog"); goto fail_pack; }
+    if (!sarc_add(pack, "Actor/AIProgram/DemoDummy.baiprog", f->data, f->size, 0)) { fail(e, "out of memory"); goto fail_pack; }
+
+    if (!aamp_from_sarc(e, stole, "Actor/ActorLink/Dm_PlayerStole2.bxml", &link)) goto fail_pack;
+    AampObj *t = need_obj(e, &link.root, "LinkTarget");
+    if (!t || !set_str(e, t, "GParamUser", name) || !set_str(e, t, "ProfileUser", "NPC") || !set_str(e, t, "ElinkUser", "Dummy") ||
+        !set_str(e, t, "ModelUser", own_model) || !set_str(e, t, "ASUser", own_as))
+        goto fail_pack;
+    if (!aamp_from_sarc(e, stole, "Actor/GeneralParamList/Dm_PlayerStole2.bgparamlist", &gparam)) goto fail_pack;
+    AampObj *ev = need_obj(e, &gparam.root, "Event");
+    if (!ev || !set_str(e, ev, "VisibleOffActor1", "")) goto fail_pack;
+
+    // the real model list, no lock-on / talk prompt; an accessory takes the body's animation targets (slots)
+    snprintf(path, sizeof path, "Actor/ModelList/%s.bmodellist", model_user);
+    if (!aamp_from_sarc(e, rp, path, &models)) goto fail_pack;
+    AampObj *att = aamp_obj_get(&models.root, botw_name_hash("Attention"));
+    AampParam *ia = att ? aamp_param_get(att, botw_name_hash("IsEnableAttention")) : NULL;
+    if (ia && ia->type == AAMP_BOOL) aamp_param_set_bool(ia, false);
+    if (accessory) {
+        snprintf(path, sizeof path, "Actor/ModelList/%s.bmodellist", body_model);
+        if (!aamp_from_sarc(e, bp, path, &bm)) goto fail_pack;
+        AampList *src = need_list(e, &bm.root, "AnmTarget"), copy;
+        if (!src) goto fail_pack;
+        if (!aamp_list_clone(&copy, src)) { aamp_list_free_contents(&copy); fail(e, "out of memory"); goto fail_pack; }
+        AampList *dst = aamp_list_get(&models.root, botw_name_hash("AnmTarget"));
+        if (dst) aamp_list_free_contents(dst);
+        else dst = aamp_list_add_list(&models.root, botw_name_hash("AnmTarget"));
+        if (!dst) { aamp_list_free_contents(&copy); fail(e, "out of memory"); goto fail_pack; }
+        *dst = copy;
+    }
+    snprintf(path, sizeof path, "Actor/ModelList/%s.bmodellist", own_model);
+    if (!add_aamp_file(e, pack, path, &models)) goto fail_pack;
+
+    // the AS list and the AS files of the body (a mane: and its Collar* files)
+    snprintf(path, sizeof path, "Actor/ASList/%s.baslist", own_as);
+    if (mane) {
+        if (!horse_mane_aslist(e, bp, as_user, rp, real_as, &aslist) || !add_aamp_file(e, pack, path, &aslist)) goto fail_pack;
+    } else {
+        char src[256];
+        snprintf(src, sizeof src, "Actor/ASList/%s.baslist", as_user);
+        SarcFile *al = sarc_find(bp, src);
+        if (!al) { fail(e, "no %s", src); goto fail_pack; }
+        if (!sarc_add(pack, path, al->data, al->size, 0)) { fail(e, "out of memory"); goto fail_pack; }
+    }
+    for (int i = 0; i < bp->count; i++)
+        if (!strncmp(bp->files[i].name, "Actor/AS/", 9) && !sarc_add(pack, bp->files[i].name, bp->files[i].data, bp->files[i].size, 0)) {
+            fail(e, "out of memory");
+            goto fail_pack;
+        }
+    for (int i = 0; mane && i < rp->count; i++)
+        if (!strncmp(rp->files[i].name, "Actor/AS/", 9) && strstr(rp->files[i].name, "_Collar") &&
+            !sarc_add(pack, rp->files[i].name, rp->files[i].data, rp->files[i].size, 0)) {
+            fail(e, "out of memory");
+            goto fail_pack;
+        }
+    if (accessory) horse_cloth(rp, rt, t, pack);
+
+    snprintf(path, sizeof path, "Actor/ActorLink/%s.bxml", name);
+    if (!add_aamp_file(e, pack, path, &link)) goto fail_pack;
+    snprintf(path, sizeof path, "Actor/GeneralParamList/%s.bgparamlist", name);
+    if (!add_aamp_file(e, pack, path, &gparam)) goto fail_pack;
+    ok = true;
+    goto done;
+fail_pack:
+    sarc_free(pack);
+done:
+    aamp_free(&rl), aamp_free(&bl), aamp_free(&link), aamp_free(&gparam), aamp_free(&models), aamp_free(&bm), aamp_free(&aslist);
+    return ok;
+}
+
+// One actor pack of the game, opened (read() + Yaz0 + SARC; the buffers stay until rom_pack_close)
+typedef struct { uint8_t *raw; SarcArchive a; bool open; } RomPack;
+static bool rom_pack_open(CoopRomRead read, void *ud, const char *actor, RomPack *p) {
+    char rp[200];
+    size_t zn = 0, n = 0;
+    memset(p, 0, sizeof *p);
+    snprintf(rp, sizeof rp, "Actor/Pack/%s.sbactorpack", actor);
+    uint8_t *z = read(ud, rp, &zn);
+    if (!z) return false;
+    p->raw = yaz0_decompress(z, zn, &n);
+    free(z);
+    p->open = p->raw && sarc_read(p->raw, n, false, &p->a);
+    return p->open;
+}
+static void rom_pack_close(RomPack *p) {
+    if (p->open) sarc_free(&p->a);
+    free(p->raw);
+    memset(p, 0, sizeof *p);
+}
+
+// Builds every horse puppet pack (one at a time: written, sized, freed) and lists the names of those that worked. A horse
+// that cannot be built is skipped (its ActorInfo entry stays, unused). False only on a write error.
+// The three bodies the accessories play (GameRomHorse01 / 00L / 00S) stay open; the others are read when their turn comes.
+static bool build_horses(Err *e, CoopRomRead read, void *ud, const char *out_dir, SarcArchive *stole, Rstb *rstb,
+                         const Puppet *pups, int npups, NameList *built, int *n_skipped) {
+    RomPack shared[3];
+    static const char *const shared_name[3] = {"GameRomHorse01", "GameRomHorse00L", "GameRomHorse00S"};
+    memset(shared, 0, sizeof shared);
+    bool ok = true;
+    for (int i = 0; ok && i < npups; i++) {
+        if (!pups[i].horse) continue;
+        const char *real = pups[i].real, *body = horse_kind(real) == 1 ? real : horse_body_for(real);
+        RomPack rp, own, *bp = NULL;
+        bool have_rp = rom_pack_open(read, ud, real, &rp), have_own = false;
+        int si = -1;
+        for (int k = 0; k < 3; k++)
+            if (!strcmp(body, shared_name[k])) si = k;
+        if (have_rp) {
+            if (!strcmp(body, real)) bp = &rp;
+            else if (si >= 0) {
+                if (!shared[si].open) rom_pack_open(read, ud, body, &shared[si]);
+                if (shared[si].open) bp = &shared[si];
+            } else if ((have_own = rom_pack_open(read, ud, body, &own))) bp = &own;
+        }
+        char why[160] = "";
+        Err sub = {why, sizeof why};
+        SarcArchive pp;
+        bool made = bp && make_horse_pack(&sub, stole, real, &rp.a, body, &bp->a, &pp);
+        if (made) {
+            size_t ppn = 0, ppzn = 0;
+            uint8_t *raw = sarc_write(&pp, &ppn), *z = raw ? yaz0_store(raw, ppn, &ppzn) : NULL;
+            char rel[200];
+            snprintf(rel, sizeof rel, "romfs/Actor/Pack/%s.sbactorpack", pups[i].name);
+            ok = z && rstb_add_pack(rstb, pups[i].name, ppn, &pp) && write_file(e, out_dir, rel, z, ppzn);
+            if (!z) fail(e, "cannot write %s", pups[i].name);
+            if (ok && !names_add(built, pups[i].name)) ok = fail(e, "out of memory");
+            free(z), free(raw);
+            sarc_free(&pp);
+        } else {
+            (*n_skipped)++;
+            if (why[0]) fprintf(stderr, "[coop overlay] %s skipped: %s\n", pups[i].name, why);
+        }
+        if (have_own) rom_pack_close(&own);
+        if (have_rp) rom_pack_close(&rp);
+    }
+    for (int k = 0; k < 3; k++) rom_pack_close(&shared[k]);
+    return ok;
+}
+
+// "<actor> <Attack.Power>" for each name, for the runtime's friendly damage (coop_weapon_power.txt / coop_enemy_power.txt;
+// the reference's format, no header). A pack without an Attack power is left out.
+static bool write_powers(Err *e, CoopRomRead read, void *ud, const char *out_dir, const char *file, NameList *names) {
+    size_t cap = 64, at = 0;
+    char *buf = malloc(cap);
+    if (!buf) return fail(e, "out of memory");
+    buf[0] = 0;
+    qsort(names->v, (size_t)names->n, sizeof *names->v, str_cmp);
+    for (int i = 0; i < names->n; i++) {
+        RomPack p;
+        if (!rom_pack_open(read, ud, names->v[i], &p)) { rom_pack_close(&p); continue; }
+        for (int k = 0; k < p.a.count; k++) {
+            SarcFile *f = &p.a.files[k];
+            if (strncmp(f->name, "Actor/GeneralParamList/", 23)) continue;
+            Aamp a = {0};
+            if (aamp_read(f->data, f->size, &a)) {
+                AampObj *atk = aamp_obj_get(&a.root, botw_name_hash("Attack"));
+                AampParam *pw = atk ? aamp_param_get(atk, botw_name_hash("Power")) : NULL;
+                if (pw && (pw->type == AAMP_INT || pw->type == AAMP_U32) && pw->size >= 4) {
+                    int32_t v;
+                    memcpy(&v, pw->data, 4);
+                    if (at + strlen(names->v[i]) + 16 > cap) {
+                        cap = cap * 2 + strlen(names->v[i]) + 16;
+                        char *nb = realloc(buf, cap);
+                        if (!nb) { aamp_free(&a); rom_pack_close(&p); free(buf); return fail(e, "out of memory"); }
+                        buf = nb;
+                    }
+                    at += (size_t)snprintf(buf + at, cap - at, "%s %d\n", names->v[i], (int)v);
+                }
+            }
+            aamp_free(&a);
+            break;  // (the first parameter list, as the reference)
+        }
+        rom_pack_close(&p);
+    }
+    bool ok = write_file(e, out_dir, file, (const uint8_t *)buf, at);
+    free(buf);
+    return ok;
+}
+
 // ------------------------------------------------------------------ build
 bool coop_overlay_build(CoopRomRead read, void *ud, const char *out_dir, char *why, size_t why_size) {
     Err er = {why, why_size}, *e = &er;
@@ -845,6 +1281,8 @@ bool coop_overlay_build(CoopRomRead read, void *ud, const char *out_dir, char *w
     int npups = 0;
     char *tree = NULL, *strs = NULL;
     size_t strs_n = 0;
+    NameList weapons = {0}, enemies = {0}, horses_built = {0};
+    int horses_skipped = 0;
 
     if (why && why_size) why[0] = 0;
     if (!read || !out_dir || !*out_dir) return fail(e, "bad arguments");
@@ -882,7 +1320,7 @@ bool coop_overlay_build(CoopRomRead read, void *ud, const char *out_dir, char *w
     if (!info_z) { fail(e, "cannot read ActorInfo.product.sbyml"); goto done; }
     info_raw = yaz0_decompress(info_z, info_zn, &info_n);
     if (!info_raw) { fail(e, "ActorInfo is not Yaz0"); goto done; }
-    if (!make_actorinfo(e, info_raw, info_n, &pups, &npups, &info_new, &info_new_n)) goto done;
+    if (!make_actorinfo(e, info_raw, info_n, &pups, &npups, &weapons, &enemies, &info_new, &info_new_n)) goto done;
 
     rstb_z = read(ud, "System/Resource/ResourceSizeTable.product.srsizetable", &rstb_zn);
     if (!rstb_z) { fail(e, "cannot read ResourceSizeTable"); goto done; }
@@ -905,6 +1343,7 @@ bool coop_overlay_build(CoopRomRead read, void *ud, const char *out_dir, char *w
         AampList *slots = good ? aamp_list_get(&pm.root, PLAYER_MODELLIST_SLOTS) : NULL;
         if (good && !slots) good = fail(e, "Player_Link.bmodellist has no slot list");
         for (int i = 1; good && i < npups; i++) {
+            if (pups[i].horse) continue;  // (build_horses)
             SarcArchive pp, real = {0};
             size_t ppn = 0, ppzn = 0;
             // (the real armor's pack, for its physics: in TitleBG.pack or on its own; none found: no physics)
@@ -934,6 +1373,20 @@ bool coop_overlay_build(CoopRomRead read, void *ud, const char *out_dir, char *w
         aamp_free(&pm);
         if (!good) { if (!why || !why[0]) fail(e, "cannot build the armor puppets"); goto done; }
     }
+    // the horse puppets (one at a time), then the names of the ones built and the attack power tables
+    if (!build_horses(e, read, ud, out_dir, &stole, &rstb, pups, npups, &horses_built, &horses_skipped)) goto done;
+    {
+        size_t cap = 64;
+        for (int i = 0; i < horses_built.n; i++) cap += strlen(horses_built.v[i]) + 1;
+        char *hn = malloc(cap);
+        if (!hn) { fail(e, "out of memory"); goto done; }
+        size_t at = (size_t)snprintf(hn, cap, "SWHORSE-ANDROID 1\n");
+        for (int i = 0; i < horses_built.n; i++) at += (size_t)snprintf(hn + at, cap - at, "%s\n", horses_built.v[i]);
+        bool w = write_file(e, out_dir, F_HORSE, (const uint8_t *)hn, at);
+        free(hn);
+        if (!w) goto done;
+    }
+    if (!write_powers(e, read, ud, out_dir, F_WPOWER, &weapons) || !write_powers(e, read, ud, out_dir, F_EPOWER, &enemies)) goto done;
     for (int gear = 0; gear < 2; gear++) {  // coop_armor.txt / coop_gear.txt: the puppet names, sorted (the runtime checks a name is here)
         size_t cap = 64;
         for (int i = 1; i < npups; i++) cap += strlen(pups[i].name) + 1;
@@ -941,7 +1394,7 @@ bool coop_overlay_build(CoopRomRead read, void *ud, const char *out_dir, char *w
         if (!arm) { fail(e, "out of memory"); goto done; }
         size_t at = (size_t)snprintf(arm, cap, gear ? "SWGEAR-ANDROID 1\n" : "SWARMOR-ANDROID 1\n");
         for (int i = 1; i < npups; i++)
-            if (pups[i].gear == (bool)gear) at += (size_t)snprintf(arm + at, cap - at, "%s\n", pups[i].name);
+            if (!pups[i].horse && pups[i].gear == (bool)gear) at += (size_t)snprintf(arm + at, cap - at, "%s\n", pups[i].name);
         bool w = write_file(e, out_dir, gear ? F_GEAR : F_ARM, (const uint8_t *)arm, at);
         free(arm);
         if (!w) goto done;
@@ -970,6 +1423,7 @@ done:
         for (int i = 0; i < n_as; i++) free(as_names[i]);
         free(as_names);
     }
+    names_free(&weapons), names_free(&enemies), names_free(&horses_built);
     free(pups), free(strs), free(tree), free(rstb_new), free(pack_z), free(pack_raw), free(info_new), free(info_raw), free(info_z);
     free(rstb_raw), free(rstb_z), free(stole_raw), free(stole_z), free(player_raw), free(title);
     if (have_rstb) rstb_free(&rstb);

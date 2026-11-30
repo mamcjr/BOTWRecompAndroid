@@ -1,9 +1,9 @@
-// Part of runtime/coop.c (included there, same translation unit): shared enemies for the host and its partner guest.
+// Part of runtime/coop.c (included there, same translation unit): shared enemies for the host and its guests.
 // Ported from SavageWind-Coop (github.com/Jaumjvrs/SavageWind-Coop, MIT, Copyright (c) 2026 Revivedx and the Savage
 // Wind Recomp contributors): runtime/coop/enemies.inc (actor_hash, enemy_seen, enemy_body, enemy_follow, enemy_reapply,
 // enemy_inject, enemy_owner) and runtime/coop/enemies_frame.inc (enemies_frame, enemy_entry). Not ported: run-time
 // enemies, animals, Stalkoblins, aggro / fightswap / wake / kick, target steering, look-at, elemental status, enemy
-// life scaling, blood moon generation, more than one guest, townspeople.
+// life scaling, townspeople.
 //
 // What it does: a placed enemy ("Enemy_*" with a map HashId, within 120 m) is matched by that HashId on both phones. Each
 // side counts the damage its own player dealt to it (life drops it did not cause) and sends the running total; both set
@@ -46,6 +46,11 @@
 #define WARM_NS 1500000000ull              // a fresh copy runs its own AI this long before it follows (its AI must have run)
 #define OWNER_MARGIN 6.0f                  // the guest takes an enemy when its Link is this much nearer than the host's
 #define OWNER_HOLD_NS 3000000000ull        // at most one hand-over per this
+#define FIGHTSWAP_NEAR 5.0f                // in a fight: the other player this near the enemy, and ...
+#define FIGHTSWAP_MARGIN 4.0f              // ... this much nearer than the one whose game runs it, for FIGHTSWAP_NS
+#define FIGHTSWAP_NS 1500000000ull
+#define FIGHTSWAP_HOLD_NS 4000000000ull
+#define FIGHT_HIT_NS 10000000000ull        // a hit this recent: taken over mid-fight
 #define OWNER_FAR 40.0f                    // in a fight, a distance hand-over only when its runner's player is this far
 #define FIGHT_NS 4000000000ull             // a battle AS counts this long (Wait / Walk frames between swings)
 #define DELEGATE_FROM 0x180                // where in the actor its job delegates are looked for
@@ -68,7 +73,14 @@ typedef struct Enemy {
     int32_t last;        // the life we last saw or wrote
     uint32_t own;        // damage our player dealt (running total, sent to the peer)
     uint32_t applied_remote;  // the peer's total last applied
-    uint64_t inject_ns;  // runner: when the peer's last damage was injected as a hit (0: none pending)
+    uint64_t inject_ns;  // runner: when the peer's last hit was injected (its 1-point hit; 0: none pending)
+    int32_t pend;        // ... the point of it the game has not taken off the life yet (0 or 1)
+    uint32_t own_base, remote_base;  // both totals at its last new life (a Stal enemy that got up): only later damage counts
+    uint64_t peer_hit_ns;   // when another player last hit it
+    uint64_t swap_ns;       // host: since when the other player is the clearly nearer one in a fight
+    int8_t owner_pid, cand_pid;  // host: the guest running it; the guest weighed against us (3+ players)
+    uint64_t cand_ns;
+    bool remote_known;
     bool mine;           // this side runs its AI now (the other side's copy follows ours)
     bool guest_runs;     // host's decision: the guest's player is nearer, the guest runs it
     uint64_t owner_ns;   // host: when guest_runs last changed (hysteresis)
@@ -80,6 +92,11 @@ typedef struct Enemy {
     uint64_t body;       // the copy's physics body found this frame (enemy_reapply, the wrappers)
     char playing[32];    // the runner's AS we last told the copy to play
     uint64_t seen_ns, hurt_ns, born_ns;
+    uint32_t rec[8];     // the receiver's record before our injected hit (rec_kept)
+    bool rec_kept;
+    int32_t test_sum;    // LARECOMP_COOP_TESTHIT: what it took off this one
+    int32_t log_life;    // LARECOMP_COOP_HITLOG: the life last logged, and until when every frame is
+    uint64_t log_until;
     uint64_t nowrap_ns;  // no delegate slot found: no new try before this
     uint8_t nslots, unfreeze;  // delegate slots wrapped; frames left to clear a skip bit a late wrapper may have set
     uint16_t slot_off[DELEGATE_SLOTS];
@@ -373,31 +390,83 @@ static void enemy_seen(uint64_t a, const char *name) {
     e->following = false, e->playing[0] = 0, e->body = 0, e->nowrap_ns = 0;
     e->seen_ns = e->born_ns = plat_now_ns();
     if (life > e->base) e->base = life;
-    e->last = life;
+    e->last = life, e->pend = 0, e->inject_ns = 0, e->rec_kept = false;
     LOG("[coop] enemy %s %u attached: life %d/%d, own damage %u\n", e->name, e->hash, life, e->base, e->own);
 }
 
-// ---- who runs an enemy's AI: the side whose player is nearer (enemies.inc enemy_owner, two players only). The host
-// decides (guest_runs, sent as COOP_ENEMY_GUEST_RUNS plus the partner's id as the owner) with hysteresis: the guest must
-// be OWNER_MARGIN m nearer to take it, and it goes back when the host is that much nearer, at most every OWNER_HOLD_NS.
-// The guest takes it only while it reports it loaded. While it fights (the runner showed a battle AS in the last
-// FIGHT_NS), only its runner's player being OWNER_FAR away moves it: the new side's frozen AI would wake in its
-// pre-fight state. The host takes it back when the guest sends no position (2 s after a hand-over), and waits 30 s.
+// ---- who runs an enemy's AI: the side whose player is nearer (enemies.inc enemy_owner). The host decides (guest_runs
+// and owner_pid, sent as COOP_ENEMY_GUEST_RUNS to that guest) with hysteresis: the guest must be OWNER_MARGIN m nearer
+// to take it, and it goes back when the host is that much nearer, at most every OWNER_HOLD_NS. The guest takes it only
+// while it reports it loaded. The game's enemy AI only knows its own game's Link, so "who runs it" is "whom it attacks":
+// in a fight (the runner showed a battle AS in the last FIGHT_NS) it changes hands when the other player is clearly the
+// nearer one for a moment (FIGHTSWAP), or when its runner's player is OWNER_FAR away. The host takes it back when the
+// guest sends no position (2 s after a hand-over), and waits 30 s.
+// With more than one guest the one weighed against the host is the one running it, else the nearest that has it loaded.
+static int enemy_pick_guest(Enemy *e, uint32_t worlds, uint64_t now) {
+    int best = -1, cur = e->guest_runs ? e->owner_pid : e->cand_pid;
+    float bd = 1e30f, cd = 1e30f;
+    for (int g = 1; g < COOP_MAX_PLAYERS; g++) {
+        if (!(worlds & (1u << g))) continue;
+        uint32_t fl = 0;
+        double fage = 99, rage = 99;
+        if (!coop_net_enemy_flags_of(g, e->hash, &fl, &fage) || fage >= 3.0 || !(fl & COOP_ENEMY_LOADED)) continue;
+        CoopState rs;
+        coop_net_view(g);
+        bool ok = coop_net_get_remote(&rs, &rage) && rage <= 1.0 && (rs.flags & COOP_FLAG_IN_WORLD);
+        coop_net_view(-1);
+        if (!ok) continue;
+        float p[3], d = enemy_dist(e->actor, rs.pos, p);
+        if (d < bd) bd = d, best = g;
+        if (g == cur) cd = d;
+    }
+    if (best < 0) return -1;
+    int want = cur;
+    bool fighting = e->guest_runs && e->fight_ns && now - e->fight_ns < FIGHT_NS && cd < OWNER_FAR;
+    if (!(cur > 0 && cd < 1e29f)) want = best;
+    else if (best != cur && !fighting && now - e->cand_ns > OWNER_HOLD_NS && bd + OWNER_MARGIN < cd) want = best;
+    if (want != cur) {
+        e->cand_ns = now;
+        if (e->guest_runs) {
+            LOG("[coop] enemy %s %u: player %d runs it now (was player %d)\n", e->name, e->hash, want, cur);
+            e->owner_pid = (int8_t)want, e->owner_ns = now;
+        }
+    }
+    e->cand_pid = (int8_t)want;
+    return want;
+}
+
 static void enemy_owner(Cpu *c, Enemy *e, uint64_t now) {
+    static int fightswap = -1;
     uint32_t flags = 0;
     double age = 99;
-    bool known = coop_net_remote_enemy_flags(e->hash, &flags, &age);
-    bool heard = known && age < ENEMY_FOLLOW_MAX_AGE;
     if (!coop_net_is_host()) {  // guest: ours when the host says so, or when the host does not have it
-        e->mine = !(heard && (flags & COOP_ENEMY_LOADED) && !(flags & COOP_ENEMY_GUEST_RUNS));
+        bool known = coop_net_remote_enemy_flags(e->hash, &flags, &age);
+        bool theirs = (flags & COOP_ENEMY_LOADED) && !(flags & COOP_ENEMY_GUEST_RUNS);
+        bool host_runs = known && age < ENEMY_FOLLOW_MAX_AGE && theirs;
+        // (3+ players: a copy we follow stays followed while its entry is missing from the host's packet for up to 3 s;
+        // the reference's test had two runners for a moment at every gap)
+        uint32_t others = coop_net_players(5.0);
+        if (!host_runs && !e->mine && known && age < 3.0 && theirs && (others & (others - 1))) host_runs = true;
+        e->mine = !host_runs;
         return;
     }
-    // (host: the guest's packet holds 16 enemies; one missing for a moment must not move the enemy back)
+    int gid = coop_net_partner_id();
+    uint32_t worlds = coop_net_world_players(1.0) & ~1u;
+    bool multi = gid > 0 ? (worlds & ~(1u << gid)) != 0 : worlds != 0;
+    if (multi) gid = enemy_pick_guest(e, worlds, now);
+    bool known = multi ? gid > 0 && coop_net_enemy_flags_of(gid, e->hash, &flags, &age)
+                       : coop_net_remote_enemy_flags(e->hash, &flags, &age);
+    // (the guest's packet holds 16 enemies; one missing for a moment must not move the enemy back)
     bool heard_long = known && age < 3.0;
     bool was = e->guest_runs;
     CoopState rs;
     double rage = 99;
-    bool got = coop_net_partner_id() > 0 && coop_net_get_remote(&rs, &rage);
+    bool got = false;
+    if (gid > 0) {
+        if (multi) coop_net_view(gid);
+        got = coop_net_get_remote(&rs, &rage);
+        coop_net_view(-1);
+    }
     if (!got || rage > 1.0 || !(rs.flags & COOP_FLAG_IN_WORLD) || !(heard_long && (flags & COOP_ENEMY_LOADED))) {
         e->guest_runs = false;  // (the guest is not there, or does not have it loaded)
     } else if (now >= e->no_handoff_until) {
@@ -412,6 +481,19 @@ static void enemy_owner(Cpu *c, Enemy *e, uint64_t now) {
         else if (!(coop_net_remote_enemy_pos(e->hash, q, r, &qage, as, sizeof as) && qage < ENEMY_FOLLOW_MAX_AGE)) as[0] = 0;
         if (battle_as(as)) e->fight_ns = now;
         bool fighting = e->fight_ns && now - e->fight_ns < FIGHT_NS && (e->guest_runs ? dg : dh) < OWNER_FAR;
+        if (fighting && !env_off_once("LARECOMP_COOP_NO_FIGHTSWAP", &fightswap)) {
+            float own = e->guest_runs ? dg : dh, other = e->guest_runs ? dh : dg;
+            if (!(other < FIGHTSWAP_NEAR && other + FIGHTSWAP_MARGIN < own) || (!e->guest_runs && !body)) {
+                e->swap_ns = 0;
+            } else if (!e->swap_ns) {
+                e->swap_ns = now;
+            } else if (now - e->swap_ns > FIGHTSWAP_NS && now - e->owner_ns > FIGHTSWAP_HOLD_NS) {
+                e->swap_ns = 0;
+                e->guest_runs = !e->guest_runs;
+                LOG("[coop] enemy %s %u: in a fight, the %s is the nearer player (%.1f m vs %.1f m): hand-over\n", e->name,
+                    e->hash, e->guest_runs ? "guest" : "host", other, own);
+            }
+        }
         if (!fighting && now - e->owner_ns > OWNER_HOLD_NS) {
             if (!e->guest_runs && dg + OWNER_MARGIN < dh && body) e->guest_runs = true;
             else if (e->guest_runs && dh + OWNER_MARGIN < dg) e->guest_runs = false;
@@ -426,9 +508,11 @@ static void enemy_owner(Cpu *c, Enemy *e, uint64_t now) {
         e->no_handoff_until = now + 30000000000ull;
         LOG("[coop] enemy %s %u: the guest sends no position: back to the host (no hand-over for 30 s)\n", e->name, e->hash);
     }
+    if (e->guest_runs && !was) e->owner_pid = (int8_t)gid;
     if (e->guest_runs != was) {
         e->owner_ns = now;
-        LOG("[coop] enemy %s %u: %s runs it now\n", e->name, e->hash, e->guest_runs ? "the guest" : "the host");
+        if (e->guest_runs) LOG("[coop] enemy %s %u: the guest (player %d) runs it now\n", e->name, e->hash, gid);
+        else LOG("[coop] enemy %s %u: the host runs it now\n", e->name, e->hash);
     }
     e->mine = !e->guest_runs;
 }
@@ -439,9 +523,14 @@ static bool inject_on(void) {
     static int off = -1;
     return !env_off_once("LARECOMP_COOP_NO_INJECT", &off);
 }
-static void enemy_inject(uint64_t actor, int damage, int kind) {
-    uint64_t r = LD64(actor + ENEMY_RECEIVER);
+static const uint16_t hit_rec[8] = {0x44, 0x48, 0x50, 0x54, 0x5c, 0x6c, 0x7c, 0x8c};
+static void enemy_inject(Enemy *e, int damage, int kind) {
+    uint64_t r = LD64(e->actor + ENEMY_RECEIVER);
     if (!in_window(r)) return;
+    if (!e->rec_kept) {
+        for (int i = 0; i < 8; i++) e->rec[i] = LD32(r + hit_rec[i]);
+        e->rec_kept = true;
+    }
     ST32(r + 0x44, (uint32_t)damage);
     ST32(r + 0x48, (uint32_t)damage);
     ST32(r + 0x50, 0);
@@ -450,6 +539,14 @@ static void enemy_inject(uint64_t actor, int damage, int kind) {
     ST32(r + 0x6c, 0);
     ST32(r + 0x7c, 2);
     ST32(r + 0x8c, 0x10);
+}
+// Not taken by the game (an enemy far away, whose receiver does not run: POCO, 2026-11-30, the record stood for minutes):
+// the hit is taken back, or it would come off as our player's damage whenever the enemy gets near.
+static void enemy_inject_withdraw(Enemy *e) {
+    uint64_t r = LD64(e->actor + ENEMY_RECEIVER);
+    if (e->rec_kept && in_window(r) && LD32(r + 0x54) == 15 && LD32(r + 0x5c) == 2 && LD32(r + 0x44) <= 1)
+        for (int i = 0; i < 8; i++) ST32(r + hit_rec[i], e->rec[i]);
+    e->rec_kept = false;
 }
 
 // ---- follow the runner's copy (enemies.inc enemy_follow)
@@ -512,7 +609,7 @@ static void enemy_entry(Cpu *c, Enemy *e, CoopEnemyDamage *o) {
     if (!e->actor) return;
     o->flags |= COOP_ENEMY_LOADED;
     if (coop_net_is_host() && e->guest_runs) {
-        int pid = coop_net_partner_id();
+        int pid = e->owner_pid > 0 ? e->owner_pid : coop_net_partner_id();
         o->flags |= COOP_ENEMY_GUEST_RUNS;
         if (pid > 0) o->flags |= ((uint32_t)pid << COOP_ENEMY_OWNER_SHIFT) & COOP_ENEMY_OWNER_MASK;
     }
@@ -541,14 +638,36 @@ static void enemies_release_all(void) {
     pub_end();
 }
 
+// (coop_world.inc bloodmoon_frame) A blood moon: placed enemies may come back under the same HashId. The old damage
+// totals carried into the new ones would kill them again.
+static void enemies_generation(uint16_t serial) {
+    if (!coop_net_set_enemy_generation(serial)) return;
+    for (int i = 0; i < enemy_count; i++) {
+        Enemy *e = &enemies[i];
+        e->own = e->own_base = e->remote_base = e->applied_remote = 0;
+        e->inject_ns = e->hurt_ns = e->peer_hit_ns = 0, e->pend = 0;
+        e->remote_known = false;
+        int32_t life = e->actor && enemy_alive(e) ? (int32_t)LD32(e->actor + ENEMY_LIFE) : 0;
+        e->base = e->last = life > 0 ? life : 0;
+    }
+}
+
 // (rt_coop_frame: no world: loading, or the title screen)
 static void enemies_not_in_world(void) {
     enemies_release_all();
     enemy_world_since = 0, enemy_area = 0;
 }
 
+static int env_int_once(const char *name, int *cache) {
+    if (*cache < 0) {
+        const char *e = getenv(name);
+        *cache = e && atoi(e) > 0 ? atoi(e) : 0;
+    }
+    return *cache;
+}
+
 static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
-    static int off = -1, logon = -1;
+    static int off = -1, logon = -1, hitlog = -1, testhit = -1;
     static const CoopEnemyDamage none[1];
     if (env_off_once("LARECOMP_COOP_NO_ENEMIES", &off) || !enemies_ready()) return;
     enemies_init();
@@ -556,6 +675,24 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
     if (!coop_net_is_host() && coop_net_partner_id() != 0) {
         enemies_release_all();
         coop_net_set_enemies(none, 0);
+        return;
+    }
+    // A save load: our damage totals are of the game before it. Kept, an enemy we had killed and the save has alive died
+    // again (POCO, 2026-11-29: "life 72 -> 0 (their damage 0)"). Forgotten on this side only: the network keeps each
+    // player's largest total, so it stays dead in the other players' games, and what they killed stays dead here.
+    static uint32_t loads_seen;
+    if (load_count != loads_seen) {
+        loads_seen = load_count;
+        int hurt = 0;
+        for (int i = 0; i < enemy_count; i++) hurt += enemies[i].own != 0;
+        enemies_release_all();
+        memset(enemies, 0, sizeof enemies);
+        enemy_count = 0;
+        if (hurt) LOG("[coop] enemies: a save is being loaded: our damage to %d of them forgotten\n", hurt);
+    }
+    if (load_on) {
+        coop_net_set_enemies(none, 0);
+        enemy_world_since = 0;
         return;
     }
     uint64_t now = plat_now_ns();
@@ -584,61 +721,112 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
             ST8(e->actor + ENEMY_FLAGS, LD8(e->actor + ENEMY_FLAGS) & ~ENEMY_SKIP_AI);
         }
         int32_t life = (int32_t)LD32(e->actor + ENEMY_LIFE);
+        // LARECOMP_COOP_TESTHIT=N (tests): every few frames N off the life of each enemy in a fight's range with a body, as
+        // the game takes our player's hits off it (with a bot hitting the same enemy: whose hits get counted)
+        if (env_int_once("LARECOMP_COOP_TESTHIT", &testhit) > 0 && e->actor && life > 2 * testhit && enemy_body(e->actor)) {
+            static uint32_t turn;
+            float tp[3];
+            if (turn++ % 7 == 0 && enemy_dist(e->actor, me, tp) < 60.0f) {
+                ST32(e->actor + ENEMY_LIFE, (uint32_t)(life - testhit));
+                life -= testhit, e->test_sum += testhit;
+                LOG("[coop] testhit %u: %d (sum %d, own %u, pend %d)\n", e->hash, testhit, e->test_sum, e->own, e->pend);
+            }
+        }
+        // LARECOMP_COOP_HITLOG=1: the life and the received-hit record, every frame for 1 s from a change of life, a hit in
+        // the record or an injected one (whose hit was it, with both players hitting one enemy)
+        if (env_off_once("LARECOMP_COOP_HITLOG", &hitlog)) {
+            uint64_t r = LD64(e->actor + ENEMY_RECEIVER);
+            uint32_t dmg = in_window(r) ? LD32(r + 0x44) : 0, kind = in_window(r) ? LD32(r + 0x54) : 0;
+            if (life != e->log_life || dmg || e->inject_ns == now) e->log_until = now + 1000000000ull;
+            if (e->inject_ns && now - e->inject_ns < 1000000000ull) e->log_until = now + 1000000000ull;
+            if (now < e->log_until)
+                LOG("[coop] hit %u: life %d (was %d), last %d, own %u, theirs %u, record: damage %u kind %u state %u, injected %.2f s "
+                    "ago, %s\n", e->hash, life, e->log_life, e->last, e->own, coop_net_remote_damage(e->hash), dmg, kind,
+                    in_window(r) ? LD32(r + 0x5c) : 0, e->inject_ns ? (now - e->inject_ns) * 1e-9 : -1.0,
+                    e->mine ? "ours" : "theirs");
+            e->log_life = life;
+        }
         // A just-created enemy can still read life 1 until the game sets its real life: the full life is the highest
         // seen, so a late initialisation only raises it (it once cut a fresh Bokoblin from 13 to 1)
         if (life > e->base && life <= 100000) {
             if (e->base) LOG("[coop] enemy %s %u full life %d -> %d\n", e->name, e->hash, e->base, life);
             e->base = e->last = life;
         }
-        if (life < e->last) {  // (a drop we did not cause: our player's damage)
-            e->own += (uint32_t)(e->last - life);
-            e->hurt_ns = now;
-            LOG("[coop] enemy %s %u hit here: life %d -> %d (own damage %u)\n", e->name, e->hash, e->last, life, e->own);
+        uint32_t remote = coop_net_remote_damage(e->hash);
+        // Back from 0 to life (reference: a Stal enemy that gets up): a new life, both totals count from now. Kept, the
+        // other player's old damage killed it again every time.
+        if (e->last == 0 && life > 0 && e->base > 0) {
+            e->own_base = e->own, e->remote_base = remote, e->base = life;
+            e->pend = 0, e->inject_ns = 0;
+            LOG("[coop] enemy %s %u got up again: life %d (a new life: earlier damage no longer counts)\n", e->name, e->hash, life);
+        }
+        if (life < e->last) {  // (a drop: first the point of the injected hit, the rest is our player's damage)
+            int32_t drop = e->last - life, theirs = drop < e->pend ? drop : e->pend;
+            e->pend -= theirs, drop -= theirs;
+            if (drop) {
+                e->own += (uint32_t)drop;
+                e->hurt_ns = now;
+                LOG("[coop] enemy %s %u hit here: life %d -> %d (own damage %u%s)\n", e->name, e->hash, e->last, life, e->own,
+                    theirs ? ", the other player's hit in the same frame" : "");
+            }
         }
         e->last = life;
-        uint32_t remote = coop_net_remote_damage(e->hash);
+        if (e->remote_known && remote > e->applied_remote) e->peer_hit_ns = now;
+        e->remote_known = true;
         enemy_owner(c, e, now);
-        int64_t target = (int64_t)e->base - (int64_t)e->own - (int64_t)remote;
+        int64_t target = (int64_t)e->base - (int64_t)(e->own - e->own_base) -
+                         (int64_t)(remote > e->remote_base ? remote - e->remote_base : 0);
         if (target < 0) target = 0;
         // A dormant enemy (far away: no physics body yet) still reads life 1, not its real life: the other player's
         // damage waits until it wakes (a write of 0 then killed every far Bokoblin the host had hurt)
         bool active = enemy_body(e->actor) != 0;
         if (!active) {
-            e->inject_ns = 0;
+            e->inject_ns = 0, e->pend = 0;
             e->seen_ns = now;
             if (e->following) follow_end(e), e->following = false;
             continue;
         }
         if (life > target) {
-            // The runner's enemy is the real one: the other player's new damage arrives as a received hit, so the game
-            // applies it itself and the enemy reacts (flinch, wakes up, dies its way). The drop to `target` is then
-            // ours to expect, not our player's damage. Not applied after 0.3 s (a state that ignores hits): the life is
-            // written directly. The follower's copy has no AI to react: a direct write.
-            if (e->mine && remote > e->applied_remote && inject_on()) {
-                enemy_inject(e->actor, (int)(life - target), 15);
-                e->inject_ns = now;
-                e->last = (int32_t)target;
+            // The other player's damage is written to the life. On the runner's copy, the real enemy, all but its last
+            // point: that one goes in as a received hit, so the enemy reacts (flinch, wakes up, dies its way). With the
+            // whole damage as the hit (the reference's way), our player's hit in the 0.3 s it may take was overwritten
+            // and lost, or counted twice; now only that one point is ever in doubt (pend). Not applied after 0.3 s (a
+            // state that ignores hits): the point is written too. The follower's copy has no AI to react.
+            if (life - e->pend > target && e->mine && remote > e->applied_remote && inject_on()) {
+                ST32(e->actor + ENEMY_LIFE, (uint32_t)(target + 1));
+                enemy_inject(e, 1, 15);
+                e->inject_ns = now, e->pend = 1;
+                e->last = (int32_t)target + 1;
                 LOG("[coop] enemy %s %u hit by the other player: life %d -> %lld as a hit (their damage %u)\n", e->name,
                     e->hash, life, (long long)target, remote);
-            } else if (e->mine && e->inject_ns && now - e->inject_ns < 300000000ull) {
-                e->last = (int32_t)target;  // (waiting for the game to apply the hit)
+            } else if (e->pend && life == target + 1 && now - e->inject_ns < 300000000ull) {
+                // (waiting for the game to apply the hit)
             } else {
                 ST32(e->actor + ENEMY_LIFE, (uint32_t)target);
                 e->last = (int32_t)target;
                 LOG("[coop] enemy %s %u hit by the other player: life %d -> %lld (their damage %u)%s\n", e->name, e->hash,
-                    life, (long long)target, remote, e->inject_ns ? " (the hit was ignored)" : "");
-                e->inject_ns = 0;
+                    life, (long long)target, remote, e->pend ? " (the hit was ignored)" : "");
+                if (e->pend) enemy_inject_withdraw(e);
+                e->inject_ns = 0, e->pend = 0;
             }
         } else {
-            e->inject_ns = 0;
+            e->inject_ns = 0, e->pend = 0, e->rec_kept = false;
         }
         e->applied_remote = remote;
         if (!e->mine) {
             enemy_follow(c, e, e->last, now);
         } else if (e->following) {  // it became ours: our AI takes over where the other side had it
+            // Taken over mid-fight, our frozen AI is still in its pre-fight state and stood idle until hit (reference):
+            // a received hit of no damage wakes it.
+            char shown[64];
+            enemy_as_name(c, e->actor, shown, sizeof shown);
+            bool battle = e->last > 0 && (battle_as(shown) || (e->hurt_ns && now - e->hurt_ns < FIGHT_HIT_NS) ||
+                                          (e->peer_hit_ns && now - e->peer_hit_ns < FIGHT_HIT_NS));
             follow_end(e);
             e->following = false;
-            LOG("[coop] enemy %s %u: this side runs it now (AI on)\n", e->name, e->hash);
+            if (battle && !e->pend && inject_on()) enemy_inject(e, 0, 15), e->rec_kept = false;
+            LOG("[coop] enemy %s %u: this side runs it now (AI on)%s\n", e->name, e->hash,
+                battle ? ", mid-fight: kicked awake" : "");
         }
         e->seen_ns = now;
     }

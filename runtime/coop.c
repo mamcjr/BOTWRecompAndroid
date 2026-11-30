@@ -594,7 +594,7 @@ static void walk_actors(Cpu *c, uint64_t pa, int (*want)(const char *), void (*f
         uint64_t a = LD64(u) == unit_vt ? LD64(u + UNIT_ACTOR) : 0;
         if (in_window(a) && LD32(u + UNIT_ID) == LD32(a + PROC_ID) && LD8(a + PROC_STATE) != 3) {
             char name[64];
-            snprintf(name, sizeof name, "%.63s", (const char *)(uintptr_t)(a + 0x1c));
+            memcpy(name, (const void *)(uintptr_t)(a + 0x1c), 63), name[63] = 0;  // (a 64-byte buffer in the actor)
             uint64_t vt = LD64(a), isa = in_window(vt) ? LD64(vt + 0x10) : 0;
             if (want(name) >= 0 && isa >= lo && isa < hi) {
                 c->x[0] = a, c->x[1] = actor_type;
@@ -769,7 +769,9 @@ static void outfit_apply(Cpu *c, int f) {  // (body shown, then each piece hides
     }
 }
 
+static void horse_drop(Cpu *c, int f, uint64_t pinfo);
 static void pups_drop(Cpu *c, int f, uint64_t pinfo) {
+    horse_drop(c, f, pinfo);
     for (int i = 0; i < COOP_ARMOR_SLOTS; i++) {
         if (owned_alive(&fig[f].pup[i].o, pinfo)) despawn_now(c, fig[f].pup[i].o.actor);
         memset(&fig[f].pup[i], 0, sizeof fig[f].pup[i]);
@@ -1064,7 +1066,14 @@ static void figure_animate(Cpu *c, int f, bool resync) {
 #include "coop_map.inc"
 #include "coop_world.inc"
 #include "coop_enemies.inc"
+#include "coop_switches.inc"
+#include "coop_water.inc"
+#include "coop_objects.inc"
+#include "coop_runes.inc"
 #include "coop_share.inc"
+#include "coop_horse.inc"
+#include "coop_arrows.inc"
+#include "coop_shots.inc"
 
 static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     net_frames++;
@@ -1082,13 +1091,17 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     s.area = area;
     s.flags |= COOP_FLAG_IN_WORLD;  // (net_frame runs only with a world up)
     weather_publish(c, &s);  // (host: its overworld weather; coop_world.inc)
+    moon_publish(c, &s);     // (host: its red evenings and blood moon count)
     uint64_t pa = LD64(pinfo + PINFO_PLAYER);
     if (net_frames % 15 == 1 && in_window(pa) && !getenv("LARECOMP_COOP_NO_ARMOR")) armor_read(c, pa);
     memcpy(s.armor, my_armor, sizeof s.armor);
     if (in_window(pa) && !getenv("LARECOMP_COOP_NO_GEAR")) gear_read(c, pa, &s);
+    runes_publish(&s);
     coop_net_set_local(&s);
     astree_send(pinfo);
-    time_frame(), weather_frame(c);  // (the host's clock and weather: coop_world.inc)
+    load_frame();                    // (a save load: coop_world.inc)
+    time_frame(), weather_frame(c), moon_frame(c);  // (the host's clock and weather: coop_world.inc)
+    horse_publish(c, pinfo, area);
     enemies_frame(c, pinfo, p);      // (shared enemies: coop_enemies.inc)
     share_frame(c, pinfo, p);        // (shared chests, items and progress: coop_share.inc; after the figures' AS of last frame)
     // the others: a figure each, in our area, fresh within 3 s; none while our Link is dead (the game over screen and
@@ -1150,10 +1163,14 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
         write_mtx(fig[f].o.actor + ACTOR_MTX, r.pos, r.yaw);
         write_mtx(fig[f].o.actor + ACTOR_MTX2, r.pos, r.yaw);
         memcpy(fig[f].pos, r.pos, sizeof fig[f].pos), fig[f].yaw = r.yaw;
+        horse_frame(c, f, pinfo);
         bool resync = armor_frame(c, f, &r, pinfo);
         gear_frame(c, f, &r, pinfo);
         figure_animate(c, f, resync);
     }
+    switches_frame(c, pinfo), water_frame(c, pinfo);      // (after the figures: doors read their AS)
+    objects_frame(c, pinfo, p), runes_frame(c, pinfo, p);
+    arrows_frame(c, pinfo, p), shots_frame(c, pinfo, p);  // (after the figures: they are the targets)
     tags_frame(pinfo);
     revive_frame(pinfo, p, area);
     map_frame(c, pinfo, area);
@@ -1185,7 +1202,8 @@ void rt_coop_frame(Cpu *c) {
     float p[3];
     uint64_t pinfo = player_pos(p);
     if (!pinfo) {  // (loading, or the title screen)
-        revive_world_gone(), map_not_in_world(), tags_store(NULL, 0), enemies_not_in_world(), share_not_in_world();
+        revive_world_gone(), map_not_in_world(), tags_store(NULL, 0), enemies_not_in_world(), share_not_in_world(), horse_not_in_world();
+        arrows_not_in_world(), shots_not_in_world(), cop_not_in_world(), objects_not_in_world(), runes_not_in_world();
         if (coop_net_on()) coop_net_set_hour(-1);
         return;
     }
@@ -1206,5 +1224,6 @@ RT_ON_RESET(coop_reset) {
     equip_out = bone_mem = 0, memset(my_armor, 0, sizeof my_armor), memset(held, 0, sizeof held);
     create_mem = anim_mem = 0, code_ok = -1, net_frames = last_speed_frame = 0;
     memset(as_inst_last, 0, sizeof as_inst_last), memset(as_idx_last, 0, sizeof as_idx_last);
-    looks_reset(), map_reset(), world_reset(), enemies_reset(), share_reset();
+    looks_reset(), map_reset(), world_reset(), enemies_reset(), share_reset(), horse_reset(), arrows_reset(), shots_reset();
+    switches_reset(), water_reset(), objects_reset(), runes_reset();
 }

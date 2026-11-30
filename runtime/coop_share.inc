@@ -947,47 +947,20 @@ static void world_flags(uint64_t now) {
 
 static void share_flags_reset(void) { flag_n = 0, pouch_prev_n = -1, acq.open = false; }
 
-// A save load (the pause menu's Load, a game over). The player's position and actor stay in place through it, so neither
-// shows it; it sets the flags of the save while the old scene is still up and the game turns more on (the DLC quests'
-// _Ready) about 9 s later, and all of them went out as just earned, the save's whole pouch as a chest's items (POCO,
-// 2026-11-29). So from the game's read of game_data.sav nothing is compared, sent or applied (the events wait in the
-// queue) until the scene has been off the screen and back for 3 s. One never followed by a load: 20 s.
-#define SHARE_AWAY_FRAMES 45
-#define SHARE_BACK_NS 3000000000ull
-#define SHARE_NO_LOAD_NS 20000000000ull
-static bool share_loading(uint64_t now) {
-    extern uint32_t fs_save_loads(void);
-    extern uint64_t vk_scene_frame(void), renderer_present_count(void);
-    static uint32_t loads_seen;
-    static uint64_t read_ns, back_ns;
-    static bool away;
-    uint32_t loads = fs_save_loads();
-    if (loads != loads_seen) {
-        LOG("[coop] share: the game reads a save: nothing shared until the world is back%s%s\n",
-            acq.open ? ", dropped: " : "", acq.open ? acq.w.flag : "");
-        loads_seen = loads, read_ns = now, back_ns = 0, away = false;
+// A save load (coop_world.inc load_frame): the save's flags and the ones the game sets after it went out as just earned,
+// the save's whole pouch as a chest's items (POCO, 2026-11-29). Nothing is compared, sent or applied until it is over.
+static bool share_loading(void) {
+    static uint32_t seen;
+    static bool was;
+    if (load_count != seen) {
+        seen = load_count;
+        if (acq.open) LOG("[coop] share: %s dropped: a save is being loaded\n", acq.w.flag);
         memset(&chest_mine, 0, sizeof chest_mine);
         share_flags_reset();
     }
-    if (!read_ns) return false;
-    uint64_t seen = vk_scene_frame(), frame = renderer_present_count();
-    bool scene = seen && frame - seen < 20;
-    if (!away) {
-        if (!seen || frame - seen >= SHARE_AWAY_FRAMES) away = true;
-        else if (now - read_ns > SHARE_NO_LOAD_NS) {
-            LOG("[coop] share: no load followed: sharing again\n");
-            read_ns = 0;
-        }
-    } else if (!scene) {
-        back_ns = 0;
-    } else if (!back_ns) {
-        back_ns = now;
-    } else if (now - back_ns > SHARE_BACK_NS) {
-        LOG("[coop] share: the world is back %.1f s after the read: sharing again\n", (now - read_ns) * 1e-9);
-        read_ns = 0;
-    }
-    if (!read_ns) share_flags_reset();
-    return read_ns != 0;
+    if (was && !load_on) share_flags_reset();
+    was = load_on;
+    return load_on;
 }
 
 // (rt_coop_frame: no world: loading, or the title screen)
@@ -1012,6 +985,9 @@ static void share_reset(void) {
 }
 
 // Every frame (game thread, with a world up): our Link's chest AS, the events, the flag / pouch diff 4 times a second
+// (the other subsystems' events: coop_arrows.inc, coop_shots.inc)
+static void arrows_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin);
+static void shots_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin);
 static void share_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
     static uint64_t next_ns, named_ns, log_ns;
     static uint32_t area_was;
@@ -1024,7 +1000,7 @@ static void share_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
         bool kick;
         if (chest_as_name(as_layer_name(as_layer_rec(pa, 0, 0)), &kick)) local_chest_open_ns = now;
     }
-    if (share_loading(now)) return;
+    if (share_loading()) return;
     if (!share_on() || !enemies_ready()) {  // (the events still wait in the queue while we load; with sharing off drop them)
         uint16_t type;
         int len, origin;
@@ -1067,6 +1043,12 @@ static void share_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
         for (int i = 0; i < 8 && coop_net_next_event_from(&type, data, &len, &origin); i++) {
             if (getenv("LARECOMP_COOP_EVLOG")) LOG("[coop] share: event type %u len %d from player %d\n", type, len, origin);
             share_event(c, type, data, len);
+            arrows_event(c, type, data, len, origin), shots_event(c, type, data, len, origin);
+            if (type == COP_EV_SWITCH || type == COP_EV_SWITCH_HIT) switches_event(type, data, len, origin);
+            else if (type == COOP_EV_WATERPUZ) water_event(data, len);
+            else if (type == OBJECTS_EV) objects_ev(c, data, len, origin);
+            else if (type == COOP_EV_ICE) ice_ev(c, data, len);
+            else if (type == COOP_EV_AREAFX) runes_areafx_ev(c, data, len, origin);  // (its kind 2; 4 / 5: arrows, shots)
         }
     }
     if (now < next_ns) return;

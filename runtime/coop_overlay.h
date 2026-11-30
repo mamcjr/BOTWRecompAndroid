@@ -7,6 +7,10 @@
 //   out_dir/romfs/Actor/ActorInfo.product.byml                          uncompressed (the runtime serves it as .sbyml)
 //   out_dir/romfs/System/Resource/ResourceSizeTable.product.rsizetable  uncompressed RSTB
 //   out_dir/coop_astree.txt                  the AS index table both phones use on the wire
+//   out_dir/romfs/Actor/Pack/Dm_CoopH_<horse actor>.sbactorpack  the horse puppets (runtime/coop_horse.inc), and Dm_CoopW_*
+//                                            for the carried props / arrows / enemy shots (listed in coop_gear.txt)
+//   out_dir/coop_horse.txt                   the horse puppets built (SWHORSE-ANDROID 1, then sorted names)
+//   out_dir/coop_weapon_power.txt, coop_enemy_power.txt   "<actor> <Attack.Power>" lines (no header)
 //   out_dir/coop_overlay_version.txt         COOP_OVERLAY_VERSION, written last
 #ifndef COOP_OVERLAY_H
 #define COOP_OVERLAY_H
@@ -19,7 +23,7 @@
 extern "C" {
 #endif
 
-#define COOP_OVERLAY_VERSION "android-p3-2"  // (p3-2: the armor puppets get their real armor's physics: hair and cloth)
+#define COOP_OVERLAY_VERSION "android-p4-1"  // (p4-1: horse puppets Dm_CoopH_*, projectile / prop puppets, weapon and enemy power tables)
 
 // Reads one RomFS file by path ("Pack/TitleBG.pack"); returns malloc'd bytes (*n) or NULL.
 typedef uint8_t *(*CoopRomRead)(void *ud, const char *path, size_t *n);
