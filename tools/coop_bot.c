@@ -284,7 +284,7 @@ static void share_load(const char *path) {
     fflush(stdout);
 }
 // ---- -M / -g / -O: the rest of the other player's game, for a phone that hosts and a bot that copies it
-//   -M 1: the copied player's horse, remote bombs, arrows in flight, bomb blasts and ice blocks come back as the bot's own,
+//   -M 1: the copied player's horse, remote bombs, arrows in flight, bomb blasts, ice blocks and dropped items come back as the bot's own,
 //         moved by the -x / -z offset (one phone sees what it does done by the other player)
 //   -g N: an enemy's arrow of power N "hits" the phone's Link every 6 s (AREAFX kind 4)
 //   -O 1: every object the phone knows as its own is claimed 2 s after it was last moved, and goes round a 1 m circle
@@ -300,6 +300,13 @@ static void mirror_event(uint16_t type, const uint8_t *data, int len) {
         a->id ^= 0x40000000u, pos = a->pos, what = a->flags == COOP_ARROW_FLY_SHOT ? "arrow shot" : "arrow stop";
     } else if (type == COOP_EV_AREAFX && len == (int)sizeof(CoopAreaFx) && d[0] == COOP_AREAFX_BOMB) {
         pos = ((CoopAreaFx *)d)->pos, what = "bomb blast";
+    } else if ((type == COOP_EV_DROP && len == (int)sizeof(CoopDrop)) || (type == COOP_EV_DROP + 1 && len == (int)sizeof(CoopDropGone))) {
+        uint32_t id;  // (the same item, as one the bot dropped)
+        memcpy(&id, d, 4);
+        id = 0x80000000u | (uint32_t)(coop_net_my_id() & 7) << 26 | (id & 0x03ffffffu);
+        memcpy(d, &id, 4);
+        if (type == COOP_EV_DROP) pos = ((CoopDrop *)d)->pos;
+        what = type == COOP_EV_DROP ? "drop" : "drop gone";
     } else if (type == COOP_EV_ICE && len == (int)sizeof(CoopIce)) {
         CoopIce *i = (CoopIce *)d;
         i->id = (i->id & ~0x40000000u) ^ 0x00100000u;  // (ours: not the host's bit)

@@ -44,9 +44,14 @@ static void paths_init(void) {
     else snprintf(base, sizeof base, "coop");
     coop_session_paths(root, base, "coop/save_table.bin");
 }
-static bool exists(const char *p) {
-    struct stat sb;
-    return stat(p, &sb) == 0;
+
+// The time a save's caption carries: the wall clock's, as seconds (the game writes local time there; with UTC a slot made
+// here showed 3 hours ahead on the POCO, 2026-11-30, and stayed the newest over the ones the game saved after it)
+static uint64_t save_now(void) {
+    time_t t = time(NULL);
+    struct tm tm;
+    if (!localtime_r(&t, &tm)) return (uint64_t)t;
+    return (uint64_t)(t + tm.tm_gmtoff);
 }
 
 // ------------------------------------------------------------------ the save format
@@ -387,7 +392,7 @@ static bool prepare(Ini *next, int *error) {
             else slot = -1;
         }
         mkdir(base_dir, 0755);
-        ok = coop_save_session_prepare(t, own_root, slot, &host, session_dir, (uint64_t)time(NULL), &info, why, sizeof why);
+        ok = coop_save_session_prepare(t, own_root, slot, &host, session_dir, save_now(), &info, why, sizeof why);
         fs_save_unlock();
         if (!ok) *error = prepare_reason(why), LOG("[coop] session: not made: %s\n", why);
     }
@@ -567,7 +572,7 @@ static void merge_back(bool asked) {
     char why[300] = "the game's files can't be read", where[COOP_NAME_LEN];
     CoopSaveInfo info;
     snprintf(where, sizeof where, "%s", ini.host);
-    bool ok = t && coop_save_session_leave(t, own_root, session_dir, (uint64_t)time(NULL), &info, why, sizeof why);
+    bool ok = t && coop_save_session_leave(t, own_root, session_dir, save_now(), &info, why, sizeof why);
     if (ok) {
         LOG("[coop] session: left: %s (slot %d, %d items left there, %d of ours kept%s%s)\n",
             info.written ? "the Link is back in the own save" : "nothing changed", info.slot, info.dropped_items, info.kept_items,

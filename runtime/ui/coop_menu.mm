@@ -494,6 +494,11 @@ void internet_section(bool host) {
         say("Not found: the STUN server did not answer. Check the connection.");
     }
     opt_section("Play over the internet");
+    if (host && !(coop_net_room_code() && coop_net_room_code()[0])) {  // (an open room's key is everybody's)
+        opt_group_end();
+        ui::notice("Set a room password first: over the internet, an open room can be joined by anyone. Leave and create the room with one.");
+        return;
+    }
     if (host) {
         if (st.state == COOP_INET_IDLE) {
             if (opt_button("Get invite code",

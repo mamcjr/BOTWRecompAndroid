@@ -976,6 +976,8 @@
  "Это не код ответа. Попросите друга скопировать его ещё раз."},
 {"Opening the way to your friend... %d s",
  "Открываем путь к другу... %d с"},
+{"Set a room password first: over the internet, an open room can be joined by anyone. Leave and create the room with one.",
+ "Сначала задайте пароль комнаты: через интернет в открытую комнату может войти кто угодно. Выйдите и создайте комнату с паролем."},
 {"A direct connection probably won't work on this network: use Tailscale or the same Wi-Fi.",
  "Прямое соединение в этой сети, скорее всего, не заработает: используйте Tailscale или один и тот же Wi-Fi."},
 {"IPv6 address",

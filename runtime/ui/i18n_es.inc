@@ -992,6 +992,8 @@
  "Eso no es un código de respuesta. Pide a tu amigo que lo copie de nuevo."},
 {"Opening the way to your friend... %d s",
  "Abriendo el camino hacia tu amigo... %d s"},
+{"Set a room password first: over the internet, an open room can be joined by anyone. Leave and create the room with one.",
+ "Pon antes una contraseña a la sala: por internet, cualquiera puede entrar en una sala abierta. Sal y crea la sala con contraseña."},
 {"A direct connection probably won't work on this network: use Tailscale or the same Wi-Fi.",
  "Es probable que una conexión directa no funcione en esta red: usa Tailscale o el mismo Wi-Fi."},
 {"IPv6 address",

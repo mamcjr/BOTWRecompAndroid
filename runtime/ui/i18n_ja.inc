@@ -976,6 +976,8 @@
  "返信コードではありません。友だちにもう一度コピーしてもらってください。"},
 {"Opening the way to your friend... %d s",
  "友だちへの道を開いています... %d秒"},
+{"Set a room password first: over the internet, an open room can be joined by anyone. Leave and create the room with one.",
+ "先にルームのパスワードを設定してください。インターネットでは、パスワードのないルームには誰でも参加できます。退出して、パスワード付きで作り直してください。"},
 {"A direct connection probably won't work on this network: use Tailscale or the same Wi-Fi.",
  "このネットワークでは直接接続がおそらく機能しません。Tailscaleか同じWi-Fiを使ってください。"},
 {"IPv6 address",

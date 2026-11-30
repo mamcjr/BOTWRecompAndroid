@@ -976,6 +976,8 @@
  "응답 코드가 아닙니다. 친구에게 다시 복사해 달라고 하세요."},
 {"Opening the way to your friend... %d s",
  "친구에게 가는 길을 여는 중... %d초"},
+{"Set a room password first: over the internet, an open room can be joined by anyone. Leave and create the room with one.",
+ "먼저 방 비밀번호를 설정하세요. 인터넷에서는 비밀번호가 없는 방에 누구나 들어올 수 있습니다. 나간 뒤 비밀번호를 넣어 방을 다시 만드세요."},
 {"A direct connection probably won't work on this network: use Tailscale or the same Wi-Fi.",
  "이 네트워크에서는 직접 연결이 되지 않을 가능성이 큽니다. Tailscale이나 같은 Wi-Fi를 사용하세요."},
 {"IPv6 address",

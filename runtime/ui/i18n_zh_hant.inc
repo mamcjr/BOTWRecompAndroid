@@ -976,6 +976,8 @@
  "這不是回覆碼。請好友重新複製。"},
 {"Opening the way to your friend... %d s",
  "正在向好友打通路徑... %d 秒"},
+{"Set a room password first: over the internet, an open room can be joined by anyone. Leave and create the room with one.",
+ "請先設定房間密碼：透過網際網路，任何人都能加入沒有密碼的房間。請離開並建立有密碼的房間。"},
 {"A direct connection probably won't work on this network: use Tailscale or the same Wi-Fi.",
  "此網路上很可能無法直接連線：請使用 Tailscale 或同一個 Wi-Fi。"},
 {"IPv6 address",

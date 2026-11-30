@@ -976,6 +976,8 @@
  "Dit is geen antwoordcode. Vraag je vriend om hem opnieuw te kopiëren."},
 {"Opening the way to your friend... %d s",
  "De weg naar je vriend wordt geopend... %d s"},
+{"Set a room password first: over the internet, an open room can be joined by anyone. Leave and create the room with one.",
+ "Stel eerst een kamerwachtwoord in: via internet kan iedereen een open kamer binnenkomen. Verlaat de kamer en maak hem opnieuw met een wachtwoord."},
 {"A direct connection probably won't work on this network: use Tailscale or the same Wi-Fi.",
  "Een directe verbinding werkt op dit netwerk waarschijnlijk niet: gebruik Tailscale of hetzelfde wifi."},
 {"IPv6 address",

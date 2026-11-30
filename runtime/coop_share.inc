@@ -1133,7 +1133,8 @@ static void share_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
         uint16_t type;
         int len, origin = 0;
         uint8_t data[COOP_EVENT_DATA];
-        for (int i = 0; i < 8 && coop_net_next_event_from(&type, data, &len, &origin); i++) {
+        // (and until the flags have their baseline: one set before it showed as just turned on here, and went out again)
+        for (int i = 0; i < 8 && flag_n > 0 && coop_net_next_event_from(&type, data, &len, &origin); i++) {
             if (getenv("LARECOMP_COOP_EVLOG")) LOG("[coop] share: event type %u len %d from player %d\n", type, len, origin);
             share_event(c, type, data, len, origin);
             drops_event(c, type, data, len), story_event(c, type, data, len, origin);
