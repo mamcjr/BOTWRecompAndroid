@@ -110,7 +110,7 @@ static void touch_layout_draw(void) {
     bool direct = touch_cam_supported();
     if (drags && direct) {  // (hle/touch_cam.c)
         if (ImGui::Checkbox(tr("Direct camera"), &g_settings.touch_cam_direct)) settings_save();
-        hint("The camera follows the finger: how far it moves is how far the camera turns, with no delay or top speed. Off: "
+        hint("The camera follows the finger: how far it moves is how far the camera turns, with no acceleration or top speed. Off: "
              "the drag moves the right stick.");
         direct = g_settings.touch_cam_direct;
         float sx = g_settings.touch_cam_sens * 100, sy = g_settings.touch_cam_sens_y * 100;
