@@ -23,6 +23,8 @@
 //   SAVAGEWIND_COOP_GATE_LOCK=1     OFF by default: a tower pedestal stays frozen until every player of the area is near it
 //   SAVAGEWIND_COOP_SHRINEDOOR=0    no Open_DungeonNNN sharing (the flag, with players within the share radius)
 //   SAVAGEWIND_COOP_DOORSCENE=0, _DOORSTART=0, _RIDETOGETHER=0   the parts of GATE_ACT, one by one
+//   LARECOMP_COOP_NO_SHRINEBRING=1  off: one player riding into a shrine takes every other player of the overworld along (the
+//                                   user's wish, 2026-12-01): each is put on that elevator with the travel effect and rides too
 //
 // Not ported, and why:
 //  - story_hold (our game waits in a sleep loop for the other game to start the cutscene): it blocks the game thread and
@@ -98,6 +100,7 @@ static bool sdoor_on(void) { static int on = -1; return gate_on() && story_sw("S
 static bool sdoor_scene_on(void) { static int on = -1; return gate_act_on() && story_sw("SAVAGEWIND_COOP_DOORSCENE", &on, true); }
 static bool sdoor_start_on(void) { static int on = -1; return gate_act_on() && story_sw("SAVAGEWIND_COOP_DOORSTART", &on, true); }
 static bool ride_on(void) { static int on = -1; return gate_act_on() && story_sw("SAVAGEWIND_COOP_RIDETOGETHER", &on, true); }
+static bool bring_on(void) { static int off = -1; return gate_on() && !env_off_once("LARECOMP_COOP_NO_SHRINEBRING", &off); }
 
 static uint64_t story_mem;  // guest scratch: metadata 0x200, request 0x60, two names 0x80 each (reset on reboot)
 static uint64_t story_pinfo(void) {
@@ -250,6 +253,7 @@ static int gate_n;
 static CoopShrineRide ride_boarded;
 static struct { bool on; uint64_t until_ns; CoopShrineRide r; } ride_wait;  // a ride request that came during our scene
 static uint64_t ride_follow_ns;
+static struct { bool on; uint64_t until_ns, moved_ns; int moves; CoopShrineRide r; } ride_bring;  // we are being taken into a shrine
 static bool ride_riding;
 static struct { bool on; uint64_t until_ns; GateRide r; } gate_pending;     // a tower activation to follow once our scene ends
 static struct { bool on; uint64_t until_ns; GateLeave l; } leave_pending;
@@ -478,6 +482,7 @@ static void gate_forget(void) {
     gate_n = 0;
     ride_boarded.hash = 0;
     ride_follow_ns = 0, ride_riding = false, ride_wait.on = false, gate_pending.on = false;
+    ride_bring.on = false;
 }
 
 // Players in our area, within the share radius of `me`, fresh and in the world: how many, and which (a bit per player id)
@@ -763,7 +768,7 @@ static void ride_frame(uint32_t area, const float me[3], uint64_t now) {
             for (int pid = 0; pid < COOP_MAX_PLAYERS; pid++) {
                 if (!(peers >> pid & 1)) continue;
                 coop_net_view(pid);
-                bool aboard = ride_peer_on_deck(g, area);
+                bool aboard = ride_peer_on_deck(g, area) || bring_on();  // (bring: wherever it is in the overworld)
                 coop_net_view(-1);
                 if (aboard && coop_net_send_event_to(pid, COOP_EV_SHRINE_RIDE, &ride_boarded, sizeof ride_boarded)) sent++;
             }
@@ -782,6 +787,7 @@ static void ride_frame(uint32_t area, const float me[3], uint64_t now) {
     }
     ride_riding = riding;
 }
+static void bring_start(const CoopShrineRide *r, uint64_t now);
 static void ride_try(Cpu *c, const CoopShrineRide *r, bool late) {
     uint64_t now = plat_now_ns(), pi = story_pinfo();
     char area[96];
@@ -804,16 +810,67 @@ static void ride_try(Cpu *c, const CoopShrineRide *r, bool late) {
 // (a request that comes while a message / scene holds our Link waits up to SHRINE_RIDE_WAIT_NS and starts once he is free)
 static void ride_ev(Cpu *c, const uint8_t *data, int len) {
     uint64_t now = plat_now_ns();
-    if (len != (int)sizeof(CoopShrineRide) || now < ride_follow_ns || !ride_on() || !story_world()) return;
+    if (len != (int)sizeof(CoopShrineRide) || now < ride_follow_ns || !(ride_on() || bring_on()) || !story_world()) return;
     CoopShrineRide ride;
     memcpy(&ride, data, sizeof ride);
     if (!coop_shrine_ride_ok(&ride)) return;
+    if (bring_on()) {
+        if (!ride_bring.on && !ride_riding) bring_start(&ride, now);
+        return;
+    }
     if (share_paused() || framepace_in_event()) {
         ride_wait.on = true, ride_wait.until_ns = now + SHRINE_RIDE_WAIT_NS, ride_wait.r = ride;
         LOG("[coop] shrine: another player rides elevator %u; waiting for our message/scene to end\n", ride.hash);
         return;
     }
     ride_try(c, &ride, false);
+}
+// ---- brought along: put on the elevator the other player rides (held there until it is loaded here), then the same ride
+#define BRING_WAIT_NS 60000000000ull
+#define BRING_RIDE_NS 1500000000ull  // after the effect
+static void bring_start(const CoopShrineRide *r, uint64_t now) {
+    memset(&ride_bring, 0, sizeof ride_bring);
+    ride_bring.on = true, ride_bring.until_ns = now + BRING_WAIT_NS, ride_bring.r = *r;
+    LOG("[coop] shrine: another player enters a shrine (elevator %u at %.0f %.0f %.0f): we go along\n", r->hash, r->pos[0], r->pos[1], r->pos[2]);
+}
+static void bring_frame(Cpu *c, uint64_t now, uint64_t pinfo) {
+    if (!ride_bring.on) return;
+    char area[96];
+    share_area(area, sizeof area);
+    if (now > ride_bring.until_ns || strcmp(area, "MainField")) {
+        ride_bring.on = false;
+        LOG("[coop] shrine: not taken along (%s)\n", strcmp(area, "MainField") ? "not in the overworld" : "it took too long");
+        return;
+    }
+    uint64_t pa = LD64(pinfo + PINFO_PLAYER);
+    const char *as = in_window(pa) ? as_layer_name(as_layer_rec(pa, 0, 0)) : "";
+    if (share_paused() || framepace_in_event() || !story_world() || revive_holding() || !as[0]) return;
+    // (mounted: not while the horse or the cycle has our Link)
+    if (strstr(as, "Horse") || !strncmp(as, "Motorcycle", 10) || !strncmp(as, "WakeBoard", 9) || strstr(as, "Zora")) return;
+    const float *me = (const float *)(uintptr_t)(pinfo + PINFO_POS);
+    const typeof(gates[0]) *g = NULL;
+    for (int i = 0; i < gate_n && !g; i++)
+        if (!gates[i].tower && gates[i].hash == ride_bring.r.hash && gate_alive(&gates[i])) g = &gates[i];
+    bool there = g && ride_on_deck(g, me);
+    uint64_t cell = player_pos_cell(pinfo);
+    if (!there && cell && (!g || !ride_bring.moved_ns || now - ride_bring.moved_ns > 3000000000ull)) {
+        // (until the elevator is loaded here he is kept at its place every frame: the ground may not be there yet)
+        float to[3] = {ride_bring.r.pos[0], (g ? g->pos[1] : ride_bring.r.pos[1]) + 0.2f, ride_bring.r.pos[2]};
+        memcpy((void *)(uintptr_t)cell, to, 12);
+        if (!ride_bring.moved_ns || g) {
+            if (!ride_bring.moves++) LOG("[coop] shrine: put on elevator %u\n", ride_bring.r.hash);
+            ride_bring.moved_ns = now;
+        }
+        if (g) entry_mine();
+        if (ride_bring.moves > 6) ride_bring.until_ns = now;
+        return;
+    }
+    if (!there || now - ride_bring.moved_ns < BRING_RIDE_NS) {
+        if (there && !ride_bring.moved_ns) ride_bring.moved_ns = now;  // (he stood on it already)
+        return;
+    }
+    ride_bring.on = false;
+    ride_try(c, &ride_bring.r, true);
 }
 static void ride_wait_frame(Cpu *c, uint64_t now) {
     if (!ride_wait.on) return;
@@ -880,6 +937,7 @@ static void gate_frame(Cpu *c, uint64_t now, uint64_t pinfo, const float me[3]) 
     bool overworld = !strcmp(area, "MainField");
     uint64_t pa = LD64(pinfo + PINFO_PLAYER);
     if (gate_act_on()) gate_pending_frame(c, now, pinfo), ride_wait_frame(c, now), sdoor_check_frame(c, now);
+    if (bring_on()) bring_frame(c, now, pinfo);
     sdoor_watch(now, pinfo);
     if (!overworld || !coop_net_on()) return;
     if (now >= scan_ns) {
@@ -913,7 +971,7 @@ static void gate_frame(Cpu *c, uint64_t now, uint64_t pinfo, const float me[3]) 
                 sent ? ", the other players are told" : "");
         }
     }
-    if (ride_on()) ride_frame(here, me, now);
+    if (ride_on() || bring_on()) ride_frame(here, me, now);
 }
 
 // The reliable events of this file (share_frame's loop; game thread; the world is up). origin: who sent it (unused: every

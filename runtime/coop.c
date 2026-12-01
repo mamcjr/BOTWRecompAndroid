@@ -1165,6 +1165,7 @@ static void figure_animate(Cpu *c, int f, bool resync) {
 #include "coop_stasisfoe.inc"
 #include "coop_flame.inc"
 #include "coop_pvp.inc"
+#include "coop_spawned.inc"
 
 static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     net_frames++;

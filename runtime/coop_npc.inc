@@ -308,7 +308,7 @@ static void npc_follow(Cpu *c, struct Npc *n, uint64_t now, int idx) {
     const float *am = (const float *)(uintptr_t)(n->actor + ACTOR_MTX);
     if (!n->following) {
         if (now < n->fe.nowrap_ns) return;
-        uint64_t body = enemy_body(n->actor);
+        uint64_t body = enemy_body_ex(n->actor, false);  // (the first two paths only: as before the third was added)
         if (!follow_begin(&n->fe)) {  // (no delegate slot found: it keeps its own AI, asked again in 10 s)
             n->fe.nowrap_ns = now + 10000000000ull;
             return;

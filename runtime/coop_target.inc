@@ -5,6 +5,8 @@
 // to the guest's Link and swung at the host's (seen by the user on two phones, 2026-12-01). Now the side that runs it points it
 // at the figure of the player it picks; the copies on the other phones play the same, so there it faces that phone's Link, and
 // coop_pvp.inc (FOE_MELEE), coop_arrows.inc and coop_shots.inc hit that Link. Differs: the candidates are our figures (up to 3).
+// OFF unless SAVAGEWIND_COOP_ENEMY_TARGET=1: here the AI puts its own Link back as its target every frame and never turned to
+// the figure; coop_enemies.inc hands the enemy to the phone of the player it should fight instead (enemy_owner).
 static bool asleep_as(const char *as) { return !strcmp(as, "Hide") || strstr(as, "Sleep"); }
 static bool tgt_env(const char *name, int *cache) {
     if (*cache < 0) *cache = !(getenv(name) && !strcmp(getenv(name), "0"));
@@ -32,7 +34,7 @@ static bool obj_fig_alive(int f) {  // (the figure's actor is still the one we m
 #define TGT_HIT_NS 4000000000ull     // a hit counts this long for the choice
 static bool target_on(void) {
     static int on = -1;
-    if (on < 0) on = !(getenv("SAVAGEWIND_COOP_ENEMY_TARGET") && !strcmp(getenv("SAVAGEWIND_COOP_ENEMY_TARGET"), "0"));
+    if (on < 0) on = getenv("SAVAGEWIND_COOP_ENEMY_TARGET") && !strcmp(getenv("SAVAGEWIND_COOP_ENEMY_TARGET"), "1");
     return on;
 }
 // ---- threat score (2026-11-15: combat was too easy when an enemy could only pay attention to 1 player). The
@@ -306,8 +308,19 @@ static void enemy_target_frame(Cpu *c, Enemy *e, uint64_t now) {
     }
     // (SWITCHHOLD) the AI put its own target back and started an action at it: not turned in the middle of it
     if (switchhold_on() && committed_as(cur) && e->tgt_set_ns && now - e->tgt_set_ns < SWITCH_HOLD_MAX_NS) return;
+    uint64_t before = enemy_target_actor(e->actor);
     enemy_set_target(c, e->actor, tav);
     e->tgt_set_ns = now;
+    uint64_t after = enemy_target_actor(e->actor);
+    static int rblog = -1;
+    if (rblog < 0) rblog = getenv("LARECOMP_COOP_ENEMYPOS") != NULL;
+    if (rblog && now - e->tgt_log_ns > 2000000000ull) {
+        uint64_t u = LD64(e->actor + ENEMY_TARGET_LINK);
+        LOG("[coop] tgtset %u: before %llx after %llx want %llx, link unit %llx id %x (avatar unit %llx id %x, unit id %x) +c48 %llx\n", e->hash,
+            (unsigned long long)before, (unsigned long long)after, (unsigned long long)tav, (unsigned long long)u, LD32(e->actor + ENEMY_TARGET_LINK + 8),
+            (unsigned long long)LD64(tav + PROC_UNIT), LD32(tav + PROC_ID), in_window(LD64(tav + PROC_UNIT)) ? LD32(LD64(tav + PROC_UNIT) + UNIT_ID) : 0,
+            (unsigned long long)LD64(e->actor + 0xc48));
+    }
     if (now - e->tgt_log_ns > 2000000000ull) {
         e->tgt_log_ns = now;
         LOG("[coop] enemy %s %u now aims at the avatar (AS %s; the AI replaced it %u time(s) since the last line)\n",
