@@ -346,7 +346,8 @@ bool widescreen_in_menu(void) {
 // icon layout (ui/touch_controls.mm); the classic one stays in the menus
 bool widescreen_world_play(void) { return in_world() && !widescreen_in_menu(); }
 
-// The minimap's disc (vulkan/exec.c: its pane's shader) was drawn this frame or in the last few: the minimap is on screen.
+// The minimap's disc (vulkan/exec.c: its pane's shader), or the 3D map the Divine Beasts and Hyrule Castle have in its
+// place (hologram_pane), was drawn this frame or in the last few: the minimap is on screen.
 // A talk's answers sit where it would be (x 450, y -133 to -237) while it's hidden; moved up with it, they split (#200).
 void widescreen_minimap_seen(void) {
     extern uint64_t renderer_present_count(void);
