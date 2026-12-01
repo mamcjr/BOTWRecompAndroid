@@ -1414,6 +1414,8 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
 
 static atomic_uint_fast64_t world_ns;  // when our Link was last in a world (0: not in this boot)
 uint64_t rt_coop_world_ns(void) { return atomic_load_explicit(&world_ns, memory_order_relaxed); }
+static atomic_bool save_loaded;  // our Link is in a world (a save is loaded), also without the network (the menu: Create room)
+bool rt_coop_save_loaded(void) { return atomic_load_explicit(&save_loaded, memory_order_relaxed); }
 // Another scene is being loaded (into a shrine, out of it...): the game still has our Link and his old place for a while, but he
 // plays no AS any more. A figure made then kept the loading screen up for good (the S23 taken into a shrine the host was already
 // in, 2026-12-01; the reference had the same). Out of the world from the first frame without an AS or in another area until the
@@ -1442,10 +1444,14 @@ void rt_coop_frame(Cpu *c) {
         for (int i = 0; i < FIGURES; i++) fig[i].pid = -1;
         coop_net_init();  // (SAVAGEWIND_COOP_PORT / _PEER; nothing without them)
     }
-    if (!c || (!spawn && !coop_net_on()) || !code_matches()) return;
+    bool on = spawn || coop_net_on();
+    if (!c || (!on && !rt_coop_wanted()) || !code_matches()) return;
     float p[3];
     uint64_t pinfo = player_pos(p);
-    if (!pinfo || scene_loading(pinfo)) {  // (loading, or the title screen)
+    bool world = pinfo && !scene_loading(pinfo);
+    atomic_store_explicit(&save_loaded, world, memory_order_relaxed);
+    if (!on) return;
+    if (!world) {  // (loading, or the title screen)
         revive_world_gone(), map_not_in_world(), tags_store(NULL, 0), enemies_not_in_world(), share_not_in_world(), horse_not_in_world();
         arrows_not_in_world(), shots_not_in_world(), cop_not_in_world(), objects_not_in_world(), runes_not_in_world();
         drops_not_in_world(), story_not_in_world(), avx_not_in_world(), gbm_not_in_world(), cel_not_in_world();
@@ -1470,7 +1476,7 @@ void rt_coop_frame(Cpu *c) {
 
 RT_ON_RESET(coop_reset) {
     ccol_reset(), tgt_reset(), marks_reset();
-    atomic_store(&world_ns, 0);
+    atomic_store(&world_ns, 0), atomic_store(&save_loaded, false);
     memset(&p0, 0, sizeof p0);
     memset(fig, 0, sizeof fig);
     for (int i = 0; i < FIGURES; i++) fig[i].pid = -1;

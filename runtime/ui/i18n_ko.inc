@@ -841,6 +841,8 @@
  "먼저 닉네임을 입력하세요."},
 {"That nickname is already in use in the room. Pick another one.",
  "이 닉네임은 방에서 이미 사용 중입니다. 다른 닉네임을 고르세요."},
+{"Load your save first, then create the room.",
+ "먼저 세이브를 불러온 다음 방을 만드세요."},
 {"To play co-op, turn on Enable co-op and restart the game.",
  "협동 플레이를 하려면 '협동 플레이 사용'을 켜고 게임을 다시 시작하세요."},
 {"Create or join a room from this page once the game is running.",

@@ -841,6 +841,8 @@
  "請先輸入暱稱。"},
 {"That nickname is already in use in the room. Pick another one.",
  "該暱稱在房間中已被使用，請換一個。"},
+{"Load your save first, then create the room.",
+ "請先載入存檔，再建立房間。"},
 {"To play co-op, turn on Enable co-op and restart the game.",
  "要進行合作遊戲，請開啟「啟用合作模式」並重新啟動遊戲。"},
 {"Create or join a room from this page once the game is running.",

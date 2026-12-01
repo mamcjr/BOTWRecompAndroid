@@ -841,6 +841,8 @@
  "先にニックネームを入力してください。"},
 {"That nickname is already in use in the room. Pick another one.",
  "このニックネームはルームですでに使われています。別の名前にしてください。"},
+{"Load your save first, then create the room.",
+ "先にセーブデータをロードしてから、ルームを作成してください。"},
 {"To play co-op, turn on Enable co-op and restart the game.",
  "協力プレイで遊ぶには、「協力プレイを有効にする」をオンにしてゲームを再起動してください。"},
 {"Create or join a room from this page once the game is running.",

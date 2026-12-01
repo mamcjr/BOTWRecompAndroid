@@ -841,6 +841,8 @@
  "Gib zuerst einen Spitznamen ein."},
 {"That nickname is already in use in the room. Pick another one.",
  "Dieser Spitzname wird im Raum bereits verwendet. Wähle einen anderen."},
+{"Load your save first, then create the room.",
+ "Lade zuerst deinen Spielstand und erstelle dann den Raum."},
 {"To play co-op, turn on Enable co-op and restart the game.",
  "Um Koop zu spielen, aktiviere Koop aktivieren und starte das Spiel neu."},
 {"Create or join a room from this page once the game is running.",

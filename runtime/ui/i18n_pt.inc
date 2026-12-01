@@ -858,6 +858,8 @@
  "Digite um apelido primeiro."},
 {"That nickname is already in use in the room. Pick another one.",
  "Esse apelido já está em uso na sala. Escolha outro."},
+{"Load your save first, then create the room.",
+ "Carregue o seu save primeiro e depois crie a sala."},
 {"To play co-op, turn on Enable co-op and restart the game.",
  "Para jogar em co-op, ative Ativar co-op e reinicie o jogo."},
 {"Create or join a room from this page once the game is running.",

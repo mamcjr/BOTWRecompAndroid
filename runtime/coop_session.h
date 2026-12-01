@@ -88,6 +88,7 @@ uint8_t *fs_romfs_original(const char *path, size_t *size);
 void rt_request_reboot(int kind);
 int rt_game_version(void);
 bool rt_coop_wanted(void);
+bool rt_coop_save_loaded(void);   // coop.c: our Link is in a world (with the co-op prepared at this boot; the network on or off)
 uint64_t rt_coop_world_ns(void);  // coop.c: when our Link was last in a world (0: not in this boot)
 
 #ifdef __cplusplus

@@ -841,6 +841,8 @@
  "Typ eerst een bijnaam."},
 {"That nickname is already in use in the room. Pick another one.",
  "Die bijnaam is al in gebruik in de kamer. Kies een andere."},
+{"Load your save first, then create the room.",
+ "Laad eerst je opslagbestand en maak daarna de kamer."},
 {"To play co-op, turn on Enable co-op and restart the game.",
  "Zet Coöp inschakelen aan en start het spel opnieuw om coöp te spelen."},
 {"Create or join a room from this page once the game is running.",

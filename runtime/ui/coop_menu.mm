@@ -308,7 +308,11 @@ void do_join(void) {
     settings_save();
 }
 
+// A room is the world the host is in: not from the title screen
+bool can_host(void) { return rt_coop_save_loaded(); }
+
 void do_host(void) {
+    if (!can_host()) return say("Load your save first, then create the room.");
     char name[COOP_NAME_LEN];
     if (!clean_name(name)) return say("Type a nickname first.");
     // (the port checked here, before the network: the field keeps what was typed)
@@ -472,9 +476,10 @@ void create_section(void) {
              "Players need this password to join. Leave it empty and anyone who knows your address can join.",
              OPT_TEXT_PASSWORD);
     opt_group_end();
+    if (!can_host()) ui::notice("Load your save first, then create the room.");
     ui::actions_begin();
     ui::actions_next("Create room", ui::B_PRIMARY, ui::I_ARROW_RIGHT);
-    if (ui::button("Create room", ui::B_PRIMARY, ui::I_ARROW_RIGHT, true)) do_host();
+    if (ui::button("Create room", ui::B_PRIMARY, ui::I_ARROW_RIGHT, true, !can_host())) do_host();
     ui::actions_end();
 }
 

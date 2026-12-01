@@ -841,6 +841,8 @@
  "Scrivi prima un soprannome."},
 {"That nickname is already in use in the room. Pick another one.",
  "Questo soprannome è già in uso nella stanza. Scegline un altro."},
+{"Load your save first, then create the room.",
+ "Carica prima il tuo salvataggio, poi crea la stanza."},
 {"To play co-op, turn on Enable co-op and restart the game.",
  "Per giocare in cooperativa, attiva Attiva cooperativa e riavvia il gioco."},
 {"Create or join a room from this page once the game is running.",

@@ -841,6 +841,8 @@
  "Сначала введите ник."},
 {"That nickname is already in use in the room. Pick another one.",
  "Этот ник уже занят в комнате. Выберите другой."},
+{"Load your save first, then create the room.",
+ "Сначала загрузите сохранение, затем создайте комнату."},
 {"To play co-op, turn on Enable co-op and restart the game.",
  "Чтобы играть в кооперативе, включите «Включить кооператив» и перезапустите игру."},
 {"Create or join a room from this page once the game is running.",
