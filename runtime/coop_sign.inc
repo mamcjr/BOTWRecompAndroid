@@ -4,29 +4,20 @@
 // The chemical system (coop_lightning.inc: lightning_chem) keeps the next strike's target: +0x1b0, the chemical of a conducting
 // thing (a weapon, shield or bow on our Link's back or in his hand, a metal box), and how near the strike is: +0x194. The game
 // shows the sparks on it ("Chemical_LightningSign_OT" of the effect set "Chemical"). The sender compares the target with the
-// chemical of each thing our Link carries (CoopGear pad[1]: 0 none, else 1 + the nearness 0..254); the receiver plays the same
-// key on a model-less emitter (overlay: Dm_CoopFxSign) kept at that thing's puppet. LARECOMP_COOP_NO_SIGN=1: off.
-#define SIGN_ACTOR "Dm_CoopFxSign"
-#define SIGN_KEY "Chemical_LightningSign_OT"
+// chemical of each thing our Link carries (CoopGear pad[1]: 0 none, else 1 + how near the strike is, 0..254); the receiver shows
+// electricity at that thing's puppet. LARECOMP_COOP_NO_SIGN=1: off.
 #define SIGN_TARGET 0x1b0
 #define SIGN_NEAR 0x194
-#define SIGN_WARM_FRAMES 4
-#define SIGN_OFF_NS 400000000ull  // the sparks end this long after the last state that had them
+#define SIGN_LEFT 0.4f
+#define SIGN_OWN_KEY "ElectricShock"  // (of the figure's effect set: see sign_frame)
+#define SIGN_OFF_NS 250000000ull  // the sparks end this long after the last state that had them
 
-static struct { uint64_t actor, unit, h, seen_ns, retry_ns; uint32_t id; int frames, gear; } sign_fx[FIGURES];
+static struct { uint64_t actor, h, seen_ns, retry_ns; int gear; } sign_fx[FIGURES];  // (actor: the puppet they are on)
 
 static bool sign_on(void) {
     static int on = -1;
     if (on < 0) on = getenv("LARECOMP_COOP_NO_SIGN") == NULL;
     return on;
-}
-static bool sign_have(void) {
-    static int have = -1;
-    if (have < 0) {
-        have = sign_on() && in_table(gear_names, gear_count, SIGN_ACTOR);
-        LOG("[coop] sign: the sparks before lightning %s\n", have ? "shown (" SIGN_ACTOR ")" : "not shown");
-    }
-    return have > 0;
 }
 // (sender) gear actor: 0, or 1 + how near the strike on it is
 static uint8_t sign_read(Cpu *c, int k, uint64_t actor) {
@@ -44,52 +35,38 @@ static uint8_t sign_read(Cpu *c, int k, uint64_t actor) {
             (unsigned long long)mine, mine == target ? ": ours" : "");
     }
     if (mine != target) return 0;
-    if (!(near > 0)) near = 0;
-    return (uint8_t)(1 + (near > 1 ? 254 : (int)(near * 254)));
+    if (!(near > 0)) near = 0;  // (what is left of the ten seconds: 1 to 0; the game shows its sparks near the end)
+    return near > SIGN_LEFT ? 0 : (uint8_t)(1 + (int)((1 - near / SIGN_LEFT) * 254));
 }
 // (receiver) gear puppet k of figure f is up, its player's state says `v`
 static void sign_gear(int f, int k, uint8_t v) {
     if (!v || f < 0 || f >= FIGURES) return;
     sign_fx[f].seen_ns = plat_now_ns(), sign_fx[f].gear = k;
 }
-static bool sign_alive(int f) { return sign_fx[f].actor && obj_actor_alive(sign_fx[f].actor, sign_fx[f].unit, sign_fx[f].id); }
+// The game's own sparks (SIGN_KEY) are one shot of the world's own "Chemical" user, with its X / Y scale: fired on an emitter of ours
+// (Dm_CoopFxSign, overlay android-p7-2) the event is live and nothing is drawn (two phones, 2026-12-01). Shown instead: the
+// shock's sparks on the figure ("Chemical_Electricity", on the weapon or the figure, is live and not seen either).
 static void sign_frame(Cpu *c, uint64_t pinfo) {
-    if (!sign_have()) return;
+    if (!sign_on()) return;
     uint64_t now = plat_now_ns();
     for (int f = 0; f < FIGURES; f++) {
         bool want = sign_fx[f].seen_ns && now - sign_fx[f].seen_ns < SIGN_OFF_NS && fig[f].pid >= 0 && fig[f].o.actor;
-        if (sign_fx[f].actor && !sign_alive(f)) sign_fx[f].actor = 0, sign_fx[f].frames = 0;
-        if (!want) {
-            if (sign_fx[f].actor) {
-                avx_kill(c, sign_fx[f].h);
-                despawn_now(c, sign_fx[f].actor);
-                sign_fx[f].actor = 0, sign_fx[f].frames = 0;
-            }
-            continue;
-        }
         Pup *p = &fig[f].gear[sign_fx[f].gear];
-        if (!owned_alive(&p->o, pinfo)) continue;
-        const float *m = (const float *)(uintptr_t)(p->o.actor + ACTOR_MTX);
-        float pos[3] = {m[3], m[7], m[11]};
-        if (!sign_fx[f].actor) {
-            if (now < sign_fx[f].retry_ns || !runes_may_spawn(now)) continue;
-            sign_fx[f].retry_ns = now + 1000000000ull;
-            uint64_t a = spawn_now(c, SIGN_ACTOR, pos);
-            if (!a) continue;
-            sign_fx[f].actor = a, sign_fx[f].unit = LD64(a + PROC_UNIT), sign_fx[f].id = LD32(a + PROC_ID), sign_fx[f].frames = 0;
+        if (want) want = owned_alive(&p->o, pinfo);
+        if (want == (sign_fx[f].actor != 0) && (!want || sign_fx[f].actor == p->o.actor)) {
+            if (!want || avx_live(sign_fx[f].h) || now < sign_fx[f].retry_ns) continue;
         }
-        memcpy((void *)(uintptr_t)(sign_fx[f].actor + ACTOR_MTX), m, 48);
-        memcpy((void *)(uintptr_t)(sign_fx[f].actor + ACTOR_MTX2), m, 48);
-        if (++sign_fx[f].frames < SIGN_WARM_FRAMES) continue;
+        if (sign_fx[f].actor) avx_kill(c, sign_fx[f].h);
+        sign_fx[f].actor = 0;
+        if (!want) continue;
         if (!sign_fx[f].h) sign_fx[f].h = (uint64_t)(uintptr_t)hle_alloc(0x20);
-        if (!sign_fx[f].h || (sign_fx[f].frames > SIGN_WARM_FRAMES && (avx_live(sign_fx[f].h) || sign_fx[f].frames % 15))) continue;
-        bool first = sign_fx[f].frames == SIGN_WARM_FRAMES;
+        if (!sign_fx[f].h) continue;
         memset((void *)(uintptr_t)sign_fx[f].h, 0, 0x20);
-        bool ok = avx_event_h(c, sign_fx[f].actor, SIGN_KEY, 0, sign_fx[f].h);
-        if (first) ok |= avx_event(c, sign_fx[f].actor, SIGN_KEY, 1);
+        sign_fx[f].actor = p->o.actor, sign_fx[f].retry_ns = now + 700000000ull;
+        bool ok = avx_event_h(c, fig[f].o.actor, SIGN_OWN_KEY, 0, sign_fx[f].h);
         static unsigned said;
         if (said++ < 40)
-            LOG("[coop] sign: player %d's gear %d sparks: %s%s\n", fig[f].pid, sign_fx[f].gear, ok ? "fired" : "no effect set",
+            LOG("[coop] sign: player %d's gear %d sparks: %s%s\n", fig[f].pid, sign_fx[f].gear, ok ? "on the figure" : "no effect set",
                 avx_live(sign_fx[f].h) ? ", live" : "");
     }
 }
