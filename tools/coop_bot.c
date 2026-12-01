@@ -850,6 +850,13 @@ int main(int argc, char **argv) {
             s.pos[0] += dx, s.pos[2] += dz;
             s.weather = 0, s.moon_day = COOP_MOON_DAY_UNKNOWN, s.bloodmoon = 0;  // (only the host's count)
             memset(&s.stasisfx, 0, sizeof s.stasisfx);
+            // (COOP_STASISFOE=HASH: the bot's Stasis holds that enemy for 5 s of every 12: coop_stasisfoe.inc)
+            const char *sfoe = getenv("COOP_STASISFOE");
+            double sf = now_s() - start;
+            if (sfoe && sf > 4 && fmod(sf - 4, 12) < 5) {
+                s.stasisfx.hash = (uint32_t)strtoul(sfoe, NULL, 0), s.stasisfx.serial = (uint16_t)(1 + (int)((sf - 4) / 12));
+                s.stasisfx.foe_ticks = (uint8_t)(150 - (int)(fmod(sf - 4, 12) * 30));
+            }
             coop_net_set_local(&s);
             if (hist_tree[j]) coop_net_set_astree(&hist_t[j]);
             if (horse_as > 0) bot_horse(&s, horse_as);
