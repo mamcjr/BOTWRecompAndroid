@@ -2074,6 +2074,7 @@ static bool g_home_bg;  // the app is in the background (the carousel's timer wa
 
 // A big action of the start screen: the approved icon, a name over a line of description, an arrow. kind 0 PLAY, 1
 // SETTINGS, 2 SET UP GAME FILES.
+static int g_home_left_frame = -1;  // the frame one of the home's buttons (PLAY, Settings, Set up) had the cursor
 static bool home_button(const char *id, int kind, ui::SheikahIcon ic, const char *name, const char *desc, bool enabled,
                         float w) {
     using namespace ui;
@@ -2096,6 +2097,7 @@ static bool home_button(const char *id, int kind, ui::SheikahIcon ic, const char
     bool hit = ImGui::InvisibleButton("##home", ImVec2(w, h), ImGuiButtonFlags_EnableNav);
     ImGui::PopStyleColor();
     bool foc = nav_focused(), held = ImGui::IsItemActive();
+    if (ImGui::IsItemFocused()) g_home_left_frame = ImGui::GetFrameCount();
     bool hov = ImGui::IsItemHovered() && ImGui::GetIO().MouseSource == ImGuiMouseSource_Mouse;
     ImGui::EndDisabled();
     ImGui::PopID();
@@ -2176,6 +2178,11 @@ static void home_carousel(ImVec2 p, float w, bool draw_only_measure, float *out_
     // the slide: one link over its whole area
     ImGui::SetCursorScreenPos(a);
     ImGui::PushID("carousel");
+    // Up and down between the buttons on the left stay there: to ImGui the tall card beside them is nearer than the
+    // button above (up on Settings went to the card, PLAY could not be reached; the user, 2026-12-01)
+    ImGuiContext &gc = *ImGui::GetCurrentContext();
+    ImGui::PushItemFlag(ImGuiItemFlags_NoNav, g_home_left_frame == ImGui::GetFrameCount() && gc.NavMoveScoringItems &&
+                                                  (gc.NavMoveDir == ImGuiDir_Up || gc.NavMoveDir == ImGuiDir_Down));
     ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);
     bool open = ImGui::InvisibleButton("##slide", ImVec2(w, main_h), ImGuiButtonFlags_EnableNav);
     ImGui::PopStyleColor();
@@ -2274,6 +2281,7 @@ static void home_carousel(ImVec2 p, float w, bool draw_only_measure, float *out_
         icon(dl, I_ARROW_RIGHT, ImVec2(x + 24 * k, ny + 24 * k), 18);
     }
     dl->AddRect(a, b, UI_RGBA(0xC7, 0xC6, 0xA6, 0x38), 16 * k, 0, fmaxf(1, k));
+    ImGui::PopItemFlag();
     ImGui::PopID();
     // the timer: one, 5 s from the last change; it doesn't run while waiting (it starts over when it may again)
     bool waits = n < 2 || paused || touching || focus_in || g_home_bg || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
