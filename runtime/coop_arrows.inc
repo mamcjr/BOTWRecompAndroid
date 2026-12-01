@@ -649,6 +649,7 @@ static void arrow_foe_hit_ev(const CoopAreaFx *e, int origin) {
     float from[3] = {e->pos[0] - e->dir[0] * 2, e->pos[1], e->pos[2] - e->dir[2] * 2};
     if (proj_guarded(pa, from)) {
         LOG("[coop] arrows: blocked the %s with the shield\n", what);
+        pvp_guard_fx_req(from);
         return;
     }
     int life = (int)LD32(pa + PROJ_LIFE), level = e->flags == COOP_ARROW_BOMB ? 2 : 1;

@@ -119,7 +119,8 @@ int main(int argc, char **argv) {
     check("LinkTarget params", lt && !strcmp(pstr(lt, "GParamUser") ?: "", "Dm_CoopLinkE") &&
                                    !strcmp(pstr(lt, "ProfileUser") ?: "", "NPC") &&
                                    !strcmp(pstr(lt, "ModelUser") ?: "", "CoopLink") &&
-                                   !strcmp(pstr(lt, "ElinkUser") ?: "", "Dummy") && !strcmp(pstr(lt, "ASUser") ?: "", "CoopLink"));
+                                   !strcmp(pstr(lt, "ElinkUser") ?: "", "Player_GameRom") &&
+                                   !strcmp(pstr(lt, "SlinkUser") ?: "", "GameROMPlayer") && !strcmp(pstr(lt, "ASUser") ?: "", "CoopLink"));
     check("GParam parses", aamp_file(&pack, "Actor/GeneralParamList/Dm_CoopLinkE.bgparamlist", &gp));
     AampObj *ev = aamp_obj_get(&gp.root, botw_name_hash("Event"));
     check("GParam Event.VisibleOffActor1 empty", ev && pstr(ev, "VisibleOffActor1") && !*pstr(ev, "VisibleOffActor1"));
@@ -225,7 +226,8 @@ int main(int argc, char **argv) {
                   !strcmp(byml_hash_get(me, "profile")->v.str, "NPC") && !strcmp(byml_hash_get(me, "bfres")->v.str, "Link") &&
                   !strcmp(byml_hash_get(me, "mainModel")->v.str, "Link"));
         check("entry traverseDist float 99999", tr && tr->type == BYML_FLOAT && tr->v.f == 99999.0f);
-        check("entry has no elink", byml_hash_get(me, "elink") == NULL);
+        BymlNode *mel = byml_hash_get(me, "elink"), *msl = byml_hash_get(me, "slink");
+        check("entry has the player's elink / slink", mel && msl && !strcmp(mel->v.str, "Player_GameRom") && !strcmp(msl->v.str, "GameROMPlayer"));
         int si = -1, pl = -1;
         for (int i = 0; acts && i < acts->v.arr.n; i++) {
             BymlNode *s = byml_hash_get(&acts->v.arr.items[i], "name");
@@ -483,7 +485,7 @@ int main(int argc, char **argv) {
               sarc_find(&gp2, "Actor/ModelList/PlayerStole2.bmodellist") && sarc_find(&gp2, "Actor/ASList/DemoDummy.baslist"));
 
         // ActorInfo: Dm_CoopW_* instSize = max(stole, real weapon) x 3; the glider keeps stole's model and elink
-        int found = 0, bad = 0, si2 = -1;
+        int found = 0, bad = 0, si2 = -1, fx = 0;
         for (int k = 0; acts && k < acts->v.arr.n; k++) {
             BymlNode *x = byml_hash_get(&acts->v.arr.items[k], "name");
             if (x && !strcmp(x->v.str, "Dm_PlayerStole2")) si2 = k;
@@ -518,8 +520,10 @@ int main(int argc, char **argv) {
                 if (!byml_hash_get(me2, "elink") ||
                     strcmp(byml_hash_get(me2, "bfres")->v.str, byml_hash_get(stole_e, "bfres")->v.str))
                     bad++;
-            } else if (byml_hash_get(me2, "elink")) {
-                bad++;
+            } else if (byml_hash_get(me2, "elink")) {  // (melee weapons keep theirs: trails, flames)
+                const char *w = nm->v.str + 9;
+                if (strncmp(w, "Sword_", 6) && strncmp(w, "Lsword_", 7) && strncmp(w, "Spear_", 6)) bad++;
+                else fx++;
             }
             uint32_t c = botw_name_hash(nm->v.str);
             bool in_h = false;
@@ -529,7 +533,8 @@ int main(int argc, char **argv) {
             }
             if (!in_h) bad++;
         }
-        printf("  ActorInfo gear entries: %d (bad %d)\n", found, bad);
+        printf("  ActorInfo gear entries: %d (bad %d, %d with an effect set)\n", found, bad, fx);
+        check("melee weapons keep their effect set", fx > 50);
         check("ActorInfo has an entry per gear puppet with right fields", found == lines && bad == 0);
         aamp_free(&sk), aamp_free(&sm), aamp_free(&sg), aamp_free(&gk);
         sarc_free(&sp), sarc_free(&gp2), free(sraw), free(sz), free(graw), free(gz);

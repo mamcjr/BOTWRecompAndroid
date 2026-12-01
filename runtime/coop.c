@@ -817,12 +817,19 @@ static void outfit_apply(Cpu *c, int f) {  // (body shown, then each piece hides
 static void horse_drop(Cpu *c, int f, uint64_t pinfo);
 static void ragdoll_drop(int f);
 static void stasisfx_drop(Cpu *c, int f);
+static void flame_drop(Cpu *c, int f);
+static void pvp_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin);
+static void pvp_guard_fx_req(const float from[3]);
+static void pvp_frame(Cpu *c, uint64_t pinfo, const float me[3]);
+static void pvp_not_in_world(void);
+static void pvp_reset(void);
 static void avsnd_drop(Cpu *c, int f, uint64_t pinfo);
 static void mounts_drop(Cpu *c, int f, uint64_t pinfo);
 static void pups_drop(Cpu *c, int f, uint64_t pinfo) {
     avx_drop(c, f, pinfo);
     ragdoll_drop(f);
     stasisfx_drop(c, f);
+    flame_drop(c, f);
     avsnd_drop(c, f, pinfo);
     mounts_drop(c, f, pinfo);
     horse_drop(c, f, pinfo);
@@ -1151,6 +1158,9 @@ static void figure_animate(Cpu *c, int f, bool resync) {
 #include "coop_stasisfx.inc"
 #include "coop_avsnd.inc"
 #include "coop_mounts.inc"
+#include "coop_stasisfoe.inc"
+#include "coop_flame.inc"
+#include "coop_pvp.inc"
 
 static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     net_frames++;
@@ -1179,6 +1189,8 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     if (in_window(pa)) avx_publish(c, pa, &s);
     s.flags |= celem_link_flags(pa);  // (coop_elem.inc: our Link's status for the others)
     stasisfx_publish(c, &s);
+    stasisfoe_publish(c, &s);
+    flame_publish(c, &s);
     coop_net_set_local(&s);
     astree_send(pinfo);
     rg_publish(c, pinfo);
@@ -1267,6 +1279,7 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
         figure_animate(c, f, resync);
         avx_frame(c, f, pinfo);
         celem_avatar(c, f, &r);
+        flame_frame(c, f, &r, pinfo);
         ragdoll_frame(c, f, pinfo);
         stasisfx_frame(c, f, pinfo);
         avsnd_frame(c, f, pinfo);
@@ -1274,7 +1287,9 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     beast_frame(c), gyro_frame(c);
     switches_frame(c, pinfo), water_frame(c, pinfo);      // (after the figures: doors read their AS)
     objects_frame(c, pinfo, p), runes_frame(c, pinfo, p);
+    sfoe_frame(c);
     arrows_frame(c, pinfo, p), shots_frame(c, pinfo, p);  // (after the figures: they are the targets)
+    pvp_frame(c, pinfo, p);
     gbm_frame(c, pinfo, p), cel_frame(c, pinfo, p);       // (Guardian beams, elemental status: coop_beams.inc, coop_elem.inc)
     trees_frame(c, pinfo, p), grass_frame(c, pinfo), coopfire_frame(c, pinfo), gusts_frame(c, pinfo, p);
     tags_frame(pinfo);
@@ -1316,6 +1331,7 @@ void rt_coop_frame(Cpu *c) {
         drops_not_in_world(), story_not_in_world(), avx_not_in_world(), gbm_not_in_world(), cel_not_in_world();
         trees_not_in_world(), grass_not_in_world(), cfire_not_in_world(), gusts_not_in_world();
         beast_not_in_world(), gyro_not_in_world(), weather_hold_not_in_world();
+        stasisfoe_not_in_world(), flame_not_in_world(), pvp_not_in_world();
         ragdoll_not_in_world(), stasisfx_not_in_world(), avsnd_not_in_world(), mounts_not_in_world();
         if (coop_net_on()) coop_net_set_hour(-1);
         return;
@@ -1344,5 +1360,6 @@ RT_ON_RESET(coop_reset) {
     drops_reset(), story_reset(), avx_reset(), gbm_reset(), cel_reset();
     trees_reset(), grass_reset(), cfire_reset(), gusts_reset();
     beast_reset(), castle_reset(), gyro_reset(), lightning_reset();
+    stasisfoe_reset(), flame_reset(), pvp_reset();
     ragdoll_reset(), stasisfx_reset(), avsnd_reset(), mounts_reset();
 }

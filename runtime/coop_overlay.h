@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define COOP_OVERLAY_VERSION "android-p5-2"  // (p4-1: horse puppets Dm_CoopH_*, projectile / prop puppets, weapon and enemy power tables; p5-1: held items; p5-2: the other mounts)
+#define COOP_OVERLAY_VERSION "android-p5-2"  // (p4-1: horse puppets Dm_CoopH_*, projectile / prop puppets, weapon and enemy power tables; p5-1: held items; p5-2: the other mounts, the ears table, effect and sound sets on the avatar and the weapons)
 
 // Reads one RomFS file by path ("Pack/TitleBG.pack"); returns malloc'd bytes (*n) or NULL.
 typedef uint8_t *(*CoopRomRead)(void *ud, const char *path, size_t *n);

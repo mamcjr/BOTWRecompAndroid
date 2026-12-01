@@ -6,6 +6,7 @@
 
 #include <errno.h>
 #include <stdarg.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -180,7 +181,10 @@ static bool file_exists(const char *dir, const char *rel) {
 #define F_ARM "coop_armor.txt"
 #define F_GEAR "coop_gear.txt"
 #define F_HORSE "coop_horse.txt"
+#define AVATAR_ELINK "Player_GameRom"  // (the player's own effect and sound sets: splashes, dust, voice...)
+#define AVATAR_SLINK "GameROMPlayer"
 #define F_WPOWER "coop_weapon_power.txt"
+#define F_EARS "coop_ear_rotate.txt"
 #define F_EPOWER "coop_enemy_power.txt"
 #define F_VER "coop_overlay_version.txt"
 
@@ -196,7 +200,7 @@ bool coop_overlay_ready(const char *out_dir) {
     if (strcmp(buf, COOP_OVERLAY_VERSION "\n")) return false;
     return file_exists(out_dir, F_PACK) && file_exists(out_dir, F_INFO) && file_exists(out_dir, F_RSTB) &&
            file_exists(out_dir, F_TREE) && file_exists(out_dir, F_STR) && file_exists(out_dir, F_ARM) && file_exists(out_dir, F_GEAR) &&
-           file_exists(out_dir, F_HORSE) && file_exists(out_dir, F_WPOWER) && file_exists(out_dir, F_EPOWER);
+           file_exists(out_dir, F_HORSE) && file_exists(out_dir, F_WPOWER) && file_exists(out_dir, F_EPOWER) && file_exists(out_dir, F_EARS);
 }
 
 // ------------------------------------------------------------------ AAMP helpers
@@ -269,7 +273,8 @@ static bool make_pack(Err *e, SarcArchive *player, SarcArchive *stole, SarcArchi
     if (!aamp_from_sarc(e, stole, "Actor/ActorLink/Dm_PlayerStole2.bxml", &link)) goto done;
     AampObj *t = need_obj(e, &link.root, "LinkTarget");
     if (!t || !set_str(e, t, "GParamUser", ACTOR_NAME) || !set_str(e, t, "ProfileUser", "NPC") ||
-        !set_str(e, t, "ModelUser", MODEL_USER) || !set_str(e, t, "ElinkUser", "Dummy") || !set_str(e, t, "ASUser", "CoopLink"))
+        !set_str(e, t, "ModelUser", MODEL_USER) || !set_str(e, t, "ElinkUser", AVATAR_ELINK) || !set_str(e, t, "SlinkUser", AVATAR_SLINK) ||
+        !set_str(e, t, "ASUser", "CoopLink"))
         goto done;
 
     // GeneralParamList
@@ -498,7 +503,8 @@ done:
 // ------------------------------------------------------------------ puppets
 // An actor this overlay adds: the avatar (index 0 of the list make_actorinfo returns) and one puppet per armor.
 // gear: a weapon / shield / bow / slate / glider puppet (no player AS); keep_model: the glider, which keeps Dm_PlayerStole2's model.
-typedef struct { char name[96], folder[96], unit[96], real[96], model_user[96]; bool gear, keep_model, horse; } Puppet;  // (horse: real = the horse actor)
+// elink / slink: the effect and sound sets the puppet keeps ("": none)
+typedef struct { char name[96], folder[96], unit[96], real[96], model_user[96], elink[64], slink[64]; bool gear, keep_model, horse; } Puppet;  // (horse: real = the horse actor)
 
 static int puppet_cmp(const void *a, const void *b) {
     const Puppet *x = a, *y = b;
@@ -694,6 +700,11 @@ static bool make_actorinfo(Err *e, const uint8_t *src, size_t n, Puppet **list_o
         puppet_set(np_, pn, bf, mm, nm);
         snprintf(np_->model_user, sizeof np_->model_user, "%s", mu);
         np_->gear = true;
+        // a melee weapon keeps its effect set (trails, flames), every weapon its sound set (swings)
+        const char *el = node_str(a, "elink"), *sl = node_str(a, "slink");
+        bool melee = !strncmp(nm + 7, "Sword_", 6) || !strncmp(nm + 7, "Lsword_", 7) || !strncmp(nm + 7, "Spear_", 6);
+        if (melee && el && strcmp(el, "Dummy")) snprintf(np_->elink, sizeof np_->elink, "%s", el);
+        if (sl && strcmp(sl, "Dummy")) snprintf(np_->slink, sizeof np_->slink, "%s", sl);
     }
     // what the player can hold from the pouch (fruit, ore, meat, monster parts...): Dm_CoopW_<actor name> (coop_avatar.inc)
     for (int i = 0; i < acts->v.arr.n; i++) {
@@ -754,6 +765,10 @@ static bool make_actorinfo(Err *e, const uint8_t *src, size_t n, Puppet **list_o
         // 86728 x 3 ran out with three avatars up: an AS node allocation got a null block, host and guest crashed
         // together, 2026-11-28)
         puppet_set(&list[0], ACTOR_NAME, "Link", "Link", "GameROMPlayer");
+        int gp = find_actor(acts, "GameROMPlayer");
+        const char *pe = gp >= 0 ? node_str(&acts->v.arr.items[gp], "elink") : NULL, *ps = gp >= 0 ? node_str(&acts->v.arr.items[gp], "slink") : NULL;
+        if (pe) snprintf(list[0].elink, sizeof list[0].elink, "%s", pe);
+        if (ps) snprintf(list[0].slink, sizeof list[0].slink, "%s", ps);
     }
 
     for (int pi = 0; pi < cnt; pi++) {
@@ -800,6 +815,11 @@ static bool make_actorinfo(Err *e, const uint8_t *src, size_t n, Puppet **list_o
             }
         }
         if (!p->keep_model) byml_hash_remove(&entry, "elink");  // (the glider keeps the paraglider's effect set and model)
+        if ((p->elink[0] && !byml_hash_set_string(&entry, "elink", p->elink)) || (p->slink[0] && !byml_hash_set_string(&entry, "slink", p->slink))) {
+            byml_node_free(&entry);
+            fail(e, "out of memory");
+            goto done;
+        }
         if (!byml_hash_set_string(&entry, "name", p->name) || !byml_hash_set_float(&entry, "traverseDist", 99999.0f) ||
             !byml_hash_set_string(&entry, "profile", "NPC") ||
             (!p->keep_model && (!byml_hash_set_string(&entry, "bfres", p->folder) ||
@@ -877,7 +897,8 @@ static bool make_puppet(Err *e, SarcArchive *stole, AampList *slots, const Puppe
     if (!aamp_from_sarc(e, stole, "Actor/ActorLink/Dm_PlayerStole2.bxml", &link)) goto done;
     AampObj *t = need_obj(e, &link.root, "LinkTarget");
     if (!t || !set_str(e, t, "GParamUser", p->name) || !set_str(e, t, "ProfileUser", "NPC")) goto done;
-    if (!p->keep_model && (!set_str(e, t, "ModelUser", model_user) || !set_str(e, t, "ElinkUser", "Dummy"))) goto done;
+    if (!p->keep_model && (!set_str(e, t, "ModelUser", model_user) || !set_str(e, t, "ElinkUser", p->elink[0] ? p->elink : "Dummy"))) goto done;
+    if (p->slink[0] && !set_str(e, t, "SlinkUser", p->slink)) goto done;
     if (!p->gear && !set_str(e, t, "ASUser", "CoopArmor")) goto done;  // (gear keeps stole's ASUser: DemoDummy)
     if (!aamp_from_sarc(e, stole, "Actor/GeneralParamList/Dm_PlayerStole2.bgparamlist", &gparam)) goto done;
     if (!p->keep_model) {
@@ -1284,6 +1305,44 @@ static bool write_powers(Err *e, CoopRomRead read, void *ud, const char *out_dir
     return ok;
 }
 
+// "<head armor> x y z": how a hood folds Link's ears (ArmorHead.EarRotate, degrees; runtime/coop_avatar.inc avx_ears_load)
+static bool write_ears(Err *e, CoopRomRead read, void *ud, const char *out_dir, const Puppet *pups, int npups) {
+    size_t cap = 64, at = 0;
+    char *buf = malloc(cap);
+    if (!buf) return fail(e, "out of memory");
+    for (int i = 0; i < npups; i++) {
+        const char *nm = pups[i].real;
+        if (pups[i].horse || pups[i].gear || strncmp(nm, "Armor_", 6) || !strstr(nm, "_Head")) continue;
+        RomPack p;
+        bool oom = false;
+        if (rom_pack_open(read, ud, nm, &p)) {
+            for (int k = 0; k < p.a.count; k++) {
+                SarcFile *f = &p.a.files[k];
+                if (strncmp(f->name, "Actor/GeneralParamList/", 23)) continue;
+                Aamp a = {0};
+                if (aamp_read(f->data, f->size, &a)) {
+                    AampObj *o = aamp_obj_get(&a.root, botw_name_hash("ArmorHead"));
+                    AampParam *r = o ? aamp_param_get(o, botw_name_hash("EarRotate")) : NULL;
+                    float v[3] = {0, 0, 0};
+                    if (r && r->type == AAMP_VEC3 && r->data && r->size >= 12) memcpy(v, r->data, 12);
+                    if (isfinite(v[0]) && isfinite(v[1]) && isfinite(v[2]) && fabsf(v[0]) + fabsf(v[1]) + fabsf(v[2]) > 0.01f) {
+                        char *nb = at + strlen(nm) + 64 > cap ? realloc(buf, cap = cap * 2 + strlen(nm) + 64) : buf;
+                        if (nb) buf = nb, at += (size_t)snprintf(buf + at, cap - at, "%s %g %g %g\n", nm, v[0], v[1], v[2]);
+                        else oom = true;
+                    }
+                }
+                aamp_free(&a);
+                break;
+            }
+        }
+        rom_pack_close(&p);
+        if (oom) { free(buf); return fail(e, "out of memory"); }
+    }
+    bool ok = write_file(e, out_dir, F_EARS, (const uint8_t *)buf, at);
+    free(buf);
+    return ok;
+}
+
 // ------------------------------------------------------------------ build
 bool coop_overlay_build(CoopRomRead read, void *ud, const char *out_dir, char *why, size_t why_size) {
     Err er = {why, why_size}, *e = &er;
@@ -1408,7 +1467,8 @@ bool coop_overlay_build(CoopRomRead read, void *ud, const char *out_dir, char *w
         free(hn);
         if (!w) goto done;
     }
-    if (!write_powers(e, read, ud, out_dir, F_WPOWER, &weapons) || !write_powers(e, read, ud, out_dir, F_EPOWER, &enemies)) goto done;
+    if (!write_powers(e, read, ud, out_dir, F_WPOWER, &weapons) || !write_powers(e, read, ud, out_dir, F_EPOWER, &enemies) ||
+        !write_ears(e, read, ud, out_dir, pups, npups)) goto done;
     for (int gear = 0; gear < 2; gear++) {  // coop_armor.txt / coop_gear.txt: the puppet names, sorted (the runtime checks a name is here)
         size_t cap = 64;
         for (int i = 1; i < npups; i++) cap += strlen(pups[i].name) + 1;
