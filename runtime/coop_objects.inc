@@ -336,7 +336,8 @@ static bool obj_near_any(const struct ObjNear *nr, const float me[3], const floa
 }
 
 // ---- the tables
-#define BRK_NEAR_M 40.0f           // a vanish this close to a player is a break (unloads happen far away)
+#define BRK_NEAR_M 28.0f           // a vanish this close to OUR Link is a break (an ore unloaded at 33 m, 2026-12-01; the others'
+                                   // breaks come from their own games)
 #define BRK_WAIT_NS 250000000ull   // a vanish is sent after this (a load in between drops it)
 #define BRK_MASS 6                 // more vanishes than this within the wait: a load, nothing sent
 #define BRK_KILL_NS 1500000000ull  // the game's break did not remove our copy by then: delete it
@@ -505,7 +506,7 @@ static void brk_frame(Cpu *c, uint64_t now, const float me[3], const struct ObjN
     for (int i = 0; i < brk_n; i++) {
         struct Brk *b = &brks[i];
         if (!brk_alive(b)) {
-            if (b->hash && !b->kill_ns && obj_near_any(nr, me, b->pos, BRK_NEAR_M))
+            if (b->hash && !b->kill_ns && obj_dist(me, b->pos) < BRK_NEAR_M)
                 brk_vanished(b->hash, 0, b->name, b->pos, now, "gone");
             brks[i--] = brks[--brk_n];
         } else if (b->kill_ns && paused) {  // (the game's own break waits for its clock)
@@ -693,7 +694,7 @@ static void objects_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
             // break did it (kill_ns), not a copy in another player's hands, and not a copy our following drove while our
             // Link was away from it (our physics, not a break by our player).
             bool fresh = now - o->last_ns < 500000000ull && now - o->found_ns > 1000000000ull;
-            bool near = obj_near_any(&nr, me, o->last, BRK_NEAR_M);
+            bool near = obj_dist(me, o->last) < BRK_NEAR_M;
             bool released = obj_carry_on() && o->released_ns && now - o->released_ns < OBJ_GONE_NS;
             bool driven = o->driven_ns && now - o->driven_ns < 500000000ull && obj_dist(o->last, me) > 4.0f;
             bool theirs_held = o->held_ns && now - o->held_ns < 500000000ull;

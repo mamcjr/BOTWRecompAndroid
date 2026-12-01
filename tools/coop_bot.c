@@ -23,6 +23,8 @@
 //                phone sends, appended to FILE (raw type, length, data), and prints it
 //     -p FILE    plays a recording back: each acquisition once, when the phone's Link is within 30 m of where it was got
 //                (same area): the phone sets the flag, opens the chest and gets the items. -w and -p can be used together.
+//     -a FILE    records every reliable event the phone sends (any type) with its time; -b FILE plays them back as the bot's own,
+//                at the same pace, 5 s after it connected (a fresh start of the same save sees what it did done by the other)
 //   coop_bot -D [-t SECONDS]: only listens for LAN room beacons (default 5 s) and prints the rooms it hears (one line a
 //     second); exit code 0 when at least one was heard, 1 otherwise.
 // A guest whose name another player in the room already uses is refused by the host: the bot prints the reason and
@@ -506,14 +508,49 @@ static void bot_objects(void) {
     coop_net_set_objects(out, o);
 }
 
+// -a / -b: every event, raw: {double time, u16 type, u16 length, data}
+static FILE *all_rec, *all_play;
+static void bot_play_all(void) {
+    static double t0, first;
+    static struct { double t; uint16_t type, len; uint8_t data[COOP_EVENT_DATA]; } e;
+    static bool have;
+    static int sent, refused;
+    if (!all_play || coop_net_partner_id() < 0) return;
+    double t = now_s();
+    if (!t0) t0 = t + 5;
+    while (t >= t0) {
+        if (!have) {
+            if (fread(&e.t, 8, 1, all_play) != 1 || fread(&e.type, 2, 1, all_play) != 1 || fread(&e.len, 2, 1, all_play) != 1 ||
+                e.len > COOP_EVENT_DATA || fread(e.data, 1, e.len, all_play) != e.len) {
+                printf("coop_bot: played %d events (%d not sent)\n", sent, refused), fflush(stdout);
+                fclose(all_play), all_play = NULL;
+                return;
+            }
+            have = true;
+            if (!first) first = e.t;
+        }
+        if (t - t0 < e.t - first) return;
+        bool ok = coop_net_send_event(e.type, e.data, e.len);
+        ok ? sent++ : refused++;
+        printf("coop_bot: played event %u (%u bytes)%s\n", e.type, e.len, ok ? "" : " (not sent)"), fflush(stdout);
+        have = false;
+    }
+}
 static void bot_share(void) {
     static double next;
     uint16_t type;
     int len, origin;
     uint8_t data[COOP_EVENT_DATA];
-    if (!share_rec && !share_play && !mirror) return;
+    bot_play_all();
+    if (!share_rec && !share_play && !mirror && !all_rec) return;
     while (coop_net_next_event_from(&type, data, &len, &origin)) {
         if (mirror) mirror_event(type, data, len);
+        if (all_rec) {
+            double t = now_s();
+            uint16_t l = (uint16_t)len;
+            fwrite(&t, 8, 1, all_rec), fwrite(&type, 2, 1, all_rec), fwrite(&l, 2, 1, all_rec), fwrite(data, 1, l, all_rec), fflush(all_rec);
+            printf("coop_bot: event %u (%d bytes) from player %d\n", type, len, origin), fflush(stdout);
+        }
         if (type == COOP_EV_WORLD && len == (int)sizeof(CoopEvWorld)) {
             CoopEvWorld w;
             memcpy(&w, data, sizeof w);
@@ -667,6 +704,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-W")) host_weather = atoi(v);
         else if (!strcmp(a, "-w")) rec_path = v;
         else if (!strcmp(a, "-p")) play_path = v;
+        else if (!strcmp(a, "-a")) all_rec = fopen(v, "wb");
+        else if (!strcmp(a, "-b")) all_play = fopen(v, "rb");
         else if (!strcmp(a, "-M")) mirror = atoi(v) != 0;
         else if (!strcmp(a, "-g")) arrow_hit = atoi(v);
         else if (!strcmp(a, "-J")) horse_as = atoi(v);

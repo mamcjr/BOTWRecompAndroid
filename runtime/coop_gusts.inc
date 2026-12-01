@@ -41,7 +41,7 @@ static int cfb_c = -1, cgust_c = -1;
 static bool cfb_on(void) { return cop_on("SAVAGEWIND_COOP_FARBREAK", &cfb_c) && objects_on() && brk_on(); }
 static bool cgust_on(void) { return cop_on("SAVAGEWIND_COOP_RAFTGUST", &cgust_c) && objects_on(); }
 
-static struct { uint32_t hash; uint64_t at_ns; } cfb_set[CFB_SET];
+static struct { uint32_t hash; uint64_t at_ns; bool mine; } cfb_set[CFB_SET];  // (mine: broken in our own game)
 static int cfb_set_n, cfb_head;
 static struct CfbW {
     uint64_t actor, unit, first_ns, seen_ns;
@@ -71,9 +71,16 @@ static void cfb_add(uint32_t hash, const char *name, const char *why) {
     uint64_t now = plat_now_ns();
     for (int i = 0; i < cfb_set_n; i++)
         if (cfb_set[i].hash == hash) { cfb_set[i].at_ns = now; return; }
+    bool mine = strstr(why, "here") != NULL;
     int k = cfb_set_n < CFB_SET ? cfb_set_n++ : (cfb_head++ % CFB_SET);
-    cfb_set[k].hash = hash, cfb_set[k].at_ns = now;
+    cfb_set[k].hash = hash, cfb_set[k].at_ns = now, cfb_set[k].mine = mine;
     LOG("[coop] farbreak: %s %u remembered (%s; %d remembered)\n", name, hash, why, cfb_set_n);
+}
+// Ours is back (the game made it again, or it had only been unloaded): not removed, and not remembered any more
+static bool cfb_mine_back(uint32_t h) {
+    for (int i = 0; i < cfb_set_n; i++)
+        if (cfb_set[i].hash == h && cfb_set[i].mine) return cfb_set[i].hash = 0, true;
+    return false;
 }
 static void cfb_quiet(uint32_t hash) {
     for (int i = 0; i < cfbw_n; i++)
@@ -167,6 +174,10 @@ static void cfb_frame(Cpu *c, uint64_t now, uint32_t here, const float me[3]) {
             continue;
         }
         if (w->hash && now - w->first_ns > 500000000ull && cfb_has(w->hash)) {
+            if (cfb_mine_back(w->hash)) {
+                LOG("[coop] farbreak: %s %u, broken here, is back: left\n", w->name, w->hash);
+                continue;
+            }
             LOG("[coop] farbreak: %s %u was broken in the other game: removed here, silently (no drops)\n", w->name, w->hash);
             uint64_t a = w->actor;
             uint32_t h = w->hash;
