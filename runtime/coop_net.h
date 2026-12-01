@@ -25,8 +25,9 @@ typedef struct {
 #define COOP_HELD_ITEMS 5
 #define COOP_CARRY_BOX "CarryBox"
 typedef struct {
-    char name[32];  // actor name ("Item_Fruit_A"), same rules as CoopGear.name; "" = none
+    char name[28];  // actor name ("Item_Fruit_A"; the longest has 27 letters), same rules as CoopGear.name; "" = none
     float pos[3];   // finite, |x| < 5
+    float scale;    // (101) the game shrinks what is held: its actor's scale, 0 < x <= 4 (0: 1)
 } CoopHeldItem;
 
 // (66) HashId and lock serial name the frozen object in the sender's area.

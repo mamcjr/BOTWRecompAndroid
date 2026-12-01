@@ -49,7 +49,7 @@ typedef int CoopSocket;
 #include "rt.h"
 
 #define COOP_MAGIC 0x4f435753u  // "SWCO"
-#define COOP_VERSION 100 // 4: session identity and reciprocal acknowledgement; 5: enemy positions; 6: enemy AS; 7: body pos+rot;
+#define COOP_VERSION 101 // 101: held items' scale (in the name's last 4 bytes); 4: session identity and reciprocal acknowledgement; 5: enemy positions; 6: enemy AS; 7: body pos+rot;
                         // 8: sword attack anims; 9: enemy ownership flags; 10: hour of day;
                         // 11: weapon name in the state packet; 12: run-time enemies (names), reliable events;
                         // 13: world events carry their area; 14: shared physics objects (branch coop) / the avatar's
@@ -295,7 +295,7 @@ static bool gear_ok(const CoopGear *g) {
     return true;
 }
 static bool held_ok(const CoopHeldItem *h) {
-    if (!weapon_name_ok(h->name)) return false;
+    if (!memchr(h->name, 0, sizeof h->name) || !weapon_name_ok(h->name) || !(h->scale >= 0 && h->scale <= 4)) return false;
     for (int i = 0; i < 3; i++)
         if (!isfinite(h->pos[i]) || fabsf(h->pos[i]) > 5) return false;
     return true;

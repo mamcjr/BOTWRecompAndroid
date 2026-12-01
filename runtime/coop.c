@@ -52,6 +52,7 @@
 #define A_MAP_NAME 0x7001dae3d8ull
 #define ACTOR_MTX 0x398
 #define ACTOR_MTX2 0x3d0
+#define ACTOR_SCALE 0x418  // (three floats)
 #define PINFO_POS 0x88
 #define PINFO_PLAYER 0x60
 // P2: the other player's Link (Dm_CoopLinkE, runtime/coop_overlay.c builds it from the player's files at boot).

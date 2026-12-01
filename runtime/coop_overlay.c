@@ -687,6 +687,20 @@ static bool make_actorinfo(Err *e, const uint8_t *src, size_t n, Puppet **list_o
         snprintf(np_->model_user, sizeof np_->model_user, "%s", mu);
         np_->gear = true;
     }
+    // what the player can hold from the pouch (fruit, ore, meat, monster parts...): Dm_CoopW_<actor name> (coop_avatar.inc)
+    for (int i = 0; i < acts->v.arr.n; i++) {
+        BymlNode *a = &acts->v.arr.items[i];
+        const char *nm = node_str(a, "name"), *pr = node_str(a, "profile"), *bf = node_str(a, "bfres"), *mm = node_str(a, "mainModel");
+        if (!nm || !pr || !bf || !mm || !*bf || !*mm || strncmp(nm, "Item_", 5) || strcmp(pr, "Item") || strlen(nm) > 31) continue;
+        Puppet *np_ = puppet_push(&list, &cnt, &cap);
+        if (!np_) { fail(e, "out of memory"); goto done; }
+        char pn[96], mu[96];
+        snprintf(pn, sizeof pn, "Dm_CoopW_%s", nm);
+        snprintf(mu, sizeof mu, "CoopW_%s", nm);
+        puppet_set(np_, pn, bf, mm, "");
+        snprintf(np_->model_user, sizeof np_->model_user, "%s", mu);
+        np_->gear = true;
+    }
     {
         static const char *const extra[][5] = {  // name, folder, unit, real actor, model user ("" keep_model: the glider)
             {"Dm_CoopSword", "Weapon_Sword_001", "Weapon_Sword_001", "Weapon_Sword_001", "CoopSword"},

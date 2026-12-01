@@ -681,6 +681,11 @@ static void avx_carry_publish(Cpu *c, uint64_t pa, CoopState *s) {
     if (!AVX_ON("HELDITEMS")) return;
     uint64_t carried = LD64(pa + 0x88);
     if (!in_window(carried) || !in_window(carried + 0x500) || LD8(carried + PROC_STATE) == 3) { avx_held_n = 0, avx_held_box = 0; return; }
+    static uint64_t carried_said;
+    if (carried != carried_said) {
+        carried_said = carried;
+        LOG("[coop] avatar: our Link carries %.40s\n", (const char *)(uintptr_t)(carried + 0x1c));
+    }
     if (strncmp((const char *)(uintptr_t)(carried + 0x1c), COOP_CARRY_BOX, sizeof COOP_CARRY_BOX)) return;
     float inv[12];
     if (!bone_have[COOP_BONE_SPINE_2] || !mtx_inv(bone_now[COOP_BONE_SPINE_2], inv)) return;
@@ -704,6 +709,8 @@ static void avx_carry_publish(Cpu *c, uint64_t pa, CoopState *s) {
         if (!isfinite(q[0] + q[1] + q[2]) || fabsf(q[0]) >= 5 || fabsf(q[1]) >= 5 || fabsf(q[2]) >= 5) continue;
         snprintf(s->held[i].name, sizeof s->held[i].name, "%s", avx_held_tx[i].name);
         memcpy(s->held[i].pos, q, sizeof q);
+        float sc = avx_f32(avx_held_tx[i].actor + ACTOR_SCALE);  // (an amber in the hands: 0.41)
+        s->held[i].scale = sc > 0 && sc <= 4 ? sc : 1;
     }
 }
 
@@ -736,7 +743,7 @@ static void avx_held_frame(AvCtx *x, AvFig *a) {
         Pup *p = &a->held[i];
         char want[48] = "";
         if (ok && x->r.held[i].name[0]) {
-            snprintf(want, sizeof want, "Dm_CoopW_%.31s", x->r.held[i].name);
+            snprintf(want, sizeof want, "Dm_CoopW_%.27s", x->r.held[i].name);
             if (!(astree_names_load() && in_table(gear_names, gear_count, want))) {
                 if (said++ < 20) LOG("[coop] avatar: no puppet %s for a held item (the overlay lacks it)\n", want);
                 want[0] = 0;
@@ -752,6 +759,8 @@ static void avx_held_frame(AvCtx *x, AvFig *a) {
         memcpy(m, bw, sizeof m);
         const float *q = x->r.held[i].pos;
         for (int r = 0; r < 3; r++) m[r * 4 + 3] = bw[r * 4] * q[0] + bw[r * 4 + 1] * q[1] + bw[r * 4 + 2] * q[2] + bw[r * 4 + 3];
+        float sc = x->r.held[i].scale > 0 ? x->r.held[i].scale : 1, sv[3] = {sc, sc, sc};
+        memcpy((void *)(uintptr_t)(p->o.actor + ACTOR_SCALE), sv, sizeof sv);
         memcpy((void *)(uintptr_t)(p->o.actor + ACTOR_MTX), m, sizeof m);
         memcpy((void *)(uintptr_t)(p->o.actor + ACTOR_MTX2), m, sizeof m);
     }

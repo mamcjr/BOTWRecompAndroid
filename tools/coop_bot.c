@@ -398,6 +398,35 @@ static void bot_ice(int follow, double every) {
     gone = t + every / 2;
     printf("coop_bot: ice block%s\n", coop_net_send_event(COOP_EV_ICE, &ice, sizeof ice) ? "" : " (not sent)"), fflush(stdout);
 }
+// COOP_SWITCH=HASH: a floor switch the bot stands on for 10 s of every 20; COOP_SWITCHHIT=HASH: a hit switch (crystal) it
+// turns on and off, every 8 s (coop_switches.inc's events 5 and 6, in the copied player's area)
+static void bot_switches(int follow) {
+    static double next_step, next_hit, start;
+    static bool pressed, hit;
+    const char *step = getenv("COOP_SWITCH"), *hits = getenv("COOP_SWITCHHIT");
+    if (!step && !hits) return;
+    CoopState r;
+    double age = 0, t = now_s();
+    coop_net_view(follow);
+    bool ok = coop_net_get_remote(&r, &age) && age < 2;
+    coop_net_view(-1);
+    if (!ok || coop_net_my_id() < 0) return;
+    if (!start) start = t, next_hit = t + 8;
+    struct { uint32_t hash, area; uint8_t on, pad[3]; } e = {0, r.area, 0, {0}};
+    bool down = fmod(t - start, 20) < 10;
+    if (step && (down != pressed || (down && t >= next_step))) {
+        e.hash = (uint32_t)strtoul(step, NULL, 0), e.on = down;
+        bool sent = coop_net_send_event(5, &e, sizeof e);
+        if (down != pressed) printf("coop_bot: switch %u %s%s\n", e.hash, down ? "pressed" : "released", sent ? "" : " (not sent)"), fflush(stdout);
+        pressed = down, next_step = t + 2;
+    }
+    if (hits && t >= next_hit) {
+        hit = !hit, next_hit = t + 8;
+        e.hash = (uint32_t)strtoul(hits, NULL, 0), e.on = hit;
+        bool sent = coop_net_send_event(6, &e, sizeof e);
+        printf("coop_bot: hit switch %u %s%s\n", e.hash, hit ? "on" : "off", sent ? "" : " (not sent)"), fflush(stdout);
+    }
+}
 static void bot_own_object(int follow, uint32_t hash) {
     static float base[3];
     static bool have;
@@ -752,6 +781,7 @@ int main(int argc, char **argv) {
         if (arrow_hit > 0 && !host_port) bot_arrow_hit(follow, arrow_hit);
         if (objects && !host_port) bot_objects();
         if (own_hash && !host_port) bot_own_object(follow, own_hash);
+        if (!host_port) bot_switches(follow);
         if (ice_every > 0 && !host_port) bot_ice(follow, ice_every);
         bot_internet(host_port != NULL, now_s() - start);
         if (!bot_session(host_port != NULL, leave_s, earn, now_s() - start, &exit_code)) break;
