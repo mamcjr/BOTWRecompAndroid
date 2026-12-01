@@ -18,7 +18,7 @@
 //    cutscene: framepace_in_event) never follows: its NPC runs its own AI, so talking, shops, quest choices and cutscenes
 //    stay each player's own. Nothing of a conversation is sent.
 // Wire: no change. Our NPCs ride in the enemy packet's entries (hash = the NPC's map HashId, damage 0), after the real
-// enemies, at most NPC_SEND_MAX of them and only in the packet's COOP_ENEMY_MAX slots the enemies left free; they are looked
+// enemies, at most NPC_SEND_MAX of them, in turns in the packet's slots (coop_net.c enemy_view); they are looked
 // up by HashId only, so the enemy code never sees them (its table has Enemy_* actors).
 // Not synced: run-time NPCs (no HashId), story NPCs (the old man, Great Fairies, Koroks, Hestu, Sidon, Kass, Yiga in
 // disguise, NPCs under attack, the escort Goron, the shrine monk, minigame hosts), dialogue, shops, quest flags, rupees.
@@ -34,8 +34,8 @@
 // Needs the shared enemies on (the packet and the swap's registration are theirs). LARECOMP_COOP_NPCLOG=1: a status line
 // every 5 s.
 // Integration (see the report): npc_frame(...) in enemies_frame before the packet is closed; npc_publish() after enemies_frame.
-#define NPC_SYNC_MAX 16
-#define NPC_SEND_MAX 10
+#define NPC_SYNC_MAX 24
+#define NPC_SEND_MAX 24
 #define NPC_RADIUS 60.0f
 #define NPC_KEEP_R (NPC_RADIUS + 15.0f)  // a known NPC stays tracked up to this (no drop / re-track at the edge)
 #define NPC_TALK_R 4.0f                  // our player this close: our NPC runs its own AI (talk, shop)
@@ -44,8 +44,8 @@
                                          // made players walking together flip the owner every few seconds, and each new
                                          // owner's AI walked the NPC off on its own schedule)
 #define NPC_HOLD_NS 10000000000ull
-#define NPC_SCAN_NS 2000000000ull
-#define NPC_MAX_AGE 1.0                  // s: an older position and the copy runs its own AI again
+#define NPC_SCAN_NS 1000000000ull
+#define NPC_MAX_AGE 2.0                  // s: an older position and the copy runs its own AI again
 
 static bool npc_on(void) {
     static int on = -1;

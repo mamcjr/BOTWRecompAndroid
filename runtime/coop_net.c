@@ -945,7 +945,20 @@ bool coop_net_on(void) { return running && !refuse_pending; }
 
 static CoopEnemyDamage local_enemies[COOP_ENEMY_LOCAL_MAX];  // (n6: the host's list may be longer than a packet)
 static uint16_t enemy_generation;
-static int local_enemy_count;
+static int local_enemy_count, local_enemy_fixed;
+// (lock held) our list in the order this packet takes it: the fixed ones, then the others from where the last one stopped
+static int enemy_view(CoopEnemyDamage *v, unsigned turn) {
+    int n = local_enemy_count, keep = local_enemy_fixed < n ? local_enemy_fixed : n;
+    if (n <= COOP_ENEMY_MAX || keep == n) {
+        memcpy(v, local_enemies, sizeof *v * (size_t)n);
+        return n;
+    }
+    if (keep > COOP_ENEMY_MAX - COOP_ENEMY_TURNS) keep = COOP_ENEMY_MAX - COOP_ENEMY_TURNS;
+    int rest = n - keep, from = (int)(turn * (unsigned)(COOP_ENEMY_MAX - keep) % (unsigned)rest);
+    memcpy(v, local_enemies, sizeof *v * (size_t)keep);
+    for (int i = 0; i < rest; i++) v[keep + i] = local_enemies[keep + (from + i) % rest];
+    return n;
+}
 static float local_hour = -1, remote_hour = -1;  // hour of day (enemy packet), -1: unknown
 static uint64_t remote_hour_ns;
 static CoopSpawnName local_names[COOP_SPAWN_NAMES];
@@ -1323,15 +1336,17 @@ bool coop_net_remote_hour(float *hour, double *age_s) {
     return ok;
 }
 
-void coop_net_set_enemies(const CoopEnemyDamage *e, int n) {
+void coop_net_set_enemies_turns(const CoopEnemyDamage *e, int n, int fixed) {
     if (n < 0) n = 0;
     if (n > COOP_ENEMY_LOCAL_MAX) n = COOP_ENEMY_LOCAL_MAX;
+    if (fixed < 0) fixed = 0;
+    if (fixed > n) fixed = n;
     pthread_mutex_lock(&lock);
-    if (!host_mode && n > COOP_ENEMY_MAX) n = COOP_ENEMY_MAX;  // (a guest's list is its packet)
     memcpy(local_enemies, e, sizeof *e * (size_t)n);
-    local_enemy_count = n;
+    local_enemy_count = n, local_enemy_fixed = fixed;
     pthread_mutex_unlock(&lock);
 }
+void coop_net_set_enemies(const CoopEnemyDamage *e, int n) { coop_net_set_enemies_turns(e, n, n); }
 
 bool coop_net_is_host(void) { return running && host_mode; }
 
@@ -2195,10 +2210,13 @@ static bool other_world_guest(int g) {  // (lock held) another world guest than 
 static void build_enemies_for(int g, CoopEnemyPacket *q, uint64_t now) {
     q->count = 0;
     bool pick = enemypick_on() && other_world_guest(g);
-    int n_local = pick ? local_enemy_count : (local_enemy_count < COOP_ENEMY_MAX ? local_enemy_count : COOP_ENEMY_MAX);
+    static unsigned turn[COOP_MAX_PLAYERS];
+    CoopEnemyDamage view[COOP_ENEMY_LOCAL_MAX];
+    int n_view = enemy_view(view, turn[g]++);
+    int n_local = pick ? n_view : (n_view < COOP_ENEMY_MAX ? n_view : COOP_ENEMY_MAX);
     for (int pass = pick ? 0 : 1; pass < 2; pass++)
     for (int i = 0; i < n_local && q->count < COOP_ENEMY_MAX; i++) {
-        CoopEnemyDamage o = local_enemies[i];
+        CoopEnemyDamage o = view[i];
         if (pick) {  // (pass 0: what g has loaded or runs; pass 1: the rest)
             int ow = (int)((o.flags & COOP_ENEMY_OWNER_MASK) >> COOP_ENEMY_OWNER_SHIFT);
             bool g_has = ow == g || link_loaded(g, o.hash, now);
@@ -3272,7 +3290,12 @@ static void send_local(uint32_t *seq) {
     ep.session = local_session; ep.echo = peer_session;
     ep.count = (uint8_t)(local_enemy_count < COOP_ENEMY_MAX ? local_enemy_count : COOP_ENEMY_MAX);
     ep.hour = local_hour;
-    memcpy(ep.e, local_enemies, sizeof ep.e);
+    {
+        static unsigned turn;
+        CoopEnemyDamage view[COOP_ENEMY_LOCAL_MAX];
+        int nv = enemy_view(view, turn++);
+        memcpy(ep.e, view, sizeof *view * (size_t)(nv < COOP_ENEMY_MAX ? nv : COOP_ENEMY_MAX));
+    }
     memcpy(ep.names, local_names, sizeof ep.names);
     if (host_mode && partner_pid > 0) build_enemies_for(partner_pid, &ep, now_ns);  // (58: the others' damage added...)
     else for (int i = 0; i < ep.count; i++) ep.e[i].flags &= ~(COOP_ENEMY_OWNER_MASK | COOP_ENEMY_COPY);

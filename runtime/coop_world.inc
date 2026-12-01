@@ -6,7 +6,9 @@
 //
 // Time: every player publishes its hour (the enemy datagram's `hour`); a guest more than TIME_DRIFT off the host's sets
 // its clock to the host's, through the time manager's mNewTime (the game applies it on its next update - what
-// hle/benchmark.c uses). LARECOMP_COOP_NO_TIME: off.
+// hle/benchmark.c uses). Less than that, but more than TIME_NEAR, is taken up in steps of at most TIME_STEP every 2 s, in the
+// clock itself (no time jump for the game): townspeople go by it, and 10 minutes apart they stood elsewhere (two phones,
+// 2026-12-01). LARECOMP_COOP_NO_TIME: off.
 // Weather: the host sends its overworld weather (the world manager's current-weather getter, the forecast of its climate
 // and four-hour slot unless something overrides it); a guest in the overworld asks for the same weather with the game's
 // own temporary override (type, blend, a short timer refreshed every frame - native weather comes back when it stops),
@@ -26,6 +28,8 @@
 #define TM_TIME 0xb8                          // 0..360 = 24 h
 #define TM_NEW_TIME 0xc0                      // -1: none; the next update takes it
 #define TIME_DRIFT 0.25f                      // hours (15 game minutes)
+#define TIME_NEAR 0.02f                       // (1.2 game minutes)
+#define TIME_STEP 0.07f
 
 static uint64_t world_mgr(void) {
     uint64_t wm = LD64(G(A_WORLD_MGR));
@@ -52,6 +56,7 @@ static bool env_off_once(const char *name, int *cache) {  // (LARECOMP_COOP_NO_x
 }
 
 // ---- time
+static bool load_on;
 static void time_frame(void) {
     static int off = -1;
     static uint64_t next_ns;
@@ -69,7 +74,16 @@ static void time_frame(void) {
     if (!coop_net_remote_hour(&theirs, &age) || age > 2.0 || theirs < 0) return;
     float d = fabsf(theirs - hour);
     if (d > 12) d = 24 - d;  // (around midnight)
-    if (d <= TIME_DRIFT) return;
+    if (d <= TIME_DRIFT) {
+        theirs += (float)age / 60.0f;  // (a second is a game minute)
+        float diff = theirs - hour;
+        // (not around midnight: a day must not begin twice)
+        if (hour < 0.2f || hour > 23.8f || theirs < 0.2f || theirs > 23.8f || fabsf(diff) <= TIME_NEAR || load_on) return;
+        if (diff > TIME_STEP) diff = TIME_STEP;
+        if (diff < -TIME_STEP) diff = -TIME_STEP;
+        *(volatile float *)(uintptr_t)(tm + TM_TIME) = (hour + diff) * 15;
+        return;
+    }
     *(volatile float *)(uintptr_t)(tm + TM_NEW_TIME) = (theirs >= 24 ? 0 : theirs) * 15;
     if (logs++ < 20) LOG("[coop] time: %.2f h -> the host's %.2f h\n", hour, theirs);
 }

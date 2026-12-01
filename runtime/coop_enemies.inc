@@ -46,7 +46,7 @@
 #define ENEMY_TABLE 256
 #define ENEMY_HURT_FIRST_NS 5000000000ull  // enemies our player hurt this recently go first in the packet
 #define ENEMY_KEEP_SLOTS 3                 // packet slots kept for unloaded enemies we hurt (their totals)
-#define ANIMAL_SLOTS 5                     // packet slots animals may take before the townspeople
+#define ANIMAL_SLOTS 16                    // animals sent (in turns with the townspeople)
 #define ENEMY_SETTLE_NS 3000000000ull      // the world must have been up this long before actors are touched
 #define WARM_NS 1500000000ull              // a fresh copy runs its own AI this long before it follows (its AI must have run)
 #define OWNER_MARGIN 6.0f                  // the guest takes an enemy when its Link is this much nearer than the host's
@@ -65,7 +65,7 @@
 #define DELEGATE_FROM 0x180                // where in the actor its job delegates are looked for
 #define DELEGATE_TO 0x800
 #define DELEGATE_SLOTS 16
-#define FOLLOW_MAX 32
+#define FOLLOW_MAX 64
 
 // The six per-actor jobs that are not the AI job: wrapped (through their delegate slots) for a following actor
 static const uint64_t thaw_jobs[] = {0x700151f090ull, 0x700151f8ecull, 0x700151fdb4ull,
@@ -580,7 +580,7 @@ static void enemy_owner(Cpu *c, Enemy *e, uint64_t now) {
     if (!coop_net_is_host()) {  // guest: ours when the host says so, or when the host does not have it
         bool known = coop_net_remote_enemy_flags(e->hash, &flags, &age);
         bool theirs = (flags & COOP_ENEMY_LOADED) && !(flags & COOP_ENEMY_GUEST_RUNS);
-        bool host_runs = known && age < ENEMY_FOLLOW_MAX_AGE && theirs;
+        bool host_runs = known && age < (e->animal ? 2.0 : ENEMY_FOLLOW_MAX_AGE) && theirs;
         // (3+ players: a copy we follow stays followed while its entry is missing from the host's packet for up to 3 s;
         // the reference's test had two runners for a moment at every gap)
         uint32_t others = coop_net_players(5.0);
@@ -1087,7 +1087,8 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
         else e->tgt_partner = false;
         e->seen_ns = now;
     }
-    // What goes into the packet (COOP_ENEMY_MAX entries; the host's list up to COOP_ENEMY_LOCAL_MAX), in this order:
+    // What goes into the packet (COOP_ENEMY_MAX entries; the list up to COOP_ENEMY_LOCAL_MAX: the enemies in every packet, the
+    // townspeople, the animals and the host's other enemies in turns: coop_net.c enemy_view), in this order:
     //  1. enemies our player hurt in the last 5 s (loaded or not: a kill must reach the other side even when the dead
     //     enemy is already gone here);
     //  2. the loaded ones, the ones we run first, then nearest first - leaving ENEMY_KEEP_SLOTS free while there are
@@ -1098,7 +1099,7 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
     static float dist[ENEMY_TABLE];
     static bool sent[ENEMY_TABLE];
     static int rotate;
-    int n = 0, picked = 0, beasts = 0;  // (animals: at most ANIMAL_SLOTS before the townspeople have had their turn)
+    int n = 0, picked = 0, fixed = 0;
     memset(sent, 0, sizeof sent);
     CoopEnemyDamage out[COOP_ENEMY_LOCAL_MAX];
     for (int i = 0; i < enemy_count && picked < COOP_ENEMY_MAX; i++)
@@ -1121,7 +1122,7 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
             order[k] = i;
         }
     for (int j = 0; j < n && picked < loaded_max; j++) {
-        if (enemies[order[j]].animal && dist[order[j]] >= 200000.0f && beasts++ >= ANIMAL_SLOTS) break;  // (animals come last)
+        if (dist[order[j]] >= 200000.0f) break;  // (animals come last)
         enemy_entry(c, &enemies[order[j]], &out[picked++]);
         sent[order[j]] = true;
     }
@@ -1137,9 +1138,11 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
             enemy_entry(c, &enemies[order[j]], &out[picked++]);
             sent[order[j]] = true;
         }
-    picked += npc_frame(c, pinfo, me, out + picked, COOP_ENEMY_MAX - picked);
-    for (int j = 0; j < n && picked < COOP_ENEMY_MAX; j++)
+    fixed = picked;
+    picked += npc_frame(c, pinfo, me, out + picked, COOP_ENEMY_LOCAL_MAX - picked);
+    for (int j = 0, beasts = 0; j < n && picked < COOP_ENEMY_LOCAL_MAX && beasts < ANIMAL_SLOTS; j++)
         if (!sent[order[j]]) {
+            beasts += enemies[order[j]].animal;
             enemy_entry(c, &enemies[order[j]], &out[picked++]);
             sent[order[j]] = true;
         }
@@ -1155,7 +1158,7 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
                 sent[j] = true;
             }
     }
-    coop_net_set_enemies(out, picked);
+    coop_net_set_enemies_turns(out, picked, fixed);
     // For the job threads: the followers, with what a put-back needs
     pub_begin();
     int f = 0;
