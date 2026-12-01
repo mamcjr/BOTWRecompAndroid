@@ -4,8 +4,8 @@
 //
 // Ported: dropped items (pouch menu "drop", put down from the hands, thrown weapons) shown to the other players as a copy,
 // the pick-up race rule (the host keeps the item, the guest gives its one back), the copy moved to where the original came
-// to rest, and the rule drops_owns_gain() the pouch diff of coop_share.inc needs. Not ported: a thrown weapon hitting the
-// other player (drops_throw_hit / drops_throw_ev: friendly fire / pvp.inc is not in this tree) and the dev commands.
+// to rest, and the rule drops_owns_gain() the pouch diff of coop_share.inc needs. A thrown weapon hitting another player
+// (drops_throw_hit / drops_throw_ev) is coop_pvp.inc's (AREAFX kind 3). Not ported: the dev commands.
 //
 // Game facts (the reference's, live 2026-11-11): an item dropped from the pouch menu is a NEW actor of the item's own
 // name (no map HashId) created about 2 m from Link while the menu is still open; the pouch loses it when the menu closes.

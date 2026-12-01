@@ -2,9 +2,10 @@
 // Ported from SavageWind-Coop (github.com/Jaumjvrs/SavageWind-Coop, MIT, Copyright (c) 2026 Revivedx and the Savage
 // Wind Recomp contributors): runtime/coop/world.inc (flags, named list, quest list), gate.inc (named_seen, pouch_read,
 // gdt_set_bool, acq_send, world_event EV_WORLD / EV_ITEM, give_shared_item, the pick-up panel, the chest lid, chest_early,
-// chest_mine, world_frame) and enemies_frame.inc (world_flags). Not ported (other P5 slices): shrine entrance / tower
-// gate / leaving a shrine together, switches, doors, objects, cutscenes, drops, Divine Beasts, the castle, Captured
-// Memories, trees, fire, water. Stubbed: enemy loot / dropped items (drops_owns_gain), the castle's own Light Bow.
+// chest_mine, world_frame) and enemies_frame.inc (world_flags). The other slices are their own files: shrine entrance / tower
+// gate / cutscenes (coop_story.inc), switches and doors (coop_switches.inc), objects (coop_objects.inc), drops (coop_drops.inc),
+// Divine Beasts (coop_beast.inc), the castle and Captured Memories (coop_castle.inc), trees (coop_trees.inc), fire
+// (coop_fire.inc), water (coop_water.inc). The event dispatch below calls each of them.
 //
 // Rule: items are shared with a player who was close when they were got. The game records a chest opened / a placed item
 // or weapon picked up as a bool game flag "<MainField|CDungeon|MainFieldDungeon>_<actor name>_<HashId>", and shrine /
@@ -1097,6 +1098,7 @@ static void share_reset(void) {
 static void arrows_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin);
 static void shots_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin);
 static void gbm_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin);  // coop_beams.inc
+static void marks_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin);  // coop_marks.inc
 static void celem_foe_hit(unsigned arrow);  // coop_elem.inc (used by coop_arrows.inc / coop_shots.inc)
 static void share_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
     static uint64_t next_ns, named_ns, log_ns;
@@ -1160,7 +1162,7 @@ static void share_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
             beast_event(type, data, len), lightning_event(c, type, data, len), dish_event(type, data, len, origin);
             if (type == COOP_EV_GYRO) gyro_ev(data, len, origin);
             arrows_event(c, type, data, len, origin), shots_event(c, type, data, len, origin), gbm_event(c, type, data, len, origin);
-            pvp_event(c, type, data, len, origin);
+            pvp_event(c, type, data, len, origin), marks_event(c, type, data, len, origin);
             if (type == COP_EV_SWITCH || type == COP_EV_SWITCH_HIT) switches_event(type, data, len, origin);
             else if (type == COOP_EV_WATERPUZ) water_event(data, len);
             else if (type == OBJECTS_EV) objects_ev(c, data, len, origin);

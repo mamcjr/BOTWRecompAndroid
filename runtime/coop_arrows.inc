@@ -1,10 +1,11 @@
 // Part of runtime/coop.c (included there, same translation unit): arrows seen flying, and enemy arrows hurting the other
 // player's Link. Ported from SavageWind-Coop (github.com/Jaumjvrs/SavageWind-Coop, MIT, Copyright (c) 2026 Revivedx and
 // the Savage Wind Recomp contributors): runtime/coop/arrows.inc (arrows_scan, arrows_frame, arrow_fly_*, arrow_hit_send,
-// arrows_ev). Not ported: the friendly-fire half (our arrow hurting the other player: needs pvp.inc, its victim and melee
-// rules, COOP_AREAFX_ARROW), elemental status of fire / ice / shock arrows (elemarrow.inc), the guard sparkles
-// (guard_fx), more than one other player (partner only, see below), the arrow on the string shown as a carried prop
-// (arrow_on_string: avatar.inc), `coop arrowtrace`.
+// arrows_ev). Elsewhere: the friendly-fire half (our arrow hurting another player: coop_pvp.inc, AREAFX kind 1, which tracks
+// our arrows with this file's arrows[]), the guard sparkles (coop_pvp.inc: pvp_guard_fx_req), the elemental status of an enemy's
+// fire / ice / shock arrow (coop_elem.inc: celem_foe_hit; a friendly one has none), the arrow on the string shown as a carried prop
+// (coop_avatar.inc: avx_arrow_publish, SAVAGEWIND_COOP_ARROWSHOW=0 off; the receiver is gear_puppet in coop.c). Not ported:
+// `coop arrowtrace` (a dev probe).
 //
 // Order of the include: before coop_shots.inc, which uses the proj_* helpers defined here (shared by both files).
 //
@@ -19,11 +20,12 @@
 // 2. Enemy arrows (COOP_AREAFX_FOE_ARROW). In the game that runs an enemy's AI (coop_enemies.inc: e->mine, not
 //    following) the other player is only a copy of the enemy's victim: its arrows would fly at the avatar and hurt nobody.
 //    An arrow that appears within ARROW_FOE_M of such an enemy (and not on our own bow) is followed every frame; when it
-//    passes through the partner's avatar body capsule, or stops dead at it, a reliable AREAFX kind 4 tells the partner's
-//    game, whose Link takes the hit: a shield held toward it blocks it, damage = the enemy bow's power (the nearest
+//    passes through an avatar's body capsule (the nearest one to the arrow: every other player whose world is shared, see
+//    proj_targets), or stops dead at it, a reliable AREAFX kind 4 tells that player's game (the partner's as a plain event, any
+//    other player's with coop_net_send_event_to), whose Link takes the hit: a shield held toward it blocks it, damage = the enemy bow's power (the nearest
 //    Weapon_Bow_* actor to the arrow when found; ARROW_FOE_DMG without), it can take the last heart. The following copy
-//    of the enemy in the other game shoots nothing (its AI is off). Partner only: enemies are shared with the world
-//    partner alone (coop_enemies.inc), so an extra guest has neither these enemies nor their arrows.
+//    of the enemy in the other game shoots nothing (its AI is off). The receiver takes the event from any player whose world
+//    is shared with ours (proj_origin_here: the sender's own view, in our area). SAVAGEWIND_COOP_MULTIHITS=0: the partner only.
 //
 // Rule: polling only (the process ring walked natively, names only, no game calls, no function wraps), the same in
 // Recompiled and Native mode. The puppets are made with spawn_now and moved by writing their matrices. Nothing is
@@ -138,30 +140,71 @@ static void proj_ring(uint64_t pa, ProjRingFn fn, void *ctx) {
     }
 }
 
-// The avatar the enemy projectiles can hit: the partner's (enemies are shared with it alone), alive here and up for a
-// few frames
+// The avatars the enemy projectiles can hit: the partner's, and (MULTIHITS) every other player whose world is shared with
+// ours (MULTIWORLD: every guest's), whose figure is alive here and up for a few frames. A hit on the partner goes out as
+// a plain event (the net layer keeps it between the two), a hit on any other player goes to that player alone.
+// SAVAGEWIND_COOP_MULTIHITS=0 (and, for shots, MULTISHOTS=0): the partner's avatar only.
 typedef struct { int pid; float lo[3], hi[3], mid[3]; } ProjTarget;
-static bool proj_target(uint64_t pinfo, ProjTarget *t) {
-    int pid = coop_net_partner_id();
-    if (pid < 0) return false;
-    for (int i = 0; i < FIGURES; i++) {
-        if (fig[i].pid != pid || !fig[i].avatar || !fig[i].born || net_frames - fig[i].born < 6 || !owned_alive(&fig[i].o, pinfo))
-            continue;
+static int multihits_c = -1, multishots_c = -1;
+static bool multihits_on(void) { return proj_sw("SAVAGEWIND_COOP_MULTIHITS", &multihits_c); }
+static bool multishots_on(void) { return proj_sw("SAVAGEWIND_COOP_MULTISHOTS", &multishots_c); }
+static uint32_t proj_players(bool multi) {  // (bit per player id: the partner, and with multi every world player)
+    int partner = coop_net_partner_id();
+    uint32_t m = partner >= 0 && partner < COOP_MAX_PLAYERS ? 1u << partner : 0;
+    return multi ? m | coop_net_world_players(3.0) : m;
+}
+static int proj_targets(uint64_t pinfo, ProjTarget *t, int max, bool multi) {
+    uint32_t who = proj_players(multi);
+    int n = 0;
+    for (int i = 0; i < FIGURES && n < max; i++) {
+        int pid = fig[i].pid;
+        if (pid < 0 || pid >= COOP_MAX_PLAYERS || !(who >> pid & 1)) continue;
+        if (!fig[i].avatar || !fig[i].born || net_frames - fig[i].born < 6 || !owned_alive(&fig[i].o, pinfo)) continue;
         const float *m = (const float *)(uintptr_t)(fig[i].o.actor + ACTOR_MTX);
-        if (!isfinite(m[3]) || !isfinite(m[7]) || !isfinite(m[11])) return false;
-        t->pid = pid;
-        t->lo[0] = t->hi[0] = t->mid[0] = m[3], t->lo[2] = t->hi[2] = t->mid[2] = m[11];
-        t->lo[1] = m[7] + PROJ_BODY_LO, t->hi[1] = m[7] + PROJ_BODY_HI, t->mid[1] = m[7] + 1.0f;
-        return true;
+        if (!isfinite(m[3]) || !isfinite(m[7]) || !isfinite(m[11])) continue;
+        bool dup = false;
+        for (int k = 0; k < n; k++) dup |= t[k].pid == pid;
+        if (dup) continue;
+        ProjTarget *g = &t[n++];
+        g->pid = pid;
+        g->lo[0] = g->hi[0] = g->mid[0] = m[3], g->lo[2] = g->hi[2] = g->mid[2] = m[11];
+        g->lo[1] = m[7] + PROJ_BODY_LO, g->hi[1] = m[7] + PROJ_BODY_HI, g->mid[1] = m[7] + 1.0f;
     }
-    return false;
+    return n;
+}
+// The target nearest to p (its body's middle), or NULL
+static const ProjTarget *proj_nearest(const ProjTarget *t, int n, const float p[3]) {
+    const ProjTarget *best = NULL;
+    float bd = 1e30f;
+    for (int k = 0; k < n; k++) {
+        float d = proj_dist3(p, t[k].mid);
+        if (d < bd) bd = d, best = &t[k];
+    }
+    return best;
+}
+// Tells player pid's game (the partner's: the plain event, which stays between the two; any other: for that player only)
+static bool proj_hit_tell(int pid, const CoopAreaFx *e) {
+    if (pid == coop_net_partner_id()) return coop_net_send_event(COOP_EV_AREAFX, e, sizeof *e);
+    return coop_net_send_event_to(pid, COOP_EV_AREAFX, e, sizeof *e);
+}
+// A hit event came from player `origin`: is that a player whose avatar we hurt too (so its enemies are ours), and is it in
+// our area now? (its view is read, not the partner's)
+static bool proj_origin_here(int origin, bool multi_on) {
+    if (origin < 0 || origin >= COOP_MAX_PLAYERS) return false;
+    if (origin != coop_net_partner_id() && !(multi_on && (coop_net_world_players(5.0) >> origin & 1))) return false;
+    CoopState rs;
+    double age = 99;
+    coop_net_view(origin);
+    bool ok = coop_net_get_remote(&rs, &age) && rs.area == local_area();
+    coop_net_view(-1);
+    return ok;
 }
 // The enemy we run (e->mine, loaded, not following) nearest to p within r of its body (feet + 1 m), or NULL
 static struct Enemy *proj_foe(const float p[3], float r) {
     struct Enemy *best = NULL;
     for (int i = 0; i < enemy_count; i++) {
         struct Enemy *e = &enemies[i];
-        if (!e->actor || !e->mine || e->following || e->last <= 0 || !in_window(e->actor + ACTOR_MTX + 0x30)) continue;
+        if (!e->actor || e->animal || !e->mine || e->following || e->last <= 0 || !in_window(e->actor + ACTOR_MTX + 0x30)) continue;
         const float *m = (const float *)(uintptr_t)(e->actor + ACTOR_MTX);
         float q[3] = {m[3], m[7] + 1.0f, m[11]}, d = proj_dist3(p, q);
         if (d < r) r = d, best = e;
@@ -170,7 +213,7 @@ static struct Enemy *proj_foe(const float p[3], float r) {
 }
 static bool proj_foes_here(void) {
     for (int i = 0; i < enemy_count; i++)
-        if (enemies[i].actor && enemies[i].mine && !enemies[i].following && enemies[i].last > 0) return true;
+        if (enemies[i].actor && !enemies[i].animal && enemies[i].mine && !enemies[i].following && enemies[i].last > 0) return true;
     return false;
 }
 
@@ -465,20 +508,19 @@ static void arrows_scan(uint64_t pa, const float me[3], uint64_t now, bool ours_
     }
 }
 
-// An enemy's arrow hit the partner's avatar here: told to the partner's game (which hurts its Link by its own rules)
+// An enemy's arrow hit a player's avatar here: told to that player's game (which hurts its Link by its own rules)
 static void arrow_hit_send(struct ArrowTrack *r, const ProjTarget *t, const float p[3], const float dir_in[3], float dist,
                            float v, const char *how) {
-    (void)t;
     r->done = true;
     arrow_fly_send_stop(r, p);
     float dir[3] = {dir_in[0], 0, dir_in[2]};
     if (r->fly_dir[0] || r->fly_dir[2]) dir[0] = r->fly_dir[0], dir[2] = r->fly_dir[2];
     int power = r->power > 400 ? 400 : r->power < 0 ? 0 : r->power;
     CoopAreaFx e = {COOP_AREAFX_FOE_ARROW, r->type, (int16_t)power, {p[0], p[1], p[2]}, {dir[0], 0, dir[2]}, 0};
-    bool ok = coop_areafx_ok(&e) && coop_net_send_event(COOP_EV_AREAFX, &e, sizeof e);
+    bool ok = coop_areafx_ok(&e) && proj_hit_tell(t->pid, &e);
     if (ok) arrow_foe_hits++;
-    LOG("[coop] arrows: %s's %s hit the other player (%s, %.2f m from the body axis, %.1f m/s, power %d): %s\n", r->foe_name,
-        arrow_names[r->type], how, dist, v, power, ok ? "told them" : "NOT sent");
+    LOG("[coop] arrows: %s's %s hit player %d (%s, %.2f m from the body axis, %.1f m/s, power %d): %s\n", r->foe_name,
+        arrow_names[r->type], t->pid, how, dist, v, power, ok ? "told them" : "NOT sent");
 }
 
 // ---- the arrows of other players, shown here (receiver)
@@ -632,14 +674,12 @@ static void arrow_fly_frame(Cpu *c, const float me[3], uint64_t now) {
 
 // ---- an enemy's arrow hit our Link in the other game (game thread, from the event dispatch)
 static void arrow_foe_hit_ev(const CoopAreaFx *e, int origin) {
-    if (!arrow_foe_on() || !proj_ready || origin != coop_net_partner_id()) return;
+    if (!arrow_foe_on() || !proj_ready) return;
     uint64_t pinfo = proj_pinfo(), pa = pinfo ? LD64(pinfo + PINFO_PLAYER) : 0;
     if (!pa) return;
     float *me = (float *)(uintptr_t)(pinfo + PINFO_POS);
     float body[3] = {me[0], me[1] + 0.9f, me[2]}, dist = proj_dist3(body, e->pos);
-    CoopState rs;
-    double age = 99;
-    bool same_area = coop_net_get_remote(&rs, &age) && rs.area == local_area();
+    bool same_area = proj_origin_here(origin, multihits_on());
     const char *what = e->flags < COOP_ARROW_TYPES ? arrow_names[e->flags] : "arrow";
     // (where the arrow met the avatar there vs. where we are here: a few tenths of a second of lag apart)
     bool ok = same_area && dist < 3.0f && proj_victim_ok(pa);
@@ -690,8 +730,9 @@ static void arrows_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
     if (!ready) return;
     arrow_fly_frame(c, me, now);
     bool ours_fly = arrow_fly_on();
-    ProjTarget tg;
-    bool foes_ok = arrow_foe_on() && proj_target(pinfo, &tg);
+    ProjTarget tgs[COOP_MAX_PLAYERS];
+    int ntg = arrow_foe_on() ? proj_targets(pinfo, tgs, COOP_MAX_PLAYERS, multihits_on()) : 0;
+    bool foes_ok = ntg > 0;
     if (!ours_fly && !foes_ok) {
         memset(arrows, 0, sizeof arrows);
         return;
@@ -756,23 +797,25 @@ static void arrows_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
             arrow_retire(r);
             continue;
         }
-        if (!r->flew || !r->foe) continue;  // (ours only fly: friendly fire is not ported)
+        if (!r->flew || !r->foe) continue;  // (ours only fly here: our arrows hurting a player are coop_pvp.inc's)
+        const ProjTarget *tg = proj_nearest(tgs, ntg, p);  // (the avatar nearest to the arrow is the one tested)
+        if (!tg) continue;
         // The origin is ~1.2 m behind the tip: the path is tested up to where the tip was, the way it flew last (the
         // reference's 2026-11-12 test: an arrow at the avatar stopped / bounced back with its origin 1.5 m from the axis).
         float tip[3] = {p[0] + r->dir3[0] * ARROW_LEN, p[1] + r->dir3[1] * ARROW_LEN, p[2] + r->dir3[2] * ARROW_LEN};
-        float dist = proj_seg_seg(prev, tip, tg.lo, tg.hi);
+        float dist = proj_seg_seg(prev, tip, tg->lo, tg->hi);
         float dir[3] = {p[0] - prev[0], 0, p[2] - prev[2]}, l = sqrtf(dir[0] * dir[0] + dir[2] * dir[2]);
         if (l > 1e-4f) dir[0] /= l, dir[2] /= l;
         else dir[0] = 0, dir[2] = 1;
         // (the way it flew AT the avatar: the frame of the hit may already be a bounce)
-        float to[3] = {tg.mid[0] - prev[0], 0, tg.mid[2] - prev[2]}, tl = sqrtf(to[0] * to[0] + to[2] * to[2]);
+        float to[3] = {tg->mid[0] - prev[0], 0, tg->mid[2] - prev[2]}, tl = sqrtf(to[0] * to[0] + to[2] * to[2]);
         if (v > ARROW_FLY_MPS && tl > 1e-3f && (dir[0] * to[0] + dir[2] * to[2]) / tl > 0.3f) memcpy(r->fly_dir, dir, 12);
-        float hx = p[0] - tg.mid[0], hz = p[2] - tg.mid[2], axis = sqrtf(hx * hx + hz * hz), up = p[1] - tg.lo[1] + PROJ_BODY_LO;
+        float hx = p[0] - tg->mid[0], hz = p[2] - tg->mid[2], axis = sqrtf(hx * hx + hz * hz), up = p[1] - tg->lo[1] + PROJ_BODY_LO;
         if (v > 1.0f && dist < ARROW_BODY_R) {
-            arrow_hit_send(r, &tg, p, dir, dist, v, "through the body");
+            arrow_hit_send(r, tg, p, dir, dist, v, "through the body");
         } else if (r->top_v > 2 * ARROW_FLY_MPS && v < 3.0f && axis < ARROW_STOP_R && up > 0.3f && up < 2.1f) {
             // (stopped dead at the avatar: stuck in or bounced off its collision body)
-            arrow_hit_send(r, &tg, p, dir, axis, r->top_v, "stopped at the body");
+            arrow_hit_send(r, tg, p, dir, axis, r->top_v, "stopped at the body");
         }
     }
 }

@@ -133,6 +133,7 @@ static uint64_t enemy_target_actor(uint64_t enemy) {
     return in_window(a) ? a : 0;
 }
 static uint64_t tgt_link_mem;  // a link {unit, id, acquired 0} built from the actor's handle (as PROC_UNIT / PROC_ID)
+static void tgt_reset(void) { tgt_link_mem = 0; }
 static void enemy_set_target(Cpu *c, uint64_t enemy, uint64_t target_actor) {
     if (target_actor) {
         if (!tgt_link_mem) tgt_link_mem = (uint64_t)(uintptr_t)hle_alloc(0x20);

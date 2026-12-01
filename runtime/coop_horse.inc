@@ -1,8 +1,8 @@
 // Part of runtime/coop.c (included there after coop_share.inc, same translation unit): the horse the other player rides.
 // Ported from SavageWind-Coop (github.com/Jaumjvrs/SavageWind-Coop, MIT, Copyright (c) 2026 Revivedx and the Savage
-// Wind Recomp contributors): runtime/coop/horse.inc (horse_publish, horse_frame, the coat, the reins' hands). Not ported:
-// the other mounts (sand seal, Sidon, Master Cycle, wild deer / bear; they need puppets of their own and coop/cyclefx.inc),
-// the horse's collision body (Dm_CoopHorseBody), the AS input re-write after the NPC class's update (astree_npc_hook: no
+// Wind Recomp contributors): runtime/coop/horse.inc (horse_publish, horse_frame, the coat, the reins' hands). Elsewhere: the
+// other mounts (sand seal, Sidon, Master Cycle, wild deer / bear: coop_mounts.inc, with cyclefx.inc), the horse's collision body
+// (Dm_CoopHorseBody: coop_collide.inc). Not ported: the AS input re-write after the NPC class's update (astree_npc_hook: no
 // such hook here, so the inputs are written once at the start of the frame, like the avatar's in figure_animate), the
 // AS restart by time object (a new AS instance on the layer is the only restart sign, as astree_send), dev commands.
 //
@@ -120,6 +120,7 @@ static void horse_set_frame(Cpu *c, uint64_t actor, int slot, int layer, float f
     guest_call(c, G(A_AS_SET_FRAME));
     *c = saved;
 }
+static void at_set_frame(Cpu *c, uint64_t actor, int slot, int layer, float frame) { horse_set_frame(c, actor, slot, layer, frame); }
 // Coat / socks on a puppet part (0 body, 1 mane): plays the AS when it is not playing, then holds the frame.
 static void horse_coat_apply(Cpu *c, uint64_t pup, int part, const CoopHorse *h, bool force) {
     int kind = h->socks >> 5;

@@ -2,9 +2,9 @@
 // remote bombs, the Magnesis beam.
 // Ported from SavageWind-Coop (github.com/Jaumjvrs/SavageWind-Coop, MIT, Copyright (c) 2026 Revivedx and the Savage
 // Wind Recomp contributors): runtime/coop/runes.inc (Stasis, Cryonis), pvp.inc (pvp_bombs, pvp_bomb_view, the bomb part of
-// pvp_areafx_ev) and magbeam.inc. Not ported: stasisfx.inc (the arrow, the chains, frozen enemies), the blast of another
-// player's bomb (the reference's Dm_CoopBoom actor is not in this overlay, and was never seen working there), the blast
-// hurting our Link (pvp), dev commands.
+// pvp_areafx_ev) and magbeam.inc. Not ported: stasisfx.inc (the arrow, the chains, frozen enemies), the blast
+// hurting our Link (pvp), dev commands. The blast of another player's bomb (the reference's Dm_CoopBoom, never seen working
+// there) is below ("the blast of the other player's bomb"): look and sound only, untested.
 //
 // Stasis: the sharing itself is coop_objects.inc's (an object our Stasis holds is claimed by us at once and sent with
 // COOP_OBJ_STASIS; the others fix their copy there until the flag clears and then follow the launch). Here: what our
@@ -556,7 +556,84 @@ static bool bomb_have(void) {  // (the overlay's model for it)
     }
     return have;
 }
+// ---- the blast of the other player's bomb (Dm_CoopBoom, SAVAGEWIND_COOP_BOOM=0: off). Ported from SavageWind-Coop's
+// pvp.inc (pvp_boom and the blast loop of pvp_bomb_view) and build_overlay.py's make_boom (coop_overlay.c builds the actor: a
+// BarrelBomb with no attack sensor, so it hurts and breaks nothing; the damage rules stay coop_pvp.inc's). Look and sound only:
+// when the bomb's end arrives (COOP_EV_AREAFX), the actor is made at the blast and set off by a hit written into its
+// received-hit record for its first frames, like the reference. NOT SEEN WORKING (the reference never saw it either): the record
+// is written only where its receiver has the vtable an enemy's has (else a barrel's memory would be written blindly); one that
+// has not gone off after BOOM_GIVE_UP_NS is deleted. The log says which: "blast ... receiver" lines. Inert without the actor in
+// the overlay (coop_gear.txt). Not during an event, a menu or a load (runes_may_spawn).
+#define BOOM_MAX 4
+#define BOOM_KICK_FRAMES 6
+#define BOOM_GIVE_UP_NS 2000000000ull
+static struct { uint64_t actor, unit, made_ns; uint32_t id; int kick; } booms[BOOM_MAX];
+static bool boom_on(void) {  // (off until seen working: a barrel that does not go off would stand there)
+    const char *e = getenv("SAVAGEWIND_COOP_BOOM");
+    return e && !strcmp(e, "1");
+}
+static bool boom_have(void) {
+    static int have = -1;
+    if (have < 0) have = boom_on() && in_table(gear_names, gear_count, "Dm_CoopBoom");
+    return have > 0;
+}
+// The vtable of an enemy's received-hit record, learnt from a live enemy (0: none known now)
+static uint64_t boom_receiver_vt(void) {
+    for (int i = 0; i < enemy_count; i++) {
+        if (!enemies[i].actor || !enemy_alive(&enemies[i])) continue;
+        uint64_t r = LD64(enemies[i].actor + ENEMY_RECEIVER);
+        if (in_window(r) && in_window(LD64(r))) return LD64(r);
+    }
+    return 0;
+}
+static bool boom_kick(uint64_t a) {
+    static unsigned said;
+    uint64_t vt = boom_receiver_vt(), r = in_window(a + ENEMY_RECEIVER) ? LD64(a + ENEMY_RECEIVER) : 0;
+    bool ok = vt && in_window(r) && in_window(r + 0x100) && LD64(r) == vt;
+    if (said < 3) said++, LOG("[coop] bombs: blast %llx receiver %llx: %s\n", (unsigned long long)a, (unsigned long long)r,
+                              ok ? "the enemy kind, hit written" : "not the enemy kind (or no enemy to compare with): not written");
+    if (!ok) return false;
+    ST32(r + 0x44, 100), ST32(r + 0x48, 100), ST32(r + 0x50, 0), ST32(r + 0x54, 15);
+    ST32(r + 0x5c, 2), ST32(r + 0x6c, 0), ST32(r + 0x7c, 2), ST32(r + 0x8c, 0x10);
+    return true;
+}
+static void boom_show(Cpu *c, const float pos[3], uint64_t now) {
+    static uint64_t last_ns;
+    if (!boom_have() || !runes_may_spawn(now) || !boom_receiver_vt() || now - last_ns < 200000000ull) return;
+    last_ns = now;
+    int k = -1;
+    for (int i = 0; i < BOOM_MAX && k < 0; i++)
+        if (!booms[i].actor) k = i;
+    if (k < 0) {
+        k = 0;
+        if (obj_actor_alive(booms[0].actor, booms[0].unit, booms[0].id)) despawn_now(c, booms[0].actor);
+    }
+    float at[3] = {pos[0], pos[1] - 0.3f, pos[2]};  // (the barrel's origin is its foot; the bomb's is its centre)
+    uint64_t a = spawn_now(c, "Dm_CoopBoom", at);
+    if (!a) { RUNES_LOG("[coop] bombs: the game refused to make the blast\n"); return; }
+    booms[k].actor = a, booms[k].unit = LD64(a + PROC_UNIT), booms[k].id = LD32(a + PROC_ID);
+    booms[k].made_ns = now, booms[k].kick = BOOM_KICK_FRAMES;
+    RUNES_LOG("[coop] bombs: blast shown at %.1f %.1f %.1f (%llx)\n", at[0], at[1], at[2], (unsigned long long)a);
+}
+static void boom_frame(Cpu *c, uint64_t now) {
+    for (int i = 0; i < BOOM_MAX; i++) {
+        if (!booms[i].actor) continue;
+        if (!obj_actor_alive(booms[i].actor, booms[i].unit, booms[i].id)) {
+            RUNES_LOG("[coop] bombs: blast %llx gone by itself after %.2f s\n", (unsigned long long)booms[i].actor, (now - booms[i].made_ns) / 1e9);
+            booms[i].actor = 0;
+            continue;
+        }
+        bool dud = false;
+        if (booms[i].kick > 0) booms[i].kick--, dud = !boom_kick(booms[i].actor);
+        if ((dud || now - booms[i].made_ns > BOOM_GIVE_UP_NS) && runes_may_spawn(now)) {
+            RUNES_LOG("[coop] bombs: blast %llx did not go off in %.1f s: deleted\n", (unsigned long long)booms[i].actor, (now - booms[i].made_ns) / 1e9);
+            despawn_now(c, booms[i].actor);
+            booms[i].actor = 0;
+        }
+    }
+}
 static void bombs_view_frame(Cpu *c, const float me[3], uint64_t now) {
+    boom_frame(c, now);
     if (!runes_may_spawn(now)) return;
     for (int f = 0; f < FIGURES; f++) {
         CoopBomb rb[COOP_BOMBS];
@@ -618,6 +695,12 @@ static bool runes_areafx_ev(Cpu *c, const uint8_t *data, int len, int origin) {
             b->hide_until_ns = now + 800000000ull;
             if (runes_may_spawn(now)) bomb_drop(c, b);
         }
+    }
+    {  // the blast itself, if the overlay has it (boom_show): the bomb's owner is in our area and the blast within 150 m of us
+        float me[3];
+        bool here = false;
+        for (int f = 0; f < FIGURES; f++) here |= fig[f].pid >= 0 && fig[f].o.actor && (origin < 0 || fig[f].pid == origin);
+        if (here && player_pos(me) && obj_dist(me, e.pos) < 150.0f) boom_show(c, e.pos, now);
     }
     RUNES_LOG("[coop] bombs: player %d's blew up at %.1f %.1f %.1f\n", origin, e.pos[0], e.pos[1], e.pos[2]);
     return true;
@@ -757,7 +840,7 @@ static void runes_not_in_world(void) {
 static void runes_reset(void) {
     ice_mine_n = ice_copy_n = ice_gone_n = 0;
     memset(ice_wait, 0, sizeof ice_wait), memset(bomb_pup, 0, sizeof bomb_pup), memset(beam, 0, sizeof beam);
-    memset(&runes_cd, 0, sizeof runes_cd), memset(rune_shots, 0, sizeof rune_shots);
+    memset(&runes_cd, 0, sizeof runes_cd), memset(rune_shots, 0, sizeof rune_shots), memset(booms, 0, sizeof booms);
     runes_stasis_shown = runes_stasis_mem = runes_spawn_mem = runes_beam_mem = 0;
     runes_world_since = runes_hold_until = ice_look_ns = ice_aim_ns = ice_aim_look_ns = 0;
     runes_area = 0, runes_code_ok = -1, runes_said = 0;

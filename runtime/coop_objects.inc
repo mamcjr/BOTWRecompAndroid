@@ -1,8 +1,9 @@
 // Part of runtime/coop.c (included there, same translation unit): shared physics objects and breakables (1.9.0).
 // Ported from SavageWind-Coop (github.com/Jaumjvrs/SavageWind-Coop, MIT, Copyright (c) 2026 Revivedx and the Savage
 // Wind Recomp contributors): runtime/coop/objects.inc (rb_*, obj_*, EV_OBJ, carried objects, breakables, objects_frame).
-// Not ported: far breaks (things broken while the players are apart), rafts and Korok Leaf gusts, tilt mazes (gyro.inc),
-// the avatar's and the horse's collision bodies (the overlay has no body actors), dev commands.
+// Elsewhere: far breaks (things broken while the players are apart) and the Korok Leaf's gust on rafts (coop_gusts.inc), tilt
+// mazes (coop_gyro.inc), the avatar's and the horse's collision bodies (coop_collide.inc: it also hooks the claim rule here,
+// ccol_calm_off). Not ported: dev commands.
 // Added here: a claim for what our Magnesis holds (the manager names it; the reference waits until it has moved).
 //
 // Rule: inside a shrine several players are in (and in the overworld within 120 m of another player), every placed
@@ -83,6 +84,7 @@ static bool cwp_on(void);  // (coop_water.inc: capstans are handled there)
 static int rails_fill(Cpu *c, CoopObject *out, int max);
 static bool gyro_maze_ball(uint32_t hash, bool *driving);  // (coop_gyro.inc)
 static bool gyro_partner_tilting(void);
+static bool ccol_calm_off(const char *name, const float pos[3], const float me[3], int owner);  // (coop_collide.inc)
 
 static struct Obj {
     uint32_t hash;
@@ -783,6 +785,8 @@ static void objects_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
         bool calm = now - o->changed_ns > (o->hinged ? OBJ_HINGE_CALM_NS : OBJ_CALM_NS);
         bool maze_driving;
         if (calm && gyro_maze_ball(o->hash, &maze_driving) && gyro_partner_tilting()) calm = false;  // (their tilt moves it)
+        // (the other player's body pushes our copy where it pushes theirs: not our player's move; RAFTRIDER: coop_collide.inc)
+        if (calm && ccol_calm_off(o->name, pos, me, o->owner)) calm = false;
         float move_m = o->hinged ? OBJ_HINGE_MOVE_M : OBJ_MOVE_M, claim_m = o->hinged ? OBJ_HINGE_CLAIM_M : OBJ_CLAIM_M;
         // (hinged: a claim condition must hold OBJ_HINGE_FRAMES looks in a row, and a resting copy that left its spot
         // ("hold") is left alone meanwhile instead of being put back)

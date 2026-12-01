@@ -3,8 +3,8 @@
 // ported - things broken while the players are apart ("far breaks"), and the Korok Leaf's gust on rafts.
 // Ported from SavageWind-Coop (github.com/Jaumjvrs/SavageWind-Coop, MIT, Copyright (c) 2026 Revivedx and the Savage Wind Recomp
 // contributors): runtime/coop/objects.inc (farbrk_*, fb_*, raft_gust) and the gust trigger of runtime/coop/pvp.inc (pvp_wind).
-// Not ported: the Leaf knocking the other player's Link down (pvp.inc: friendly fire is not in this tree), the RAFTRIDER claim
-// rule and raft_shared_ride (both read the avatar's collision body, which this overlay does not have: "no body actors"), the
+// The Leaf knocking the other player's Link down is coop_pvp.inc's (pvp_wind, SAVAGEWIND_COOP_PVP=1). The RAFTRIDER claim
+// rule and raft_shared_ride (RAFTCALM) are in coop_collide.inc (ccol_calm_off, ccol_raft_shared: they read the bodies). Not ported: the
 // `coop objtrace` probes. Nothing new on the wire: the far breaks use the existing OBJECTS_EV 8 (kind GONE, pad 1), exactly as
 // coop_objects.inc's brk_pend_flush already sends it when the players are together.
 //

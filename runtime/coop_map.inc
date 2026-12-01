@@ -1,7 +1,7 @@
 // Part of runtime/coop.c (included there, same translation unit): the other players as coloured arrows on our map.
 // Ported from SavageWind-Coop (github.com/Jaumjvrs/SavageWind-Coop, MIT, Copyright (c) 2026 Revivedx and the Savage
 // Wind Recomp contributors): runtime/coop/mapicon.inc (a star stamp per player) and mapmark.inc part A (the arrows).
-// The shared map markers (mapmark.inc part B) are not ported.
+// The shared map markers (mapmark.inc part B) are coop_marks.inc.
 //
 // The game's map icon manager LD64(0x7001e17ef8) places a stamp with 0x7000d8aaa0(mgr, No, &pos, 0) (No 31 = star):
 // it takes the pool's next free object LD64(mgr+0x650) and sets its position through obj->vt[0xb8](obj, &pos); moving

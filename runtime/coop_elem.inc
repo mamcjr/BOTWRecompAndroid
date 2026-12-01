@@ -17,7 +17,7 @@
 //    already on (the game owns it). Ice also keeps the chemical-contact bit (status + 0xa bit 4) the game clears at once for
 //    a body with no ice contact, until the status ends (polled: released the frame it is over).
 //    NOT PORTED: the reference's hle_override on the receiver's damage function (0x7000b8ebd4), which (a) capped a friend's
-//    arrow (not needed here: the friendly-fire half, pvp.inc, is not ported) and (b) set the typed freeze reaction on the
+//    arrow (not needed here: coop_pvp.inc's friendly arrows give no elemental status) and (b) set the typed freeze reaction on the
 //    ice request. Without it an ice hit starts the status and takes its damage, but the freeze pose may not play (risk).
 // 2. What others see of our Link: celem_link_flags(pa) is put into the state packet (COOP_FLAG_LINK_*) for the statuses we
 //    started in 1. The figure of a player whose state has them (celem_avatar) shows them as the reference does: the
@@ -33,7 +33,8 @@
 //    "Frozen_Start" on a freeze, and for a freeze on a following copy its animation held at the frame it was at plus the
 //    ice material (the game's own uniform). Status that this game itself shows (native) is never shown twice and never
 //    sent back from a mirror.
-// Not ported: the dev command `coop elemfoe` (a probe), the friendly arrows' elemental status (pvp.inc is not here).
+// Not ported: the dev command `coop elemfoe` (a probe), the friendly arrows' elemental status (coop_pvp.inc does not call
+// celem_foe_hit: it is uncapped and could kill a friend).
 //
 // Polling and guest calls only (no function wrap), the same in Native and Recompiled mode. A save load / area change
 // (proj_epoch) drops every pointer, handle and baseline without calling the game. Every guest pointer is checked with

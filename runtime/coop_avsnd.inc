@@ -19,12 +19,15 @@
 //     trail) and, for a spear, "SpearAttack" are fired with handles on the puppet, and killed when the AS or its restart
 //     counter changes. NEEDS the puppet to keep its weapon's effect set (coop_overlay.c: the puppets of coop_gear.txt); each
 //     step checks and does nothing without one. SAVAGEWIND_COOP_WEAPONFX=0: off.
+//     The trail's emitter takes its shape from its wielder (the sword trail samples of the actor's AnimationInfo, which the
+//     overlay gives the figure): with them the figure is bound as the wielder and the emitter gets the trail window's length
+//     (weapon_fx_trail_data / _frames / _blur_lifetime); a charged attack (CutCharge*) follows the AS's active holds (48 the
+//     trail, 3 the spear's thrust), a claymore's last swing its clip. First-word checked (wfx_code_ok).
 //  3. A probe for the open "arms do not rise while the other Link holds pouch items" problem: LARECOMP_COOP_GRABLOG=1 logs,
 //     once a second while the figure's slot 1 plays a Grab* / Lift* AS, the AS each layer of its slots plays and how many
 //     layers each slot has (against our own player's), and the sent inputs. See the report: the bone group "Lift" is global.
 //
-// Left out: the charged weapon effects (the blade trail bound to the wielder: needs 0x70014a2ab0 / 0x70014a2cc4 / 0x70014a25b0
-// and the game's SwordBlur table, unchecked calls), the swim ripples (the reference never saw them work), the burning torch
+// Left out: the swim ripples (the reference never saw them work), the burning torch
 // (COOP_FLAG_BURNING: fire.inc, the fire port's), the tunic colour, the dev commands (`coop snd`, `coop fx`).
 // Rules: nothing is touched while a save loads (load_on) or before the world has been up for SHARE_SETTLE_NS; a load or a
 // new avatar drops every per-figure state (the nodes are never reused: avx_node_link); no actor is made or deleted here.
@@ -51,7 +54,9 @@ typedef struct {
     uint64_t w_actor;
     uint16_t w_as;
     uint8_t w_seq;
-    bool w_active;
+    uint8_t w_on, w_done;  // (bits: 0 the trail, 1 the spear: running; a plain cut: fired already)
+    bool w_charged;
+    uint64_t w_bound;      // the figure the trail is bound to
     // probe
     uint64_t log_ns;
 } AsFig;
@@ -115,11 +120,133 @@ static void as_grip_frame(Cpu *c, int f, uint64_t pinfo, AsFig *a, const CoopSta
     if (g && said++ < 3) LOG("[coop] avatar grip: player %d's %s held: wrist turned (HOLDWRIST)\n", fig[f].pid, g->name);
 }
 
-// ---- 2. weapon-puppet effects (plain)
+// ---- 2. weapon-puppet effects
+#define WFX_HOLD 0x70014a2ab0ull     // (AS, kind, 0, 0, 0, checker, 0, 1): a hold of that kind is active in slot 0
+#define WFX_WINDOWS 0x70014a2cc4ull  // (AS, out[16] rows of 0x18 + count, kind, checker, 0, 1)
+#define WFX_RATE 0x70014a25b0ull     // (AS, slot, layer, x, 0) -> s0: the playback rate
+#define WFX_FADE 0x7000675e8cull     // (handle): the effect stops making particles
+enum { WFX_BLUR, WFX_SPEAR };
+static uint64_t wfx_windows;
+static bool wfx_code_ok(void) {
+    static int ok = -1;
+    if (ok < 0) {
+        ok = LD32(G(WFX_HOLD)) == 0xb940b809u && LD32(G(WFX_WINDOWS)) == 0xa9ba7bfdu && LD32(G(WFX_RATE)) == 0xb940b808u &&
+             LD32(G(WFX_FADE)) == 0xa9bd7bfdu;
+        if (!ok) LOG("[coop] avatar fx: the sword trail code differs: plain trails only\n");
+    }
+    return ok;
+}
+// The wielder's sword trail table (0: an older overlay without the AnimationInfo)
+static uint64_t as_trail_data(uint64_t actor) {
+    uint64_t link = LD64(actor + 0x570), res = in_window(link) ? LD64(link + 0x148) : 0, data = in_window(res) ? LD64(res + 0x2c0) : 0;
+    return wfx_code_ok() && in_window(data) && LD32(data + 8) > 0 && LD32(data + 8) < 4096 ? data : 0;
+}
+// The length (frames) of the trail window the figure's model is in now (0: none: an emitter started then has no samples)
+static float as_trail_frames(uint64_t actor, uint64_t data) {
+    uint64_t model = LD64(actor + ACTOR_MODEL), blend = in_window(model) ? LD64(model + 0xd0) : 0;
+    if (!in_window(blend)) return 0;
+    uint64_t layer = LD64(blend + 0x48), table = LD64(blend + 0x68), rows = LD64(data + 0x10);
+    if (!in_window(layer) || !in_window(table) || !in_window(rows)) return 0;
+    unsigned count = LD32(data + 8), layers = LD32(blend + 0x40), clips = LD32(blend + 0x60);
+    for (unsigned i = 0; i < layers && i < 3; i++, layer += 0xa8) {
+        unsigned j = LD32(layer) >> 16;
+        uint64_t clip = j < clips ? LD64(table + j * 0x28ull) : 0, res = in_window(clip) ? LD64(clip) : 0;
+        uint64_t name = in_window(res) ? LD64(res + 0x10) : 0, frame = LD64(layer + 0x20);
+        if (!in_window(name) || !in_window(frame)) continue;
+        float fr = avx_f32(frame);
+        for (unsigned k = 0; k < count; k++) {
+            uint64_t row = rows + k * 0x30ull, key = LD64(row + 0x28);
+            float first = (float)LD32(row + 4), last = (float)LD32(row + 8);
+            if (fr >= first - 1 && fr <= last + 1 && in_window(key) && !strcmp((const char *)(uintptr_t)(name + 2), (const char *)(uintptr_t)key))
+                return last - first + 1;
+        }
+    }
+    return 0;
+}
+static bool as_wfx_hold(Cpu *c, uint64_t actor, unsigned kind) {
+    uint64_t as = LD64(actor + ACTOR_AS), checker = LD64(G(0x7001d67388ull));
+    if (!wfx_code_ok() || !in_window(as) || !in_window(checker)) return false;
+    Cpu saved = *c;
+    c->x[0] = as, c->x[1] = kind, c->x[2] = 0, c->x[3] = 0, c->x[4] = 0, c->x[5] = checker, c->x[6] = 0, c->x[7] = 1;
+    guest_call(c, G(WFX_HOLD));
+    bool active = c->x[0] & 1;
+    *c = saved;
+    return active;
+}
+static float as_blur_lifetime(Cpu *c, uint64_t actor, float sample_frames) {
+    uint64_t as = LD64(actor + ACTOR_AS), checker = LD64(G(0x7001d66510ull)), rate_arg = LD64(G(0x7001d76ac0ull));
+    if (!wfx_windows) wfx_windows = (uint64_t)(uintptr_t)hle_alloc(0x188);
+    if (!wfx_windows || !in_window(as) || !in_window(checker) || !in_window(rate_arg)) return 0;
+    uint64_t vt = LD64(G(A_SAFESTRING_VT_SLOT)) + 0x10, empty = LD64(G(0x7001d66218ull));
+    memset((void *)(uintptr_t)wfx_windows, 0, 0x188);
+    for (unsigned i = 0; i < 16; i++) ST64(wfx_windows + i * 0x18, vt), ST64(wfx_windows + i * 0x18 + 8, empty);
+    Cpu saved = *c;
+    c->x[0] = as, c->x[1] = wfx_windows, c->x[2] = 48, c->x[3] = checker, c->x[4] = 0, c->x[5] = 1;
+    guest_call(c, G(WFX_WINDOWS));
+    float frames = LD32(wfx_windows + 0x180) ? avx_f32(wfx_windows + 0x10) : 0;
+    *c = saved;
+    if (!(frames > 0 && frames <= 200)) frames = sample_frames;
+    c->x[0] = as, c->x[1] = 0, c->x[2] = 0, c->x[3] = rate_arg, c->x[4] = 0;
+    guest_call(c, G(WFX_RATE));
+    float rate;
+    memcpy(&rate, &c->v[0], sizeof rate);
+    *c = saved;
+    return frames / (rate > 0 && isfinite(rate) ? rate : 1) / 1000.0f;
+}
+static uint64_t as_wfx_effect(const AsFig *a, int i) {
+    uint64_t h = a->wh[i];
+    uint64_t effect = h && avx_live(h) ? LD64(h) : 0;
+    return in_window(effect) && in_window(effect + 0x190) ? effect : 0;
+}
+static uint64_t as_wfx_trail(const AsFig *a) {
+    uint64_t effect = as_wfx_effect(a, WFX_BLUR), trail = effect ? LD64(effect + 0x190) : 0;
+    return in_window(trail) ? trail : 0;
+}
+static void as_wfx_stop1(Cpu *c, AsFig *a, int i, bool fade) {
+    a->w_on &= (uint8_t)~(1u << i);
+    if (!a->wh[i]) return;
+    if (fade && avx_live(a->wh[i]) && wfx_code_ok()) {
+        Cpu saved = *c;
+        c->x[0] = a->wh[i];
+        guest_call(c, G(WFX_FADE));
+        *c = saved;
+        return;
+    }
+    uint64_t trail = i == WFX_BLUR ? as_wfx_trail(a) : 0;
+    if (trail && a->w_bound && LD64(trail + 8) == a->w_bound) ST64(trail + 8, 0);
+    avx_kill(c, a->wh[i]);
+    memset((void *)(uintptr_t)a->wh[i], 0, 0x20);
+}
 static void as_wfx_stop(Cpu *c, AsFig *a) {
-    for (int i = 0; i < 2; i++)
-        if (a->wh[i]) avx_kill(c, a->wh[i]), memset((void *)(uintptr_t)a->wh[i], 0, 0x20);
-    a->w_active = false;
+    for (int i = 0; i < 2; i++) as_wfx_stop1(c, a, i, false);
+    a->w_bound = 0;
+}
+static void as_wfx_start(Cpu *c, int f, AsFig *a, int i, uint64_t w, const char *n, const char *wn) {
+    static const char *const keys[2] = {"Blur_Default", "SpearAttack"};
+    static unsigned said;
+    uint64_t data = i == WFX_BLUR ? as_trail_data(a->actor) : 0;
+    float frames = data ? as_trail_frames(a->actor, data) : 0;
+    if (data && !frames) return;  // (not in the trail's window yet)
+    if (!a->wh[i]) a->wh[i] = (uint64_t)(uintptr_t)hle_alloc(0x20);
+    if (!a->wh[i]) return;
+    as_wfx_stop1(c, a, i, false);  // (a fading one may still have this handle)
+    memset((void *)(uintptr_t)a->wh[i], 0, 0x20);
+    bool ok = avx_event_h(c, w, keys[i], 0, a->wh[i]);
+    uint64_t effect = as_wfx_effect(a, i), trail = data ? as_wfx_trail(a) : 0;
+    if (trail) {
+        float life = as_blur_lifetime(c, a->actor, frames), scale = avx_f32(w + 0x418) * avx_f32(trail + 0x18);
+        ST64(trail + 8, a->actor);
+        a->w_bound = a->actor;
+        if (isfinite(scale)) memcpy((void *)(uintptr_t)(trail + 0x18), &scale, 4);
+        if (life > 0 && isfinite(life)) {
+            memcpy((void *)(uintptr_t)(effect + 0x100), &life, 4);
+            ST32(effect + 0x180, LD32(effect + 0x180) | 0x100);
+        }
+    }
+    a->w_on |= (uint8_t)(1u << i);
+    if (said++ < 60)
+        LOG("[coop] avatar fx: player %d's %s with %s: %s %s%s\n", fig[f].pid, n, wn, keys[i], ok && effect ? "fired" : "no live effect",
+            trail ? " (wielder bound)" : data ? " (no emitter to bind)" : "");
 }
 static void as_wfx_frame(Cpu *c, int f, uint64_t pinfo, AsFig *a, const AvCtx *x) {
     Pup *p = &fig[f].gear[COOP_GEAR_WEAPON];
@@ -129,24 +256,29 @@ static void as_wfx_frame(Cpu *c, int f, uint64_t pinfo, AsFig *a, const AvCtx *x
         a->w_actor = w;
     }
     const char *n = avx_body_as(x), *wn = x->have ? x->r.gear[COOP_GEAR_WEAPON].name : "";
-    bool spear = avx_starts(wn, "Weapon_Spear_");
-    bool want = w && (spear || avx_starts(wn, "Weapon_Lsword_") || avx_starts(wn, "Weapon_Sword_")) && avx_starts(n, "Cut") &&
-                !avx_starts(n, "CutCharge") && avx_user(w, AVX_ELINK);
+    bool spear = avx_starts(wn, "Weapon_Spear_"), lsword = avx_starts(wn, "Weapon_Lsword_");
+    bool charged = avx_starts(n, "CutCharge"), hold = avx_starts(n, "CutChargeWait") || avx_starts(n, "CutChargeMove");
+    bool want = w && (spear || lsword || avx_starts(wn, "Weapon_Sword_")) && avx_starts(n, "Cut") && !hold &&
+                (!charged || wfx_code_ok()) && avx_user(w, AVX_ELINK);
     uint16_t as = x->have_t ? x->t.as[0] : 0;
     uint8_t seq = x->have_t ? x->t.seq[0] : 0;
-    if (a->w_active && (!want || as != a->w_as || seq != a->w_seq)) as_wfx_stop(c, a);
-    if (!want || a->w_active) return;
-    a->w_as = as, a->w_seq = seq;
-    static const char *const keys[2] = {"Blur_Default", "SpearAttack"};
-    static unsigned said;
-    for (int i = 0; i < (spear ? 2 : 1); i++) {
-        if (!a->wh[i]) a->wh[i] = (uint64_t)(uintptr_t)hle_alloc(0x20);
-        if (!a->wh[i]) continue;
-        memset((void *)(uintptr_t)a->wh[i], 0, 0x20);
-        bool ok = avx_event_h(c, w, keys[i], 0, a->wh[i]);
-        if (said++ < 40) LOG("[coop] avatar fx: player %d's %s with %s: %s %s\n", fig[f].pid, n, wn, keys[i], ok && avx_live(a->wh[i]) ? "fired" : "no live effect");
+    if (!want || as != a->w_as || seq != a->w_seq) {
+        for (int i = 0; i < 2; i++)
+            if (a->w_on >> i & 1) as_wfx_stop1(c, a, i, a->w_charged);
+        a->w_done = 0;
     }
-    a->w_active = true;
+    if (!want) return;
+    a->w_as = as, a->w_seq = seq, a->w_charged = charged;
+    bool finish = lsword && !strcmp(n, "CutCharge");
+    bool active[2] = {!charged || finish || as_wfx_hold(c, a->actor, 48), spear && (!charged || as_wfx_hold(c, a->actor, 3))};
+    for (int i = 0; i < 2; i++) {
+        bool running = a->w_on >> i & 1;
+        if (active[i] && !running && !(a->w_done >> i & 1)) {
+            as_wfx_start(c, f, a, i, w, n, wn);
+            if (a->w_on >> i & 1) a->w_done |= (uint8_t)(charged ? 0 : 1u << i);  // (a plain cut: once)
+        }
+        if (!active[i] && running) as_wfx_stop1(c, a, i, charged);
+    }
 }
 
 // ---- 3. the probe
@@ -177,6 +309,8 @@ static void as_grab_probe(int f, uint64_t pinfo, AsFig *a, const AvCtx *x) {
 // (a load / a new avatar: the guest effect handles are kept (0x20 bytes each, never freed) but zeroed: the effects are gone)
 static void as_reset_state(AsFig *a, uint32_t loads, uint64_t actor, uint32_t id) {
     uint64_t wh[2] = {a->wh[0], a->wh[1]};
+    uint64_t trail = a->w_bound ? as_wfx_trail(a) : 0;  // (a trail that lives on must not keep a wielder that goes away)
+    if (trail && LD64(trail + 8) == a->w_bound) ST64(trail + 8, 0);
     memset(a, 0, sizeof *a);
     a->loads = loads, a->actor = actor, a->id = id;
     for (int i = 0; i < 2; i++)
@@ -216,5 +350,6 @@ static void avsnd_not_in_world(void) {
 }
 // (coop_reset: the game rebooted: guest memory is gone)
 static void avsnd_reset(void) {
+    wfx_windows = 0;
     memset(asf, 0, sizeof asf);
 }

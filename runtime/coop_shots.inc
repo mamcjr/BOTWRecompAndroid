@@ -1,9 +1,9 @@
 // Part of runtime/coop.c (included there, same translation unit): shots of enemies that the other phone's player faces:
 // rocks, fireballs, ice and shock balls. Ported from SavageWind-Coop (github.com/Jaumjvrs/SavageWind-Coop, MIT, Copyright
 // (c) 2026 Revivedx and the Savage Wind Recomp contributors): runtime/coop/shots.inc (shots_scan, shots_frame,
-// shot_hit_send, shots_view, shots_ev). Not ported: elemental status of fire / ice / shock shots (FOE_ELEM, elemarrow.inc:
-// they hurt like the rock), the guard sparkles (guard_fx), more than one other player (partner only), `coop shotprobe`,
-// `coop shottrace`, hitwho (dev probes). Guardian beams (beams.inc) are not ported anywhere: see the report.
+// shot_hit_send, shots_view, shots_ev). The elemental status of a fire / ice / shock shot is coop_elem.inc's celem_foe_hit, the
+// guard sparkles coop_pvp.inc's pvp_guard_fx_req, Guardian beams coop_beams.inc. Not ported: `coop shotprobe`, `coop shottrace`,
+// hitwho (dev probes).
 //
 // Include after coop_arrows.inc (it defines the proj_* helpers used here) and after coop_enemies.inc.
 //
@@ -21,7 +21,10 @@
 // boulder) also go in the state packets (coop_net_set_shot_views); the partner shows each as a physics-free puppet moved
 // to where the newest sample says plus its velocity for the sample's age (fire / ice / shock balls are effects with no
 // model: not shown). A puppet not needed is parked 40 m under our Link and kept 20 s, then deleted.
-// Partner only: enemies are shared with the world partner alone, so only its avatar can be hit and only its shots shown.
+// More than one other player (SAVAGEWIND_COOP_MULTISHOTS=0: the partner's only): every avatar of a player whose world is shared
+// can be hit (a followed shot is tested against the avatar nearest to it, its near-pass state restarts when that changes; a hit
+// on the partner is a plain event, on any other player coop_net_send_event_to), and the shots of each such player's packet are
+// shown, one puppet set per player id. The wire is unchanged: each player's state packet already carries its own shots.
 // Polling only (no function wraps), the same in Recompiled and Native mode. A save load or an area change drops every
 // tracked shot and puppet pointer (arrows' proj_tick). Switches: SAVAGEWIND_COOP_FOE_SHOTS=0 turns the file off (hits and
 // views), SAVAGEWIND_COOP_SHOTVIEW=0 only the puppets.
@@ -67,6 +70,7 @@ static struct ShotTrack {
     float app_vel[3];  // (velocity before a bounce)
     // this flight's nearest pass within SHOT_STOP_R of the avatar's body axis: when, how near, and the straight path's distance there
     float near_line, near_d;
+    int8_t tpid;  // the player whose avatar the near-pass state above is about (zeroed with it)
     uint64_t near_ns, last_ns, born_ns;
     char foe_name[48];
 } fshots[SHOT_MAX];
@@ -93,14 +97,16 @@ static int shot_kind(const char *nm) {
         if (!strcmp(nm, shot_kinds[k].name)) return k;
     return -1;
 }
-// Is an enemy we run within 50 m of the avatar? (then new shots are looked for every 2nd frame)
-static bool shot_fight_near(const ProjTarget *t) {
+// Is an enemy we run within 50 m of an avatar? (then new shots are looked for every 2nd frame)
+static bool shot_fight_near(const ProjTarget *tg, int nt) {
     for (int i = 0; i < enemy_count; i++) {
         const struct Enemy *e = &enemies[i];
         if (!e->actor || !e->mine || e->following || e->last <= 0 || !in_window(e->actor + ACTOR_MTX + 0x30)) continue;
         const float *m = (const float *)(uintptr_t)(e->actor + ACTOR_MTX);
-        float dx = m[3] - t->mid[0], dz = m[11] - t->mid[2];
-        if (dx * dx + dz * dz < 50.0f * 50.0f) return true;
+        for (int k = 0; k < nt; k++) {
+            float dx = m[3] - tg[k].mid[0], dz = m[11] - tg[k].mid[2];
+            if (dx * dx + dz * dz < 50.0f * 50.0f) return true;
+        }
     }
     return false;
 }
@@ -140,7 +146,7 @@ static void shot_scan_cb(uint64_t a, uint64_t u, const char *nm, void *vc) {
         LOG("[coop] shots: %s's %s (%llx, power %d)\n", foe->name, nm, (unsigned long long)a, s->power);
 }
 
-static void shot_hit_send(struct ShotTrack *s, const float p[3], float dist, float v, const char *how) {
+static void shot_hit_send(struct ShotTrack *s, int pid, const float p[3], float dist, float v, const char *how) {
     const struct ShotKind *k = &shot_kinds[s->kind];
     float dir[3] = {s->vel[0], 0, s->vel[2]}, l = sqrtf(dir[0] * dir[0] + dir[2] * dir[2]);
     if (l > 1e-3f) dir[0] /= l, dir[2] /= l;
@@ -148,68 +154,75 @@ static void shot_hit_send(struct ShotTrack *s, const float p[3], float dist, flo
     int power = s->power > 400 ? 400 : s->power < 0 ? 0 : s->power;
     CoopAreaFx e = {COOP_AREAFX_FOE_SHOT, (uint8_t)(k->cls | (k->knock ? COOP_SHOT_KNOCK : 0)), (int16_t)power,
                     {p[0], p[1], p[2]}, {dir[0], 0, dir[2]}, 0};
-    bool ok = coop_areafx_ok(&e) && coop_net_send_event(COOP_EV_AREAFX, &e, sizeof e);
+    bool ok = coop_areafx_ok(&e) && proj_hit_tell(pid, &e);
     if (ok) shot_foe_hits++;
-    LOG("[coop] shots: %s's %s hit the other player (%s, %.2f m from the body axis, %.1f m/s, power %d): %s\n", s->foe_name,
-        k->name, how, dist, v, power, ok ? "told them" : "NOT sent");
+    LOG("[coop] shots: %s's %s hit player %d (%s, %.2f m from the body axis, %.1f m/s, power %d): %s\n", s->foe_name,
+        k->name, pid, how, dist, v, power, ok ? "told them" : "NOT sent");
     s->hit = true;
 }
 
-// ---- the shots of the partner's enemies, shown here (receiver): one puppet per slot of its state packet
+// ---- the shots of the other players' enemies, shown here (receiver): one puppet per slot of each player's state packet
+// (each player's packet carries its own, the host relays them: per player id; MULTISHOTS=0: the partner's only)
 #define SHOT_KEEP_NS 20000000000ull
 #define SHOT_LEAD_MAX_S 0.15f
-static struct ShotPup { ProjPup p; uint64_t used_ns; bool shown; } shot_pup[COOP_SHOT_VIEWS];
+static struct ShotPup { ProjPup p; uint64_t used_ns; bool shown; } shot_pup[COOP_MAX_PLAYERS][COOP_SHOT_VIEWS];
 static void shots_view(Cpu *c, const float me[3], uint64_t now) {
     static int have[COOP_SHOTV_KINDS];  // 0 unknown, 1 in the overlay, -1 not
-    CoopState rs;
-    CoopShotView sv[COOP_SHOT_VIEWS];
-    double age = 99, sage = 99;
-    bool show = proj_sw("SAVAGEWIND_COOP_SHOTVIEW", &shot_view_c) && proj_ready && coop_net_get_remote(&rs, &age) &&
-                age < 1.0 && (rs.flags & COOP_FLAG_IN_WORLD) && rs.area == local_area() &&
-                coop_net_remote_shot_views(sv, &sage) && sage < 0.5;
-    for (int i = 0; i < COOP_SHOT_VIEWS; i++) {
-        struct ShotPup *sp = &shot_pup[i];
-        if (sp->p.actor && !proj_pup_alive(&sp->p)) proj_pup_forget(&sp->p), sp->shown = false;
-        const CoopShotView *v = show && sv[i].kind < COOP_SHOTV_KINDS && sv[i].kind != COOP_SHOTV_NONE &&
-                                proj_dist3(sv[i].pos, me) < 150.0f ? &sv[i] : NULL;
-        const char *name = v ? shot_view_pup[v->kind] : "";
-        if (v && !have[v->kind]) {
-            have[v->kind] = proj_pup_exists(name) ? 1 : -1;
-            if (have[v->kind] < 0) LOG("[coop] shots: no %s in the overlay: their shots are not shown\n", name);
+    uint32_t who = proj_players(multishots_on()) & coop_net_players(3.0);
+    for (int pl = 0; pl < COOP_MAX_PLAYERS; pl++) {
+        CoopState rs;
+        CoopShotView sv[COOP_SHOT_VIEWS];
+        double age = 99, sage = 99;
+        bool mine = false;
+        for (int i = 0; i < COOP_SHOT_VIEWS; i++) mine |= shot_pup[pl][i].p.actor != 0;
+        if (!mine && !(who >> pl & 1)) continue;  // (nothing of that player's to show, park or drop)
+        coop_net_view(who >> pl & 1 ? pl : COOP_VIEW_NONE);
+        bool show = (who >> pl & 1) && proj_sw("SAVAGEWIND_COOP_SHOTVIEW", &shot_view_c) && proj_ready &&
+                    coop_net_get_remote(&rs, &age) && age < 1.0 && (rs.flags & COOP_FLAG_IN_WORLD) && rs.area == local_area() &&
+                    coop_net_remote_shot_views(sv, &sage) && sage < 0.5;
+        coop_net_view(-1);
+        for (int i = 0; i < COOP_SHOT_VIEWS; i++) {
+            struct ShotPup *sp = &shot_pup[pl][i];
+            if (sp->p.actor && !proj_pup_alive(&sp->p)) proj_pup_forget(&sp->p), sp->shown = false;
+            const CoopShotView *v = show && sv[i].kind < COOP_SHOTV_KINDS && sv[i].kind != COOP_SHOTV_NONE &&
+                                    proj_dist3(sv[i].pos, me) < 150.0f ? &sv[i] : NULL;
+            const char *name = v ? shot_view_pup[v->kind] : "";
+            if (v && !have[v->kind]) {
+                have[v->kind] = proj_pup_exists(name) ? 1 : -1;
+                if (have[v->kind] < 0) LOG("[coop] shots: no %s in the overlay: their shots are not shown\n", name);
+            }
+            if (v && have[v->kind] < 0) v = NULL;
+            if (!v) {  // (park it, or let it go after a while)
+                if (!sp->p.actor) continue;
+                if (now - sp->used_ns > SHOT_KEEP_NS) { proj_pup_drop(c, &sp->p); sp->shown = false; continue; }
+                if (sp->shown) LOG("[coop] shots: player %d's %s is gone (parked)\n", pl, sp->p.name);
+                sp->shown = false;
+                proj_park(&sp->p, me);
+                continue;
+            }
+            float lead = (float)sage + 1.0f / 60;
+            if (lead > SHOT_LEAD_MAX_S) lead = SHOT_LEAD_MAX_S;
+            float at[3];
+            for (int k = 0; k < 3; k++) at[k] = v->pos[k] + v->vel[k] * lead;
+            if (!proj_pup_make(c, &sp->p, name, at, "shots")) continue;
+            if (!sp->shown)
+                LOG("[coop] shots: player %d's %s shown at %.1f %.1f %.1f, %.0f m/s (sample %.0f ms old)\n", pl, name, at[0], at[1],
+                    at[2], sqrtf(v->vel[0] * v->vel[0] + v->vel[1] * v->vel[1] + v->vel[2] * v->vel[2]), sage * 1000);
+            sp->shown = true, sp->used_ns = now;
+            float m[12] = {1, 0, 0, at[0], 0, 1, 0, at[1], 0, 0, 1, at[2]};
+            proj_put(sp->p.actor, m);
         }
-        if (v && have[v->kind] < 0) v = NULL;
-        if (!v) {  // (park it, or let it go after a while)
-            if (!sp->p.actor) continue;
-            if (now - sp->used_ns > SHOT_KEEP_NS) { proj_pup_drop(c, &sp->p); sp->shown = false; continue; }
-            if (sp->shown) LOG("[coop] shots: their %s is gone (parked)\n", sp->p.name);
-            sp->shown = false;
-            proj_park(&sp->p, me);
-            continue;
-        }
-        float lead = (float)sage + 1.0f / 60;
-        if (lead > SHOT_LEAD_MAX_S) lead = SHOT_LEAD_MAX_S;
-        float at[3];
-        for (int k = 0; k < 3; k++) at[k] = v->pos[k] + v->vel[k] * lead;
-        if (!proj_pup_make(c, &sp->p, name, at, "shots")) continue;
-        if (!sp->shown)
-            LOG("[coop] shots: their %s shown at %.1f %.1f %.1f, %.0f m/s (sample %.0f ms old)\n", name, at[0], at[1], at[2],
-                sqrtf(v->vel[0] * v->vel[0] + v->vel[1] * v->vel[1] + v->vel[2] * v->vel[2]), sage * 1000);
-        sp->shown = true, sp->used_ns = now;
-        float m[12] = {1, 0, 0, at[0], 0, 1, 0, at[1], 0, 0, 1, at[2]};
-        proj_put(sp->p.actor, m);
     }
 }
 
-// The partner's enemy shot hit our Link there (game thread, from the event dispatch)
+// An enemy shot of another player's game hit our Link there (game thread, from the event dispatch)
 static void shot_hit_ev(const CoopAreaFx *e, int origin) {
-    if (!shots_on() || !proj_ready || origin != coop_net_partner_id()) return;
+    if (!shots_on() || !proj_ready) return;
     uint64_t pinfo = proj_pinfo(), pa = pinfo ? LD64(pinfo + PINFO_PLAYER) : 0;
     if (!pa) return;
     const float *me = (const float *)(uintptr_t)(pinfo + PINFO_POS);
     float body[3] = {me[0], me[1] + 0.9f, me[2]}, dist = proj_dist3(body, e->pos);
-    CoopState rs;
-    double age = 99;
-    bool same_area = coop_net_get_remote(&rs, &age) && rs.area == local_area();
+    bool same_area = proj_origin_here(origin, multishots_on());
     int cls = e->flags & COOP_SHOT_CLASS;
     bool knock = (e->flags & COOP_SHOT_KNOCK) != 0;
     const char *what = cls < COOP_SHOT_TYPES ? shot_class_names[cls] : "shot";
@@ -249,14 +262,16 @@ static void shots_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
         epoch_seen = proj_epoch;
         memset(fshots, 0, sizeof fshots);
         memset(shot_done_ids, 0, sizeof shot_done_ids);
-        for (int i = 0; i < COOP_SHOT_VIEWS; i++) shot_pup[i].shown = false, proj_pup_forget(&shot_pup[i].p);
+        for (int pl = 0; pl < COOP_MAX_PLAYERS; pl++)
+            for (int i = 0; i < COOP_SHOT_VIEWS; i++) shot_pup[pl][i].shown = false, proj_pup_forget(&shot_pup[pl][i].p);
         coop_net_set_shot_views(NULL, 0);
     }
     if (!ready) return;
     shots_view(c, me, now);
     if (!shots_on()) return;
-    ProjTarget tg;
-    if (!proj_target(pinfo, &tg)) {
+    ProjTarget tgs[COOP_MAX_PLAYERS];
+    int ntg = proj_targets(pinfo, tgs, COOP_MAX_PLAYERS, multishots_on());
+    if (ntg <= 0) {
         memset(fshots, 0, sizeof fshots);
         coop_net_set_shot_views(NULL, 0);
         return;
@@ -265,7 +280,7 @@ static void shots_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
     static unsigned frame;
     frame++;
     bool foes = proj_foes_here();
-    if (foes && (frame % 10 == 0 || (frame % 2 == 0 && shot_fight_near(&tg)))) {
+    if (foes && (frame % 10 == 0 || (frame % 2 == 0 && shot_fight_near(tgs, ntg)))) {
         struct ShotScan sc = {eye, now};
         proj_ring(LD64(pinfo + PINFO_PLAYER), shot_scan_cb, &sc);
     }
@@ -277,6 +292,14 @@ static void shots_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
         bool alive = shot_alive(s);
         float p[3] = {0, 0, 0}, v = 0, prev[3];
         memcpy(prev, s->prev, 12);
+        // (the avatar nearest to the shot is the one tested; the near-pass state is per avatar: a new one starts it over)
+        const ProjTarget *tp = proj_nearest(tgs, ntg, prev);
+        if (!tp) {  // (a place that is no number)
+            memset(s, 0, sizeof *s);
+            continue;
+        }
+        const ProjTarget tg = *tp;
+        if (s->tpid != tg.pid) s->tpid = (int8_t)tg.pid, s->near_ns = 0, s->near_d = s->near_line = 0;
         if (alive) {
             const float *m = (const float *)(uintptr_t)(s->actor + ACTOR_MTX);
             p[0] = m[3], p[1] = m[7], p[2] = m[11];
@@ -298,7 +321,7 @@ static void shots_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
             bool stopped_at = s->near_ns && now - s->near_ns < SHOT_STOP_NS && s->near_d < R + SHOT_STOP_R &&
                               proj_seg_seg(prev, prev, tg.lo, tg.hi) < R + SHOT_STOP_R + 0.6f &&  // (it stopped right there)
                               s->near_line < R;  // (and was coming straight at the body)
-            if (!s->hit && (d < R + 0.3f || stopped_at)) shot_hit_send(s, prev, d < R + 0.3f ? d : s->near_d, pv, "burst at the body");
+            if (!s->hit && (d < R + 0.3f || stopped_at)) shot_hit_send(s, tg.pid, prev, d < R + 0.3f ? d : s->near_d, pv, "burst at the body");
             s->flew = s->hit = false, s->top_v = 0, s->near_ns = 0;
         }
         if (!alive) { memset(s, 0, sizeof *s); continue; }
@@ -311,7 +334,7 @@ static void shots_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
         if (v > s->top_v) s->top_v = v;
         if (v > SHOT_FLY_MPS && v >= 0.6f * s->top_v) memcpy(s->app_vel, s->vel, 12);  // (before any bounce)
         float d = proj_seg_seg(prev, p, tg.lo, tg.hi);
-        if (s->flew && !s->hit && v > SHOT_FLY_MPS && d < R) shot_hit_send(s, p, d, v, "through the body");
+        if (s->flew && !s->hit && v > SHOT_FLY_MPS && d < R) shot_hit_send(s, tg.pid, p, d, v, "through the body");
         if (s->flew && d < R + SHOT_STOP_R && (!s->near_ns || d < s->near_d)) {
             s->near_d = d;
             // (the avatar's collision body stops rocks ~1 m from its axis, wider than a Link: a stop there is a hit only

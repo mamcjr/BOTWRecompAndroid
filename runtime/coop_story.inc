@@ -34,8 +34,9 @@
 //    (story_shared says no), the reference shares them with special rules this tree does not have.
 //  - leave_follow: after the other player left a shrine the reference teleported our Link onto the exit elevator (poking the
 //    player position). A forced move is not done: only the log says "the other player left <area>".
-//  - the avatars' collision bodies parked during events (objects.inc collide_frame) and EVANIM (the figures keep animating
-//    during our events: an actor job swap): both need function hooks; the figures' own animation is driven by polling here.
+//  - the avatars' collision bodies parked during events (objects.inc collide_frame: coop_collide.inc does it, from story_calm.held,
+//    by polling) and EVANIM (the figures keep animating during our events: an actor job swap): needs function hooks; the figures'
+//    own animation is driven by polling here.
 //  - the dev commands (event, evdump, evscan, storybusy).
 //
 // Game side (1.9.0): evt::Manager slot 0x7001e3a638, its active event at +0x1d2b8, whose flow name is a char * at +0x68 and

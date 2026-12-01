@@ -172,7 +172,38 @@ static uint64_t create_mem;  // guest block reused by every creation
 // A creation blocks the game while its files load: a whole figure at once was 280 ms (S23, 2026-11-30). The figures and
 // their puppets are made while this frame's creations took less than 4 ms (spawn_turn), the rest in the next frames.
 static uint64_t spawn_spent_ns;
-static bool spawn_turn(void) { return spawn_spent_ns < 4000000; }
+// (SavageWind-Coop, MIT: SPAWNGAP / SPAWNBACKOFF) Our puppets (Dm_Coop*) are made at most one per SPAWN_GAP_NS (several in a
+// few frames once gave a null heap block in the game's AS setup), and a creation the game refuses (its memory is short)
+// holds them for 5 s, doubled on each refusal in a row up to 60 s; one that works resets it. Both through spawn_turn (a
+// creation put off there costs no retry wait; those made without asking it - bombs, ice - are never put off). SAVAGEWIND_COOP_SPAWNGAP=0 / SAVAGEWIND_COOP_SPAWNBACKOFF=0: off.
+#define SPAWN_GAP_NS 150000000ull
+#define SPAWN_FAIL_HOLD_NS 5000000000ull
+#define SPAWN_FAIL_HOLD_MAX_NS 60000000000ull
+static uint64_t spawn_gap_last, spawn_fail_until_ns, spawn_fail_hold_ns;
+static bool spawn_sw_on(const char *env) {
+    const char *e = getenv(env);
+    return !(e && !strcmp(e, "0"));
+}
+static bool spawn_put_off(void) {
+    static int gap = -1, back = -1;
+    if (gap < 0) gap = spawn_sw_on("SAVAGEWIND_COOP_SPAWNGAP"), back = spawn_sw_on("SAVAGEWIND_COOP_SPAWNBACKOFF");
+    uint64_t now = plat_now_ns();
+    if (back && spawn_fail_until_ns && now < spawn_fail_until_ns) return true;
+    return gap && spawn_gap_last && now - spawn_gap_last < SPAWN_GAP_NS;
+}
+static bool spawn_turn(void) { return spawn_spent_ns < 4000000 && !spawn_put_off(); }
+static void spawn_result(const char *name, uint64_t actor) {
+    static int back = -1;
+    if (back < 0) back = spawn_sw_on("SAVAGEWIND_COOP_SPAWNBACKOFF");
+    if (!strncmp(name, "Dm_Coop", 7)) spawn_gap_last = plat_now_ns();
+    if (strncmp(name, "Dm_Coop", 7)) return;  // (another kind may be refused for its own reasons)
+    if (actor) { spawn_fail_hold_ns = spawn_fail_until_ns = 0; return; }
+    if (!back || plat_now_ns() < spawn_fail_until_ns) return;  // (a caller that does not ask: it must not renew the hold)
+    spawn_fail_hold_ns = spawn_fail_hold_ns ? spawn_fail_hold_ns * 2 : SPAWN_FAIL_HOLD_NS;
+    if (spawn_fail_hold_ns > SPAWN_FAIL_HOLD_MAX_NS) spawn_fail_hold_ns = SPAWN_FAIL_HOLD_MAX_NS;
+    spawn_fail_until_ns = plat_now_ns() + spawn_fail_hold_ns;
+    LOG("[coop] spawn: the game refused %s: nothing is created for %llu s\n", name, (unsigned long long)(spawn_fail_hold_ns / 1000000000ull));
+}
 static uint64_t spawn_now(Cpu *c, const char *name, const float pos[3]) {
     if (!create_mem) create_mem = (uint64_t)(uintptr_t)hle_alloc(0x400);
     uint64_t m = create_mem, params = m + 0x40, key = m + 0x140, vpos = m + 0x160, vname = m + 0x180;
@@ -201,7 +232,9 @@ static uint64_t spawn_now(Cpu *c, const char *name, const float pos[3]) {
     spawn_spent_ns += took;
     LOG("[coop] create %s at %.1f %.1f %.1f -> actor %llx (%.1f ms)\n", name, pos[0], pos[1], pos[2],
         (unsigned long long)actor, took / 1e6);
-    return in_window(actor) ? actor : 0;
+    if (!in_window(actor)) actor = 0;
+    spawn_result(name, actor);
+    return actor;
 }
 
 static void despawn_now(Cpu *c, uint64_t actor) {
@@ -453,7 +486,12 @@ static void castle_missed(const char *flow, const char *entry, const char *why);
 static uint64_t memories_actor(Cpu *c, const char *flow, const char *entry, uint64_t def);
 static bool weather_hold_blocks(void);
 static void weather_hold_not_in_world(void);
-static void astree_send(uint64_t pinfo) {
+static bool at_restarted(Cpu *c, int i, uint64_t rec, uint64_t inst, bool same);  // (coop_astree.inc)
+static void at_settle(CoopAsTree *t);
+static void at_horse_aim_read(Cpu *c, uint64_t pa, CoopAsTree *t);
+static void at_slate_gear(CoopState *s);
+static bool at_pausing(void);
+static void astree_send(Cpu *c, uint64_t pinfo) {
     uint64_t pa = LD64(pinfo + PINFO_PLAYER);
     if (!in_window(pa) || !astree_names_load()) return;
     CoopAsTree t;
@@ -463,10 +501,13 @@ static void astree_send(uint64_t pinfo) {
         uint64_t rec = as_layer_rec(pa, i / COOP_AS_LAYERS, i % COOP_AS_LAYERS);
         uint64_t inst = rec ? LD64(rec + 0x18) : 0;
         uint16_t idx = (uint16_t)as_index(as_layer_name(rec));
-        if (idx && idx == as_idx_last[i] && inst && as_inst_last[i] && inst != as_inst_last[i]) as_seq[i]++;  // (again)
+        bool same = idx && idx == as_idx_last[i];
+        if (at_restarted(c, i, rec, inst, same) || (same && inst && as_inst_last[i] && inst != as_inst_last[i])) as_seq[i]++;  // (again)
         as_idx_last[i] = idx, as_inst_last[i] = inst;
         t.as[i] = idx, t.seq[i] = as_seq[i];
     }
+    at_horse_aim_read(c, pa, &t);
+    if (at_pausing()) at_settle(&t);
     avx_tree_publish(pa, &t);
     coop_net_set_astree(&t);
 }
@@ -1051,20 +1092,22 @@ static void as_sync_layer(Cpu *c, uint64_t dst, uint64_t src, int sd, int ss, in
     guest_call(c, G(A_AS_SYNC_LAYER));
     *c = saved;
 }
+#include "coop_astree.inc"
+
 static void phase_lock(Cpu *c, int f) {
     static int on = -1;
     static unsigned locks;
     if (on < 0) on = !getenv("LARECOMP_COOP_NO_PHASELOCK"), LOG("[coop] phase lock (avatar layers + puppets in step) %s\n", on ? "on" : "off");
     uint64_t a = fig[f].o.actor;
     if (!on || !a) return;
-    const char *n00 = as_layer_name(as_layer_rec(a, 0, 0)), *n10 = as_layer_name(as_layer_rec(a, 1, 0));
-    if (n00[0] && !strcmp(n00, n10)) as_sync_layer(c, a, a, 1, 0, 0, 0);
+    at_phase_upper(c, a);
     for (int k = 0; k < COOP_ARMOR_SLOTS; k++) {
         uint64_t p = fig[f].pup[k].frames >= 6 ? fig[f].pup[k].o.actor : 0;
         if (!p) continue;
         for (int s = 0; s < COOP_AS_SLOTS; s++)
             for (int l = 0; l < COOP_AS_LAYERS; l++) {
                 const char *na = as_layer_name(as_layer_rec(a, s, l));
+                if (at_clip_match(c, f, k + 1, a, p, s, l, na)) continue;
                 if (!na[0] || strcmp(as_layer_name(as_layer_rec(p, s, l)), na)) continue;
                 as_sync_layer(c, p, a, s, s, l, l);
                 if (!locks++) LOG("[coop] phase lock: first puppet layer %d.%d (%s) synced to the avatar\n", s, l, na);
@@ -1081,13 +1124,17 @@ static void figure_animate(Cpu *c, int f, bool resync) {
     bool ok = coop_net_remote_astree(&t, &age);
     coop_net_view(-1);
     if (!ok || age > 1.0) return;
+    at_targets(f);
+    at_map(f, &t);
     bool asin = !getenv("LARECOMP_COOP_NO_ASIN");
     if (asin) asin_write(fig[f].o.actor, &t);
     for (int k = 0; k < COOP_ARMOR_SLOTS; k++)
         if (asin && fig[f].pup[k].o.actor && fig[f].pup[k].frames >= 6) asin_write(fig[f].pup[k].o.actor, &t);
+    bool start[AS_N];
+    at_starts_together(f, &t, start);
     for (int i = 0; i < AS_N; i++) {
         uint16_t idx = t.as[i];
-        if (idx >= as_count || (idx == fig[f].as[i] && t.seq[i] == fig[f].seq[i])) continue;
+        if (!start[i]) continue;
         fig[f].as[i] = idx, fig[f].seq[i] = t.seq[i];
         if (!idx) { stop_all(c, f, i / COOP_AS_LAYERS, i % COOP_AS_LAYERS); continue; }
         play_all(c, f, as_names[idx], i / COOP_AS_LAYERS, i % COOP_AS_LAYERS);
@@ -1123,7 +1170,9 @@ static void figure_animate(Cpu *c, int f, bool resync) {
             next_try[f][i] = net_frames + 15;
         }
     }
+    at_horse_aim(c, f, &t);
     phase_lock(c, f);
+    at_upper_weight(f);
 }
 
 // name tags, the map arrows, the death rule (runtime/coop_looks.inc, coop_map.inc; drawn by ui/coop_draw.mm)
@@ -1133,11 +1182,13 @@ static void figure_animate(Cpu *c, int f, bool resync) {
 #include "coop_world.inc"
 #include "coop_enemies.inc"
 #include "coop_target.inc"
+#include "coop_foes.inc"
 #include "coop_switches.inc"
 #include "coop_water.inc"
 #include "coop_objects.inc"
 #include "coop_runes.inc"
 #include "coop_share.inc"
+#include "coop_marks.inc"
 #include "coop_horse.inc"
 #include "coop_arrows.inc"
 #include "coop_shots.inc"
@@ -1166,6 +1217,9 @@ static void figure_animate(Cpu *c, int f, bool resync) {
 #include "coop_flame.inc"
 #include "coop_pvp.inc"
 #include "coop_spawned.inc"
+#include "coop_collide.inc"
+#include "coop_evanim.inc"
+#include "coop_tint.inc"
 
 static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     net_frames++;
@@ -1189,7 +1243,7 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     // (not while our Link is dead: its armor actors go away, and it stood naked in the others' games until the reload)
     if (net_frames % 15 == 1 && in_window(pa) && !revive_holding() && !getenv("LARECOMP_COOP_NO_ARMOR")) armor_read(c, pa);
     memcpy(s.armor, my_armor, sizeof s.armor);
-    if (in_window(pa) && !getenv("LARECOMP_COOP_NO_GEAR")) gear_read(c, pa, &s);
+    if (in_window(pa) && !getenv("LARECOMP_COOP_NO_GEAR")) gear_read(c, pa, &s), at_slate_gear(&s);
     runes_publish(&s);
     if (in_window(pa)) avx_publish(c, pa, &s);
     s.flags |= celem_link_flags(pa);  // (coop_elem.inc: our Link's status for the others)
@@ -1198,7 +1252,7 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     flame_publish(c, &s);
     canim_publish(pa, p, &s);  // (coop_anim.inc: what our Link is doing)
     coop_net_set_local(&s);
-    astree_send(pinfo);
+    astree_send(c, pinfo);
     rg_publish(c, pinfo);
     load_frame();                    // (a save load: coop_world.inc)
     time_frame(), weather_frame(c), moon_frame(c);  // (the host's clock and weather: coop_world.inc)
@@ -1289,6 +1343,7 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
         gear_frame(c, f, &r, pinfo);
         figure_animate(c, f, resync);
         avx_frame(c, f, pinfo);
+        tint_frame(c, f, pinfo);  // (SAVAGEWIND_COOP_TINT=1: the tunic in the player's colour, coop_tint.inc)
         celem_avatar(c, f, &r);
         flame_frame(c, f, &r, pinfo);
         ragdoll_frame(c, f, pinfo);
@@ -1296,6 +1351,8 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
         avsnd_frame(c, f, pinfo);
         entry_effect(c, f, pinfo);
     }
+    evanim_frame(pinfo);  // (figures keep animating while an event holds our Link: coop_evanim.inc)
+    ccol_frame(c, pinfo, p);         // (the other players' bodies, after the figures: coop_collide.inc)
     beast_frame(c), gyro_frame(c);
     switches_frame(c, pinfo), water_frame(c, pinfo);      // (after the figures: doors read their AS)
     objects_frame(c, pinfo, p), runes_frame(c, pinfo, p);
@@ -1307,7 +1364,7 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     tags_frame(pinfo);
     revive_frame(pinfo, p, area);
     arrive_frame(pinfo, p, area);
-    map_frame(c, pinfo, area);
+    map_frame(c, pinfo, area), marks_frame(c);  // (marks_frame: coop_marks.inc, shared map markers, off by default)
     if (net_frames % 300 == 0) {
         uint32_t sent = 0, received = 0;
         bool known = false;
@@ -1362,7 +1419,8 @@ void rt_coop_frame(Cpu *c) {
         trees_not_in_world(), grass_not_in_world(), cfire_not_in_world(), gusts_not_in_world();
         beast_not_in_world(), gyro_not_in_world(), weather_hold_not_in_world();
         stasisfoe_not_in_world(), flame_not_in_world(), pvp_not_in_world(), entry_not_in_world();
-        ragdoll_not_in_world(), stasisfx_not_in_world(), avsnd_not_in_world(), mounts_not_in_world();
+        at_not_in_world(), ragdoll_not_in_world(), stasisfx_not_in_world(), avsnd_not_in_world(), mounts_not_in_world(), evanim_not_in_world(), tint_not_in_world();
+        ccol_park_all(c, pinfo), ccol_not_in_world();
         if (coop_net_on()) coop_net_set_hour(-1);
         return;
     }
@@ -1378,6 +1436,7 @@ void rt_coop_frame(Cpu *c) {
 }
 
 RT_ON_RESET(coop_reset) {
+    ccol_reset(), tgt_reset(), marks_reset();
     atomic_store(&world_ns, 0);
     memset(&p0, 0, sizeof p0);
     memset(fig, 0, sizeof fig);
@@ -1391,5 +1450,5 @@ RT_ON_RESET(coop_reset) {
     trees_reset(), grass_reset(), cfire_reset(), gusts_reset();
     beast_reset(), castle_reset(), gyro_reset(), lightning_reset();
     stasisfoe_reset(), flame_reset(), pvp_reset(), entry_reset();
-    ragdoll_reset(), stasisfx_reset(), avsnd_reset(), mounts_reset();
+    at_reset(), ragdoll_reset(), stasisfx_reset(), avsnd_reset(), mounts_reset(), evanim_reset(), tint_reset();
 }

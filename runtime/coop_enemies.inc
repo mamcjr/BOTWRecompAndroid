@@ -1,10 +1,10 @@
 // Part of runtime/coop.c (included there, same translation unit): shared enemies for the host and its guests.
 // Ported from SavageWind-Coop (github.com/Jaumjvrs/SavageWind-Coop, MIT, Copyright (c) 2026 Revivedx and the Savage
 // Wind Recomp contributors): runtime/coop/enemies.inc (actor_hash, enemy_seen, enemy_body, enemy_follow, enemy_reapply,
-// enemy_inject, enemy_owner) and runtime/coop/enemies_frame.inc (enemies_frame, enemy_entry). Not ported: run-time
-// enemies, animals, Stalkoblins, aggro / fightswap / wake / kick, target steering, look-at, elemental status, enemy
-// life scaling, townspeople. Run-time enemies (spawned by the game, no HashId) are in coop_spawned.inc (the rules of the
-// per-frame loop for them are here: `spawned`, `native`, `dead`); wild run-time animals are left out (see there).
+// enemy_inject, enemy_owner) and runtime/coop/enemies_frame.inc (enemies_frame, enemy_entry). Not ported: enemy life
+// scaling (ENEMYHP). Elsewhere: run-time enemies and animals (coop_spawned.inc: no HashId; the rules of the per-frame loop
+// for them are here: `spawned`, `native`, `dead`), Stal enemies, placed animals, look-at, wake after a take-over
+// (coop_foes.inc), target steering (coop_target.inc), elemental status (coop_elem.inc), townspeople (coop_npc.inc).
 // Bodies: enemy_body also tries the physics instance's main body (*(actor+0x190)+0x78, the reference's third path), and an
 // awake enemy with no body at all (a surfaced Chuchu) is shared by its actor matrix (COOP_ENEMY_MTXPOS, as coop_npc.inc).
 // SAVAGEWIND_COOP_MTXPOS=0: off; =2: for every enemy kind (default: run-time enemies and Chuchu / Keese).
@@ -46,6 +46,7 @@
 #define ENEMY_TABLE 256
 #define ENEMY_HURT_FIRST_NS 5000000000ull  // enemies our player hurt this recently go first in the packet
 #define ENEMY_KEEP_SLOTS 3                 // packet slots kept for unloaded enemies we hurt (their totals)
+#define ANIMAL_SLOTS 5                     // packet slots animals may take before the townspeople
 #define ENEMY_SETTLE_NS 3000000000ull      // the world must have been up this long before actors are touched
 #define WARM_NS 1500000000ull              // a fresh copy runs its own AI this long before it follows (its AI must have run)
 #define OWNER_MARGIN 6.0f                  // the guest takes an enemy when its Link is this much nearer than the host's
@@ -124,6 +125,17 @@ typedef struct Enemy {
     bool mtx_awake;      // it plays an AS (a dormant one does not: no body, no AS, life 1)
     uint64_t mtx_chk_ns;
     float mtx_off[3];    // follower with a body whose runner sent a matrix: its body position minus its matrix position
+    // coop_foes.inc
+    bool animal;         // a wild / farm animal (Animal_*)
+    uint64_t follow_ns;  // when it began to follow, and the AS its own AI had chosen then
+    char own_as[32];
+    uint64_t wake_ns;    // after a take-over: awake yet?
+    int wake_tries;
+    bool wake_battle;
+    uint64_t rise_ns;    // a buried Stal body here: when it was last told to rise
+    int rise_n;
+    uint64_t look_obj;   // follower: its look-at object, and whether the runner's looks at a player
+    bool look_req;
     char name[48];
 } Enemy;
 static void spawned_seen(uint64_t a, const char *name, int32_t life);  // (coop_spawned.inc)
@@ -136,6 +148,21 @@ static void npc_mtx_quat(const float m[12], float q[4]);  // (coop_npc.inc)
 static bool npc_as_ok(const char *as);
 static void fauna_put_mtx(uint64_t a, const float p[3], const float q[4]);  // (coop_fauna.inc: both actor matrices)
 static bool committed_as(const char *as);  // (coop_target.inc)
+static bool foe_name_ok(const char *n);    // (coop_foes.inc)
+static bool animal_fights(const char *n);
+static bool stal_head_name(const char *n);
+static bool stal_body_name(const char *n);
+static uint32_t stal_head_pair(uint64_t a, const char *name);
+static void stal_revive(Enemy *e);
+static void stal_rise(Cpu *c, Enemy *e, uint64_t now);
+static uint32_t enemy_look_flags(uint64_t actor);
+static void enemy_look_follow(Enemy *e);
+static void enemy_woken(Cpu *c, Enemy *e, uint64_t now);
+static void enemy_wake_check(Cpu *c, Enemy *e, uint64_t now);
+static void spawned_owner(Cpu *c, Enemy *e, uint64_t now);  // (coop_spawned.inc)
+static bool spawned_warms(const Enemy *e);
+static int animal_ridden(const Enemy *e);
+static bool animal_ours(const Enemy *e);
 static void enemy_target_frame(Cpu *c, struct Enemy *e, uint64_t now);  // (coop_target.inc)
 static Enemy enemies[ENEMY_TABLE];
 static int enemy_count;
@@ -148,7 +175,8 @@ static float enemy_cur_me[3];
 
 // What the job threads may read: the followers' actors with a copy of what a reapply needs. Rebuilt every frame by the
 // game thread under pub_seq (odd while it writes); a reader that sees an odd or changed count treats it as "not found".
-typedef struct { uint64_t actor, vtable, unit, body; uint32_t unit_id; float shown[3], rot[4]; bool mtx; } FollowPub;
+typedef struct { uint64_t actor, vtable, unit, body, look_obj; uint32_t unit_id; float shown[3], rot[4]; bool mtx, look_req; } FollowPub;
+static void enemy_look_job(Cpu *c, uint64_t a, const FollowPub *p);  // (coop_foes.inc)
 static FollowPub pub[FOLLOW_MAX];
 static volatile uint32_t pub_seq;
 
@@ -268,6 +296,7 @@ static int enemy_slot(uint32_t hash, const char *name) {
     enemies[k].hash = hash;
     enemies[k].seen_ns = plat_now_ns();
     snprintf(enemies[k].name, sizeof enemies[k].name, "%s", name);
+    enemies[k].animal = !strncmp(name, "Animal_", 7);
     return k;
 }
 
@@ -389,7 +418,7 @@ static bool mtxpos_all(void) {
 }
 // Which enemies may be shared by matrix: run-time ones, Chuchu and Keese (kinds with no body at the known paths); "=2": any
 static bool enemy_mtx_kind(const Enemy *e) {
-    return mtxpos_on() && (e->spawned || mtxpos_all() || !strncmp(e->name, "Enemy_Chuchu_", 13) || !strncmp(e->name, "Enemy_Keese", 11));
+    return mtxpos_on() && (e->spawned || e->animal || mtxpos_all() || !strncmp(e->name, "Enemy_Chuchu_", 13) || !strncmp(e->name, "Enemy_Keese", 11));
 }
 // Awake = it plays an AS (an underground Chuchu: no AS, no body, life 1: it waits as before). Polled twice a second.
 static bool enemy_mtx_awake(Cpu *c, Enemy *e, uint64_t now) {
@@ -410,6 +439,7 @@ static void thaw_call(Cpu *c, int job) {
     if (pub_find(a, &p) && (LD8(a + ENEMY_FLAGS) & ENEMY_SKIP_AI)) {
         __atomic_fetch_add(&thaw_calls[job], 1, __ATOMIC_RELAXED);
         ST8(a + ENEMY_FLAGS, LD8(a + ENEMY_FLAGS) & ~ENEMY_SKIP_AI);
+        if (!job) enemy_look_job(c, a, &p);
         guest_call(c, G(thaw_jobs[job]));
         FollowPub q;
         if (pub_find(a, &q)) {  // (still a follower: the game thread may have ended it meanwhile)
@@ -440,9 +470,7 @@ static void enemies_init(void) {
 
 // ---- scan: every live "Enemy_*" actor (the game thread; walk_actors is in coop.c)
 static int enemy_want(const char *name) {
-    // (Stalkoblins: a body falls apart at life 0 and gets up while its head lives; each game's body follows its own
-    // head. Neither is shared here. The dragons fly a fixed route and cannot die: nothing to share either.)
-    return !strncmp(name, "Enemy_", 6) && !strstr(name, "_Bone") && strncmp(name, "Enemy_Dragon", 12) ? 0 : -1;
+    return foe_name_ok(name) ? 0 : -1;
 }
 
 static void enemy_seen(uint64_t a, const char *name) {
@@ -453,6 +481,9 @@ static void enemy_seen(uint64_t a, const char *name) {
     if (life <= 0 || life > 100000) return;
     if (spawned_known(a)) return;  // (one of ours, or a copy we made: never looked at again, see coop_spawned.inc)
     uint32_t hash = actor_hash(c, a);
+    if (!hash && stal_head_name(name)) {  // (a loose Stal head: by its body's id, or not yet)
+        if (!(hash = stal_head_pair(a, name))) return;
+    }
     if (!hash) {  // (made at run time: the allow-listed kinds are shared, the rest is each game's own)
         spawned_seen(a, name, life);
         return;
@@ -466,10 +497,13 @@ static void enemy_seen(uint64_t a, const char *name) {
     e->nslots = 0, e->unfreeze = 0;
     e->actor = a, e->unit = LD64(a + PROC_UNIT), e->unit_id = LD32(a + PROC_ID), e->vtable = LD64(a);
     e->following = false, e->playing[0] = 0, e->body = 0, e->nowrap_ns = 0;
+    e->guest_runs = false, e->swap_ns = 0;
     e->mtx_follow = e->mtx_awake = false, e->mtx_chk_ns = 0;
     e->seen_ns = e->born_ns = plat_now_ns();
     if (life > e->base) e->base = life;
     e->last = life, e->pend = 0, e->inject_ns = 0, e->rec_kept = false;
+    e->wake_ns = 0, e->rise_ns = 0, e->rise_n = 0, e->look_obj = 0, e->own_as[0] = 0;
+    stal_revive(e);
     LOG("[coop] enemy %s %u attached: life %d/%d, own damage %u\n", e->name, e->hash, life, e->base, e->own);
 }
 
@@ -514,6 +548,31 @@ static int enemy_pick_guest(Enemy *e, uint32_t worlds, uint64_t now) {
     return want;
 }
 
+// In a fight: should it change hands now? own / other: how far the player of the game running it and the other one are from it;
+// given: the other side runs it already; can: it could be handed over (it has a position to send). Counts the waiting itself.
+static bool fight_handover(Enemy *e, uint64_t now, float own, float other, bool given, bool can, const char *as) {
+    // (whom it attacks is whose game runs it: the AI puts its own Link back as its target at once, so pointing it at
+    // a figure - coop_target.inc - did not turn it: two phones, 2026-12-01, "they attack with their backs to us")
+    uint64_t hh = e->hurt_ns, gh = e->peer_hit_ns;  // (our player's last hit on it, the other's)
+    uint64_t ownhit = given ? gh : hh, otherhit = given ? hh : gh;
+    bool hit = otherhit && now - otherhit < FIGHTSWAP_HIT_NS && otherhit > ownhit && other < own + 6.0f;
+    bool kept = ownhit && now - ownhit < FIGHTSWAP_HIT_NS && ownhit > otherhit && own < other + 6.0f;
+    // both players close: it takes turns (the reference's "bored"), or it stood with its back to one of them for good
+    if (!e->owner_ns) e->owner_ns = now;
+    bool bored = other < FIGHTSWAP_TURN_M && other < own + 2.0f && now - e->owner_ns > FIGHTSWAP_TURN_NS + (e->hash % 5) * 1000000000ull;
+    bool want = !kept && other < FIGHTSWAP_NEAR && (hit || bored || other + FIGHTSWAP_MARGIN < own);
+    bool act = committed_as(as) && e->swap_ns && now - e->swap_ns < FIGHTSWAP_ACT_NS;
+    if (!want || !can) {
+        e->swap_ns = 0;
+    } else if (!e->swap_ns) {
+        e->swap_ns = now;
+    } else if (!act && now - e->swap_ns > FIGHTSWAP_NS && now - e->owner_ns > FIGHTSWAP_HOLD_NS) {
+        e->swap_ns = 0;
+        return true;
+    }
+    return false;
+}
+
 static void enemy_owner(Cpu *c, Enemy *e, uint64_t now) {
     static int fightswap = -1;
     uint32_t flags = 0;
@@ -525,10 +584,13 @@ static void enemy_owner(Cpu *c, Enemy *e, uint64_t now) {
         // (3+ players: a copy we follow stays followed while its entry is missing from the host's packet for up to 3 s;
         // the reference's test had two runners for a moment at every gap)
         uint32_t others = coop_net_players(5.0);
-        if (!host_runs && !e->mine && known && age < 3.0 && theirs && (others & (others - 1))) host_runs = true;
+        if (e->animal && animal_ours(e)) host_runs = false;  // (we ride it)
+        if (!host_runs && !e->mine && known && age < 3.0 && theirs && (e->animal || (others & (others - 1)))) host_runs = true;  // (animals: their slots come and go)
         e->mine = !host_runs;
         return;
     }
+    // (an animal a player rides is run by that player's game)
+    int rider = e->animal ? animal_ridden(e) : -1;
     int gid = coop_net_partner_id();
     uint32_t worlds = coop_net_world_players(1.0) & ~1u;
     bool multi = gid > 0 ? (worlds & ~(1u << gid)) != 0 : worlds != 0;
@@ -548,37 +610,23 @@ static void enemy_owner(Cpu *c, Enemy *e, uint64_t now) {
     }
     if (!got || rage > 1.0 || !(rs.flags & COOP_FLAG_IN_WORLD) || !(heard_long && (flags & COOP_ENEMY_LOADED))) {
         e->guest_runs = false;  // (the guest is not there, or does not have it loaded)
+    } else if (rider >= 0) {
+        e->guest_runs = rider > 0 && rider == gid;
     } else if (now >= e->no_handoff_until) {
         float p[3];
         float dh = enemy_dist(e->actor, enemy_cur_me, p), dg = enemy_dist(e->actor, rs.pos, p);
         // (only enemies with a physics body: a dormant one has no position to send)
-        bool body = enemy_body(e->actor) != 0;
+        bool body = enemy_body(e->actor) != 0 || (e->animal && e->mtx_awake);
         char as[64] = "";
         float q[3], r[4];
         double qage = 99;
         if (!e->guest_runs) enemy_as_name(c, e->actor, as, sizeof as);
         else if (!(coop_net_remote_enemy_pos(e->hash, q, r, &qage, as, sizeof as) && qage < ENEMY_FOLLOW_MAX_AGE)) as[0] = 0;
-        if (battle_as(as)) e->fight_ns = now;
+        if (battle_as(as) && (!e->animal || animal_fights(e->name))) e->fight_ns = now;
         bool fighting = e->fight_ns && now - e->fight_ns < FIGHT_NS && (e->guest_runs ? dg : dh) < OWNER_FAR;
         if (fighting && !env_off_once("LARECOMP_COOP_NO_FIGHTSWAP", &fightswap)) {
             float own = e->guest_runs ? dg : dh, other = e->guest_runs ? dh : dg;
-            // (whom it attacks is whose game runs it: the AI puts its own Link back as its target at once, so pointing it at
-            // a figure - coop_target.inc - did not turn it: two phones, 2026-12-01, "they attack with their backs to us")
-            uint64_t hh = e->hurt_ns, gh = e->peer_hit_ns;  // (the host's last hit on it, the guest's)
-            uint64_t ownhit = e->guest_runs ? gh : hh, otherhit = e->guest_runs ? hh : gh;
-            bool hit = otherhit && now - otherhit < FIGHTSWAP_HIT_NS && otherhit > ownhit && other < own + 6.0f;
-            bool kept = ownhit && now - ownhit < FIGHTSWAP_HIT_NS && ownhit > otherhit && own < other + 6.0f;
-            // both players close: it takes turns (the reference's "bored"), or it stood with its back to one of them for good
-            if (!e->owner_ns) e->owner_ns = now;
-            bool bored = other < FIGHTSWAP_TURN_M && other < own + 2.0f && now - e->owner_ns > FIGHTSWAP_TURN_NS + (e->hash % 5) * 1000000000ull;
-            bool want = !kept && other < FIGHTSWAP_NEAR && (hit || bored || other + FIGHTSWAP_MARGIN < own);
-            bool act = committed_as(as) && e->swap_ns && now - e->swap_ns < FIGHTSWAP_ACT_NS;
-            if (!want || (!e->guest_runs && !body)) {
-                e->swap_ns = 0;
-            } else if (!e->swap_ns) {
-                e->swap_ns = now;
-            } else if (!act && now - e->swap_ns > FIGHTSWAP_NS && now - e->owner_ns > FIGHTSWAP_HOLD_NS) {
-                e->swap_ns = 0;
+            if (fight_handover(e, now, own, other, e->guest_runs, e->guest_runs || body, as)) {
                 e->guest_runs = !e->guest_runs;
                 LOG("[coop] enemy %s %u: in a fight, the %s is the nearer player (%.1f m vs %.1f m): hand-over\n", e->name,
                     e->hash, e->guest_runs ? "guest" : "host", other, own);
@@ -665,7 +713,7 @@ static void enemy_follow(Cpu *c, Enemy *e, int32_t life, uint64_t now) {
     // AI warm-up: a copy frozen from its first frame has an AI that never ran; taken over later it stayed asleep and
     // ignored hits (reference, 2026-11-14). A fresh copy runs its own AI for WARM_NS before it follows.
     // (a run-time copy has no AI that must have run: it never takes over, it is removed instead)
-    if (!e->following && !e->spawned && now - e->born_ns < WARM_NS) return;
+    if (!e->following && (!e->spawned || spawned_warms(e)) && now - e->born_ns < WARM_NS) return;
     uint64_t body = enemy_body_kept(e);
     uint32_t rfl = 0;
     double rfage = 99;
@@ -683,11 +731,15 @@ static void enemy_follow(Cpu *c, Enemy *e, int32_t life, uint64_t now) {
     const float *am = (const float *)(uintptr_t)(e->actor + ACTOR_MTX);
     if (!e->following) {
         if (now < e->nowrap_ns) return;
+        char own[64];
+        enemy_as_name(c, e->actor, own, sizeof own);
         if (!follow_begin(e)) {  // (no delegate slot yet: a fresh copy may not be set up; asked again soon / in 10 s)
             e->nowrap_ns = now + (e->spawned ? 500000000ull : 10000000000ull);
             return;
         }
         e->following = true;
+        e->follow_ns = now, e->wake_ns = 0;
+        snprintf(e->own_as, sizeof e->own_as, "%.31s", own);
         e->mtx_follow = !body;
         e->playing[0] = 0;
         if (body) {
@@ -705,6 +757,7 @@ static void enemy_follow(Cpu *c, Enemy *e, int32_t life, uint64_t now) {
         for (int k = 0; k < 3; k++) p[k] += e->mtx_off[k];
     else if (!body && !their_mtx)  // (their body is ~1 m above their feet)
         p[1] -= 1.0f;
+    if (e->animal && animal_ridden(e) >= 0) p[1] -= 60.0f;  // (the other player rides it: their puppet is shown, this one waits below)
     float d2 = 0;
     for (int k = 0; k < 3; k++) d2 += (p[k] - e->shown[k]) * (p[k] - e->shown[k]);
     for (int k = 0; k < 3; k++) e->shown[k] = d2 > 64.0f ? p[k] : e->shown[k] + (p[k] - e->shown[k]) * 0.3f;
@@ -746,10 +799,11 @@ static void enemy_entry(Cpu *c, Enemy *e, CoopEnemyDamage *o) {
         o->flags |= COOP_ENEMY_GUEST_RUNS;
         if (pid > 0) o->flags |= ((uint32_t)pid << COOP_ENEMY_OWNER_SHIFT) & COOP_ENEMY_OWNER_MASK;
     }
+    if (!coop_net_is_host() && e->spawned && e->native && e->guest_runs) o->flags |= COOP_ENEMY_GUEST_RUNS;  // (the host runs ours)
     if (e->mine) {
         uint64_t body = enemy_body(e->actor);
         if (body) {
-            o->flags |= COOP_ENEMY_POS;
+            o->flags |= COOP_ENEMY_POS | enemy_look_flags(e->actor);
             memcpy(o->pos, (void *)(uintptr_t)(body + 0x1a0), 12);
             memcpy(o->rot, (void *)(uintptr_t)(body + 0x1d0), 16);
             for (int k = 0; k < 3; k++) o->pos[k] = isfinite(o->pos[k]) ? o->pos[k] : 0;
@@ -962,7 +1016,7 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
         e->last = life;
         if (e->remote_known && remote > e->applied_remote) e->peer_hit_ns = now;
         e->remote_known = true;
-        if (e->spawned) e->mine = e->native;  // (the native side always runs a run-time enemy)
+        if (e->spawned) spawned_owner(c, e, now);
         else enemy_owner(c, e, now);
         int64_t target = (int64_t)e->base - (int64_t)(e->own - e->own_base) -
                          (int64_t)(remote > e->remote_base ? remote - e->remote_base : 0);
@@ -972,17 +1026,22 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
         // (An awake one with no body found, a surfaced Chuchu, is active too: it is shared by its matrix, enemy_mtx_awake.)
         bool active = (e->spawned ? enemy_body_kept(e) : enemy_body(e->actor)) != 0;
         if (!active && enemy_mtx_kind(e)) active = enemy_mtx_awake(c, e, now);
+        if (e->last > 0) stal_rise(c, e, now);
         if (!active) {
             e->inject_ns = 0, e->pend = 0;
             e->seen_ns = now;
-            // (a run-time copy stays frozen: it never gets its AI back, spawned_frame removes it when it must go)
-            if (e->following && !e->spawned) follow_end(e), e->following = false;
+            // (a run-time copy stays frozen until spawned_frame removes it or it is ours to run; one of our own gets its AI back)
+            if (e->following && (!e->spawned || e->native || e->mine)) {
+                follow_end(e), e->following = false;
+                LOG("[coop] enemy %s %u: inactive while it followed, AI on again\n", e->name, e->hash);
+            }
             continue;
         }
         // A copy of a run-time enemy that we just made reads life 1 until the game has initialised it: with the other
         // player's damage applied to that it died at once (reference). No life writes for 1.5 s (it still follows).
         bool settling = e->spawned && !e->native && now - e->born_ns < 1500000000ull;
-        if (settling) {
+        // (a Stal body's life is not its fate: it gets up while its head lives; the heads are shared)
+        if (settling || stal_body_name(e->name)) {
             e->inject_ns = 0, e->pend = 0;
         } else if (life > target) {
             // The other player's damage is written to the life. On the runner's copy, the real enemy, all but its last
@@ -1016,17 +1075,15 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
         } else if (e->following) {  // it became ours: our AI takes over where the other side had it
             // Taken over mid-fight, our frozen AI is still in its pre-fight state and stood idle until hit (reference):
             // a received hit of no damage wakes it.
-            char shown[64];
-            enemy_as_name(c, e->actor, shown, sizeof shown);
-            bool battle = e->last > 0 && (battle_as(shown) || (e->hurt_ns && now - e->hurt_ns < FIGHT_HIT_NS) ||
-                                          (e->peer_hit_ns && now - e->peer_hit_ns < FIGHT_HIT_NS));
             follow_end(e);
             e->following = false;
-            if (battle && !e->pend && inject_on()) enemy_inject(e, 0, 15), e->rec_kept = false;
-            LOG("[coop] enemy %s %u: this side runs it now (AI on)%s\n", e->name, e->hash,
-                battle ? ", mid-fight: kicked awake" : "");
+            enemy_woken(c, e, now);
+        } else if (e->last > 0) {
+            enemy_wake_check(c, e, now);
         }
-        if (e->mine && !e->following && e->last > 0) enemy_target_frame(c, e, now);  // (the other players as targets)
+        if (e->following) enemy_look_follow(e);
+        else e->look_obj = 0;
+        if (e->mine && !e->following && e->last > 0 && !e->animal) enemy_target_frame(c, e, now);  // (the other players as targets)
         else e->tgt_partner = false;
         e->seen_ns = now;
     }
@@ -1041,7 +1098,7 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
     static float dist[ENEMY_TABLE];
     static bool sent[ENEMY_TABLE];
     static int rotate;
-    int n = 0, picked = 0;
+    int n = 0, picked = 0, beasts = 0;  // (animals: at most ANIMAL_SLOTS before the townspeople have had their turn)
     memset(sent, 0, sizeof sent);
     CoopEnemyDamage out[COOP_ENEMY_LOCAL_MAX];
     for (int i = 0; i < enemy_count && picked < COOP_ENEMY_MAX; i++)
@@ -1056,12 +1113,15 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
     for (int i = 0; i < enemy_count; i++)
         if (enemies[i].actor && !sent[i]) {
             float p[3];
-            dist[i] = enemy_dist(enemies[i].actor, me, p) + (enemies[i].mine ? 0.0f : 100000.0f);
+            // (a run-time enemy of ours the other side runs: it needs our entry - LOADED, "you run it" - to go on)
+            bool lent = enemies[i].spawned && enemies[i].native && enemies[i].guest_runs;
+            dist[i] = enemy_dist(enemies[i].actor, me, p) + (enemies[i].mine || lent ? 0.0f : 100000.0f) + (enemies[i].animal && !lent ? 200000.0f : 0.0f);
             int k = n++;  // insertion sort by distance (a few dozen at most)
             while (k > 0 && dist[order[k - 1]] > dist[i]) order[k] = order[k - 1], k--;
             order[k] = i;
         }
     for (int j = 0; j < n && picked < loaded_max; j++) {
+        if (enemies[order[j]].animal && dist[order[j]] >= 200000.0f && beasts++ >= ANIMAL_SLOTS) break;  // (animals come last)
         enemy_entry(c, &enemies[order[j]], &out[picked++]);
         sent[order[j]] = true;
     }
@@ -1073,11 +1133,16 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
         sent[rotate] = true;
     }
     for (int j = 0; j < n && picked < COOP_ENEMY_MAX; j++)  // (slots left over: more loaded ones)
-        if (!sent[order[j]]) {
+        if (!sent[order[j]] && !enemies[order[j]].animal) {
             enemy_entry(c, &enemies[order[j]], &out[picked++]);
             sent[order[j]] = true;
         }
     picked += npc_frame(c, pinfo, me, out + picked, COOP_ENEMY_MAX - picked);
+    for (int j = 0; j < n && picked < COOP_ENEMY_MAX; j++)
+        if (!sent[order[j]]) {
+            enemy_entry(c, &enemies[order[j]], &out[picked++]);
+            sent[order[j]] = true;
+        }
     if (coop_net_is_host()) {  // (the rest for coop_net, which picks each guest's 16 from this list)
         for (int j = 0; j < n && picked < COOP_ENEMY_LOCAL_MAX; j++)
             if (!sent[order[j]]) {
@@ -1099,6 +1164,7 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
         if (!e->following || !e->actor || !e->nslots) continue;
         FollowPub *q = &pub[f++];
         q->actor = e->actor, q->vtable = e->vtable, q->unit = e->unit, q->unit_id = e->unit_id, q->body = e->body;
+        q->look_obj = e->look_obj, q->look_req = e->look_req;
         q->mtx = e->mtx_follow && !e->body;  // (no body: the put-back after a thawed job writes the actor matrices)
         memcpy(q->shown, e->shown, sizeof q->shown), memcpy(q->rot, e->rot, sizeof q->rot);
     }

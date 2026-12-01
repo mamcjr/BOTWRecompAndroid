@@ -318,6 +318,14 @@ static bool make_pack(Err *e, SarcArchive *player, SarcArchive *stole, SarcArchi
         }
     }
     if (!add_aamp_file(e, pack, "Actor/ModelList/" MODEL_USER ".bmodellist", &models)) goto done;
+    // the player's per-animation sword trail samples (the blade trail of the other player's weapon reads its wielder's:
+    // coop_avsnd.inc). Own name: resources are cached by path. Without the file the avatar is made without them.
+    f = sarc_find(player, "Actor/AnimationInfo/GameROMPlayer.baniminfo");
+    if (f && set_str(e, t, "AnimationInfo", "CoopLink") &&
+        !sarc_add(pack, "Actor/AnimationInfo/CoopLink.baniminfo", f->data, f->size, 0)) {
+        fail(e, "out of memory");
+        goto done;
+    }
 
     // the player's AS files, as they are
     for (int i = 0; i < player->count; i++) {
@@ -504,7 +512,10 @@ done:
 // An actor this overlay adds: the avatar (index 0 of the list make_actorinfo returns) and one puppet per armor.
 // gear: a weapon / shield / bow / slate / glider puppet (no player AS); keep_model: the glider, which keeps Dm_PlayerStole2's model.
 // elink / slink: the effect and sound sets the puppet keeps ("": none)
-typedef struct { char name[96], folder[96], unit[96], real[96], model_user[96], elink[64], slink[64]; bool gear, keep_model, horse; } Puppet;  // (horse: real = the horse actor)
+typedef struct { char name[96], folder[96], unit[96], real[96], model_user[96], elink[64], slink[64]; bool gear, keep_model, horse, body; } Puppet;  // (horse: real = the horse actor; body: a model-less collision body, see make_body_physics)
+// The bphysics files of the collision bodies Dm_CoopBody [0] and Dm_CoopHorseBody [1] (malloc'd; NULL: none made, no body actors)
+static uint8_t *g_body_phys[2];
+static size_t g_body_phys_n[2];
 
 static int puppet_cmp(const void *a, const void *b) {
     const Puppet *x = a, *y = b;
@@ -756,6 +767,13 @@ static bool make_actorinfo(Err *e, const uint8_t *src, size_t n, Puppet **list_o
             np_->keep_model = !extra[k][1][0];
         }
     }
+    // the other player's collision bodies (runtime/coop_collide.inc): physics only, no model; only when their physics were made
+    for (int k = 0; k < 2 && g_body_phys[k]; k++) {
+        Puppet *np_ = puppet_push(&list, &cnt, &cap);
+        if (!np_) { fail(e, "out of memory"); goto done; }
+        puppet_set(np_, k ? "Dm_CoopHorseBody" : "Dm_CoopBody", "", "", "");
+        np_->gear = true, np_->keep_model = true, np_->body = true;  // (gear: listed in coop_gear.txt; keep_model: Dm_PlayerStole2's entry as it is)
+    }
     qsort(list, (size_t)cnt, sizeof *list, puppet_cmp);
     {
         Puppet *np_ = puppet_push(&list, &cnt, &cap);  // (the avatar, moved to index 0)
@@ -841,6 +859,21 @@ static bool make_actorinfo(Err *e, const uint8_t *src, size_t n, Puppet **list_o
             goto done;
         }
     }
+    {  // the bomb blast (build_boom): BarrelBomb's entry under another name, as the reference
+        int bi = find_actor(acts, "BarrelBomb");
+        BymlNode entry = {0};
+        if (bi >= 0 && byml_node_clone(&entry, &acts->v.arr.items[bi])) {
+            uint32_t crc = botw_name_hash("Dm_CoopBoom");
+            int at = 0;
+            while (at < hashes->v.arr.n && (uint32_t)node_int(&hashes->v.arr.items[at]) < crc) at++;
+            BymlNode h = {0};
+            if (crc > 0x7FFFFFFFu) h.type = BYML_UINT, h.v.u = crc;
+            else h.type = BYML_INT, h.v.i = (int32_t)crc;
+            if (!byml_hash_set_string(&entry, "name", "Dm_CoopBoom") || !byml_hash_set_float(&entry, "traverseDist", 99999.0f) ||
+                !byml_arr_insert(hashes, at, &h) || !byml_arr_insert(acts, at, &entry))
+                byml_node_free(&entry);
+        }
+    }
     *out = byml_write(&info, out_n);
     if (!*out) { fail(e, "cannot write ActorInfo"); goto done; }
     *list_out = list, *np = cnt;
@@ -906,6 +939,17 @@ static bool make_puppet(Err *e, SarcArchive *stole, AampList *slots, const Puppe
         if (!ev || !set_str(e, ev, "VisibleOffActor1", "")) goto done;
     }
 
+    if (p->body) {  // a collision body: only physics (no model, effects or AS; stole's AI program stays)
+        int hb = !strcmp(p->name, "Dm_CoopHorseBody");
+        char phys[32];
+        snprintf(phys, sizeof phys, "%s", hb ? "CoopHorseBody" : "CoopLinkE");
+        if (!g_body_phys[hb] || !set_str(e, t, "ModelUser", "Dummy") || !set_str(e, t, "ElinkUser", "Dummy") ||
+            !set_str(e, t, "ASUser", "Dummy") || !set_str(e, t, "PhysicsUser", phys))
+            goto done;
+        snprintf(path, sizeof path, "Actor/Physics/%s.bphysics", phys);
+        if (!sarc_add(pack, path, g_body_phys[hb], g_body_phys_n[hb], 0)) { fail(e, "out of memory"); goto done; }
+        goto links;
+    }
     if (p->keep_model) {  // the glider: stole's model list and AS list as they are
         SarcFile *ml = sarc_find(stole, "Actor/ModelList/PlayerStole2.bmodellist");
         SarcFile *dl = sarc_find(stole, "Actor/ASList/DemoDummy.baslist");
@@ -1216,6 +1260,49 @@ static void rom_pack_close(RomPack *p) {
     memset(p, 0, sizeof *p);
 }
 
+// ---- the collision bodies (build_overlay.py avatar_physics / horse_body_physics; runtime/coop_collide.inc)
+static bool phys_vec3(AampObj *o, const char *name, float x, float y, float z) {
+    AampParam *p = o ? aamp_param_get(o, botw_name_hash(name)) : NULL;
+    if (!p || p->type != AAMP_VEC3 || !p->data || p->size < 12) return false;
+    float v[3] = {x, y, z};
+    memcpy(p->data, v, 12);  // (little-endian floats, as the file keeps them: the target is little-endian too)
+    return true;
+}
+// Mannequin.bphysics (one Keyframed capsule r 0.4 from the feet to 1.9 m, layer EntityObject) with the nav mesh cutting off;
+// horse: the same capsule 0.55 m thick lying along +z from the chest (z 1.1) to the rump (z -0.8) at 1.25 m. A body that cannot
+// be made leaves g_body_phys empty: the overlay then has no body actors and the runtime goes without collision.
+static void make_body_physics(CoopRomRead read, void *ud) {
+    RomPack rp;
+    for (int k = 0; k < 2; k++) free(g_body_phys[k]), g_body_phys[k] = NULL, g_body_phys_n[k] = 0;
+    if (!rom_pack_open(read, ud, "Mannequin_001_Head", &rp)) return;
+    SarcFile *f = sarc_find(&rp.a, "Actor/Physics/Mannequin.bphysics");
+    for (int k = 0; f && k < 2; k++) {
+        Aamp a = {0};
+        bool ok = aamp_read(f->data, f->size, &a);
+        AampList *l = ok ? aamp_list_get(&a.root, botw_name_hash("ParamSet")) : NULL;
+        l = l ? aamp_list_get(l, botw_name_hash("RigidBodySet")) : NULL;
+        l = l ? aamp_list_get(l, botw_name_hash("RigidBodySet_0")) : NULL;
+        l = l ? aamp_list_get(l, botw_name_hash("RigidBody_0")) : NULL;
+        AampObj *body = l ? aamp_obj_get(l, 948250248u) : NULL;
+        AampObj *shape = l ? aamp_obj_get(l, botw_name_hash("ShapeParam_0")) : NULL;
+        AampParam *nav = body ? aamp_param_get(body, botw_name_hash("navmesh")) : NULL;
+        ok = ok && body && shape && nav && aamp_param_set_string(nav, "NOT_USE");  // (a moving player must not cut the nav mesh enemies walk on)
+        if (ok && k) {
+            AampParam *rad = aamp_param_get(shape, botw_name_hash("radius"));
+            ok = phys_vec3(body, "center_of_mass", 0.0f, 1.25f, 0.15f) && phys_vec3(body, "bounding_center", 0.0f, 1.25f, 0.15f) &&
+                 phys_vec3(body, "bounding_extents", 1.1f, 1.1f, 3.0f) && phys_vec3(shape, "translate_0", 0.0f, 1.25f, 1.1f) &&
+                 phys_vec3(shape, "translate_1", 0.0f, 1.25f, -0.8f) && rad && aamp_param_set_f32(rad, 0.55f);
+        }
+        if (ok) g_body_phys[k] = aamp_write(&a, &g_body_phys_n[k]);
+        aamp_free(&a);
+        if (!g_body_phys[k]) {  // (both or none: the runtime's two bodies are one feature)
+            free(g_body_phys[0]), g_body_phys[0] = NULL, g_body_phys_n[0] = 0;
+            break;
+        }
+    }
+    rom_pack_close(&rp);
+}
+
 // Builds every horse puppet pack (one at a time: written, sized, freed) and lists the names of those that worked. A horse
 // that cannot be built is skipped (its ActorInfo entry stays, unused). False only on a write error.
 // The three bodies the accessories play (GameRomHorse01 / 00L / 00S) stay open; the others are read when their turn comes.
@@ -1343,6 +1430,105 @@ static bool write_ears(Err *e, CoopRomRead read, void *ud, const char *out_dir, 
     return ok;
 }
 
+// ------------------------------------------------------------------ the other player's bomb blast (Dm_CoopBoom)
+// Port of make_boom of build_overlay.py (protocol 33): a copy of BarrelBomb whose physics has no attack sensor (the Atk rigid
+// body set, AtkExplode: it hurts and breaks nothing here, the runtime applies the blast's damage itself) and whose own body
+// touches nothing (EntityNoHit, keyframed). AI, effects and sounds stay BarrelBomb's. The ActorInfo entry is made in
+// make_actorinfo; the runtime (coop_runes.inc) sets it off. Its name goes into coop_gear.txt, which tells the runtime it is here.
+#define BOOM_ACTOR "Dm_CoopBoom"
+static bool boom_physics(Err *e, Aamp *ph) {
+    AampList *ps = aamp_list_get(&ph->root, botw_name_hash("ParamSet"));
+    AampList *rbs = ps ? aamp_list_get(ps, botw_name_hash("RigidBodySet")) : NULL;
+    if (!rbs) return fail(e, "BarrelBomb.bphysics has no RigidBodySet");
+    uint32_t h_name = botw_name_hash("set_name"), h_layer = botw_name_hash("layer"), h_motion = botw_name_hash("motion_type"),
+             h_navmesh = botw_name_hash("navmesh");
+    int keep = 0;
+    for (int i = 0; i < rbs->nlists; i++) {  // (the sets named Atk go)
+        AampList *s = &rbs->lists[i];
+        bool atk = false;
+        for (int k = 0; k < s->nobjs; k++) {
+            AampParam *p = aamp_param_get(&s->objs[k], h_name);
+            if (p && p->str && !strcmp(p->str, "Atk")) atk = true;
+        }
+        if (atk) {
+            aamp_list_free_contents(s);
+            continue;
+        }
+        if (keep != i) rbs->lists[keep] = *s;
+        keep++;
+    }
+    rbs->nlists = keep;
+    for (int i = 0; i < ps->nobjs; i++) {
+        AampParam *p = aamp_param_get(&ps->objs[i], botw_name_hash("use_rigid_body_set_num"));
+        if (p) aamp_param_set_int(p, keep);
+    }
+    for (int i = 0; i < rbs->nlists; i++) {  // (sets are read as RigidBodySet_<n>: numbered from 0 again)
+        uint32_t want = 0, have = rbs->lists[i].name;
+        char nm[40];
+        snprintf(nm, sizeof nm, "RigidBodySet_%d", i);
+        want = botw_name_hash(nm);
+        for (int k = 0; k < 16 && have != want; k++) {
+            snprintf(nm, sizeof nm, "RigidBodySet_%d", k);
+            if (botw_name_hash(nm) == have) rbs->lists[i].name = want;
+        }
+        AampList *s = &rbs->lists[i];
+        for (int r = 0; r < s->nlists; r++)
+            for (int k = 0; k < s->lists[r].nobjs; k++) {
+                AampObj *o = &s->lists[r].objs[k];
+                AampParam *l = aamp_param_get(o, h_layer);
+                if (!l || !l->str || strcmp(l->str, "EntityObject")) continue;
+                aamp_param_set_string(l, "EntityNoHit");
+                AampParam *m = aamp_param_get(o, h_motion), *nv = aamp_param_get(o, h_navmesh);
+                if (m) aamp_param_set_string(m, "Keyframed");
+                if (nv) aamp_param_set_string(nv, "NOT_USE");
+            }
+    }
+    return true;
+}
+// BarrelBomb's pack made into Dm_CoopBoom's, written and sized. *built: it was (false: BarrelBomb could not be read or edited, the
+// blast is then simply not offered; only a write error fails).
+static bool build_boom(Err *e, CoopRomRead read, void *ud, const char *out_dir, Rstb *rstb, bool *built) {
+    RomPack bp;
+    Aamp link = {0}, ph = {0};
+    char why[160] = "";
+    Err sub = {why, sizeof why};
+    bool ok = true;
+    *built = false;
+    if (!rom_pack_open(read, ud, "BarrelBomb", &bp)) {
+        fprintf(stderr, "[coop overlay] BarrelBomb is not readable: no bomb blast actor\n");
+        return true;
+    }
+    SarcFile *ai = sarc_find(&bp.a, "Actor/AIProgram/BarrelBomb.baiprog");
+    AampObj *t = NULL;
+    bool good = ai && aamp_from_sarc(&sub, &bp.a, "Actor/ActorLink/BarrelBomb.bxml", &link) &&
+                (t = need_obj(&sub, &link.root, "LinkTarget")) && set_str(&sub, t, "AIProgramUser", "CoopBoom") &&
+                set_str(&sub, t, "PhysicsUser", "CoopBoom") && aamp_from_sarc(&sub, &bp.a, "Actor/Physics/BarrelBomb.bphysics", &ph) &&
+                boom_physics(&sub, &ph) && sarc_add(&bp.a, "Actor/AIProgram/CoopBoom.baiprog", ai->data, ai->size, 0) &&
+                add_aamp_file(&sub, &bp.a, "Actor/ActorLink/" BOOM_ACTOR ".bxml", &link) &&
+                add_aamp_file(&sub, &bp.a, "Actor/Physics/CoopBoom.bphysics", &ph);
+    if (good) {
+        sarc_remove(&bp.a, "Actor/AIProgram/BarrelBomb.baiprog");
+        sarc_remove(&bp.a, "Actor/ActorLink/BarrelBomb.bxml");
+        sarc_remove(&bp.a, "Actor/Physics/BarrelBomb.bphysics");
+        size_t n = 0, zn = 0;
+        uint8_t *raw = sarc_write(&bp.a, &n), *z = raw ? yaz0_store(raw, n, &zn) : NULL;
+        if (!z) {
+            ok = fail(e, "cannot write " BOOM_ACTOR);
+        } else if (!rstb_add_pack(rstb, BOOM_ACTOR, n, &bp.a) || !write_file(e, out_dir, "romfs/Actor/Pack/" BOOM_ACTOR ".sbactorpack", z, zn)) {
+            ok = false;
+            if (!e->why || !e->why[0]) fail(e, "cannot write " BOOM_ACTOR);
+        } else {
+            *built = true;
+        }
+        free(z), free(raw);
+    } else {
+        fprintf(stderr, "[coop overlay] %s skipped: %s\n", BOOM_ACTOR, why[0] ? why : "BarrelBomb has no AI program");
+    }
+    aamp_free(&link), aamp_free(&ph);
+    rom_pack_close(&bp);
+    return ok;
+}
+
 // ------------------------------------------------------------------ build
 bool coop_overlay_build(CoopRomRead read, void *ud, const char *out_dir, char *why, size_t why_size) {
     Err er = {why, why_size}, *e = &er;
@@ -1397,6 +1583,7 @@ bool coop_overlay_build(CoopRomRead read, void *ud, const char *out_dir, char *w
     pack_z = yaz0_store(pack_raw, pack_n, &pack_zn);
     if (!pack_z) { fail(e, "out of memory"); goto done; }
 
+    make_body_physics(read, ud);  // (the collision bodies' physics; none made: no body actors, nothing fails)
     info_z = read(ud, "Actor/ActorInfo.product.sbyml", &info_zn);
     if (!info_z) { fail(e, "cannot read ActorInfo.product.sbyml"); goto done; }
     info_raw = yaz0_decompress(info_z, info_zn, &info_n);
@@ -1456,6 +1643,8 @@ bool coop_overlay_build(CoopRomRead read, void *ud, const char *out_dir, char *w
     }
     // the horse puppets (one at a time), then the names of the ones built and the attack power tables
     if (!build_horses(e, read, ud, out_dir, &stole, &rstb, pups, npups, &horses_built, &horses_skipped)) goto done;
+    bool boom_ok = false;  // (the bomb blast: build_boom, listed in coop_gear.txt)
+    if (!build_boom(e, read, ud, out_dir, &rstb, &boom_ok)) goto done;
     {
         size_t cap = 64;
         for (int i = 0; i < horses_built.n; i++) cap += strlen(horses_built.v[i]) + 1;
@@ -1475,8 +1664,13 @@ bool coop_overlay_build(CoopRomRead read, void *ud, const char *out_dir, char *w
         char *arm = malloc(cap);
         if (!arm) { fail(e, "out of memory"); goto done; }
         size_t at = (size_t)snprintf(arm, cap, gear ? "SWGEAR-ANDROID 1\n" : "SWARMOR-ANDROID 1\n");
+        bool boom_due = gear && boom_ok;  // (Dm_CoopBoom goes in its sorted place: the runtime looks names up by bisection)
         for (int i = 1; i < npups; i++)
-            if (!pups[i].horse && pups[i].gear == (bool)gear) at += (size_t)snprintf(arm + at, cap - at, "%s\n", pups[i].name);
+            if (!pups[i].horse && pups[i].gear == (bool)gear) {
+                if (boom_due && strcmp(BOOM_ACTOR, pups[i].name) < 0) at += (size_t)snprintf(arm + at, cap - at, "%s\n", BOOM_ACTOR), boom_due = false;
+                at += (size_t)snprintf(arm + at, cap - at, "%s\n", pups[i].name);
+            }
+        if (boom_due) at += (size_t)snprintf(arm + at, cap - at, "%s\n", BOOM_ACTOR);
         bool w = write_file(e, out_dir, gear ? F_GEAR : F_ARM, (const uint8_t *)arm, at);
         free(arm);
         if (!w) goto done;
@@ -1505,6 +1699,7 @@ done:
         for (int i = 0; i < n_as; i++) free(as_names[i]);
         free(as_names);
     }
+    for (int k = 0; k < 2; k++) free(g_body_phys[k]), g_body_phys[k] = NULL, g_body_phys_n[k] = 0;
     names_free(&weapons), names_free(&enemies), names_free(&horses_built);
     free(pups), free(strs), free(tree), free(rstb_new), free(pack_z), free(pack_raw), free(info_new), free(info_raw), free(info_z);
     free(rstb_raw), free(rstb_z), free(stole_raw), free(stole_z), free(player_raw), free(title);

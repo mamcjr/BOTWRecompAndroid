@@ -7,8 +7,7 @@
 // drops_throw_ev). Not ported: the dev commands (`coop hit`, `pvptrace`, `hitwatch`, `push`, `guardfx`, `foeshot`), the wind's
 // slide modes (SAVAGEWIND_COOP_WINDPUSH 1-3, WINDEXTRA: they moved Link by force; only the game's own DamageL reaction is
 // used), the Dm_CoopBoom blast actor (not in this overlay), the elemental status of a friendly fire / ice / shock arrow
-// (coop_elem.inc's celem_foe_hit is uncapped and could kill), the raft check that spares a player riding the same raft as the
-// Leaf's swinger (raft_shared_ride), everything the reference sends to the partner only (here every other player is a victim
+// (coop_elem.inc's celem_foe_hit is uncapped and could kill), everything the reference sends to the partner only (here every other player is a victim
 // and an attacker), parry (the reference has no parry rule either: a guard toward the attacker blocks, nothing more).
 //
 // ---- 1. Friendly damage: SAVAGEWIND_COOP_PVP=1 turns it ON (off by default; the reference has it on). Off, none of it runs:
@@ -352,6 +351,7 @@ static void pvp_melee(Cpu *c, int f, const CoopState *rs, uint64_t pa, uint64_t 
 // ---- the Korok Leaf's wind (victim side): no actor, so the other game cannot recreate it; when the avatar swings the Leaf
 // and our Link stands in the gust (a cone 8 m long, 2 m wide at the Leaf and widening), he is knocked down (DamageL, 0 damage,
 // pushed along the gust by the game's own reaction). Once per swing, whether it reaches us or not.
+static bool ccol_raft_shared(const float me[3], const float other[3]);  // (coop_collide.inc)
 static void pvp_wind(int f, const CoopState *rs, uint64_t pa, const float me[3], uint64_t now) {
     struct PvpFig *x = &pvp_fig[f];
     if (!pvp_wind_on() || !pvp_attack_anim(rs->anim) || strncmp(rs->gear[COOP_GEAR_WEAPON].name, PVP_LEAF, 18)) return;
@@ -368,6 +368,10 @@ static void pvp_wind(int f, const CoopState *rs, uint64_t pa, const float me[3],
     PVP_LOG("[coop] pvp: player %d swings the Korok Leaf; we are %.1f m in front, %.1f m to the side: %s\n", fig[f].pid, along, side,
             in ? "blown" : "not reached");
     char as[64];
+    if (in && ccol_raft_shared(me, ap)) {  // (RAFTCALM, coop_collide.inc: both on one raft, the gust goes into the sail)
+        PVP_LOG("[coop] pvp: we ride the same raft: the gust goes into the sail, not knocked down (RAFTCALM)\n");
+        return;
+    }
     if (!in || !pvp_victim_ok(pa, as)) return;
     float dir[3] = {fw[0], 0, fw[1]};
     int got = pvp_hit(pa, fig[f].pid, 0, 2, 0x15, 0x10, dir);

@@ -3,14 +3,18 @@
 // Ported from SavageWind-Coop (github.com/Jaumjvrs/SavageWind-Coop, MIT, Copyright (c) 2026 Revivedx and the Savage Wind
 // Recomp contributors): runtime/coop/enemies.inc (spawned_on, spawndedup_on, spawned_seen, the spawned / native fields) and
 // runtime/coop/enemies_frame.inc (spawn_native_here, spawned_frame with SPAWNDEDUP and KEESEHOST, the rules of enemies_frame
-// for run-time enemies). Not ported: wild run-time animals (SPAWNANIMALS, wildlife_guest_population): see "Animals" below.
+// for run-time enemies). Wild run-time animals (SPAWNANIMALS, wildlife_guest_population): see "Animals" below.
 //
 // The problem: a Chuchu made by the game around each player is made by each phone's own spawner, so every phone had its own
 // slime and it attacked its own Link. Now the side whose game made one ("native") gives it a co-op id (coop_net_id_tag |
-// counter: bit 31 set, bit 30 the host's, else the guest's id in bits 26..28) and always runs it (AI, hits); every other
+// counter: bit 31 set, bit 30 the host's, else the guest's id in bits 26..28) and runs it (AI, hits); every other
 // side makes a copy by name where the native is, which follows its position and AS with its AI off (coop_enemies.inc
 // enemy_follow: the job-delegate swap, or the actor matrix for a body-less enemy), takes the damage totals both ways (a
-// kill by either player is a kill everywhere) and is removed when the native side stops reporting it loaded. Our own enemy
+// kill by either player is a kill everywhere) and is removed when the native side stops reporting it loaded.
+// Whom it attacks (not in the reference, whose native side always runs it): the AI only knows its own game's Link, so with
+// two players the native side lets the other one run it by the rules of the placed enemies (spawned_owner; the flag
+// COOP_ENEMY_GUEST_RUNS in the native's own entry = "you run mine") and follows it meanwhile. A copy therefore runs its own AI
+// for WARM_NS before it follows. With more players the native side always runs it. SAVAGEWIND_COOP_SPAWNSWAP=0: off. Our own enemy
 // entries carry COOP_ENEMY_SPAWNED, their names go out two per packet (coop_net_set_spawn_names), and the host relays a guest's
 // run-time enemies to the other guests (coop_net.c, up to 4 players).
 //
@@ -18,12 +22,12 @@
 // player. The reference accepts every "Enemy_*" actor without a map hash, but its own comment says "a zero map hash alone
 // also matches scripted spawns": a quest or boss enemy made by script (Yiga ambushes Enemy_Assassin_*, Guardian scouts, the
 // event Lynel / Hinox / Wizzrobe, the Calamity's minions, a Moblin camp made by a flag) must never be duplicated or deleted,
-// and a copy made from a peer's report must not be a name the peer invented. Stal (Enemy_*_Bone_*) stays out (a body falls
-// apart and gets up while its head lives: coop_enemies.inc enemy_want), so do the dragons. Wandering Bokoblins / Lizalfos at
-// night are not known to be run-time (they were placed ones, with a map HashId, in every log of this port). More kinds for a
-// test: SAVAGEWIND_COOP_SPAWNED_KINDS="Enemy_Lizalfos_,Enemy_Octarock" (prefixes, each starting with "Enemy_"; Stal / dragons
-// refused). The attach line logs `pool=1` when the actor is in the game's placement pool (fauna_ecosystem: the same record
-// list that tells an ecosystem animal from a scripted one); SAVAGEWIND_COOP_SPAWNED_POOL=1 makes that a requirement.
+// and a copy made from a peer's report must not be a name the peer invented. The kinds the ecosystem also makes (the Stal of
+// the night, Bokoblins, Moblins, Lizalfos, Octoroks, Wizzrobes) only count when the actor is in the game's placement pool
+// (fauna_ecosystem: the record list that tells an ecosystem animal from a scripted one; pool=1 in the attach line). A loose Stal
+// head is never one of these (coop_foes.inc pairs it with its body). More kinds for a test:
+// SAVAGEWIND_COOP_SPAWNED_KINDS="Enemy_Giant_" (prefixes, each starting with "Enemy_"; dragons refused).
+// SAVAGEWIND_COOP_SPAWNED_POOL=1: the pool for every kind; =0: only Chuchu and Keese, as before.
 //
 // Both games make random spawns of their own, near their own player: SPAWNDEDUP (default on): a guest that is told of the
 // host's run-time enemy and has one of the same kind within SPAWN_DEDUP_R of it, untouched by both players, removes its own
@@ -41,12 +45,10 @@
 // actors, coop_enemies.inc enemies_release_all -> spawned_released). If we stop sharing the world with the host (a guest whose
 // partner is another guest) the copies are deleted (spawned_drop_copies).
 //
-// Animals: the reference shares the wild run-time animals the same way (Animal_* with kinds in animal_name, SPAWNANIMALS, plus
-// "wildlife_guest_population": the guest removes the ecosystem foxes / deer / boars within 85 m of the host). Here
-// coop_fauna.inc has the small ones. For mammals this would need: animal kinds in the allow-list (and in coop_net.c's
-// spawn_name_ok, which accepts "Animal_" already), the Enemy table taking an `animal` flag (no target steering, no wake kick, no
-// look-at, the packet slots after the enemies: coop_npc.inc's budget), the ecosystem rule (fauna_ecosystem: pool membership,
-// otherwise a quest animal or a horse would be copied) and the host-radius population stop; not done, it is a different risk.
+// Animals (SAVAGEWIND_COOP_SPAWNANIMALS=0: off; ANIMALS=0 too): the ecosystem's animals of coop_foes.inc's kinds (in the
+// placement pool; birds, fish and insects are coop_fauna.inc's) are shared the same way. A guest within 85 m of the host
+// removes its own untouched foxes, deer, does and boars there (not a deer at our Link's feet: he may be mounting it), so the
+// host's are the ones both see. At most SPAWN_ANIMAL_COPIES copies at once.
 //
 // Switches: SAVAGEWIND_COOP_SPAWNED=0 (off: each game's own run-time enemies, as before), SAVAGEWIND_COOP_SPAWNDEDUP=0,
 // SAVAGEWIND_COOP_KEESEHOST=0 (as in the reference), SAVAGEWIND_COOP_SPAWNED_KINDS, SAVAGEWIND_COOP_SPAWNED_POOL=1.
@@ -57,7 +59,8 @@
 #define SPAWN_DEDUP_SETTLE 3000000000ull    // host: ... and this long before copying any guest spawn
 #define KEESE_HOST_R 60.0f                  // guest: the host this close makes the Keese for both
 #define SPAWN_NATIVES 40                    // run-time enemies of ours tracked at once
-#define SPAWN_COPIES 16                     // copies alive at once
+#define SPAWN_ANIMAL_COPIES 8
+#define SPAWN_COPIES 24                     // copies alive at once
 #define SPAWN_PER_TICK 2                    // creations per half second
 #define SPAWN_RING 64
 #define SPAWN_TWINS 128
@@ -77,15 +80,30 @@ static bool keesehost_on(void) {
     if (on < 0) on = share_sw("SAVAGEWIND_COOP_KEESEHOST");
     return on;
 }
-static bool spawned_pool_required(void) {
+static int spawned_pool_mode(void) {  // (0: only the old two kinds; 1: pool for every kind; 2: for the other kinds)
+    static int mode = -1;
+    if (mode < 0) {
+        const char *v = getenv("SAVAGEWIND_COOP_SPAWNED_POOL");
+        mode = v && !strcmp(v, "0") ? 0 : v && !strcmp(v, "1") ? 1 : 2;
+    }
+    return mode;
+}
+static bool spawnanimals_on(void) {
     static int on = -1;
-    if (on < 0) on = getenv("SAVAGEWIND_COOP_SPAWNED_POOL") && !strcmp(getenv("SAVAGEWIND_COOP_SPAWNED_POOL"), "1");
+    if (on < 0) on = share_sw("SAVAGEWIND_COOP_SPAWNANIMALS");
+    return on && animals_on();
+}
+static bool spawnswap_on(void) {
+    static int on = -1;
+    if (on < 0) on = share_sw("SAVAGEWIND_COOP_SPAWNSWAP");
     return on;
 }
 
 // The allow-list: the random-spawn kinds. Applied to our own actors and to every name heard from the network.
-static bool spawned_kind_ok(const char *name) {
+// *pool_only: only when the actor is one of the ecosystem's.
+static bool spawned_kind(const char *name, bool *pool_only) {
     static const char *const kinds[] = {"Enemy_Chuchu_", "Enemy_Keese"};
+    static const char *const pools[] = {"Enemy_Bokoblin_", "Enemy_Moblin_", "Enemy_Lizalfos_", "Enemy_Octarock", "Enemy_Wizzrobe_"};
     static char extra[8][40];
     static int extra_n = -1;
     if (extra_n < 0) {  // (SAVAGEWIND_COOP_SPAWNED_KINDS, once)
@@ -101,13 +119,20 @@ static bool spawned_kind_ok(const char *name) {
             while (*s == ',' || *s == ' ') s++;
         }
     }
-    if (strncmp(name, "Enemy_", 6) || strstr(name, "_Bone") || !strncmp(name, "Enemy_Dragon", 12)) return false;
+    if (pool_only) *pool_only = true;
+    if (!strncmp(name, "Animal_", 7)) return spawnanimals_on() && animal_name(name);
+    if (!foe_name_ok(name) || stal_head_name(name)) return false;
+    if (spawned_pool_mode())
+        for (size_t i = 0; i < sizeof pools / sizeof pools[0]; i++)
+            if (!strncmp(name, pools[i], strlen(pools[i]))) return true;
+    if (pool_only) *pool_only = spawned_pool_mode() == 1;
     for (size_t i = 0; i < sizeof kinds / sizeof kinds[0]; i++)
         if (!strncmp(name, kinds[i], strlen(kinds[i]))) return true;
     for (int i = 0; i < extra_n; i++)
         if (!strncmp(name, extra[i], strlen(extra[i]))) return true;
     return false;
 }
+static bool spawned_kind_ok(const char *name) { return spawned_kind(name, NULL); }
 
 // ---- what we made or removed: {actor, unit id} of the copies we created and of the natives we deleted. Such an actor is
 // never attached (as a native it would be copied back by the other side: a loop of copies)
@@ -141,14 +166,15 @@ static int sp_count(bool native) {
 
 // The game made an enemy of this kind without a map hash: ours, from now on (scan callback, enemy_seen)
 static void spawned_seen(uint64_t a, const char *name, int32_t life) {
-    if (!spawned_on() || !spawned_kind_ok(name) || sp_ring_has(a)) return;
+    bool pool_only = false;
+    if (!spawned_on() || !spawned_kind(name, &pool_only) || sp_ring_has(a)) return;
     for (int i = 0; i < enemy_count; i++)
         if (enemies[i].actor == a) return;  // (known: one of ours, or a copy we made)
     // (an id needs to say whose it is: a guest not told its own id yet waits; nobody to share with: nothing to track)
     if ((!coop_net_is_host() && coop_net_my_id() <= 0) || !coop_net_players(5.0)) return;
     if (sp_count(true) >= SPAWN_NATIVES) return;
     bool pool = fauna_ecosystem(a);
-    if (spawned_pool_required() && !pool) return;
+    if (pool_only && !pool) return;
     uint32_t id = 0x80000000u | coop_net_id_tag() | (++sp_counter & 0x03ffffffu);
     int k = enemy_slot(id, name);
     if (k < 0) return;
@@ -167,6 +193,7 @@ static void spawned_released(void) {
         Enemy *e = &enemies[i];
         if (!e->spawned) continue;
         e->actor = 0, e->following = false, e->nslots = 0;
+        e->guest_runs = false, e->swap_ns = 0, e->wake_ns = 0;
         if (e->native) e->own = 0, e->hurt_ns = 0;  // (it is gone: no totals to send, the other side's copy goes away)
     }
     memset(sp_ring, 0, sizeof sp_ring);
@@ -183,7 +210,113 @@ static void sp_delete(Cpu *c, Enemy *e) {
 static void spawned_drop_copies(Cpu *c) {
     for (int i = 0; i < enemy_count; i++) {
         Enemy *e = &enemies[i];
-        if (e->spawned && !e->native && e->actor && enemy_alive(e)) sp_delete(c, e);
+        if (e->spawned && !e->native && e->actor && enemy_alive(e) && !animal_ours(e)) sp_delete(c, e);
+    }
+}
+
+// ---- who runs it (see the header). The native side decides; the copy's side runs it while the native's entry says so.
+static bool spawned_warms(const Enemy *e) { return spawnswap_on() && !e->native; }
+static void spawned_owner(Cpu *c, Enemy *e, uint64_t now) {
+    uint32_t others = coop_net_players(5.0);
+    uint32_t fl = 0;
+    double fage = 99, rage = 99;
+    CoopState rs;
+    bool two = others && !(others & (others - 1));  // (exactly one other player)
+    bool known = coop_net_remote_enemy_flags(e->hash, &fl, &fage);
+    if (!spawnswap_on() || !two) {
+        e->guest_runs = false, e->mine = e->native;
+        return;
+    }
+    if (!e->native) {
+        bool warm = e->mine || (e->following && now - e->born_ns > 2 * WARM_NS);
+        if (e->animal && animal_ours(e)) {  // (we ride it: ours at once)
+            e->mine = true;
+            return;
+        }
+        e->mine = warm && known && fage < ENEMY_FOLLOW_MAX_AGE && (fl & COOP_ENEMY_GUEST_RUNS);
+        return;
+    }
+    bool was = e->guest_runs, here = coop_net_get_remote(&rs, &rage) && rage < 1.0 && (rs.flags & COOP_FLAG_IN_WORLD) && rs.area == enemy_area;
+    if (!here || !known || fage > 3.0 || !(fl & COOP_ENEMY_LOADED)) {
+        e->guest_runs = false;  // (the other player is not here, or has no copy: a fresh one first warms up and follows)
+        e->no_handoff_until = now + 2 * WARM_NS + 1500000000ull;
+    } else if (e->animal && animal_ridden(e) >= 0) {
+        e->guest_runs = animal_ridden(e) != coop_net_my_id();
+    } else if (now >= e->no_handoff_until) {
+        float p[3], q[3], r[4], dm = enemy_dist(e->actor, enemy_cur_me, p), dp = enemy_dist(e->actor, rs.pos, p);
+        double qage = 99;
+        char as[64] = "";
+        if (!e->guest_runs) enemy_as_name(c, e->actor, as, sizeof as);
+        else if (!(coop_net_remote_enemy_pos(e->hash, q, r, &qage, as, sizeof as) && qage < ENEMY_FOLLOW_MAX_AGE)) as[0] = 0;
+        float own = e->guest_runs ? dp : dm, other = e->guest_runs ? dm : dp;
+        bool can = e->guest_runs || enemy_body(e->actor) || e->mtx_awake;
+        bool fights = !e->animal || animal_fights(e->name);
+        if (fights && as[0] && (battle_as(as) || !strncmp(e->name, "Enemy_Chuchu_", 13) || !strncmp(e->name, "Enemy_Keese", 11))) e->fight_ns = now;
+        if (fights && e->fight_ns && now - e->fight_ns < FIGHT_NS && own < OWNER_FAR) {
+            if (fight_handover(e, now, own, other, e->guest_runs, can, as)) e->guest_runs = !e->guest_runs;
+        } else if (now - e->owner_ns > OWNER_HOLD_NS && can && other + OWNER_MARGIN < own) {
+            e->guest_runs = !e->guest_runs;
+        }
+    }
+    float gp[3], gr[4];
+    double gage = 99;
+    if (was && e->guest_runs && now - e->owner_ns > 2000000000ull &&
+        !(coop_net_remote_enemy_pos(e->hash, gp, gr, &gage, NULL, 0) && gage < ENEMY_FOLLOW_MAX_AGE)) {
+        e->guest_runs = false;
+        e->no_handoff_until = now + 30000000000ull;
+        LOG("[coop] run-time enemy %s %08x: the other side sends no position: ours again (no hand-over for 30 s)\n", e->name, e->hash);
+    }
+    if (e->guest_runs != was) {
+        e->owner_ns = now, e->owner_pid = (int8_t)(e->guest_runs ? coop_net_partner_id() : -1);
+        LOG("[coop] run-time enemy %s %08x: %s\n", e->name, e->hash, e->guest_runs ? "the other side runs it now" : "we run it again");
+    }
+    e->mine = !e->guest_runs;
+}
+// Which player rides (or holds) this animal: our id, the other player's, -1: nobody
+static int animal_ridden(const Enemy *e) {
+    if (!e->actor) return -1;
+    int mine = coop_net_my_id();
+    if ((mt_tx.riding && mt_tx.part.actor == e->actor) || drop_in_hands(e->actor)) return mine;
+    for (int f = 0; f < FIGURES; f++) {
+        if (fig[f].pid < 0) continue;
+        CoopHorse h;
+        double age = 99;
+        coop_net_view(fig[f].pid);
+        bool got = coop_net_remote_horse(&h, &age);
+        coop_net_view(-1);
+        if (!got || age > 1.0 || !(h.flags & COOP_HORSE_RIDDEN) || mount_kind(h.body) <= MOUNT_HORSE || strcmp(h.body, e->name)) continue;
+        // (a copy that waits 60 m below counts by its place in the plane)
+        const float *m = (const float *)(uintptr_t)(e->actor + ACTOR_MTX);
+        float dx = m[3] - h.mtx[3], dz = m[11] - h.mtx[11], dy = m[7] - h.mtx[7];
+        if (dx * dx + dz * dz < 6.0f * 6.0f && dy < 8.0f && dy > -80.0f) return fig[f].pid;
+    }
+    return -1;
+}
+static bool animal_ours(const Enemy *e) {  // (our Link rides or holds it)
+    int mine = coop_net_my_id();
+    return e->animal && mine >= 0 && animal_ridden(e) == mine;
+}
+static bool sp_hold(void);
+// SPAWNANIMALS: a guest near the host removes its own ecosystem's foxes, deer and boars (the host's are shown)
+#define WILDLIFE_R 85.0f
+static void spawned_population(Cpu *c, const float me[3], const float host[3]) {
+    static const char *const kinds[] = {"Animal_Fox_", "Animal_Deer_", "Animal_Doe_", "Animal_Boar_"};
+    float dx = me[0] - host[0], dy = me[1] - host[1], dz = me[2] - host[2];
+    if (!spawnanimals_on() || sp_hold() || dx * dx + dy * dy + dz * dz > WILDLIFE_R * WILDLIFE_R) return;
+    for (int i = 0, done = 0; i < enemy_count && done < 2; i++) {
+        Enemy *e = &enemies[i];
+        if (!e->spawned || !e->native || !e->animal || !e->actor || e->own || !enemy_alive(e)) continue;
+        bool kind = false;
+        for (size_t k = 0; k < sizeof kinds / sizeof *kinds; k++) kind |= !strncmp(e->name, kinds[k], strlen(kinds[k]));
+        if (!kind || (int32_t)LD32(e->actor + ENEMY_LIFE) < e->base || coop_net_remote_damage(e->hash)) continue;
+        float p[3], d = enemy_dist(e->actor, me, p);
+        bool deer = !strncmp(e->name, "Animal_D", 8);
+        if ((deer && d < 5.0f) || d > WILDLIFE_R || enemy_dist(e->actor, host, p) > WILDLIFE_R || !fauna_ecosystem(e->actor) ||
+            !fauna_free(e->actor) || (mt_tx.part.actor == e->actor))
+            continue;
+        LOG("[coop] run-time animal %s %08x: ours, the host is near: removed (the host's are shown)\n", e->name, e->hash);
+        sp_delete(c, e);
+        done++;
     }
 }
 
@@ -221,6 +354,7 @@ static void spawned_frame(Cpu *c, uint64_t now, const float me[3]) {
     } else {
         peer_here = coop_net_get_remote(&rs, &rage) && rage < 1.0 && (rs.flags & COOP_FLAG_IN_WORLD) && rs.area == enemy_area;
     }
+    if (peer_here && !host && coop_net_partner_id() == 0) spawned_population(c, me, rs.pos);
     // Our natives' names, COOP_SPAWN_NAMES per packet, in turns
     CoopSpawnName names[COOP_SPAWN_NAMES];
     int nn = 0, natives = sp_count(true);
@@ -263,7 +397,7 @@ static void spawned_frame(Cpu *c, uint64_t now, const float me[3]) {
             for (int k = 0; k < enemy_count; k++) {
                 Enemy *o = &enemies[k];
                 if (!(o->spawned && o->native && o->actor) || strcmp(o->name, name) || o->own ||
-                    coop_net_remote_damage(o->hash) || !enemy_alive(o))
+                    coop_net_remote_damage(o->hash) || !enemy_alive(o) || animal_ours(o) || o->guest_runs)
                     continue;
                 float q[3], d = enemy_dist(o->actor, p, q);
                 if (d < bd) bd = d, best = k;
@@ -296,7 +430,7 @@ static void spawned_frame(Cpu *c, uint64_t now, const float me[3]) {
     // Our copies whose native the other side no longer reports loaded (or at all for 3 s), or that are far: removed
     for (int i = 0; i < enemy_count; i++) {
         Enemy *e = &enemies[i];
-        if (!e->spawned || e->native || !e->actor || !enemy_alive(e)) continue;
+        if (!e->spawned || e->native || !e->actor || !enemy_alive(e) || animal_ours(e)) continue;  // (not the one our Link rides or holds)
         uint32_t fl = 0;
         double fage = 99;
         bool there = sp_native_here(e->hash) && coop_net_remote_enemy_flags(e->hash, &fl, &fage) && fage < 3.0 &&
@@ -330,6 +464,11 @@ static void spawned_frame(Cpu *c, uint64_t now, const float me[3]) {
         char name[COOP_SPAWN_NAME_LEN];
         if (!coop_net_remote_spawn_name(r->hash, name, sizeof name)) continue;  // (comes with a later packet)
         if (!spawned_kind_ok(name)) continue;
+        if (!strncmp(name, "Animal_", 7)) {
+            int animals = 0;
+            for (int k2 = 0; k2 < enemy_count; k2++) animals += enemies[k2].spawned && !enemies[k2].native && enemies[k2].animal && enemies[k2].actor;
+            if (animals >= SPAWN_ANIMAL_COPIES) continue;
+        }
         if (dedup && host) {  // a guest's spawn with a twin of ours: the guest gets time to remove its own
             int t = 0;
             while (t < twin_n && twin[t].id != r->hash) t++;
@@ -375,6 +514,7 @@ static void spawned_frame(Cpu *c, uint64_t now, const float me[3]) {
         e->following = false, e->seen_ns = e->born_ns = now, e->playing[0] = 0, e->body = 0, e->nowrap_ns = 0;
         e->nslots = 0, e->unfreeze = 0, e->mtx_follow = e->mtx_awake = false, e->mtx_chk_ns = 0;
         e->pend = 0, e->inject_ns = 0, e->rec_kept = false, e->remote_known = false, e->mine = false;
+        e->guest_runs = false, e->wake_ns = 0, e->own_as[0] = 0, e->look_obj = 0, e->rise_n = 0, e->rise_ns = 0;
         int32_t life = (int32_t)LD32(a + ENEMY_LIFE);
         if (life > e->base && life <= 100000) e->base = life;
         e->last = life;

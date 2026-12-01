@@ -119,7 +119,7 @@ int main(int argc, char **argv) {
     check("LinkTarget params", lt && !strcmp(pstr(lt, "GParamUser") ?: "", "Dm_CoopLinkE") &&
                                    !strcmp(pstr(lt, "ProfileUser") ?: "", "NPC") &&
                                    !strcmp(pstr(lt, "ModelUser") ?: "", "CoopLink") &&
-                                   !strcmp(pstr(lt, "ElinkUser") ?: "", "Player_GameRom") &&
+                                   !strcmp(pstr(lt, "ElinkUser") ?: "", "Player_GameRom") && !strcmp(pstr(lt, "AnimationInfo") ?: "", "CoopLink") &&
                                    !strcmp(pstr(lt, "SlinkUser") ?: "", "GameROMPlayer") && !strcmp(pstr(lt, "ASUser") ?: "", "CoopLink"));
     check("GParam parses", aamp_file(&pack, "Actor/GeneralParamList/Dm_CoopLinkE.bgparamlist", &gp));
     AampObj *ev = aamp_obj_get(&gp.root, botw_name_hash("Event"));
@@ -484,6 +484,41 @@ int main(int argc, char **argv) {
         check("Glider pack has stole's PlayerStole2.bmodellist and DemoDummy.baslist",
               sarc_find(&gp2, "Actor/ModelList/PlayerStole2.bmodellist") && sarc_find(&gp2, "Actor/ASList/DemoDummy.baslist"));
 
+        // The collision bodies: physics only (no model / AS list), the capsule files made from Mannequin.bphysics
+        for (int hb = 0; hb < 2; hb++) {
+            const char *bn = hb ? "Dm_CoopHorseBody" : "Dm_CoopBody", *pn2 = hb ? "CoopHorseBody" : "CoopLinkE";
+            char rel[128], in_pack[96];
+            size_t bzn = 0, bsn = 0;
+            snprintf(rel, sizeof rel, "romfs/Actor/Pack/%s.sbactorpack", bn);
+            uint8_t *bz = out_read(out, rel, &bzn), *braw = bz ? yaz0_decompress(bz, bzn, &bsn) : NULL;
+            SarcArchive bp = {0};
+            Aamp bk = {0}, bf = {0};
+            bool bo = braw && sarc_read(braw, bsn, false, &bp);
+            snprintf(in_pack, sizeof in_pack, "Actor/ActorLink/%s.bxml", bn);
+            bool bl = bo && aamp_file(&bp, in_pack, &bk);
+            AampObj *bt = bl ? aamp_obj_get(&bk.root, botw_name_hash("LinkTarget")) : NULL;
+            snprintf(in_pack, sizeof in_pack, "Actor/Physics/%s.bphysics", pn2);
+            bool bph = bo && aamp_file(&bp, in_pack, &bf);
+            printf("  %s: %d files, PhysicsUser=%s ModelUser=%s\n", bn, bp.count, pstr(bt, "PhysicsUser") ?: "?", pstr(bt, "ModelUser") ?: "?");
+            check(hb ? "horse body pack: physics only, its own bphysics" : "avatar body pack: physics only, its own bphysics",
+                  bt && bph && !strcmp(pstr(bt, "PhysicsUser") ?: "", pn2) && !strcmp(pstr(bt, "ModelUser") ?: "", "Dummy") &&
+                      !strcmp(pstr(bt, "ASUser") ?: "", "Dummy") && !sarc_find(&bp, "Actor/ModelList/PlayerStole2.bmodellist") &&
+                      !sarc_find(&bp, "Actor/ASList/DemoDummy.baslist"));
+            AampList *l = bph ? aamp_list_get(&bf.root, botw_name_hash("ParamSet")) : NULL;
+            l = l ? aamp_list_get(l, botw_name_hash("RigidBodySet")) : NULL;
+            l = l ? aamp_list_get(l, botw_name_hash("RigidBodySet_0")) : NULL;
+            l = l ? aamp_list_get(l, botw_name_hash("RigidBody_0")) : NULL;
+            AampObj *so = l ? aamp_obj_get(l, botw_name_hash("ShapeParam_0")) : NULL, *bo2 = l ? aamp_obj_get(l, 948250248u) : NULL;
+            AampParam *rad = so ? aamp_param_get(so, botw_name_hash("radius")) : NULL, *nav = bo2 ? aamp_param_get(bo2, botw_name_hash("navmesh")) : NULL;
+            float rv = 0;
+            if (rad && rad->data && rad->size >= 4) memcpy(&rv, rad->data, 4);
+            check(hb ? "horse body capsule: radius 0.55, nav mesh off" : "avatar body capsule: radius 0.4, nav mesh off",
+                  rad && nav && nav->str && !strcmp(nav->str, "NOT_USE") && rv > (hb ? 0.54f : 0.39f) && rv < (hb ? 0.56f : 0.41f));
+            aamp_free(&bk), aamp_free(&bf);
+            if (bo) sarc_free(&bp);
+            free(braw), free(bz);
+        }
+
         // ActorInfo: Dm_CoopW_* instSize = max(stole, real weapon) x 3; the glider keeps stole's model and elink
         int found = 0, bad = 0, si2 = -1, fx = 0;
         for (int k = 0; acts && k < acts->v.arr.n; k++) {
@@ -494,13 +529,17 @@ int main(int argc, char **argv) {
         for (int i = 0; acts && i < acts->v.arr.n; i++) {
             BymlNode *me2 = &acts->v.arr.items[i];
             BymlNode *nm = byml_hash_get(me2, "name");
-            if (!nm || (strncmp(nm->v.str, "Dm_CoopW_", 9) && strcmp(nm->v.str, "Dm_CoopSword") && strcmp(nm->v.str, "Dm_CoopGlider")))
+            if (nm && !strcmp(nm->v.str, "Dm_CoopBoom")) {  // (the bomb blast: BarrelBomb's own entry)
+                found++;
+                continue;
+            }
+            if (!nm || (strncmp(nm->v.str, "Dm_CoopW_", 9) && strcmp(nm->v.str, "Dm_CoopSword") && strcmp(nm->v.str, "Dm_CoopGlider") && strcmp(nm->v.str, "Dm_CoopBody") && strcmp(nm->v.str, "Dm_CoopHorseBody")))
                 continue;
             found++;
             char real[100];
             if (!strcmp(nm->v.str, "Dm_CoopSword")) snprintf(real, sizeof real, "Weapon_Sword_001");
             else if (!strcmp(nm->v.str, "Dm_CoopW_Slate")) snprintf(real, sizeof real, "Item_Conductor");
-            else if (!strcmp(nm->v.str, "Dm_CoopGlider")) real[0] = 0;
+            else if (!strcmp(nm->v.str, "Dm_CoopGlider") || !strcmp(nm->v.str, "Dm_CoopBody") || !strcmp(nm->v.str, "Dm_CoopHorseBody")) real[0] = 0;
             else snprintf(real, sizeof real, "Weapon_%s", nm->v.str + 9);
             int64_t r = 0;
             for (int k = 0; real[0] && k < acts->v.arr.n; k++) {
@@ -516,7 +555,7 @@ int main(int argc, char **argv) {
             if (m != (r > s ? r : s) * 3 || strcmp(byml_hash_get(me2, "profile")->v.str, "NPC")) bad++;
             BymlNode *tr = byml_hash_get(me2, "traverseDist");
             if (!tr || tr->type != BYML_FLOAT || tr->v.f != 99999.0f) bad++;
-            if (!strcmp(nm->v.str, "Dm_CoopGlider")) {
+            if (!strcmp(nm->v.str, "Dm_CoopGlider") || !strcmp(nm->v.str, "Dm_CoopBody") || !strcmp(nm->v.str, "Dm_CoopHorseBody")) {  // (the bodies keep stole's entry too)
                 if (!byml_hash_get(me2, "elink") ||
                     strcmp(byml_hash_get(me2, "bfres")->v.str, byml_hash_get(stole_e, "bfres")->v.str))
                     bad++;
