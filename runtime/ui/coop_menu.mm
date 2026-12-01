@@ -476,7 +476,7 @@ void create_section(void) {
              "Players need this password to join. Leave it empty and anyone who knows your address can join.",
              OPT_TEXT_PASSWORD);
     opt_group_end();
-    if (!can_host()) ui::notice("Load your save first, then create the room.");
+    if (!can_host()) ImGui::Dummy(ImVec2(0, 18 * ui::k)), ui::notice("Load your save first, then create the room.");
     ui::actions_begin();
     ui::actions_next("Create room", ui::B_PRIMARY, ui::I_ARROW_RIGHT);
     if (ui::button("Create room", ui::B_PRIMARY, ui::I_ARROW_RIGHT, true, !can_host())) do_host();
