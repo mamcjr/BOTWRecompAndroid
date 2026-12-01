@@ -531,8 +531,9 @@ static void dish_frame(Cpu *c) {
     int g = dish_out_pid;
     bool same_peer = g >= 0 && coop_net_dish_session(g, &us, &them) && dish_out.from == us &&
                      (!dish_out.to || !them || dish_out.to == them);
-    // (that player's session is gone with our dish on its way: back in the pouch after 10 s)
-    if (same_peer || dish_queued || dish_returning) dish_bad_ns = 0;
+    // (that player is gone with our dish on its way: back in the pouch after 10 s more)
+    bool heard = same_peer && (coop_net_players(5.0) >> g & 1);
+    if (heard || dish_queued || dish_returning) dish_bad_ns = 0;
     else if (!dish_bad_ns) dish_bad_ns = now;
     else if (now - dish_bad_ns > 10000000000ull) dish_returning = true, dish_bad_ns = 0;
     if (dish_queued && can_change_pouch) {
