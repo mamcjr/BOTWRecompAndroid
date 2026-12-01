@@ -1324,6 +1324,24 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
 
 static atomic_uint_fast64_t world_ns;  // when our Link was last in a world (0: not in this boot)
 uint64_t rt_coop_world_ns(void) { return atomic_load_explicit(&world_ns, memory_order_relaxed); }
+// Another scene is being loaded (into a shrine, out of it...): the game still has our Link and his old place for a while, but he
+// plays no AS any more. A figure made then kept the loading screen up for good (the S23 taken into a shrine the host was already
+// in, 2026-12-01; the reference had the same). Out of the world from the first frame without an AS or in another area until the
+// area has stayed the same for SCENE_SETTLE_NS with our Link playing one.
+#define SCENE_SETTLE_NS 2500000000ull
+static bool scene_loading(uint64_t pinfo) {
+    static uint32_t area;
+    static uint64_t since;
+    uint64_t now = plat_now_ns(), pa = LD64(pinfo + PINFO_PLAYER);
+    uint32_t a = local_area();
+    const char *as = in_window(pa) ? as_layer_name(as_layer_rec(pa, 0, 0)) : "";
+    bool first = !area;
+    if (a != area || !as[0]) {
+        if (!first && now - since > SCENE_SETTLE_NS) LOG("[coop] scene: %s\n", a != area ? "another area" : "our Link plays nothing: a scene is loading");
+        area = a, since = now;
+    }
+    return now - since < SCENE_SETTLE_NS;
+}
 void rt_coop_frame(Cpu *c) {
     static int init;
     static const char *spawn;
@@ -1337,7 +1355,7 @@ void rt_coop_frame(Cpu *c) {
     if (!c || (!spawn && !coop_net_on()) || !code_matches()) return;
     float p[3];
     uint64_t pinfo = player_pos(p);
-    if (!pinfo) {  // (loading, or the title screen)
+    if (!pinfo || scene_loading(pinfo)) {  // (loading, or the title screen)
         revive_world_gone(), map_not_in_world(), tags_store(NULL, 0), enemies_not_in_world(), share_not_in_world(), horse_not_in_world();
         arrows_not_in_world(), shots_not_in_world(), cop_not_in_world(), objects_not_in_world(), runes_not_in_world();
         drops_not_in_world(), story_not_in_world(), avx_not_in_world(), gbm_not_in_world(), cel_not_in_world();
