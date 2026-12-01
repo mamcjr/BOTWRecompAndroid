@@ -291,16 +291,19 @@ static void share_load(const char *path) {
 //         moved by the -x / -z offset (one phone sees what it does done by the other player)
 //   -g N: an enemy's arrow of power N "hits" the phone's Link every 6 s (AREAFX kind 4)
 //   -O 1: every object the phone knows as its own is claimed 2 s after it was last moved, and goes round a 1 m circle
-static bool mirror;
+//   -M 2: only the arrows in flight (no dropped items, horse or bombs: for a game that is really played)
+static int mirror, mirror_of;  // (of: the copied player - not what the other bots mirror)
 static float mirror_dx, mirror_dz;
 static void mirror_event(uint16_t type, const uint8_t *data, int len) {
     uint8_t d[COOP_EVENT_DATA];
     memcpy(d, data, (size_t)len);
     float *pos = NULL;
     const char *what = "";
+    if (mirror == 2 && type != COOP_EV_ARROW_FLY) return;
     if (type == COOP_EV_ARROW_FLY && len == (int)sizeof(CoopArrowFly)) {
         CoopArrowFly *a = (CoopArrowFly *)d;
-        a->id ^= 0x40000000u, pos = a->pos, what = a->flags == COOP_ARROW_FLY_SHOT ? "arrow shot" : "arrow stop";
+        a->id ^= 0x40000000u | (uint32_t)(coop_net_my_id() & 3) << 28, pos = a->pos,  // (each bot its own)
+        what = a->flags == COOP_ARROW_FLY_SHOT ? "arrow shot" : "arrow stop";
     } else if (type == COOP_EV_THROW_FLY && len == (int)sizeof(CoopThrowFly)) {
         CoopThrowFly *t = (CoopThrowFly *)d;  // (a weapon's id: the mirrored drop's)
         t->id = (t->id & COOP_DROP_ID) | (uint32_t)(coop_net_my_id() & 7) << 26 | (t->id & 0x03ffffffu);
@@ -548,7 +551,7 @@ static void bot_share(void) {
     bot_play_all();
     if (!share_rec && !share_play && !mirror && !all_rec) return;
     while (coop_net_next_event_from(&type, data, &len, &origin)) {
-        if (mirror) mirror_event(type, data, len);
+        if (mirror && origin == mirror_of) mirror_event(type, data, len);
         if (all_rec) {
             double t = now_s();
             uint16_t l = (uint16_t)len;
@@ -670,6 +673,7 @@ static void bot_internet(bool host, double t) {
 // far to his right (negative: left).
 static char look_armor[COOP_ARMOR_SLOTS][32], look_gear[3][3][32];  // (weapons: sword, two-handed, spear; [1] shield; [2] bow)
 static int look_on = -1;
+static float side_dx, side_dz;
 static int look_pick(const char *dir, const char *file, const char *prefix, const char *suffix, char out[32]) {
     char path[256], line[96];
     snprintf(path, sizeof path, "%s/%s", dir, file);
@@ -680,7 +684,7 @@ static int look_pick(const char *dir, const char *file, const char *prefix, cons
         line[strcspn(line, "\r\n")] = 0;
         size_t lp = strlen(prefix), ls = strlen(suffix), l = strlen(line);
         if (l != lp + 3 + ls || strncmp(line, prefix, lp) || strcmp(line + lp + 3, suffix)) continue;
-        if (strspn(line + lp, "0123456789") < 3) continue;
+        if (strspn(line + lp, "0123456789") < 3 || (!strncmp(line, "Dm_CoopW_", 9) && line[lp] == '5')) continue;  // (5xx: the skeletons' arms)
         if (rand() % ++n) continue;  // (each of the n seen so far is as likely)
         snprintf(out, 32, "%.31s", line);
     }
@@ -712,7 +716,8 @@ static void look_apply(CoopState *s) {
     const char *side = getenv("COOP_SIDE");
     if (side) {
         float m = (float)atof(side), a = s->yaw * 3.14159265f / 180.0f;
-        s->pos[0] += -cosf(a) * m, s->pos[2] += sinf(a) * m;
+        side_dx = -cosf(a) * m, side_dz = sinf(a) * m;
+        s->pos[0] += side_dx, s->pos[2] += side_dz;
     }
     if (!look_on) return;
     for (int i = 0; i < COOP_ARMOR_SLOTS; i++)
@@ -726,6 +731,10 @@ static void look_apply(CoopState *s) {
         memset(g->name, 0, sizeof g->name);
         snprintf(g->name, sizeof g->name, "%s", n);
         memset(g->pad, 0, sizeof g->pad);
+        if (g->bone == COOP_BONE_WEAPON_R || g->bone == COOP_BONE_WEAPON_L) {  // (in the hand: as every weapon sits there; the copied one's own offset is not this one's)
+            static const float unit[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+            memcpy(g->rel, unit, sizeof unit);
+        }
     }
     if (!strncmp(s->weapon, "Weapon_", 7)) memset(s->weapon, 0, sizeof s->weapon), snprintf(s->weapon, sizeof s->weapon, "%s", s->gear[COOP_GEAR_WEAPON].name);
 }
@@ -776,7 +785,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-p")) play_path = v;
         else if (!strcmp(a, "-a")) all_rec = fopen(v, "wb");
         else if (!strcmp(a, "-b")) all_play = fopen(v, "rb");
-        else if (!strcmp(a, "-M")) mirror = atoi(v) != 0;
+        else if (!strcmp(a, "-M")) mirror = atoi(v);
         else if (!strcmp(a, "-g")) arrow_hit = atoi(v);
         else if (!strcmp(a, "-J")) horse_as = atoi(v);
         else if (!strcmp(a, "-Y")) ice_every = atof(v);
@@ -884,9 +893,9 @@ int main(int argc, char **argv) {
             if (host_hour >= 0) coop_net_set_hour((float)host_hour);
             if (enemy_mode == 'r' || enemy_mode == 'f' || enemy_mode == 'c') bot_enemies(enemy_mode, enemy_hit, now_s() - start);
         }
-        mirror_dx = dx, mirror_dz = dz;
+        mirror_dx = dx + side_dx, mirror_dz = dz + side_dz, mirror_of = follow;
         bot_share();
-        if (mirror && !host_port && !horse_as) bot_mirror(follow);
+        if (mirror == 1 && !host_port && !horse_as) bot_mirror(follow);
         if (arrow_hit > 0 && !host_port) bot_arrow_hit(follow, arrow_hit);
         if (objects && !host_port) bot_objects();
         if (own_hash && !host_port) bot_own_object(follow, own_hash);
