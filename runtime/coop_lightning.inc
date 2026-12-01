@@ -12,8 +12,8 @@
 //    with their own Link, there is no damage event on the wire.
 // DIFFERENCE FROM THE REFERENCE (no function hook): the reference hooked the two creation callbacks, which told the host
 // exactly when and where a strike was made and let a guest suppress its own native strikes. Here the host finds the strike
-// by POLLING: it scans the live actors four times a second, only in the overworld in a thunderstorm (weather types 6 and 7),
-// for "LightningShockwave*" actors it has not told about (the first sight of each is logged: if the actor lives shorter than
+// by POLLING: it scans the live actors every frame, only in the overworld in a thunderstorm (weather types 6 and 7),
+// for "LightningShockwave*" actors it has not told about (the first sight of each is logged: an actor that lived shorter than
 // 250 ms the strike is missed, and the log shows no "host strike" line). A guest cannot hold back its own native strikes;
 // SAVAGEWIND_COOP_LIGHTNING_FOLLOW=1 (OFF by default) deletes, by the same polling, the "LightningShockwave" actors of its
 // own storm that are not one of the replays (the game's own removal: up to 250 ms of the actor's life remain), so a guest
@@ -35,7 +35,7 @@
 #define LIGHTNING_A_SHOCK_REQUEST 0x700142ca08ull  // (pos xy, pos z + 1, 1): sub sp, sp, #0x160
 #define LIGHTNING_A_FIRE_REQUEST 0x700142cf04ull   // (args *): adrp x8
 #define LIGHTNING_RADIUS 140.0f
-#define LIGHTNING_SCAN_NS 250000000ull
+#define LIGHTNING_SCAN_NS 20000000ull   // (every frame: four a second saw no strike at all, two phones, 2026-12-01)
 #define LIGHTNING_REPLAYS 8
 static bool lightning_on(void) { static int on = -1; return cop_on("SAVAGEWIND_COOP_LIGHTNING", &on); }
 static bool lightning_follow_on(void) {  // (OFF by default: =1)

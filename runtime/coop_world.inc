@@ -165,6 +165,13 @@ static void weather_publish(Cpu *c, CoopState *s) {
     if (weather_hold_blocks()) return;
     uint64_t wm = world_mgr();
     if (!wm || !in_overworld() || LD8(wm + WORLD_WEATHER_DEMO)) return;
+    static int test = -1;  // (tests: LARECOMP_COOP_TESTWEATHER=0..8, this weather at the host: 6 thunder, 7 thunderstorm)
+    if (test < 0) test = getenv("LARECOMP_COOP_TESTWEATHER") ? atoi(getenv("LARECOMP_COOP_TESTWEATHER")) : 99;
+    if (test < COOP_WEATHER_TYPES) {
+        *(volatile uint8_t *)(uintptr_t)(wm + WORLD_WEATHER_TYPE) = (uint8_t)test;
+        *(volatile uint8_t *)(uintptr_t)(wm + WORLD_WEATHER_BLEND) = 0;
+        *(volatile uint32_t *)(uintptr_t)(wm + WORLD_WEATHER_TIMER) = 4;
+    }
     Cpu saved = *c;
     c->x[0] = wm;
     guest_call(c, G(A_WORLD_WEATHER));
