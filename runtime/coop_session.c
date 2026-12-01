@@ -562,6 +562,39 @@ static void auto_tick(uint64_t now) {
     if (!done && s.state == COOP_SES_OFF && up_since && now - up_since > 3000000000ull) done = coop_session_enter();
 }
 
+// Tests over the internet without the menu and the clipboard: LARECOMP_COOP_CODE_OUT=<file>: the host's invite code, a
+// guest's reply code, written there once known; LARECOMP_COOP_REPLY_IN=<file>: the host takes a reply code from it.
+static void code_tick(void) {
+    const char *out = getenv("LARECOMP_COOP_CODE_OUT"), *in = getenv("LARECOMP_COOP_REPLY_IN");
+    static bool asked, wrote, took;
+    static uint64_t next;
+    uint64_t now = plat_now_ns();
+    if ((!out && !in) || now < next || !coop_net_on()) return;
+    next = now + 1000000000ull;
+    char code[256];
+    if (out && !wrote) {
+        if (!asked) asked = true, coop_net_internet(true);
+        CoopInternetStatus is;
+        coop_net_internet_status(&is);
+        bool ok = is.state == COOP_INET_READY && (coop_net_is_host() ? coop_net_invite(code, sizeof code) : coop_net_reply(code, sizeof code));
+        FILE *f = ok ? fopen(out, "w") : NULL;
+        if (f) {
+            fprintf(f, "%s\n", code);
+            fclose(f);
+            wrote = true;
+            LOG("[coop] session: the %s code is written (NAT: %s)\n", coop_net_is_host() ? "invite" : "reply",
+                is.nat_hard ? "hard" : is.nat_unknown ? "unknown" : "plain");
+        }
+    }
+    if (in && !took && coop_net_is_host()) {
+        FILE *f = fopen(in, "r");
+        if (f) {
+            took = fgets(code, sizeof code, f) != NULL;
+            fclose(f);
+            if (took) LOG("[coop] session: reply code %s\n", coop_net_accept_reply(code) ? "accepted" : "refused");
+        }
+    }
+}
 void coop_session_tick(void) {
     pthread_mutex_lock(&turn);
     uint64_t now = plat_now_ns();
@@ -580,6 +613,7 @@ void coop_session_tick(void) {
         } else enter_tick();
     }
     auto_tick(now);
+    code_tick();
     hold_tick(now);
     pthread_mutex_unlock(&turn);
 }

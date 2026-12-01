@@ -675,6 +675,16 @@ static struct {
     uint64_t nonce[INV_MAX], until_ns, next_ns;
 } punch;
 
+// LARECOMP_COOP_PROBELOG=1: every 2 s the probes sent and received, IPv4 / IPv6, and the last send error (no addresses)
+static struct { uint32_t ping4, ping6, pong4, pong6, rx_ping4, rx_ping6, rx_pong4, rx_pong6, fail; int err; uint64_t next_ns; } plog;
+static void probe_log(uint64_t now) {
+    static int on = -1;
+    if (on < 0) on = getenv("LARECOMP_COOP_PROBELOG") != NULL;
+    if (!on || now < plog.next_ns) return;
+    plog.next_ns = now + 2000000000ull;
+    LOG("[coop] probes: ping sent %u / %u (IPv4 / IPv6), pong sent %u / %u, ping heard %u / %u, pong heard %u / %u, %u failed (errno %d)\n",
+        plog.ping4, plog.ping6, plog.pong4, plog.pong6, plog.rx_ping4, plog.rx_ping6, plog.rx_pong4, plog.rx_pong6, plog.fail, plog.err);
+}
 static void probe_send(const struct sockaddr_in *to, int kind, uint64_t nonce, uint64_t t_ns) {
     if (sock == COOP_BAD_SOCKET) return;
     CoopProbe p;
@@ -683,7 +693,10 @@ static void probe_send(const struct sockaddr_in *to, int kind, uint64_t nonce, u
     unsigned char w[sizeof p + COOP_TAG];
     memcpy(w, &p, sizeof p);
     tag_put(w + sizeof p, siphash24(code_k0, code_k1, w, sizeof p));
-    raw_sendto(sock, w, (int)sizeof w, to);
+    bool six = addr_synth(to);
+    if (raw_sendto(sock, w, (int)sizeof w, to) != (int)sizeof w) plog.fail++, plog.err = errno;
+    else if (kind == PROBE_PING) six ? plog.ping6++ : plog.ping4++;
+    else six ? plog.pong6++ : plog.pong4++;
 }
 // A candidate as the address this file uses (IPv6: a book entry, only when the socket can send IPv6)
 static bool cand_sockaddr(const Cand *c, struct sockaddr_in *out) {
@@ -729,6 +742,8 @@ static bool probe_rx(const unsigned char *w, int m, const struct sockaddr_in *fr
     if (p.magic != PROBE_MAGIC) return false;
     uint64_t now = plat_now_ns();
     if (p.pad[0] || p.pad[1]) return true;
+    if (p.kind == PROBE_PING) addr_synth(from) ? plog.rx_ping6++ : plog.rx_ping4++;
+    else addr_synth(from) ? plog.rx_pong6++ : plog.rx_pong4++;
     if (p.kind == PROBE_PING) {  // (answered only because its tag was right; the pong is as large as the ping)
         static uint64_t win_ns;
         static int win_n;
@@ -802,6 +817,7 @@ static void inet_tick(uint64_t now) {
     pthread_mutex_unlock(&lock);
     stun_tick(now, idle_host);
     probe_tick(now);
+    probe_log(now);
 }
 // (coop_net_start) a guest's invite: the candidates to probe
 static bool probe_begin(const Invite *v) {
