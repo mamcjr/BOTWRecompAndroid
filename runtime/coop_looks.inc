@@ -306,7 +306,7 @@ static bool revive_reloading(void) { return rev.pending; }
 // A guest that comes into the world inside the host's Link (the host stood where it had saved) goes beside it, 1.5 m away:
 // behind, each player at another side. LARECOMP_COOP_NO_ARRIVE=1: off.
 #define ARRIVE_IN_M 1.0f
-static struct { bool armed; uint64_t since_ns, armed_ns; } arrive;
+static struct { bool armed, fx; uint64_t since_ns, armed_ns, still_ns; float host[3]; } arrive;
 static bool load_on;  // (coop_world.inc)
 static void arrive_frame(uint64_t pinfo, const float me[3], uint32_t area) {
     static int off = -1;
@@ -315,7 +315,7 @@ static void arrive_frame(uint64_t pinfo, const float me[3], uint32_t area) {
     uint64_t now = plat_now_ns();
     if (!arrive.armed_ns) arrive.armed_ns = now;
     int id = coop_net_my_id();
-    if (coop_net_is_host() || rev.pending || now - arrive.armed_ns > 20000000000ull) { arrive.armed = false; return; }
+    if (coop_net_is_host() || rev.pending || now - arrive.armed_ns > 45000000000ull) { arrive.armed = false; return; }
     CoopState r;
     double age = 0;
     coop_net_view(0);
@@ -327,8 +327,13 @@ static void arrive_frame(uint64_t pinfo, const float me[3], uint32_t area) {
     if (!ok || !as[0] || load_on || framepace_in_event()) { arrive.since_ns = 0; return; }
     if (!arrive.since_ns) arrive.since_ns = now;
     if (now - arrive.since_ns < 500000000ull) return;
+    if (!arrive.fx) arrive.fx = true, entry_mine();
+    // (into a shrine together: the host may still ride down to the very place we stand on: once it has stood for a second)
+    float hx = r.pos[0] - arrive.host[0], hy = r.pos[1] - arrive.host[1], hz = r.pos[2] - arrive.host[2];
+    if (hx * hx + hy * hy + hz * hz > 0.0025f || !arrive.still_ns) arrive.still_ns = now;
+    memcpy(arrive.host, r.pos, 12);
+    if (now - arrive.still_ns < 1000000000ull) return;
     arrive.armed = false;
-    entry_mine();
     float dx = me[0] - r.pos[0], dy = me[1] - r.pos[1], dz = me[2] - r.pos[2];
     if (dx * dx + dy * dy + dz * dz > ARRIVE_IN_M * ARRIVE_IN_M) return;
     static const float side[3] = {180, 120, -120};  // (degrees from the host's facing, by player)
@@ -344,7 +349,7 @@ static void revive_reset(void) { memset(&rev, 0, sizeof rev), memset(&arrive, 0,
 // (no player: a load is running) the reload after a death has begun
 static void revive_world_gone(void) {
     if (rev.pending) rev.gone = true;
-    arrive.armed = true, arrive.since_ns = arrive.armed_ns = 0;
+    memset(&arrive, 0, sizeof arrive), arrive.armed = true;
 }
 
 // (net_frame) Our Link is dead (from the death to the reload after Continue): no figures then.
