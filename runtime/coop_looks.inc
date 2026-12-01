@@ -328,11 +328,12 @@ static void arrive_frame(uint64_t pinfo, const float me[3], uint32_t area) {
     if (!arrive.since_ns) arrive.since_ns = now;
     if (now - arrive.since_ns < 500000000ull) return;
     arrive.armed = false;
+    entry_mine();
     float dx = me[0] - r.pos[0], dy = me[1] - r.pos[1], dz = me[2] - r.pos[2];
     if (dx * dx + dy * dy + dz * dz > ARRIVE_IN_M * ARRIVE_IN_M) return;
     static const float side[3] = {180, 120, -120};  // (degrees from the host's facing, by player)
     float a = (r.yaw + side[(id - 1) % 3]) * 3.14159265f / 180.0f;
-    float to[3] = {r.pos[0] + 1.5f * sinf(a), r.pos[1] + 0.5f, r.pos[2] + 1.5f * cosf(a)};
+    float to[3] = {r.pos[0] + 1.5f * sinf(a), r.pos[1] + 0.15f, r.pos[2] + 1.5f * cosf(a)};
     uint64_t cell = player_pos_cell(pinfo);
     if (cell) memcpy((void *)(uintptr_t)cell, to, 12);
     LOG("[coop] arrive: beside the host at %.1f %.1f %.1f%s\n", to[0], to[1], to[2], cell ? "" : " (could not move Link)");
@@ -421,6 +422,7 @@ static void revive_frame(uint64_t pinfo, const float me[3], uint32_t area) {
     }
     uint64_t a = player_pos_cell(pinfo);
     if (a) memcpy((void *)(uintptr_t)a, to, 12);
+    entry_mine();
     LOG("[coop] revive: back next to player %d (%.0f m from the save point) at %.1f %.1f %.1f%s (we were at %.0f %.0f %.0f)\n",
         pick, d, to[0], to[1], to[2], a ? "" : " (could not move Link)", me[0], me[1], me[2]);
 }

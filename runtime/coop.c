@@ -817,6 +817,7 @@ static void outfit_apply(Cpu *c, int f) {  // (body shown, then each piece hides
 static void horse_drop(Cpu *c, int f, uint64_t pinfo);
 static void ragdoll_drop(int f);
 static void stasisfx_drop(Cpu *c, int f);
+static void entry_mine(void);
 static void flame_drop(Cpu *c, int f);
 static void pvp_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin);
 static void pvp_guard_fx_req(const float from[3]);
@@ -1131,6 +1132,7 @@ static void figure_animate(Cpu *c, int f, bool resync) {
 #include "coop_map.inc"
 #include "coop_world.inc"
 #include "coop_enemies.inc"
+#include "coop_target.inc"
 #include "coop_switches.inc"
 #include "coop_water.inc"
 #include "coop_objects.inc"
@@ -1153,6 +1155,7 @@ static void figure_animate(Cpu *c, int f, bool resync) {
 #include "coop_lightning.inc"
 #include "coop_dish.inc"
 #include "coop_avatar.inc"
+#include "coop_entry.inc"
 #include "coop_beams.inc"
 #include "coop_elem.inc"
 #include "coop_ragdoll.inc"
@@ -1213,6 +1216,7 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     // the reload after Continue unload every actor - see revive_holding)
     uint32_t players = coop_net_players(3.0);
     bool hold = revive_holding();
+    entry_frame(c, pa);
     for (int i = 0; i < FIGURES; i++) {  // (figures whose player left, went elsewhere or is silent: removed)
         if (fig[i].pid < 0) continue;
         CoopState r;
@@ -1223,7 +1227,9 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
             here = coop_net_get_remote(&r, &age) && r.area == area;
             coop_net_view(-1);
         }
+        if (!here && entry_leaving(c, i, pinfo, p)) continue;  // (stays a moment for its effect: coop_entry.inc)
         if (!here) {
+            entry_forget(i);
             pups_drop(c, i, pinfo);
             if (owned_alive(&fig[i].o, pinfo)) despawn_now(c, fig[i].o.actor);
             LOG("[coop] player %d: figure removed\n", fig[i].pid);
@@ -1267,10 +1273,12 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
             fig[f].avatar = !strcmp(figure_actor(), AVATAR_ACTOR);
             memset(fig[f].as, 0, sizeof fig[f].as), memset(fig[f].seq, 0, sizeof fig[f].seq), fig[f].idle = NULL;
             if (fig[f].avatar) show_body(c, fig[f].o.actor);
+            entry_new(f, r.pos, p);
         }
         float vp[3];
         memcpy(vp, r.pos, sizeof vp);
         if (story_calm_hide(f, vp)) vp[1] -= STORY_PARK_M;  // (it is in the cutscene our Link is in)
+        entry_place(f, &r, vp, pinfo, p);
         write_mtx(fig[f].o.actor + ACTOR_MTX, vp, r.yaw);
         write_mtx(fig[f].o.actor + ACTOR_MTX2, vp, r.yaw);
         memcpy(fig[f].pos, r.pos, sizeof fig[f].pos), fig[f].yaw = r.yaw;
@@ -1285,6 +1293,7 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
         ragdoll_frame(c, f, pinfo);
         stasisfx_frame(c, f, pinfo);
         avsnd_frame(c, f, pinfo);
+        entry_effect(c, f, pinfo);
     }
     beast_frame(c), gyro_frame(c);
     switches_frame(c, pinfo), water_frame(c, pinfo);      // (after the figures: doors read their AS)
@@ -1333,7 +1342,7 @@ void rt_coop_frame(Cpu *c) {
         drops_not_in_world(), story_not_in_world(), avx_not_in_world(), gbm_not_in_world(), cel_not_in_world();
         trees_not_in_world(), grass_not_in_world(), cfire_not_in_world(), gusts_not_in_world();
         beast_not_in_world(), gyro_not_in_world(), weather_hold_not_in_world();
-        stasisfoe_not_in_world(), flame_not_in_world(), pvp_not_in_world();
+        stasisfoe_not_in_world(), flame_not_in_world(), pvp_not_in_world(), entry_not_in_world();
         ragdoll_not_in_world(), stasisfx_not_in_world(), avsnd_not_in_world(), mounts_not_in_world();
         if (coop_net_on()) coop_net_set_hour(-1);
         return;
@@ -1362,6 +1371,6 @@ RT_ON_RESET(coop_reset) {
     drops_reset(), story_reset(), avx_reset(), gbm_reset(), cel_reset();
     trees_reset(), grass_reset(), cfire_reset(), gusts_reset();
     beast_reset(), castle_reset(), gyro_reset(), lightning_reset();
-    stasisfoe_reset(), flame_reset(), pvp_reset();
+    stasisfoe_reset(), flame_reset(), pvp_reset(), entry_reset();
     ragdoll_reset(), stasisfx_reset(), avsnd_reset(), mounts_reset();
 }

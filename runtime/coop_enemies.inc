@@ -101,8 +101,14 @@ typedef struct Enemy {
     uint8_t nslots, unfreeze;  // delegate slots wrapped; frames left to clear a skip bit a late wrapper may have set
     uint16_t slot_off[DELEGATE_SLOTS];
     uint8_t slot_job[DELEGATE_SLOTS];
+    // coop_target.inc: whom the enemy we run goes for
+    bool tgt_partner;
+    uint64_t tgt_av, tgt_ns, tgt_set_ns, tgt_wait_ns, tgt_log_ns, tgt_as_ns, tgt_battle_ns, tgt_bias_until, octo_wake_ns, octo_atk_ns;
+    float tgt_bias, tgt_score;
+    unsigned tgt_overrides;
     char name[48];
 } Enemy;
+static void enemy_target_frame(Cpu *c, struct Enemy *e, uint64_t now);  // (coop_target.inc)
 static Enemy enemies[ENEMY_TABLE];
 static int enemy_count;
 static uint64_t enemy_scan_ns, enemy_world_since, enemy_log_ns;
@@ -733,6 +739,27 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
             ST8(e->actor + ENEMY_FLAGS, LD8(e->actor + ENEMY_FLAGS) & ~ENEMY_SKIP_AI);
         }
         int32_t life = (int32_t)LD32(e->actor + ENEMY_LIFE);
+        // LARECOMP_COOP_ENEMYPOS=1 (a probe): where each enemy is, what it plays, and where the other side has it, twice a second
+        static int poslog = -1;
+        if (env_off_once("LARECOMP_COOP_ENEMYPOS", &poslog) && net_frames % 15 == 0 && enemy_body(e->actor)) {
+            uint64_t b = enemy_body(e->actor);
+            float q[3] = {0}, r[4];
+            double age = 99;
+            char as[32] = "", cur[64];
+            bool sent = coop_net_remote_enemy_pos(e->hash, q, r, &age, as, sizeof as);
+            enemy_as_name(c, e->actor, cur, sizeof cur);
+            const float *bp = (const float *)(uintptr_t)(b + 0x1a0), *am = (const float *)(uintptr_t)(e->actor + ACTOR_MTX);
+            float ax = me[0] - am[3], az = me[2] - am[11], dme = sqrtf(ax * ax + az * az) + 1e-3f, fm = (am[2] * ax + am[10] * az) / dme;
+            float doth = 1e9f, fo = 0;
+            for (int f = 0; f < FIGURES; f++) {
+                if (fig[f].pid < 0 || !fig[f].o.actor) continue;
+                float ox = fig[f].pos[0] - am[3], oz = fig[f].pos[2] - am[11], d = sqrtf(ox * ox + oz * oz) + 1e-3f;
+                if (d < doth) doth = d, fo = (am[2] * ox + am[10] * oz) / d;
+            }
+            LOG("[coop] epos %u %s %.2f %.2f %.2f face me %.2f (%.1f m) other %.2f (%.1f m) %s %s life %d | sent %s %.2f %.2f %.2f %s age %.2f\n", e->hash,
+                e->mine ? "run" : e->following ? "follow" : "own", bp[0], bp[1], bp[2], fm, dme, fo, doth, e->tgt_partner ? "AV" : "-", cur, life,
+                sent ? "yes" : "no", q[0], q[1], q[2], as, age);
+        }
         // LARECOMP_COOP_TESTHIT=N (tests): every few frames N off the life of each enemy in a fight's range with a body, as
         // the game takes our player's hits off it (with a bot hitting the same enemy: whose hits get counted)
         if (env_int_once("LARECOMP_COOP_TESTHIT", &testhit) > 0 && e->actor && life > 2 * testhit && enemy_body(e->actor)) {
@@ -778,6 +805,12 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
             if (drop) {
                 e->own += (uint32_t)drop;
                 e->hurt_ns = now;
+                if (poslog) {
+                    uint64_t r = LD64(e->actor + ENEMY_RECEIVER);
+                    if (in_window(r))
+                        LOG("[coop] ehit %u: damage %u power %u kind %u src %u f6c %u f7c %u f8c %x level %u\n", e->hash, LD32(r + 0x44),
+                            LD32(r + 0x48), LD32(r + 0x54), LD32(r + 0x5c), LD32(r + 0x6c), LD32(r + 0x7c), LD32(r + 0x8c), LD32(r + 0x40));
+                }
                 LOG("[coop] enemy %s %u hit here: life %d -> %d (own damage %u%s)\n", e->name, e->hash, e->last, life, e->own,
                     theirs ? ", the other player's hit in the same frame" : "");
             }
@@ -840,6 +873,8 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
             LOG("[coop] enemy %s %u: this side runs it now (AI on)%s\n", e->name, e->hash,
                 battle ? ", mid-fight: kicked awake" : "");
         }
+        if (e->mine && !e->following && e->last > 0) enemy_target_frame(c, e, now);  // (the other players as targets)
+        else e->tgt_partner = false;
         e->seen_ns = now;
     }
     // What goes into the packet (COOP_ENEMY_MAX entries; the host's list up to COOP_ENEMY_LOCAL_MAX), in this order:
