@@ -36,6 +36,7 @@
 #include "../platform.h"
 #include "../settings.h"
 #include "../framepace.h"
+#include "../touch_cam.h"
 
 #ifdef LARECOMP_NO_FFMPEG
 static volatile int g_movie_playing;  // (no movie.c without FFmpeg: no movies)
@@ -251,7 +252,7 @@ void rt_vfr_update(uint64_t vfr) {
     extern bool g_benchmark;
     extern void benchmark_vfr(void);
     if (g_benchmark) benchmark_vfr();  // (its held time and weather)
-    if (!framepace_on()) return;
+    if (!framepace_on()) { touch_cam_frame(VF(float, vfr, VFR_RATIO)); return; }
     static uint64_t last_t;
     static double real, given;  // seconds of real time and of game time handed out (only their gap matters)
     static double smooth;       // seconds between updates, averaged over about 20
@@ -364,6 +365,7 @@ void rt_vfr_update(uint64_t vfr) {
     }
     VF(float, vfr, VFR_RATIO) = ratio;
     VF(float, vfr, VFR_NEW_RATIO) = ratio;
+    touch_cam_frame(ratio);
     VF(uint32_t, vfr, VFR_INTERVAL) = iv;
     VF(uint8_t, vfr, VFR_CHANGED) = last_iv && iv != last_iv;
     last_iv = g_vfr_iv = iv;
