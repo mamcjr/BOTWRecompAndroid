@@ -664,6 +664,72 @@ static void bot_internet(bool host, double t) {
     }
 }
 
+// ---- COOP_LOOK=SEED: a look of its own instead of the copied player's: random clothes (head, upper, lower), and a random
+// weapon (of the kind the copied player carries: it is where he has it), shield and bow. The names come from the overlay's
+// lists (COOP_LISTS=<folder with coop_armor.txt and coop_gear.txt>). COOP_SIDE=METRES: in line with the copied player, that
+// far to his right (negative: left).
+static char look_armor[COOP_ARMOR_SLOTS][32], look_gear[3][3][32];  // (weapons: sword, two-handed, spear; [1] shield; [2] bow)
+static int look_on = -1;
+static int look_pick(const char *dir, const char *file, const char *prefix, const char *suffix, char out[32]) {
+    char path[256], line[96];
+    snprintf(path, sizeof path, "%s/%s", dir, file);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    int n = 0;
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        size_t lp = strlen(prefix), ls = strlen(suffix), l = strlen(line);
+        if (l != lp + 3 + ls || strncmp(line, prefix, lp) || strcmp(line + lp + 3, suffix)) continue;
+        if (strspn(line + lp, "0123456789") < 3) continue;
+        if (rand() % ++n) continue;  // (each of the n seen so far is as likely)
+        snprintf(out, 32, "%.31s", line);
+    }
+    fclose(f);
+    return n;
+}
+static void look_load(void) {
+    const char *e = getenv("COOP_LOOK"), *dir = getenv("COOP_LISTS") ? getenv("COOP_LISTS") : ".";
+    look_on = e != NULL;
+    if (!e) return;
+    srand((unsigned)strtoul(e, NULL, 0) * 2654435761u + 7);
+    static const char *const slot[COOP_ARMOR_SLOTS] = {"_Head", "_Upper", "_Lower"};
+    char t[32];
+    for (int i = 0; i < COOP_ARMOR_SLOTS; i++)
+        if (look_pick(dir, "coop_armor.txt", "Dm_CoopA_Armor_", slot[i], t)) snprintf(look_armor[i], 32, "%s", t + strlen("Dm_CoopA_"));
+    static const char *const kinds[5] = {"Sword", "Lsword", "Spear", "Shield", "Bow"};
+    for (int i = 0; i < 5; i++) {
+        char pre[32];
+        snprintf(pre, sizeof pre, "Dm_CoopW_%s_", kinds[i]);
+        char *out = i < 3 ? look_gear[0][i] : look_gear[i - 2][0];
+        if (look_pick(dir, "coop_gear.txt", pre, "", t)) snprintf(out, 32, "Weapon_%.20s", t + strlen("Dm_CoopW_"));
+    }
+    printf("coop_bot: look: %s, %s, %s; %s / %s / %s, %s, %s\n", look_armor[0], look_armor[1], look_armor[2], look_gear[0][0], look_gear[0][1],
+           look_gear[0][2], look_gear[1][0], look_gear[2][0]);
+    fflush(stdout);
+}
+static void look_apply(CoopState *s) {
+    if (look_on < 0) look_load();
+    const char *side = getenv("COOP_SIDE");
+    if (side) {
+        float m = (float)atof(side), a = s->yaw * 3.14159265f / 180.0f;
+        s->pos[0] += -cosf(a) * m, s->pos[2] += sinf(a) * m;
+    }
+    if (!look_on) return;
+    for (int i = 0; i < COOP_ARMOR_SLOTS; i++)
+        if (look_armor[i][0]) snprintf(s->armor[i], sizeof s->armor[i], "%s", look_armor[i]);
+    for (int k = COOP_GEAR_WEAPON; k <= COOP_GEAR_BOW; k++) {
+        CoopGear *g = &s->gear[k];
+        if (strncmp(g->name, "Weapon_", 7)) continue;
+        int kind = !strncmp(g->name, "Weapon_Lsword_", 14) ? 1 : !strncmp(g->name, "Weapon_Spear_", 13) ? 2 : 0;
+        const char *n = k == COOP_GEAR_WEAPON ? look_gear[0][kind] : look_gear[k][0];
+        if (!n[0]) continue;
+        memset(g->name, 0, sizeof g->name);
+        snprintf(g->name, sizeof g->name, "%s", n);
+        memset(g->pad, 0, sizeof g->pad);
+    }
+    if (!strncmp(s->weapon, "Weapon_", 7)) memset(s->weapon, 0, sizeof s->weapon), snprintf(s->weapon, sizeof s->weapon, "%s", s->gear[COOP_GEAR_WEAPON].name);
+}
+
 int main(int argc, char **argv) {
     const char *peer = NULL, *code = "", *name = "Bot", *host_port = NULL, *room = NULL;
     int follow = 0, delay = 15;
@@ -848,6 +914,7 @@ int main(int argc, char **argv) {
             int j = (int)((frames - delay) % (DELAY_MAX + 1));
             CoopState s = hist[j];
             s.pos[0] += dx, s.pos[2] += dz;
+            look_apply(&s);
             s.weather = 0, s.moon_day = COOP_MOON_DAY_UNKNOWN, s.bloodmoon = 0;  // (only the host's count)
             memset(&s.stasisfx, 0, sizeof s.stasisfx);
             // (COOP_STASISFOE=HASH: the bot's Stasis holds that enemy for 5 s of every 12: coop_stasisfoe.inc)
