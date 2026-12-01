@@ -924,17 +924,6 @@ bool coop_net_get_host(CoopState *out, double *age_s, uint64_t *session) {
     return ok;
 }
 
-bool coop_net_lightning_recent(uint64_t at_ns) {
-    pthread_mutex_lock(&lock);
-    // Extrapolate from the host's ping/name packet. Its clock has a different epoch.
-    uint64_t elapsed = plat_now_ns() - name_t_at[0];
-    uint64_t estimate = name_t[0] + elapsed;
-    bool ok = !host_mode && name_t[0] && elapsed < 5000000000ull &&
-              (at_ns > estimate ? at_ns - estimate < 1000000000ull : estimate - at_ns < 1000000000ull);
-    pthread_mutex_unlock(&lock);
-    return ok;
-}
-
 void coop_net_stats(uint32_t *s, uint32_t *r, bool *peer_known) {
     pthread_mutex_lock(&lock);
     *s = sent, *r = received, *peer_known = have_peer;
@@ -1169,7 +1158,7 @@ bool coop_net_send_event(uint16_t type, const void *data, int len) {
     if (dish_type(type) || shrine_type(type)) return false;  // addressed to one player
     pthread_mutex_lock(&lock);
     bool ok = false;
-    if (type == COOP_EV_LIGHTNING && (!host_mode || !lightning_payload_ok(data, len))) {
+    if (type == COOP_EV_LIGHTNING && !lightning_payload_ok(data, len)) {
         pthread_mutex_unlock(&lock);
         return false;
     }
@@ -1193,7 +1182,7 @@ bool coop_net_send_event(uint16_t type, const void *data, int len) {
 bool coop_net_send_event_to(int pid, uint16_t type, const void *data, int len) {
     if (len < 0 || len > COOP_EVENT_DATA || type > 0xff || pid < 0 || pid >= COOP_MAX_PLAYERS) return false;
     pthread_mutex_lock(&lock);
-    if ((type == COOP_EV_LIGHTNING && (!host_mode || !lightning_payload_ok(data, len))) ||
+    if ((type == COOP_EV_LIGHTNING && !lightning_payload_ok(data, len)) ||
         (shrine_type(type) && !shrine_payload_ok(type, data, len)) ||
         (dish_type(type) && !dish_send_ok(pid, type, data, len))) {
         pthread_mutex_unlock(&lock);
@@ -1255,7 +1244,7 @@ static void take_events(int L, const CoopEventPacket *p) {
                 payload = stamped;
             } else if (!dish_recv_ok(host_mode ? L : e->type >> 8, type, e->data, e->len)) continue;
         }
-        if (type == COOP_EV_LIGHTNING && (host_mode || e->type >> 8 || !lightning_payload_ok(e->data, e->len)))
+        if (type == COOP_EV_LIGHTNING && !lightning_payload_ok(e->data, e->len))
             continue;
         if (shrine_type(type) && !shrine_payload_ok(type, e->data, e->len)) continue;
         if (target) {

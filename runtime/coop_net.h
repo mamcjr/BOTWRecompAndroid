@@ -775,12 +775,11 @@ typedef struct {
 bool coop_mapmark_ok(const CoopMapMark *e);  // (the receiver's validation; tests)
 #define COOP_EV_LIGHTNING 30
 typedef struct {
-    uint64_t at_ns;  // host monotonic clock at impact
+    uint64_t at_ns;  // the sender's monotonic clock at impact (not compared)
     uint32_t area;
     float pos[3];
 } CoopLightning;
 bool coop_lightning_ok(const CoopLightning *e);
-bool coop_net_lightning_recent(uint64_t at_ns);
 #define COOP_DROP_ID 0x80000000u  // ids: bit 31 always set; bit 30: given by the host, else bits 26..28 the guest id (58)
 #define COOP_DROP_NAME 48
 typedef struct {
