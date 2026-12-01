@@ -55,6 +55,8 @@
 #define FIGHTSWAP_NS 700000000ull
 #define FIGHTSWAP_HOLD_NS 2500000000ull
 #define FIGHTSWAP_HIT_NS 4000000000ull     // the player who hit it last (within this) counts as the nearer one
+#define FIGHTSWAP_TURN_M 8.0f
+#define FIGHTSWAP_TURN_NS 7000000000ull
 #define FIGHTSWAP_ACT_NS 3000000000ull     // it waits for the end of an attack at most this long
 #define FIGHT_HIT_NS 10000000000ull        // a hit this recent: taken over mid-fight
 #define OWNER_FAR 40.0f                    // in a fight, a distance hand-over only when its runner's player is this far
@@ -566,7 +568,10 @@ static void enemy_owner(Cpu *c, Enemy *e, uint64_t now) {
             uint64_t ownhit = e->guest_runs ? gh : hh, otherhit = e->guest_runs ? hh : gh;
             bool hit = otherhit && now - otherhit < FIGHTSWAP_HIT_NS && otherhit > ownhit && other < own + 6.0f;
             bool kept = ownhit && now - ownhit < FIGHTSWAP_HIT_NS && ownhit > otherhit && own < other + 6.0f;
-            bool want = !kept && other < FIGHTSWAP_NEAR && (hit || other + FIGHTSWAP_MARGIN < own);
+            // both players close: it takes turns (the reference's "bored"), or it stood with its back to one of them for good
+            if (!e->owner_ns) e->owner_ns = now;
+            bool bored = other < FIGHTSWAP_TURN_M && other < own + 2.0f && now - e->owner_ns > FIGHTSWAP_TURN_NS + (e->hash % 5) * 1000000000ull;
+            bool want = !kept && other < FIGHTSWAP_NEAR && (hit || bored || other + FIGHTSWAP_MARGIN < own);
             bool act = committed_as(as) && e->swap_ns && now - e->swap_ns < FIGHTSWAP_ACT_NS;
             if (!want || (!e->guest_runs && !body)) {
                 e->swap_ns = 0;
