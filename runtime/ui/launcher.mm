@@ -2563,6 +2563,7 @@ extern "C" void launcher_run(const char *root) {
     ImGuiContext *ctx = ImGui::CreateContext();
     ImGui::SetCurrentContext(ctx);
     ImGuiIO &io = ImGui::GetIO();
+    io.ConfigDebugHighlightIdConflicts = false;  // (a message for programmers: not over a player's menu)
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
     io.IniFilename = NULL;
     // fonts belong to this context: back here via "Title screen" (in-place reboot) the previous run's are gone with

@@ -543,12 +543,14 @@ void internet_section(bool host) {
         for (int i = 0; i < m; i++) {  // (every address of this device: the VPN's and the IPv6, each to copy)
             bool v6 = extra[i].kind == COOP_ADDR_IPV6;
             char full[110];
+            ImGui::PushID(i);  // (two IPv6 addresses: two rows of the same name - ImGui said "conflicting ID" over the menu)
             snprintf(full, sizeof full, v6 ? "[%s]:%d" : "%s:%d", extra[i].addr, port);
             if (opt_action(v6 ? "IPv6 address" : "VPN address (Tailscale)", full,
                            v6 ? "Press to copy. Friends with IPv6 type this to join." : "Press to copy. Friends on the same VPN type this to join.")) {
                 SDL_SetClipboardText(full);
                 ui::toast("Address copied.");
             }
+            ImGui::PopID();
         }
         if (st.nat_hard) {
             opt_group_end();
