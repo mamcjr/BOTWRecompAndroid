@@ -581,6 +581,14 @@ static int horse_kind(const char *n) {
     if (!strncmp(n, "GameRomHorseSaddle_", 19)) return len < 24 ? 3 : 0;
     if (!strncmp(n, "GameRomHorseReins_", 18)) return len < 24 ? 4 : 0;
     if (!strncmp(n, "GameRomHorse", 12)) return len < 24 ? 1 : 0;
+    // the other mounts (runtime/coop_mounts.inc; MOUNT_RE of the reference): their own model and AS list, as a body
+    if (!strcmp(n, "Npc_ZoraB001") || !strcmp(n, "GameROMMotorcycle")) return 1;
+    if (!strncmp(n, "Animal_Sunazarashi", 18)) return len < 24 ? 1 : 0;
+    static const char *const wild[] = {"Animal_Deer_", "Animal_Doe_", "Animal_Bear_"};
+    for (int i = 0; i < 3; i++) {
+        size_t wl = strlen(wild[i]);
+        if (!strncmp(n, wild[i], wl) && len == wl + 1 && n[wl] >= 'A' && n[wl] <= 'Z') return 1;
+    }
     if (!strncmp(n, "Horse_Link_Mane", 15) && !strstr(n, "Grabbed") && (!n[15] || n[15] == '_')) return len < 32 ? 2 : 0;
     return 0;
 }

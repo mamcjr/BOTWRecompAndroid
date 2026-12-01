@@ -37,6 +37,7 @@ typedef int CoopSocket;
 #define COOP_BAD_SOCKET (-1)
 #define coop_close close
 #endif
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>

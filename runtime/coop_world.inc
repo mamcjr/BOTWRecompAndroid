@@ -140,6 +140,7 @@ static void weather_publish(Cpu *c, CoopState *s) {
     static int off = -1;
     if (!coop_net_is_host() || env_off_once("LARECOMP_COOP_NO_WEATHER", &off)) return;
     s->weather = weather_published;
+    if (weather_hold_blocks()) return;
     uint64_t wm = world_mgr();
     if (!wm || !in_overworld() || LD8(wm + WORLD_WEATHER_DEMO)) return;
     Cpu saved = *c;

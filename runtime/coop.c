@@ -427,7 +427,32 @@ static void avx_drop(Cpu *c, int f, uint64_t pinfo);
 static bool drops_owns_gain(const char *name, uint64_t now);
 static void drops_event(Cpu *c, uint16_t type, const uint8_t *data, int len);
 static void story_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin);
+static void fauna_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin);
+static void trees_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin);
+static void cfire_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin);
+static void gusts_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin);
+static void fauna_frame(Cpu *c, uint64_t pinfo, const float me[3]);
+static int npc_frame(Cpu *c, uint64_t pinfo, const float me[3], CoopEnemyDamage *out, int max);
+static void npc_publish(void);
+static bool revive_holding(void);
 static bool story_calm_hide(int f, const float pos[3]);
+static bool beast_on(void);
+static void beast_event(uint16_t type, const uint8_t *data, int len);
+static void gyro_ev(const uint8_t *data, int len, int origin);
+static void lightning_event(Cpu *c, uint16_t type, const uint8_t *data, int len);
+static void dish_event(uint16_t type, const uint8_t *data, int len, int origin);
+static bool castle_whole(const float a[3], const float b[3]);
+static float castle_enemy_radius(const char *name, float def);
+static bool castle_flag_private(const char *actor);
+static bool castle_item_own(const char *item);
+static void castle_named(void);
+static void memories_named(void);
+static int castle_story_class(const char *flow, const char *entry);
+static float castle_story_range(const char *flow, const char *entry, float def);
+static void castle_missed(const char *flow, const char *entry, const char *why);
+static uint64_t memories_actor(Cpu *c, const char *flow, const char *entry, uint64_t def);
+static bool weather_hold_blocks(void);
+static void weather_hold_not_in_world(void);
 static void astree_send(uint64_t pinfo) {
     uint64_t pa = LD64(pinfo + PINFO_PLAYER);
     if (!in_window(pa) || !astree_names_load()) return;
@@ -790,8 +815,16 @@ static void outfit_apply(Cpu *c, int f) {  // (body shown, then each piece hides
 }
 
 static void horse_drop(Cpu *c, int f, uint64_t pinfo);
+static void ragdoll_drop(int f);
+static void stasisfx_drop(Cpu *c, int f);
+static void avsnd_drop(Cpu *c, int f, uint64_t pinfo);
+static void mounts_drop(Cpu *c, int f, uint64_t pinfo);
 static void pups_drop(Cpu *c, int f, uint64_t pinfo) {
     avx_drop(c, f, pinfo);
+    ragdoll_drop(f);
+    stasisfx_drop(c, f);
+    avsnd_drop(c, f, pinfo);
+    mounts_drop(c, f, pinfo);
     horse_drop(c, f, pinfo);
     for (int i = 0; i < COOP_ARMOR_SLOTS; i++) {
         if (owned_alive(&fig[f].pup[i].o, pinfo)) despawn_now(c, fig[f].pup[i].o.actor);
@@ -1099,8 +1132,25 @@ static void figure_animate(Cpu *c, int f, bool resync) {
 #include "coop_arrows.inc"
 #include "coop_shots.inc"
 #include "coop_drops.inc"
+#include "coop_fauna.inc"
+#include "coop_npc.inc"
+#include "coop_trees.inc"
+#include "coop_grass.inc"
+#include "coop_fire.inc"
+#include "coop_gusts.inc"
 #include "coop_story.inc"
+#include "coop_beast.inc"
+#include "coop_castle.inc"
+#include "coop_gyro.inc"
+#include "coop_lightning.inc"
+#include "coop_dish.inc"
 #include "coop_avatar.inc"
+#include "coop_beams.inc"
+#include "coop_elem.inc"
+#include "coop_ragdoll.inc"
+#include "coop_stasisfx.inc"
+#include "coop_avsnd.inc"
+#include "coop_mounts.inc"
 
 static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     net_frames++;
@@ -1121,20 +1171,30 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     weather_publish(c, &s);  // (host: its overworld weather; coop_world.inc)
     moon_publish(c, &s);     // (host: its red evenings and blood moon count)
     uint64_t pa = LD64(pinfo + PINFO_PLAYER);
-    if (net_frames % 15 == 1 && in_window(pa) && !getenv("LARECOMP_COOP_NO_ARMOR")) armor_read(c, pa);
+    // (not while our Link is dead: its armor actors go away, and it stood naked in the others' games until the reload)
+    if (net_frames % 15 == 1 && in_window(pa) && !revive_holding() && !getenv("LARECOMP_COOP_NO_ARMOR")) armor_read(c, pa);
     memcpy(s.armor, my_armor, sizeof s.armor);
     if (in_window(pa) && !getenv("LARECOMP_COOP_NO_GEAR")) gear_read(c, pa, &s);
     runes_publish(&s);
     if (in_window(pa)) avx_publish(c, pa, &s);
+    s.flags |= celem_link_flags(pa);  // (coop_elem.inc: our Link's status for the others)
+    stasisfx_publish(c, &s);
     coop_net_set_local(&s);
     astree_send(pinfo);
+    rg_publish(c, pinfo);
     load_frame();                    // (a save load: coop_world.inc)
     time_frame(), weather_frame(c), moon_frame(c);  // (the host's clock and weather: coop_world.inc)
     horse_publish(c, pinfo, area);
+    mounts_publish(c, pinfo, area);
     enemies_frame(c, pinfo, p);      // (shared enemies: coop_enemies.inc)
+    npc_publish();
     share_frame(c, pinfo, p);        // (shared chests, items and progress: coop_share.inc; after the figures' AS of last frame)
     drops_frame(c);                  // (items dropped by a player: coop_drops.inc)
+    fauna_frame(c, pinfo, p);
     story_frame_all(c, pinfo, p);    // (shrine doors, cutscenes: coop_story.inc)
+    castle_frame_all(c, p);
+    dish_frame_all(c);
+    lightning_frame(c), weather_hold_frame(c);
     // the others: a figure each, in our area, fresh within 3 s; none while our Link is dead (the game over screen and
     // the reload after Continue unload every actor - see revive_holding)
     uint32_t players = coop_net_players(3.0);
@@ -1201,14 +1261,22 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
         write_mtx(fig[f].o.actor + ACTOR_MTX2, vp, r.yaw);
         memcpy(fig[f].pos, r.pos, sizeof fig[f].pos), fig[f].yaw = r.yaw;
         horse_frame(c, f, pinfo);
+        mounts_frame(c, f, pinfo);
         bool resync = armor_frame(c, f, &r, pinfo);
         gear_frame(c, f, &r, pinfo);
         figure_animate(c, f, resync);
         avx_frame(c, f, pinfo);
+        celem_avatar(c, f, &r);
+        ragdoll_frame(c, f, pinfo);
+        stasisfx_frame(c, f, pinfo);
+        avsnd_frame(c, f, pinfo);
     }
+    beast_frame(c), gyro_frame(c);
     switches_frame(c, pinfo), water_frame(c, pinfo);      // (after the figures: doors read their AS)
     objects_frame(c, pinfo, p), runes_frame(c, pinfo, p);
     arrows_frame(c, pinfo, p), shots_frame(c, pinfo, p);  // (after the figures: they are the targets)
+    gbm_frame(c, pinfo, p), cel_frame(c, pinfo, p);       // (Guardian beams, elemental status: coop_beams.inc, coop_elem.inc)
+    trees_frame(c, pinfo, p), grass_frame(c, pinfo), coopfire_frame(c, pinfo), gusts_frame(c, pinfo, p);
     tags_frame(pinfo);
     revive_frame(pinfo, p, area);
     arrive_frame(pinfo, p, area);
@@ -1245,7 +1313,10 @@ void rt_coop_frame(Cpu *c) {
     if (!pinfo) {  // (loading, or the title screen)
         revive_world_gone(), map_not_in_world(), tags_store(NULL, 0), enemies_not_in_world(), share_not_in_world(), horse_not_in_world();
         arrows_not_in_world(), shots_not_in_world(), cop_not_in_world(), objects_not_in_world(), runes_not_in_world();
-        drops_not_in_world(), story_not_in_world(), avx_not_in_world();
+        drops_not_in_world(), story_not_in_world(), avx_not_in_world(), gbm_not_in_world(), cel_not_in_world();
+        trees_not_in_world(), grass_not_in_world(), cfire_not_in_world(), gusts_not_in_world();
+        beast_not_in_world(), gyro_not_in_world(), weather_hold_not_in_world();
+        ragdoll_not_in_world(), stasisfx_not_in_world(), avsnd_not_in_world(), mounts_not_in_world();
         if (coop_net_on()) coop_net_set_hour(-1);
         return;
     }
@@ -1270,5 +1341,8 @@ RT_ON_RESET(coop_reset) {
     memset(as_inst_last, 0, sizeof as_inst_last), memset(as_idx_last, 0, sizeof as_idx_last);
     looks_reset(), map_reset(), world_reset(), enemies_reset(), share_reset(), horse_reset(), arrows_reset(), shots_reset();
     switches_reset(), water_reset(), objects_reset(), runes_reset();
-    drops_reset(), story_reset(), avx_reset();
+    drops_reset(), story_reset(), avx_reset(), gbm_reset(), cel_reset();
+    trees_reset(), grass_reset(), cfire_reset(), gusts_reset();
+    beast_reset(), castle_reset(), gyro_reset(), lightning_reset();
+    ragdoll_reset(), stasisfx_reset(), avsnd_reset(), mounts_reset();
 }

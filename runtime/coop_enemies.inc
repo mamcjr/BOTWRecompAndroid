@@ -374,7 +374,7 @@ static int enemy_want(const char *name) {
 static void enemy_seen(uint64_t a, const char *name) {
     Cpu *c = enemy_cur_c;
     float p[3];
-    if (enemy_dist(a, enemy_cur_me, p) > ENEMY_RADIUS) return;
+    if (enemy_dist(a, enemy_cur_me, p) > castle_enemy_radius(name, ENEMY_RADIUS)) return;
     int32_t life = (int32_t)LD32(a + ENEMY_LIFE);
     if (life <= 0 || life > 100000) return;
     uint32_t hash = actor_hash(c, a);
@@ -604,10 +604,12 @@ static void enemy_follow(Cpu *c, Enemy *e, int32_t life, uint64_t now) {
 
 // ---- the packet: one entry per enemy (reference enemy_entry): our damage total; for a loaded one the LOADED flag (and
 // the host's hand-off decision, with the partner's id as the owner); for one we run, where its body is and its AS
+static uint32_t celem_enemy_flags(const struct Enemy *e);  // coop_elem.inc
 static void enemy_entry(Cpu *c, Enemy *e, CoopEnemyDamage *o) {
     *o = (CoopEnemyDamage){.hash = e->hash, .damage = e->own};
     if (!e->actor) return;
     o->flags |= COOP_ENEMY_LOADED;
+    o->flags |= celem_enemy_flags(e);
     if (coop_net_is_host() && e->guest_runs) {
         int pid = e->owner_pid > 0 ? e->owner_pid : coop_net_partner_id();
         o->flags |= COOP_ENEMY_GUEST_RUNS;
@@ -640,8 +642,10 @@ static void enemies_release_all(void) {
 
 // (coop_world.inc bloodmoon_frame) A blood moon: placed enemies may come back under the same HashId. The old damage
 // totals carried into the new ones would kill them again.
+static void cfb_blood_moon(void);  // (coop_gusts.inc)
 static void enemies_generation(uint16_t serial) {
     if (!coop_net_set_enemy_generation(serial)) return;
+    cfb_blood_moon();
     for (int i = 0; i < enemy_count; i++) {
         Enemy *e = &enemies[i];
         e->own = e->own_base = e->remote_base = e->applied_remote = 0;
@@ -885,6 +889,7 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
             enemy_entry(c, &enemies[order[j]], &out[picked++]);
             sent[order[j]] = true;
         }
+    picked += npc_frame(c, pinfo, me, out + picked, COOP_ENEMY_MAX - picked);
     if (coop_net_is_host()) {  // (the rest for coop_net, which picks each guest's 16 from this list)
         for (int j = 0; j < n && picked < COOP_ENEMY_LOCAL_MAX; j++)
             if (!sent[order[j]]) {

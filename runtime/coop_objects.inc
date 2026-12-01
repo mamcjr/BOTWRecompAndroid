@@ -81,6 +81,8 @@ static uint64_t runes_stasis_target(Cpu *c);
 static void runes_stasis_fx(Cpu *c, uint64_t actor, bool start);
 static bool cwp_on(void);  // (coop_water.inc: capstans are handled there)
 static int rails_fill(Cpu *c, CoopObject *out, int max);
+static bool gyro_maze_ball(uint32_t hash, bool *driving);  // (coop_gyro.inc)
+static bool gyro_partner_tilting(void);
 
 static struct Obj {
     uint32_t hash;
@@ -428,6 +430,8 @@ static void brk_vanished(uint32_t hash, uint16_t gen, const char *name, const fl
     brk_pend_n++;
     OBJ_LOG("[coop] break: %s %u broke here (%s) at %.1f %.1f %.1f\n", name, hash, why, pos[0], pos[1], pos[2]);
 }
+static void cfb_add(uint32_t hash, const char *name, const char *why);  // (coop_gusts.inc)
+static bool cfb_on(void);
 static void brk_pend_flush(uint64_t now, bool overworld) {
     if (brk_pend_over) { brk_pend_drop("too many at once: a load or an unload"); return; }
     for (int i = 0; i < brk_pend_n; i++) {
@@ -438,6 +442,7 @@ static void brk_pend_flush(uint64_t now, bool overworld) {
         e.pad = overworld;  // (1: the reference remembers it for when the thing loads there)
         memcpy(e.pos, brk_pend[i].pos, 12);
         bool ok = coop_net_send_event(OBJECTS_EV, &e, sizeof e);
+        if (ok && overworld && cfb_on()) cfb_add(e.hash, brk_pend[i].name, "broken here");  // (as the others remember it)
         OBJ_LOG("[coop] break: %s %u broken here: sent%s\n", brk_pend[i].name, brk_pend[i].hash, ok ? "" : " - NOT queued");
         brk_pend[i--] = brk_pend[--brk_pend_n];
     }
@@ -775,6 +780,8 @@ static void objects_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
         // (no claim of ours right after a change of hands: the copy is still catching up. Without this two games took a
         // box from each other 100 times a minute and flung it away.)
         bool calm = now - o->changed_ns > (o->hinged ? OBJ_HINGE_CALM_NS : OBJ_CALM_NS);
+        bool maze_driving;
+        if (calm && gyro_maze_ball(o->hash, &maze_driving) && gyro_partner_tilting()) calm = false;  // (their tilt moves it)
         float move_m = o->hinged ? OBJ_HINGE_MOVE_M : OBJ_MOVE_M, claim_m = o->hinged ? OBJ_HINGE_CLAIM_M : OBJ_CLAIM_M;
         // (hinged: a claim condition must hold OBJ_HINGE_FRAMES looks in a row, and a resting copy that left its spot
         // ("hold") is left alone meanwhile instead of being put back)

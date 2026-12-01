@@ -197,6 +197,7 @@ static bool story_monk_cut(const char *flow, const char *entry) {
 }
 static bool story_shared(const char *flow, const char *entry) {
     if (story_monk_cut(flow, entry)) return true;
+    { int cc = castle_story_class(flow, entry); if (cc) return cc == 1; }
     // a Divine Beast terminal (Demo044_0 Access00..04) lowers the terminal count: played for the other player too it would
     // count twice (its flag is shared instead)
     if (!strncmp(flow, "Demo044_", 8) && !strncmp(entry, "Access", 6)) return false;
@@ -205,7 +206,7 @@ static bool story_shared(const char *flow, const char *entry) {
            !story_own(flow, entry) && strncmp(entry, "Talk", 4);
 }
 static float story_range(const char *flow, const char *entry) {
-    return story_monk_cut(flow, entry) ? 100000.0f : STORY_RADIUS;  // (the monk: anywhere in the same shrine)
+    return castle_story_range(flow, entry, story_monk_cut(flow, entry) ? 100000.0f : STORY_RADIUS);  // (the monk: anywhere in the same shrine)
 }
 
 // ---- cutscenes called inside a running event (a talk that ends in a cutscene)
@@ -401,13 +402,15 @@ static void story_frame(Cpu *c, uint64_t pinfo) {
     if (!why && now - story_in.at > STORY_WAIT_NS) why = "no moment free of other events";
     if (why) {
         story_in.pending = false;
+        castle_missed(e->flow, e->entry, why);
         LOG("[coop] story: not starting %s / %s here (%s; %.0f m)\n", e->flow, e->entry, why, d);
         return;
     }
     if (ev || !story_world() || share_paused()) return;  // (wait: an event runs, a load, a menu)
     bool monk = story_monk_cut(e->flow, e->entry) && story_monk_signal(c, pa);
     if (monk) story_monk_sent_ns = now, LOG("[coop] story: the monk's barrier signalled here (the other player talks to the monk)\n");
-    if (monk || story_event_start(c, pa, e->flow, e->entry)) {
+    if (monk || story_event_start(c, memories_actor(c, e->flow, e->entry, pa), e->flow, e->entry) ||
+        story_event_start(c, pa, e->flow, e->entry)) {
         story_in.pending = false;
         // (the event becomes the manager's active one a frame or more later: recognised by its names, never sent back)
         snprintf(story_mine.flow, sizeof story_mine.flow, "%s", e->flow);

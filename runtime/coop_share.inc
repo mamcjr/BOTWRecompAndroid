@@ -269,6 +269,7 @@ static void named_story(void) {
         snprintf(s, sizeof s, "Location_MapTower%02d", t), named_add(s, 0, UINT64_MAX);
     }
     for (int b = 0; b < 4; b++) named_add(beasts[b], 0, UINT64_MAX);
+    castle_named(), memories_named();
     for (size_t i = 0; i < sizeof quest_deps / sizeof *quest_deps; i++) named_add(quest_deps[i], 0, UINT64_MAX);
     if (!quests_on()) return;
     for (size_t i = 0; i < sizeof quest_steps / sizeof *quest_steps; i++) {
@@ -308,7 +309,7 @@ static const char *named_prefix;
 static uint64_t named_now;
 static void named_seen(uint64_t a, const char *name) {
     float p[3];
-    if (enemy_dist(a, share_me, p) > 60.0f) return;
+    if (enemy_dist(a, share_me, p) > 60.0f || castle_flag_private(name)) return;
     uint32_t hid = actor_hash(share_c, a);
     if (!hid) return;
     char flag[96];
@@ -366,9 +367,15 @@ static int gdt_get_bool(const char *name) {
     if (!in_window(tp)) return -1;
     uint32_t count = LD32(tp + 0x08), crc = crc_of(name);
     uint64_t ptrs = LD64(tp + 0x10);
+    static uint32_t hint[512];  // (the list is long and pointer-chased: where the flag was found last)
+    uint32_t *h = &hint[crc & 511];
+    if (*h < count && *h < FLAG_MAX && in_window(ptrs)) {
+        uint64_t f = LD64(ptrs + 8ull * *h);
+        if (in_window(f) && LD32(f + 0xc) == crc) return LD8(f + 0xb) & 1;
+    }
     for (uint32_t i = 0; i < count && i < FLAG_MAX && in_window(ptrs); i++) {
         uint64_t f = LD64(ptrs + 8ull * i);
-        if (in_window(f) && LD32(f + 0xc) == crc) return LD8(f + 0xb) & 1;
+        if (in_window(f) && LD32(f + 0xc) == crc) return *h = i, LD8(f + 0xb) & 1;
     }
     return -1;
 }
@@ -377,9 +384,15 @@ static bool gdt_get_s32(const char *name, int32_t *out) {
     if (!in_window(tp)) return false;
     uint32_t count = LD32(tp + 0x18), crc = crc_of(name);
     uint64_t ptrs = LD64(tp + 0x20);
+    static uint32_t hint[64];
+    uint32_t *h = &hint[crc & 63];
+    if (*h < count && *h < 20000 && in_window(ptrs)) {
+        uint64_t f = LD64(ptrs + 8ull * *h);
+        if (in_window(f) && LD32(f + 0x1c) == crc) return *out = (int32_t)LD32(f + GDT_S32_VALUE), true;
+    }
     for (uint32_t i = 0; i < count && i < 20000 && in_window(ptrs); i++) {
         uint64_t f = LD64(ptrs + 8ull * i);
-        if (in_window(f) && LD32(f + 0x1c) == crc) return *out = (int32_t)LD32(f + GDT_S32_VALUE), true;
+        if (in_window(f) && LD32(f + 0x1c) == crc) return *h = i, *out = (int32_t)LD32(f + GDT_S32_VALUE), true;
     }
     return false;
 }
@@ -887,7 +900,9 @@ static void share_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int
                             (!strncmp(w.flag, "Clear_Dungeon", 13) || !strncmp(w.flag, "CompleteTreasure_Dungeon", 24) ||
                              (w.hashid && !strncmp(w.flag, "CDungeon_TBox_", 14)));  // (a shrine's chests: as its treasure)
         float dist_check = (!w.hashid && fabsf(dy) < 120.0f) ? d_xz : d;
-        peer_w[origin].taken = share_in_world() && same_area && (dist_check < share_radius() || whole_shrine);
+        bool whole_beast = same_area && beast_on() && !strncmp(area, "MainFieldDungeon/Remains", 24);
+        bool whole_castle = same_area && !w.hashid && castle_whole(w.pos, share_me);
+        peer_w[origin].taken = share_in_world() && same_area && (dist_check < share_radius() || whole_shrine || whole_beast || whole_castle);
         if (!peer_w[origin].taken && share_in_world() && coop_session_flag_only(&w, origin)) {  // (a guest in our world, far away)
             share_flag_only(c, &w, origin);
             coop_session_world_flag(&w, origin);
@@ -1081,6 +1096,8 @@ static void share_reset(void) {
 // (the other subsystems' events: coop_arrows.inc, coop_shots.inc)
 static void arrows_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin);
 static void shots_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin);
+static void gbm_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin);  // coop_beams.inc
+static void celem_foe_hit(unsigned arrow);  // coop_elem.inc (used by coop_arrows.inc / coop_shots.inc)
 static void share_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
     static uint64_t next_ns, named_ns, log_ns;
     static uint32_t area_was;
@@ -1138,7 +1155,11 @@ static void share_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
             if (getenv("LARECOMP_COOP_EVLOG")) LOG("[coop] share: event type %u len %d from player %d\n", type, len, origin);
             share_event(c, type, data, len, origin);
             drops_event(c, type, data, len), story_event(c, type, data, len, origin);
-            arrows_event(c, type, data, len, origin), shots_event(c, type, data, len, origin);
+            fauna_event(c, type, data, len, origin);
+            trees_event(c, type, data, len, origin), cfire_event(c, type, data, len, origin), gusts_event(c, type, data, len, origin);
+            beast_event(type, data, len), lightning_event(c, type, data, len), dish_event(type, data, len, origin);
+            if (type == COOP_EV_GYRO) gyro_ev(data, len, origin);
+            arrows_event(c, type, data, len, origin), shots_event(c, type, data, len, origin), gbm_event(c, type, data, len, origin);
             if (type == COP_EV_SWITCH || type == COP_EV_SWITCH_HIT) switches_event(type, data, len, origin);
             else if (type == COOP_EV_WATERPUZ) water_event(data, len);
             else if (type == OBJECTS_EV) objects_ev(c, data, len, origin);
@@ -1172,7 +1193,7 @@ static void share_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
             int32_t before = 0;
             for (int j = 0; j < pouch_prev_n; j++)
                 if (!strcmp(pouch_prev[j].name, cur[i].name)) before = pouch_prev[j].count;
-            if (cur[i].count <= before || !strncmp(cur[i].name, "Item_Cook_", 10) || drops_owns_gain(cur[i].name, now)) continue;  // (cooked food, and what was dropped: ours)
+            if (cur[i].count <= before || !strncmp(cur[i].name, "Item_Cook_", 10) || drops_owns_gain(cur[i].name, now) || castle_item_own(cur[i].name)) continue;  // (cooked food, and what was dropped: ours)
             int k = 0;
             while (k < acq.n && strcmp(acq.items[k].name, cur[i].name)) k++;
             if (k == acq.n) {

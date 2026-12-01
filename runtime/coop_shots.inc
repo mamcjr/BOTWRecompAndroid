@@ -227,6 +227,7 @@ static void shot_hit_ev(const CoopAreaFx *e, int origin) {
     int got = proj_hit_link(pa, e->damage, level, level == 2 ? 0x15 : 0x11, level == 2 ? 0x10 : 0x14, dir);
     LOG("[coop] shots: %s shot: -%d life (%d -> %d), %s\n", what, got, life, life - got,
         level == 2 ? "knocked down" : "medium reaction");
+    if (got >= 0 && got < life && cls >= COOP_SHOT_FIRE && cls <= COOP_SHOT_SHOCK) celem_foe_hit(COOP_ARROW_FIRE + (unsigned)(cls - COOP_SHOT_FIRE));
 }
 
 // The reliable events the main dispatch takes (share_frame's loop): ours is AREAFX kind 5

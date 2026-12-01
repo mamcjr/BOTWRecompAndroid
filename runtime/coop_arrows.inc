@@ -658,6 +658,7 @@ static void arrow_foe_hit_ev(const CoopAreaFx *e, int origin) {
     int got = proj_hit_link(pa, dmg, level, level == 2 ? 0x15 : 0x11, level == 2 ? 0x10 : 0x14, dir);
     LOG("[coop] arrows: %s: -%d life (%d -> %d), %s\n", what, got, life, life - got,
         level == 2 ? "knocked down" : "medium reaction");
+    if (got >= 0 && got < life && e->flags >= COOP_ARROW_FIRE && e->flags <= COOP_ARROW_SHOCK) celem_foe_hit(e->flags);
 }
 
 // Every reliable event the main dispatch takes (share_frame's loop): ours are COOP_EV_ARROW_FLY and AREAFX kind 4
