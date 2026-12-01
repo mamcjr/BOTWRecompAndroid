@@ -60,7 +60,7 @@ _Static_assert(K_N == TOUCH_NCTL, "settings.h TOUCH_NCTL");
 // The icon layout's controls, in g_settings.touch_pos2 order (TOUCH_NCTL2 entries): what each holds (a Switch button
 // bit, -1 none), its default place (a share of the screen) and radius (a share of its height)
 enum { I_MOVE, I_CROUCH, I_WEAPON, I_SHIELD, I_WHISTLE, I_SLATE, I_SCOPE, I_INVENTORY, I_ATTACK, I_POWER, I_BLOCK, I_BOW,
-       I_JUMP, I_SPRINT, I_A, I_R, I_MENU, I_PUSH, I_PULL, I_MLEFT, I_MRIGHT, I_CANCEL, I_ARROWS, I_ALBUM, I_N };
+       I_JUMP, I_SPRINT, I_A, I_R, I_MENU, I_PUSH, I_PULL, I_MLEFT, I_MRIGHT, I_CANCEL, I_ARROWS, I_ALBUM, I_MAP, I_N };
 _Static_assert(I_N == TOUCH_NCTL2, "settings.h TOUCH_NCTL2");
 static const struct { int bit; float x, y, r; } IC[I_N] = {
     {-1, 0.09f, 0.77f, 0},               // the left stick's resting place
@@ -89,6 +89,8 @@ static const struct { int bit; float x, y, r; } IC[I_N] = {
                                          //   left with the bow drawn), picked by the same finger's drag as the weapons
     {TB_MINUS, 0.735f, 0.44f, 0.045f},   // the album (Minus): only with the camera rune selected, where Magnesis's cross
                                          //   sits - the map moved to the minimap and left the camera without it (#202)
+    {TB_MINUS, 0.62f, 0.90f, 0.043f},    // the map (Minus): while there is no minimap up top to tap twice (map_button) -
+                                         //   a Divine Beast's hologram, a shrine, the HUD off (#623, #629)
 };
 enum { C_ICON = 300, C_EDIT2 = 400 };  // (a finger's ctl: an icon control, C_ICON + I_*; dragged while editing, C_EDIT2 + I_*)
 #define POWER_HOLD_MS 280  // (the power held this long: the rune wheel, and no L)
@@ -230,6 +232,7 @@ static int hit2(float x, float y, int *k) {
     float bd = 1e30f;
     for (int i = 0; i < I_N; i++) {
         if (i == I_MOVE || !shown2(i)) continue;
+        if (i == I_MAP && best >= 0 && !editing) continue;  // (a control moved to its place goes first: no map by accident)
         float cx, cy, r = radius2(i) * 1.25f;  // (thumbs)
         pos_of2(i, &cx, &cy);
         float d = ((x - cx) * (x - cx) + (y - cy) * (y - cy)) / (r * r);
@@ -367,6 +370,19 @@ static int rune_now = -1;  // the game's selected rune (0-7; -1 unknown)
 static bool bow_held;  // (icon layout) a finger holds the bow or throw (recompute)
 static bool bow_drawn;  // (icon layout) a finger holds the bow (recompute)
 
+// (icon layout) the map's button is on the screen: no minimap up top for a moment, so there's nothing to tap twice - in
+// the Divine Beasts (the game draws a hologram of the Beast there, not the disc), shrines, with "Minimap at the top" off,
+// the game's HUD off (Pro), before 1.8.2. Not for a minimap away only while an aim or a talk lasts.
+#define MAP_BUTTON_MS 700
+static bool map_button;
+static void map_button_frame(void) {  // once a presented frame
+    static uint64_t up_ms;
+    float x, y, r;
+    uint64_t now = SDL_GetTicks();
+    if (!icons_on || widescreen_minimap_at(disp_w, disp_h, &x, &y, &r) || ((bow_held || talk_on()) && !map_button)) up_ms = now;
+    map_button = now - up_ms > MAP_BUTTON_MS;
+}
+
 // (icon layout) a control on screen: Magnesis's d-pad (up pushes, down pulls; #199) only while it's the rune selected,
 // the cancel only while the bow or a throw is held (or editing the layout); the others always, but the old scope's place
 static bool shown2(int k) {
@@ -377,6 +393,7 @@ static bool shown2(int k) {
     if (k == I_CANCEL) return editing || bow_held;
     if (k == I_ARROWS) return editing || bow_drawn;
     if (k == I_ALBUM) return editing || rune_now == 5;
+    if (k == I_MAP) return editing || map_button;
     return true;
 }
 
@@ -513,7 +530,7 @@ static bool icon_release(int f, bool cancelled) {  // (t_lock held)
     else if (IC[k].bit >= 0 && IC[k].bit < 16 && now - fingers[f].t0 < PULSE_MS) pulse_until[IC[k].bit] = fingers[f].t0 + PULSE_MS;
     // (mode_check: the icon layout stays until the game is back in the world - at most 5 s - unless a real menu follows)
     if (k == I_WEAPON || k == I_SHIELD || k == I_ARROWS || (k == I_POWER && fingers[f].wheel)) keep_icons_until = now + 5000;
-    if (k == I_INVENTORY) keep_icons_until = 0;
+    if (k == I_INVENTORY || k == I_MAP) keep_icons_until = 0;
     if (k == I_BLOCK) block_up_ms = now;  // (a second touch soon: shield surfing)
     return false;
 }
@@ -958,6 +975,18 @@ static void spyglass(ImDrawList *dl, ImVec2 p, float r, ImU32 col) {
     dl->AddLine(ImVec2(p.x + r * 0.12f, p.y + r * 0.12f), ImVec2(p.x + r * 0.45f, p.y + r * 0.45f), col, t * 1.6f);
 }
 
+// The map: a sheet folded in three
+static void folded_map(ImDrawList *dl, ImVec2 p, float r, ImU32 col) {
+    float t = fmaxf(1.5f, r * 0.08f), w = r * 0.17f, h = r * 0.34f, f = r * 0.11f;
+    ImVec2 top[4], bottom[4];
+    for (int i = 0; i < 4; i++) {
+        float x = p.x + (2 * i - 3) * w, d = i & 1 ? f : -f;
+        top[i] = ImVec2(x, p.y - h + d), bottom[i] = ImVec2(x, p.y + h + d);
+        dl->AddLine(top[i], bottom[i], col, t);
+        if (i) dl->AddLine(top[i - 1], top[i], col, t), dl->AddLine(bottom[i - 1], bottom[i], col, t);
+    }
+}
+
 // (icon layout) its controls and the left stick; the right one only while a finger holds it
 static void draw_icons(ImDrawList *dl, ImFont *font, float alpha, float op, ImU32 fill, ImU32 fill_on, ImU32 line, ImU32 text) {
     load_icon_art();
@@ -1005,8 +1034,9 @@ static void draw_icons(ImDrawList *dl, ImFont *font, float alpha, float op, ImU3
         else if (it) dl->AddImage(it, ia, ib, ImVec2(0, 0), ImVec2(1, 1), img);
         else if (gi >= 0 && gi_tex[gi]) dl->AddImage(gi_tex[gi], ia, ib, ImVec2(0, 0), ImVec2(1, 1), img);
         else if (k == I_SCOPE) spyglass(dl, c, r, text);
+        else if (k == I_MAP) folded_map(dl, c, r, text);
         else {  // (no picture: interact and throw, or the game's icons not read yet)
-            static const char *const label[I_N] = {"", "L3", ">", "<", "v", "R3", "", "+", "Y", "L", "ZL", "ZR", "X", "B", "A", "R", "", "^", "v", "<", ">", "B", "<", "-"};
+            static const char *const label[I_N] = {"", "L3", ">", "<", "v", "R3", "", "+", "Y", "L", "ZL", "ZR", "X", "B", "A", "R", "", "^", "v", "<", ">", "B", "<", "-", "-"};
             float fs = r * 0.9f;
             ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0, label[k]);
             dl->AddText(font, fs, ImVec2(x - ts.x / 2, y - ts.y / 2), text, label[k]);
@@ -1053,6 +1083,7 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
     pthread_mutex_lock(&t_lock);
     drag_frame();
     recompute();  // (the power held into the rune wheel, the taps' pulses ending)
+    map_button_frame();
     pthread_mutex_unlock(&t_lock);
     if (!touch_controls_visible()) return;
     load_touch_skin();
