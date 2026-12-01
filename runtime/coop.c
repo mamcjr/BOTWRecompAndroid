@@ -707,6 +707,7 @@ static void gear_seen(uint64_t a, const char *name) {
 }
 
 // (sender, every frame) our Link's bones, the gear scan twice a second, each piece's bone and matrix relative to it
+static uint8_t glow_read(const char *weapon, uint64_t actor);  // (coop_glow.inc)
 static void gear_read(Cpu *c, uint64_t pa, CoopState *s) {
     for (int b = 1; b < COOP_BONE_COUNT; b++) bone_have[b] = bone_matrix(c, pa, bone_names[b], bone_now[b]);
     if (net_frames % 15 == 2) {
@@ -755,6 +756,7 @@ static void gear_read(Cpu *c, uint64_t pa, CoopState *s) {
         if (!mtx_inv(bone_now[b], inv)) continue;
         snprintf(g->name, sizeof g->name, "%s", held[k].name);
         g->bone = (uint8_t)b;
+        if (!strncmp(g->name, "Weapon_", 7)) g->pad[0] = glow_read(g->name, held[k].actor);  // (its glow: coop_glow.inc)
         mtx_mul(inv, m, g->rel);
     }
 }
@@ -886,6 +888,7 @@ static void pups_drop(Cpu *c, int f, uint64_t pinfo) {
 }
 
 // (receiver) each piece the other player carries: a puppet on the same bone of its Link, at the sent offset
+#include "coop_glow.inc"
 static void gear_frame(Cpu *c, int f, const CoopState *r, uint64_t pinfo) {
     if (!fig[f].avatar || getenv("LARECOMP_COOP_NO_GEAR")) return;
     for (int k = 0; k < COOP_GEAR_COUNT; k++) {
@@ -915,6 +918,7 @@ static void gear_frame(Cpu *c, int f, const CoopState *r, uint64_t pinfo) {
         mtx_mul(bm, g->rel, w);
         memcpy((void *)(uintptr_t)(p->o.actor + ACTOR_MTX), w, 48);
         memcpy((void *)(uintptr_t)(p->o.actor + ACTOR_MTX2), w, 48);
+        glow_frame(c, f, k, p->o.actor, nm, g->pad[0], p->frames);
     }
 }
 
@@ -1193,6 +1197,7 @@ static void figure_animate(Cpu *c, int f, bool resync) {
 #include "coop_arrows.inc"
 #include "coop_shots.inc"
 #include "coop_drops.inc"
+#include "coop_thrown.inc"
 #include "coop_fauna.inc"
 #include "coop_npc.inc"
 #include "coop_trees.inc"
@@ -1251,6 +1256,7 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     stasisfoe_publish(c, &s);
     flame_publish(c, &s);
     canim_publish(pa, p, &s);  // (coop_anim.inc: what our Link is doing)
+    arrows_publish(&s);        // (the arrow on our string; after canim: not a carried thing)
     coop_net_set_local(&s);
     astree_send(c, pinfo);
     rg_publish(c, pinfo);
@@ -1279,7 +1285,7 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
         bool here = false;
         if ((players >> fig[i].pid & 1) && !hold) {
             coop_net_view(fig[i].pid);
-            here = coop_net_get_remote(&r, &age) && r.area == area;
+            here = coop_net_get_remote(&r, &age) && r.area == area && age < ENTRY_SILENT_S;
             coop_net_view(-1);
         }
         if (!here && entry_leaving(c, i, pinfo, p)) continue;  // (stays a moment for its effect: coop_entry.inc)
@@ -1298,7 +1304,7 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
         coop_net_view(pid);
         bool ok = coop_net_get_remote(&r, &age);
         coop_net_view(-1);
-        if (!ok || r.area != area || !isfinite(r.pos[0]) || !isfinite(r.pos[1]) || !isfinite(r.pos[2])) continue;
+        if (!ok || r.area != area || age > ENTRY_SILENT_S || !isfinite(r.pos[0]) || !isfinite(r.pos[1]) || !isfinite(r.pos[2])) continue;
         int f = -1, free_slot = -1;
         for (int i = 0; i < FIGURES; i++) {
             if (fig[i].pid == pid) f = i;
@@ -1358,6 +1364,7 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     objects_frame(c, pinfo, p), runes_frame(c, pinfo, p);
     sfoe_frame(c);
     arrows_frame(c, pinfo, p), shots_frame(c, pinfo, p);  // (after the figures: they are the targets)
+    thrown_frame(c, pinfo, p);       // (thrown weapons and sword beams in flight: coop_thrown.inc)
     pvp_frame(c, pinfo, p);
     gbm_frame(c, pinfo, p), cel_frame(c, pinfo, p);       // (Guardian beams, elemental status: coop_beams.inc, coop_elem.inc)
     trees_frame(c, pinfo, p), grass_frame(c, pinfo), coopfire_frame(c, pinfo), gusts_frame(c, pinfo, p);
@@ -1444,7 +1451,7 @@ RT_ON_RESET(coop_reset) {
     equip_out = bone_mem = 0, memset(my_armor, 0, sizeof my_armor), memset(held, 0, sizeof held);
     create_mem = anim_mem = 0, code_ok = -1, net_frames = last_speed_frame = 0;
     memset(as_inst_last, 0, sizeof as_inst_last), memset(as_idx_last, 0, sizeof as_idx_last);
-    looks_reset(), map_reset(), world_reset(), enemies_reset(), share_reset(), horse_reset(), arrows_reset(), shots_reset();
+    looks_reset(), map_reset(), world_reset(), enemies_reset(), share_reset(), horse_reset(), arrows_reset(), shots_reset(), thrown_reset();
     switches_reset(), water_reset(), objects_reset(), runes_reset();
     drops_reset(), story_reset(), avx_reset(), gbm_reset(), cel_reset();
     trees_reset(), grass_reset(), cfire_reset(), gusts_reset();

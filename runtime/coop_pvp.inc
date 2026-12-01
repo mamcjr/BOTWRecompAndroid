@@ -24,7 +24,7 @@
 //      (a class value without it: 5, spear 7, two-handed 10), spin / finish / landing / two-handed attacks knock down.
 //   b. The Korok Leaf's wind (Weapon_Lsword_056, 150 ms after the swing starts): our Link inside the gust (8 m long, 2 m wide
 //      at the Leaf and widening) is knocked down (the game's DamageL, 0 damage). SAVAGEWIND_COOP_PVP_WIND=0: off.
-//   c. Remote bombs (kind 2 of COOP_EV_AREAFX, sent by coop_runes.inc when a bomb of the sender's vanishes near us, relayed to
+//   c. Remote bombs (also with friendly damage off: SAVAGEWIND_COOP_BLASTHIT=0 for not) (kind 2 of COOP_EV_AREAFX, sent by coop_runes.inc when a bomb of the sender's vanishes near us, relayed to
 //      every player): inside the blast radius, up to 2 hearts by distance and a knock-down. The sender is checked to be near it.
 //   d. Arrows (AREAFX kind 1): our own shot arrows (coop_arrows.inc's tracks, flying) are tested against every avatar; one
 //      that passes through the body capsule or stops dead at it goes to that victim as an event with the bow's power from
@@ -94,6 +94,8 @@ static bool pvp_on(void) {  // (OFF unless SAVAGEWIND_COOP_PVP=1, read once)
     }
     return on;
 }
+// The other players' bombs hit us as our own do (the user's wish, 2026-12-01), friendly damage on or not
+static bool pvp_blast_on(void) { static int c = -1; return cop_on("SAVAGEWIND_COOP_BLASTHIT", &c); }
 static bool pvp_sw(const char *env, int *cache) { return cop_on(env, cache); }  // (on unless =0, read once)
 static bool pvp_foe_on(void) { static int c = -1; return pvp_sw("SAVAGEWIND_COOP_FOE_MELEE", &c); }
 static bool pvp_guardfx_on(void) { static int c = -1; return pvp_sw("SAVAGEWIND_COOP_GUARDFX", &c); }
@@ -500,14 +502,34 @@ static void pvp_throws(const struct PvpTarget *tg, int nt, uint64_t now) {
         if (!live[k] && pvp_thr[k].actor) memset(&pvp_thr[k], 0, sizeof pvp_thr[k]);  // (landed, picked up or gone)
 }
 
+// (coop_arrows.inc) another player's bomb arrow blew up at pos in our game: our Link inside the radius is knocked down
+static void pvp_blast_near(int origin, const float pos[3], float radius, int damage) {
+    uint32_t here;
+    uint64_t now = plat_now_ns();
+    if (!pvp_blast_on() || !cop_gate(now, &here) || load_on || origin < 0 || origin >= COOP_MAX_PLAYERS || !pvp_finite3(pos)) return;
+    uint64_t pinfo = proj_pinfo(), pa = pinfo ? LD64(pinfo + PINFO_PLAYER) : 0;
+    if (!in_window(pa)) return;
+    float me[3], body[3];
+    memcpy(me, (const void *)(uintptr_t)(pinfo + PINFO_POS), 12);
+    body[0] = me[0], body[1] = me[1] + 0.9f, body[2] = me[2];
+    float d = proj_dist3(body, pos);
+    char as[64];
+    if (d >= radius || !pvp_victim_ok(pa, as)) return;
+    float dir[3] = {me[0] - pos[0], 0, me[2] - pos[2]};
+    if (dir[0] * dir[0] + dir[2] * dir[2] < 0.01f) dir[0] = 0, dir[2] = 1;
+    int got = pvp_hit(pa, origin, (int)(damage * (1.0f - 0.5f * d / radius) + 0.5f), 2, 0x15, 0x10, dir);
+    PVP_LOG("[coop] pvp: player %d's bomb arrow blew up %.1f m from us: -%d life\n", origin, d, got < 0 ? 0 : got);
+}
+
 // ---- what another game's player did to us (the receiver; game thread, from share_frame's event loop). AREAFX kinds 1 (arrow),
 // 2 (a bomb's blast) and 3 (a thrown weapon); kinds 4 and 5 (an enemy's arrow / shot) are coop_arrows.inc's / coop_shots.inc's.
 static void pvp_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin) {
     (void)c;
-    if (!pvp_on() || type != COOP_EV_AREAFX || len != (int)sizeof(CoopAreaFx)) return;  // (off: nothing else is read)
+    if (type != COOP_EV_AREAFX || len != (int)sizeof(CoopAreaFx)) return;
     CoopAreaFx e;
     memcpy(&e, data, sizeof e);
     if (!coop_areafx_ok(&e)) return;
+    if (!pvp_on() && !(e.kind == COOP_AREAFX_BOMB && pvp_blast_on())) return;  // (friendly damage off: only a bomb's blast)
     if (e.kind != COOP_AREAFX_ARROW && e.kind != COOP_AREAFX_BOMB && e.kind != COOP_AREAFX_THROW) return;
     if (origin < 0 || origin >= COOP_MAX_PLAYERS) return;
     uint64_t now = plat_now_ns();

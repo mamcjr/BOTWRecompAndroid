@@ -6,7 +6,8 @@
 // joined, came back to our area, or travelled far; "Demo005_0_warp" when it goes (left, or went to another area). A new figure
 // waits out of sight until its clothes are there and its player stands still in height (a guest is put beside the host and
 // drops onto the ground; at most ENTRY_WAIT_NS); then the effect starts with the body still hidden and the clothes still out of
-// sight, and ENTRY_FORM_NS later the player stands there. One that goes stays ENTRY_GONE_NS for its effect.
+// sight, and ENTRY_FORM_NS later the player stands there. One that goes (its game said so, or ENTRY_SILENT_S without a word)
+// stays ENTRY_GONE_NS for its effect, without its body after ENTRY_GONE_BODY_NS.
 // Our own Link gets the arrival effect when it is put beside the host or back beside a player. Nothing plays in the first
 // ENTRY_SETTLE_NS after our own load (all of them would "arrive" at once) and nothing farther than ENTRY_NEAR_M.
 // Only effects and the figure's own place: no state of the game, nothing on the wire. LARECOMP_COOP_NO_ENTRY=1: off.
@@ -16,7 +17,9 @@
 #define ENTRY_WAIT_NS 6000000000ull
 #define ENTRY_STEADY_NS 600000000ull
 #define ENTRY_FORM_NS 3000000000ull  // (the threads come down for ~3 s before the body)
-#define ENTRY_GONE_NS 1300000000ull
+#define ENTRY_GONE_NS 1500000000ull
+#define ENTRY_GONE_BODY_NS 500000000ull  // the body goes this long after the effect of a leave begins
+#define ENTRY_SILENT_S 1.2             // nothing heard of a player for this long: it leaves
 #define ENTRY_SETTLE_NS 5000000000ull
 #define ENTRY_NEAR_M 80.0f
 #define ENTRY_JUMP_M 40.0f  // a figure that moves this far between two states has travelled
@@ -77,7 +80,7 @@ static void entry_new(int f, const float pos[3], const float me[3]) {
 static void entry_place(int f, const CoopState *r, float vp[3], uint64_t pinfo, const float me[3]) {
     if (!entry_on()) return;
     uint64_t now = plat_now_ns();
-    if (entry_fig[f].gone_ns) entry_fig[f].gone_ns = 0;  // (it is back)
+    if (entry_fig[f].gone_ns) entry_fig[f].gone_ns = 0, entry_fig[f].form_ns = now > ENTRY_FORM_NS ? now - ENTRY_FORM_NS : 1;  // (it is back: shown again)
     if (entry_fig[f].parked) {
         if (!entry_fig[f].have_last || fabsf(r->pos[1] - entry_fig[f].last[1]) > 0.02f) entry_fig[f].steady_ns = now;
         bool ready = now - entry_fig[f].since_ns > 300000000ull && now - entry_fig[f].steady_ns > ENTRY_STEADY_NS;
@@ -112,6 +115,10 @@ static void entry_effect(Cpu *c, int f, uint64_t pinfo) {
     for (int k = 0; k < COOP_GEAR_COUNT; k++)
         if (owned_alive(&fig[f].gear[k].o, pinfo)) entry_lower(fig[f].gear[k].o.actor);
 }
+static void entry_sink(uint64_t a, float ground) {  // (nobody places it any more: to one depth, once)
+    ((float *)(uintptr_t)(a + ACTOR_MTX))[7] = ground - ENTRY_PARK_M;
+    ((float *)(uintptr_t)(a + ACTOR_MTX2))[7] = ground - ENTRY_PARK_M;
+}
 // Figure f's player is not here any more: true while the figure stays for its effect
 static bool entry_leaving(Cpu *c, int f, uint64_t pinfo, const float me[3]) {
     uint64_t now = plat_now_ns();
@@ -120,6 +127,13 @@ static bool entry_leaving(Cpu *c, int f, uint64_t pinfo, const float me[3]) {
         if (entry_fig[f].parked || !entry_settled(now) || !entry_near(fig[f].pos, me)) return false;
         entry_fig[f].gone_ns = now;
         entry_fire(c, fig[f].o.actor, ENTRY_VANISH, "player", fig[f].pid);
+    }
+    if (now - entry_fig[f].gone_ns > ENTRY_GONE_BODY_NS) {
+        entry_body(c, fig[f].o.actor, false);
+        for (int i = 0; i < COOP_ARMOR_SLOTS; i++)
+            if (owned_alive(&fig[f].pup[i].o, pinfo)) entry_sink(fig[f].pup[i].o.actor, fig[f].pos[1]);
+        for (int k = 0; k < COOP_GEAR_COUNT; k++)
+            if (owned_alive(&fig[f].gear[k].o, pinfo)) entry_sink(fig[f].gear[k].o.actor, fig[f].pos[1]);
     }
     return now - entry_fig[f].gone_ns < ENTRY_GONE_NS;
 }

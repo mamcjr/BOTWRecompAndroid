@@ -301,6 +301,10 @@ static void mirror_event(uint16_t type, const uint8_t *data, int len) {
     if (type == COOP_EV_ARROW_FLY && len == (int)sizeof(CoopArrowFly)) {
         CoopArrowFly *a = (CoopArrowFly *)d;
         a->id ^= 0x40000000u, pos = a->pos, what = a->flags == COOP_ARROW_FLY_SHOT ? "arrow shot" : "arrow stop";
+    } else if (type == COOP_EV_THROW_FLY && len == (int)sizeof(CoopThrowFly)) {
+        CoopThrowFly *t = (CoopThrowFly *)d;  // (a weapon's id: the mirrored drop's)
+        t->id = (t->id & COOP_DROP_ID) | (uint32_t)(coop_net_my_id() & 7) << 26 | (t->id & 0x03ffffffu);
+        pos = t->pos, what = t->op == COOP_THROW_SHOT ? "throw" : t->op == COOP_THROW_MOVE ? "throw move" : "throw stop";
     } else if (type == COOP_EV_AREAFX && len == (int)sizeof(CoopAreaFx) && d[0] == COOP_AREAFX_BOMB) {
         pos = ((CoopAreaFx *)d)->pos, what = "bomb blast";
     } else if ((type == COOP_EV_DROP && len == (int)sizeof(CoopDrop)) || (type == COOP_EV_DROP + 1 && len == (int)sizeof(CoopDropGone))) {

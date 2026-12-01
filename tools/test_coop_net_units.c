@@ -363,6 +363,71 @@ static void test_wire_socket(void) {
     sock_v6 = false;
 }
 
+// ---- what flies: arrows (the STOP's reason) and thrown weapons / beams (102)
+static CoopThrowFly throw_ev(void) {
+    CoopThrowFly e;
+    memset(&e, 0, sizeof e);
+    e.id = COOP_DROP_ID | 5, e.area = 7, e.what = COOP_THROW_WEAPON, e.op = COOP_THROW_SHOT;
+    e.pos[0] = 12, e.vel[2] = 14, e.spin[0] = -20, e.gravity = -9.8f, e.q[3] = 32767;
+    snprintf(e.name, sizeof e.name, "Weapon_Spear_001");
+    return e;
+}
+#define BAD(field) do { CoopThrowFly x = throw_ev(); x.field; CHECK(!coop_throw_fly_ok(&x)); } while (0)
+static void test_fly(void) {
+    CoopThrowFly e = throw_ev();
+    CHECK(coop_throw_fly_ok(&e));
+    e.op = COOP_THROW_MOVE, memset(e.name, 0, sizeof e.name);
+    CHECK(coop_throw_fly_ok(&e));
+    e.op = COOP_THROW_STOP;
+    CHECK(!coop_throw_fly_ok(&e));  // (still moving)
+    memset(e.vel, 0, sizeof e.vel), memset(e.spin, 0, sizeof e.spin), e.gravity = 0, e.stop = COOP_THROW_STOP_CAUGHT;
+    CHECK(coop_throw_fly_ok(&e));
+    e.stop = COOP_THROW_STOPS;
+    CHECK(!coop_throw_fly_ok(&e));
+    e = throw_ev(), e.what = COOP_THROW_BEAM, e.id = 5, memset(e.name, 0, sizeof e.name);
+    CHECK(coop_throw_fly_ok(&e));
+    e.id |= COOP_DROP_ID;
+    CHECK(!coop_throw_fly_ok(&e));  // (a beam is no drop)
+    BAD(id = 0);
+    BAD(id = 5);
+    BAD(area = 0);
+    BAD(what = 3);
+    BAD(op = 0);
+    BAD(op = 4);
+    BAD(stop = 1);
+    BAD(pad = 1);
+    BAD(pos[1] = NAN);
+    BAD(pos[1] = 200000);
+    BAD(vel[0] = 201);
+    BAD(spin[2] = INFINITY);
+    BAD(gravity = 1);
+    BAD(q[3] = 0);
+    BAD(name[0] = 0);
+    BAD(name[7] = 0);
+    BAD(name[9] = '/');
+    e = throw_ev(), memset(e.name + 7, 'a', sizeof e.name - 7);
+    CHECK(!coop_throw_fly_ok(&e));  // (not terminated)
+    for (int i = 0; i < 20000; i++) {  // (any bytes: no crash, and what passes is within the limits)
+        for (unsigned k = 0; k < sizeof e; k++) ((uint8_t *)&e)[k] = (uint8_t)rnd();
+        if (i & 1) e.what = 1 + (i >> 1 & 1), e.op = 1 + (uint8_t)(rnd() % 3), e.stop = e.pad = 0;
+        if (coop_throw_fly_ok(&e)) CHECK(fabsf(e.pos[0]) <= 100000 && fabsf(e.vel[0]) <= 200);
+    }
+    CoopArrowFly a;
+    memset(&a, 0, sizeof a);
+    a.id = 1, a.area = 2, a.flags = COOP_ARROW_FLY_SHOT, a.vel[0] = 60, a.gravity = -9.8f;
+    CHECK(coop_arrow_fly_ok(&a));
+    a.stop = COOP_ARROW_STOP_STUCK;
+    CHECK(!coop_arrow_fly_ok(&a));
+    a.flags = COOP_ARROW_FLY_STOP, a.vel[0] = a.gravity = 0;
+    CHECK(coop_arrow_fly_ok(&a));
+    a.stop = COOP_ARROW_STOPS;
+    CHECK(!coop_arrow_fly_ok(&a));
+    a.stop = 0, a.pad = 1;
+    CHECK(!coop_arrow_fly_ok(&a));
+    // the host relays them to every guest
+    CHECK(!ev_pairwise(COOP_EV_THROW_FLY, NULL, 0) && !ev_pairwise(COOP_EV_ARROW_FLY, NULL, 0));
+}
+
 typedef struct { const char *name; const void *buf; int len; } Dgram;
 static void table_row(const char *name, const void *d, int len) {
     WireOut o;
@@ -458,6 +523,7 @@ int main(void) {
     test_book();
     test_addr_text();
     test_wire_socket();
+    test_fly();
     test_sizes();
     printf("%d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;

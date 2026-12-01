@@ -17,7 +17,8 @@
 //    actor: same name, no HashId, near our Link, off his bones, newer than the proc ids seen 90 s ago (or the weapon /
 //    shield / bow he held). Nothing found (eaten, sold, broken, cooked): no drop. Enemy loot is each game's own: it never
 //    decreases our pouch, so it is never a drop; and a pick-up of a shared drop is not an acquisition (drops_owns_gain).
-//  - Our held melee weapon flying away from Link (> 1.2 m, > 4 m/s) is followed (thrown) until the pouch confirms it.
+//  - Our held melee weapon flying away from Link (> 1.2 m, > 4 m/s) is followed (thrown) until the pouch confirms it. Not the
+//    Master Sword (drop_stays_in_hand). The others see it fly (coop_thrown.inc); it is sent as a drop once that flight is over.
 //  - A drop is sent (COOP_EV_DROP) as soon as it is off Link (flag MOVING while it falls) and again when it comes to rest
 //    elsewhere (UPDATE); every other player in the same area within DROP_SHARE_M makes a copy with the game's own actor
 //    creation (spawn_now).
@@ -466,13 +467,26 @@ static void drops_pouch_poll(uint64_t now) {
     memcpy(drop_pouch, cur, sizeof *cur * (size_t)n), drop_pouch_n = n;
 }
 
+// The Master Sword: a throw of it is its beam (coop_thrown.inc), the sword itself is back in the hand at once and never a drop
+static bool drop_stays_in_hand(const char *name) {
+    return !strcmp(name, "Weapon_Sword_070") || !strcmp(name, "Weapon_Sword_080") || !strcmp(name, "Weapon_Sword_081");
+}
+static void thrown_watch(uint64_t actor, uint64_t now);  // (coop_thrown.inc: its flight shown to the others)
+static void thrown_start(uint64_t actor, const char *name, uint32_t id, uint64_t now);
+static bool thrown_tracks(uint64_t actor, uint32_t pid);
 // Our held melee weapon flying away from us: thrown (followed from this frame on).
 static void drops_throw_watch(uint64_t now) {
-    static uint64_t last_actor, last_ns;
+    static uint64_t last_actor, last_ns, seen_ns;
     static float last_p[3];
     static int fast;
+    static Held w;  // (kept a moment after it left our bones: the gear scan may fall between the throw and its 2nd frame)
     const Held *h = &held[COOP_GEAR_WEAPON];
-    if (!h->name[0] || !held_alive(h)) { last_actor = 0; return; }
+    if (h->name[0] && held_alive(h)) w = *h, seen_ns = now;
+    else if (!w.name[0] || now - seen_ns > 600000000ull || !held_alive(&w)) memset(&w, 0, sizeof w);
+    h = &w;
+    bool off = !w.name[0] || drop_stays_in_hand(w.name);
+    thrown_watch(off ? 0 : w.actor, now);
+    if (off) { last_actor = 0; return; }
     float p[3], me[3];
     drop_read_pos(h->actor, p);
     drop_me(me);
@@ -491,6 +505,7 @@ static void drops_throw_watch(uint64_t now) {
             proj_dist3(p, me), d->id);
     }
     d->flying = true;
+    thrown_start(h->actor, d->name, d->id, now);
 }
 
 // Our copy of the other game's item to where theirs came to rest: its physics body moved with the game's RigidBody
@@ -672,7 +687,13 @@ static void drops_event(Cpu *c, uint16_t type, const uint8_t *data, int len) {
             e.area == local_area() ? "" : ", another area");
         return;
     }
-    if (!share_item_ok(e.name)) return;
+    if (!share_item_ok(e.name)) {
+        static unsigned said;
+        if (said++ < 60)
+            LOG("[coop] drops: the other player dropped %s (id %08x): not an item this game can make (no puppet of it in our overlay / "
+                "not a kind that is shared): not shown\n", e.name, e.id);
+        return;
+    }
     if (now < drop_spawn_fail_ns) goto queue;  // (the game refused a creation a moment ago)
     float at[3] = {e.pos[0], e.pos[1] + 0.3f, e.pos[2]};
     uint64_t a = spawn_now(c, e.name, at);
@@ -882,7 +903,8 @@ static void drops_frame(Cpu *c) {
         // (or rests again somewhere else) its spot follows (UPDATE). Without DROPEARLY: at rest only.
         bool early = drop_early_on();
         float off_m = early && p[1] < me[1] + 0.6f ? DROP_GEAR_NEAR_M : 0.8f;  // (on the ground at Link's feet: not on him)
-        bool may = d->ours && (d->confirmed || (early && d->menu)) && (d->resting || early) && bone_d > off_m;
+        // (a thrown weapon the others see flying: told once it lies, or two copies would be seen)
+        bool may = d->ours && !thrown_tracks(d->actor, d->pid) && (d->confirmed || (early && d->menu)) && (d->resting || early) && bone_d > off_m;
         bool send_new = may && !d->sent, send_upd = false;
         if (may && d->sent && early && d->resting && !paused && d->updates < DROP_UPDATES_MAX)
             send_upd = d->sent_moving || proj_dist3(d->sent_pos, p) > 1.0f;

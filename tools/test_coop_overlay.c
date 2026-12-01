@@ -49,6 +49,38 @@ static bool aamp_file(SarcArchive *a, const char *name, Aamp *out) {
     return f && aamp_read(f->data, f->size, out);
 }
 
+static const char *entry_str(BymlNode *acts, const char *name, const char *key) {
+    for (int i = 0; acts && i < acts->v.arr.n; i++) {
+        BymlNode *x = byml_hash_get(&acts->v.arr.items[i], "name");
+        if (x && x->type == BYML_STRING && !strcmp(x->v.str, name)) {
+            BymlNode *k = byml_hash_get(&acts->v.arr.items[i], key);
+            return k && k->type == BYML_STRING ? k->v.str : NULL;
+        }
+    }
+    return NULL;
+}
+static bool entry_exists(BymlNode *acts, const char *name) {
+    for (int i = 0; acts && i < acts->v.arr.n; i++) {
+        BymlNode *x = byml_hash_get(&acts->v.arr.items[i], "name");
+        if (x && x->type == BYML_STRING && !strcmp(x->v.str, name)) return true;
+    }
+    return false;
+}
+
+// An actor pack (Yaz0 + SARC) under dir/<sub>/<actor>.sbactorpack; *raw owns the bytes the archive points into
+static bool open_pack(const char *dir, const char *sub, const char *actor, uint8_t **raw, SarcArchive *a) {
+    char rel[300];
+    size_t zn = 0, n = 0;
+    snprintf(rel, sizeof rel, "%s/Actor/Pack/%s.sbactorpack", sub, actor);
+    uint8_t *z = out_read(dir, rel[0] == '/' ? rel + 1 : rel, &zn);
+    *raw = z ? yaz0_decompress(z, zn, &n) : NULL;
+    free(z);
+    if (*raw && sarc_read(*raw, n, false, a)) return true;
+    free(*raw);
+    *raw = NULL;
+    return false;
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) {
         printf("usage: %s <romfs root> <out dir>\n", argv[0]);
@@ -533,13 +565,14 @@ int main(int argc, char **argv) {
                 found++;
                 continue;
             }
-            if (!nm || (strncmp(nm->v.str, "Dm_CoopW_", 9) && strcmp(nm->v.str, "Dm_CoopSword") && strcmp(nm->v.str, "Dm_CoopGlider") && strcmp(nm->v.str, "Dm_CoopBody") && strcmp(nm->v.str, "Dm_CoopHorseBody")))
+            if (!nm || (strncmp(nm->v.str, "Dm_CoopW_", 9) && strncmp(nm->v.str, "Dm_CoopFx", 9) && strcmp(nm->v.str, "Dm_CoopSword") && strcmp(nm->v.str, "Dm_CoopGlider") && strcmp(nm->v.str, "Dm_CoopBody") && strcmp(nm->v.str, "Dm_CoopHorseBody")))
                 continue;
             found++;
+            bool isfx = !strncmp(nm->v.str, "Dm_CoopFx", 9);
             char real[100];
             if (!strcmp(nm->v.str, "Dm_CoopSword")) snprintf(real, sizeof real, "Weapon_Sword_001");
             else if (!strcmp(nm->v.str, "Dm_CoopW_Slate")) snprintf(real, sizeof real, "Item_Conductor");
-            else if (!strcmp(nm->v.str, "Dm_CoopGlider") || !strcmp(nm->v.str, "Dm_CoopBody") || !strcmp(nm->v.str, "Dm_CoopHorseBody")) real[0] = 0;
+            else if (isfx || !strcmp(nm->v.str, "Dm_CoopGlider") || !strcmp(nm->v.str, "Dm_CoopBody") || !strcmp(nm->v.str, "Dm_CoopHorseBody")) real[0] = 0;
             else snprintf(real, sizeof real, "Weapon_%s", nm->v.str + 9);
             int64_t r = 0;
             for (int k = 0; real[0] && k < acts->v.arr.n; k++) {
@@ -555,13 +588,13 @@ int main(int argc, char **argv) {
             if (m != (r > s ? r : s) * 3 || strcmp(byml_hash_get(me2, "profile")->v.str, "NPC")) bad++;
             BymlNode *tr = byml_hash_get(me2, "traverseDist");
             if (!tr || tr->type != BYML_FLOAT || tr->v.f != 99999.0f) bad++;
-            if (!strcmp(nm->v.str, "Dm_CoopGlider") || !strcmp(nm->v.str, "Dm_CoopBody") || !strcmp(nm->v.str, "Dm_CoopHorseBody")) {  // (the bodies keep stole's entry too)
+            if (isfx || !strcmp(nm->v.str, "Dm_CoopGlider") || !strcmp(nm->v.str, "Dm_CoopBody") || !strcmp(nm->v.str, "Dm_CoopHorseBody")) {  // (the bodies and emitters keep stole's entry too)
                 if (!byml_hash_get(me2, "elink") ||
                     strcmp(byml_hash_get(me2, "bfres")->v.str, byml_hash_get(stole_e, "bfres")->v.str))
                     bad++;
-            } else if (byml_hash_get(me2, "elink")) {  // (melee weapons keep theirs: trails, flames)
+            } else if (byml_hash_get(me2, "elink")) {  // (melee weapons keep theirs: trails, flames; arrows and bombs too)
                 const char *w = nm->v.str + 9;
-                if (strncmp(w, "Sword_", 6) && strncmp(w, "Lsword_", 7) && strncmp(w, "Spear_", 6)) bad++;
+                if (strncmp(w, "Sword_", 6) && strncmp(w, "Lsword_", 7) && strncmp(w, "Spear_", 6) && !strstr(w, "Arrow") && strncmp(w, "RemoteBomb", 10)) bad++;
                 else fx++;
             }
             uint32_t c = botw_name_hash(nm->v.str);
@@ -583,6 +616,249 @@ int main(int argc, char **argv) {
         long long bytes = 0;
         if (du) { if (fscanf(du, "%lld", &bytes) != 1) bytes = -1; pclose(du); }
         printf("  overlay size on disk (with gear): %lld bytes\n", bytes);
+    }
+
+    // p7-1: (1) the effect emitters, (2) the arrows' and bombs' effect sets, (3) the weapons' own AS lists, (4) the weapons without a mainModel
+    {
+        size_t gn = 0;
+        uint8_t *gear = out_read(out, "coop_gear.txt", &gn);
+        char *gtxt = gear ? realloc(gear, gn + 1) : NULL;  // (NUL-terminated: the lines are searched as strings)
+        if (gtxt) gtxt[gn] = 0;
+        // (1)
+        static const char *const fxn[][3] = {{"Dm_CoopFxBomb", "Bomb", "RemoteBomb"}, {"Dm_CoopFxBeam", "PlayerBeam", "PlayerBeam"}};
+        for (int k = 0; k < 2; k++) {
+            uint8_t *fr = NULL;
+            SarcArchive fp = {0};
+            bool fo = open_pack(out, "romfs", fxn[k][0], &fr, &fp);
+            Aamp fl = {0}, fg = {0};
+            char in_pack[128];
+            snprintf(in_pack, sizeof in_pack, "Actor/ActorLink/%s.bxml", fxn[k][0]);
+            bool lok = fo && aamp_file(&fp, in_pack, &fl);
+            AampObj *ft = lok ? aamp_obj_get(&fl.root, botw_name_hash("LinkTarget")) : NULL;
+            snprintf(in_pack, sizeof in_pack, "Actor/GeneralParamList/%s.bgparamlist", fxn[k][0]);
+            bool gok = fo && aamp_file(&fp, in_pack, &fg);
+            bool nophys = fo, nomodel = fo;
+            for (int i = 0; fo && i < fp.count; i++) {
+                if (!strncmp(fp.files[i].name, "Actor/Physics/", 14) || !strncmp(fp.files[i].name, "Physics/", 8)) nophys = false;
+                if (!strncmp(fp.files[i].name, "Actor/ModelList/", 16) || !strncmp(fp.files[i].name, "Actor/AS/", 9)) nomodel = false;
+            }
+            printf("  %s: %d files, Model=%s Elink=%s Slink=%s AS=%s\n", fxn[k][0], fp.count, pstr(ft, "ModelUser") ?: "?",
+                   pstr(ft, "ElinkUser") ?: "?", pstr(ft, "SlinkUser") ?: "?", pstr(ft, "ASUser") ?: "?");
+            check("emitter pack: Dummy model / AS, its elink / slink, NPC, no physics / model list / AS files",
+                  ft && gok && !strcmp(pstr(ft, "GParamUser") ?: "", fxn[k][0]) && !strcmp(pstr(ft, "ProfileUser") ?: "", "NPC") &&
+                      !strcmp(pstr(ft, "ModelUser") ?: "", "Dummy") && !strcmp(pstr(ft, "ASUser") ?: "", "Dummy") &&
+                      !strcmp(pstr(ft, "ElinkUser") ?: "", fxn[k][1]) && !strcmp(pstr(ft, "SlinkUser") ?: "", fxn[k][2]) && nophys && nomodel &&
+                      sarc_find(&fp, "Actor/AIProgram/DemoDummy.baiprog"));
+            const char *ee = entry_str(acts, fxn[k][0], "elink"), *es = entry_str(acts, fxn[k][0], "slink");
+            check("emitter ActorInfo entry: elink / slink, NPC", ee && es && !strcmp(ee, fxn[k][1]) && !strcmp(es, fxn[k][2]) &&
+                                                                    !strcmp(entry_str(acts, fxn[k][0], "profile") ?: "", "NPC"));
+            char line[128];
+            snprintf(line, sizeof line, "\n%s\n", fxn[k][0]);
+            check("emitter listed in coop_gear.txt", gtxt && strstr(gtxt, line));
+            uint32_t want = 0;
+            char rn[160];
+            snprintf(rn, sizeof rn, "Actor/Pack/%s.bactorpack", fxn[k][0]);
+            check("emitter has its RSTB entry", rstb_get(&rs, rn, &want) && want > 0x10000);
+            if (lok) aamp_free(&fl);
+            if (gok) aamp_free(&fg);
+            if (fo) sarc_free(&fp);
+            free(fr);
+        }
+        // (2)
+        static const char *const efx[][2] = {{"Dm_CoopW_NormalArrow", "NormalArrow"}, {"Dm_CoopW_BombArrow_A", "BombArrow_A"},
+                                              {"Dm_CoopW_AncientArrow", "AncientArrow"}, {"Dm_CoopW_FireArrow", "FireArrow"},
+                                              {"Dm_CoopW_IceArrow", "IceArrow"}, {"Dm_CoopW_ElectricArrow", "ElectricArrow"},
+                                              {"Dm_CoopW_RemoteBomb", "RemoteBomb"}, {"Dm_CoopW_RemoteBombCube", "RemoteBombCube"}};
+        bool efx_ok = true;
+        for (size_t k = 0; k < sizeof efx / sizeof efx[0]; k++) {
+            const char *re = entry_str(acts, efx[k][1], "elink"), *rsl = entry_str(acts, efx[k][1], "slink");
+            const char *pe = entry_str(acts, efx[k][0], "elink"), *ps = entry_str(acts, efx[k][0], "slink");
+            uint8_t *pr = NULL;
+            SarcArchive pp2 = {0};
+            Aamp pl2 = {0};
+            char in_pack[128];
+            snprintf(in_pack, sizeof in_pack, "Actor/ActorLink/%s.bxml", efx[k][0]);
+            bool po = open_pack(out, "romfs", efx[k][0], &pr, &pp2) && aamp_file(&pp2, in_pack, &pl2);
+            AampObj *pt = po ? aamp_obj_get(&pl2.root, botw_name_hash("LinkTarget")) : NULL;
+            bool good = re && rsl && pe && ps && !strcmp(re, pe) && !strcmp(rsl, ps) && pt && !strcmp(pstr(pt, "ElinkUser") ?: "", re) &&
+                        !strcmp(pstr(pt, "SlinkUser") ?: "", rsl);
+            printf("  %s: elink %s slink %s (real %s / %s)\n", efx[k][0], pe ?: "-", ps ?: "-", re ?: "-", rsl ?: "-");
+            if (!good) efx_ok = false;
+            if (po) aamp_free(&pl2), sarc_free(&pp2);
+            free(pr);
+        }
+        check("arrow / bomb puppets keep their real actor's elink / slink (ActorInfo and ActorLink)", efx_ok);
+
+        // (3) coop_weapon_as.txt and the puppets it names
+        size_t wn = 0;
+        uint8_t *wraw = out_read(out, "coop_weapon_as.txt", &wn);
+        char *wtxt = wraw ? realloc(wraw, wn + 1) : NULL;
+        if (wtxt) wtxt[wn] = 0;
+        int wlines = 0, wbad = 0, w_longest = 0;
+        bool has070 = false, has033 = false, has014 = false;
+        for (char *ln = wtxt; ln && *ln;) {
+            char *nl = strchr(ln, '\n');
+            if (!nl) { wbad++; break; }
+            *nl = 0;
+            char *sp = strchr(ln, ' ');
+            if (!sp) { wbad++; ln = nl + 1; continue; }
+            *sp = 0;
+            const char *real_name = ln;
+            char pn[128];
+            snprintf(pn, sizeof pn, "Dm_CoopW_%s", real_name + 7);
+            uint8_t *pr = NULL, *rr = NULL;
+            SarcArchive pp2 = {0}, rp2 = {0};
+            Aamp pl2 = {0}, al2 = {0};
+            bool po = strncmp(real_name, "Weapon_", 7) == 0 && open_pack(out, "romfs", pn, &pr, &pp2);
+            bool ro = po && open_pack(root, "", real_name, &rr, &rp2);
+            char in_pack[160];
+            snprintf(in_pack, sizeof in_pack, "Actor/ActorLink/%s.bxml", pn);
+            bool lok = po && aamp_file(&pp2, in_pack, &pl2);
+            AampObj *pt = lok ? aamp_obj_get(&pl2.root, botw_name_hash("LinkTarget")) : NULL;
+            const char *user = pt ? pstr(pt, "ASUser") : NULL;
+            snprintf(in_pack, sizeof in_pack, "Actor/ASList/%s.baslist", user ?: "?");
+            SarcFile *pbl = po ? sarc_find(&pp2, in_pack) : NULL, *rbl = ro ? sarc_find(&rp2, in_pack) : NULL;
+            bool good = lok && ro && user && strcmp(user, "Dummy") && pbl && rbl && pbl->size == rbl->size && !memcmp(pbl->data, rbl->data, pbl->size);
+            // the list's names in order = the line's names; every AS file of the real pack is in the puppet unchanged
+            if (good && aamp_read(pbl->data, pbl->size, &al2)) {
+                AampList *defs = aamp_list_get(&al2.root, botw_name_hash("ASDefines"));
+                char *p2 = sp + 1;
+                for (int k = 0; good && defs && k < defs->nobjs; k++) {
+                    char key[32];
+                    snprintf(key, sizeof key, "ASDefine_%d", k);
+                    const char *nm = pstr(aamp_obj_get(defs, botw_name_hash(key)), "Name");
+                    size_t l = nm ? strlen(nm) : 0;
+                    if (!nm || strncmp(p2, nm, l) || (p2[l] != ' ' && p2[l] != 0)) good = false;
+                    else p2 += l + (p2[l] == ' ');
+                }
+                if (!defs || !defs->nobjs || *p2) good = false;
+                if (defs && defs->nobjs > w_longest) w_longest = defs->nobjs;
+                aamp_free(&al2);
+            } else good = false;
+            for (int k = 0; good && k < rp2.count; k++) {
+                if (strncmp(rp2.files[k].name, "Actor/AS/", 9)) continue;
+                SarcFile *c = sarc_find(&pp2, rp2.files[k].name);
+                if (!c || c->size != rp2.files[k].size || memcmp(c->data, rp2.files[k].data, c->size)) good = false;
+            }
+            if (!good) { wbad++; printf("  coop_weapon_as: bad line for %s\n", real_name); }
+            wlines++;
+            has070 |= !strcmp(real_name, "Weapon_Sword_070");
+            has033 |= !strcmp(real_name, "Weapon_Sword_033");
+            has014 |= !strcmp(real_name, "Weapon_Sword_014");
+            if (lok) aamp_free(&pl2);
+            if (po) sarc_free(&pp2);
+            if (ro) sarc_free(&rp2);
+            free(pr), free(rr);
+            ln = nl + 1;
+        }
+        printf("  coop_weapon_as.txt: %d puppets with an AS list (longest list %d)\n", wlines, w_longest);
+        check("coop_weapon_as.txt: each puppet's ASUser / list / AS files are the real weapon's, the line has the list's names in order",
+              wtxt && wlines > 10 && wbad == 0);
+        check("AS lists of Weapon_Sword_070, _033 and _014 kept", has070 && has033 && has014);
+        {
+            // (the text above was cut at the first space of each line; read it again for the exact lines)
+            size_t wn2 = 0;
+            uint8_t *w2 = out_read(out, "coop_weapon_as.txt", &wn2);
+            char *t2 = w2 ? realloc(w2, wn2 + 1) : NULL;
+            if (t2) t2[wn2] = 0;
+            check("exact lines: Weapon_Sword_070 and Weapon_Sword_033",
+                  t2 && strstr(t2, "Weapon_Sword_033 ChemCharge ChemFull\n") &&
+                      strstr(t2, "Weapon_Sword_070 OffTrueForm OnTrueForm\n") && strstr(t2, "Weapon_Sword_014 AttackLeft "));
+            // a weapon with the empty list stays as it was: DemoDummy, no AS files
+            uint8_t *pr = NULL;
+            SarcArchive pp2 = {0};
+            bool po = open_pack(out, "romfs", "Dm_CoopW_Sword_001", &pr, &pp2);
+            Aamp pl2 = {0};
+            bool lok = po && aamp_file(&pp2, "Actor/ActorLink/Dm_CoopW_Sword_001.bxml", &pl2);
+            AampObj *pt = lok ? aamp_obj_get(&pl2.root, botw_name_hash("LinkTarget")) : NULL;
+            bool noas = po;
+            for (int i = 0; po && i < pp2.count; i++)
+                if (!strncmp(pp2.files[i].name, "Actor/AS/", 9)) noas = false;
+            check("Weapon_Sword_001 (EquipItemCommon, no AS) stays DemoDummy and out of coop_weapon_as.txt",
+                  pt && noas && !strcmp(pstr(pt, "ASUser") ?: "", "DemoDummy") && t2 && !strstr(t2, "Weapon_Sword_001 ") && !strstr(t2, "\nWeapon_Sword_001"));
+            if (lok) aamp_free(&pl2);
+            if (po) sarc_free(&pp2);
+            free(pr), free(t2);
+        }
+        free(wtxt);
+
+        // (4) every Weapon_(Sword|Lsword|Spear|Shield|Bow)_NNN of ActorInfo with a model has a puppet; the amiibo ones have no mainModel
+        {
+            static const char *const kinds[] = {"Sword_", "Lsword_", "Spear_", "Shield_", "Bow_"};
+            int total = 0, with_model = 0, listed = 0, no_unit = 0, nounit_ok = 0, nomodel = 0;
+            char nomodel_names[256] = "";
+            for (int i = 0; acts && i < acts->v.arr.n; i++) {
+                BymlNode *a = &acts->v.arr.items[i];
+                BymlNode *nn = byml_hash_get(a, "name");
+                const char *nm = nn && nn->type == BYML_STRING ? nn->v.str : "";
+                bool wk = false;
+                for (int k = 0; k < 5 && !strncmp(nm, "Weapon_", 7); k++) {
+                    size_t kl = strlen(kinds[k]);
+                    if (strncmp(nm + 7, kinds[k], kl)) continue;
+                    const char *d = nm + 7 + kl;
+                    wk = *d != 0;
+                    for (; *d; d++) wk = wk && *d >= '0' && *d <= '9';
+                }
+                if (!wk) continue;
+                total++;
+                const char *bf = entry_str(acts, nm, "bfres"), *mm = entry_str(acts, nm, "mainModel");
+                char pn[128], line[160];
+                snprintf(pn, sizeof pn, "Dm_CoopW_%s", nm + 7);
+                snprintf(line, sizeof line, "\n%s\n", pn);
+                bool has_entry = entry_exists(acts, pn), has_list = gtxt && strstr(gtxt, line);
+                uint8_t *pr = NULL;
+                bool has_pack = false;
+                {
+                    SarcArchive pp2 = {0};
+                    has_pack = open_pack(out, "romfs", pn, &pr, &pp2);
+                    if (has_pack && (!bf || !*bf)) has_pack = false;
+                    if (has_pack && (!mm || !*mm)) {  // the amiibo weapons: folder only, no Unit list, as the real model list
+                        no_unit++;
+                        uint8_t *rr = NULL;
+                        SarcArchive rp2 = {0};
+                        Aamp pm = {0}, rm = {0};
+                        char mlp[200];
+                        snprintf(mlp, sizeof mlp, "Actor/ModelList/CoopW_%s.bmodellist", nm + 7);
+                        bool pk = aamp_file(&pp2, mlp, &pm);
+                        AampList *pmd = pk ? aamp_list_get(&pm.root, botw_name_hash("ModelData")) : NULL;
+                        pmd = pmd ? aamp_list_get(pmd, botw_name_hash("ModelData_0")) : NULL;
+                        const char *pf = pmd ? pstr(aamp_obj_get(pmd, botw_name_hash("Base")), "Folder") : NULL;
+                        bool pun = pmd && aamp_list_get(pmd, botw_name_hash("Unit")) == NULL;
+                        bool rk = open_pack(root, "", nm, &rr, &rp2);
+                        snprintf(mlp, sizeof mlp, "Actor/ModelList/%s.bmodellist", nm);
+                        bool rkm = rk && aamp_file(&rp2, mlp, &rm);
+                        AampList *rmd = rkm ? aamp_list_get(&rm.root, botw_name_hash("ModelData")) : NULL;
+                        rmd = rmd ? aamp_list_get(rmd, botw_name_hash("ModelData_0")) : NULL;
+                        const char *rf = rmd ? pstr(aamp_obj_get(rmd, botw_name_hash("Base")), "Folder") : NULL;
+                        bool run = rmd && aamp_list_get(rmd, botw_name_hash("Unit")) == NULL;
+                        if (pf && pun && (!rk || (rf && run && !strcmp(rf, pf) && !strcmp(pf, bf)))) nounit_ok++;
+                        else printf("  no-unit puppet %s wrong (folder %s, real folder %s)\n", pn, pf ?: "?", rf ?: "?");
+                        if (pk) aamp_free(&pm);
+                        if (rkm) aamp_free(&rm);
+                        if (rk) sarc_free(&rp2);
+                        free(rr);
+                    }
+                    if (has_pack) sarc_free(&pp2);
+                }
+                free(pr);
+                if (bf && *bf) {
+                    with_model++;
+                    if (has_pack && has_entry && has_list) listed++;
+                    else printf("  weapon %s has a model (bfres %s) but no complete puppet\n", nm, bf);
+                } else {
+                    nomodel++;
+                    if (strlen(nomodel_names) + strlen(nm) + 2 < sizeof nomodel_names) strcat(strcat(nomodel_names, nm), " ");
+                    if (has_pack || has_entry || has_list) listed = -1000;  // (a puppet without a model)
+                }
+            }
+            printf("  weapons in ActorInfo: %d, with a model %d (puppets %d, %d without mainModel), without a model %d: %s\n", total, with_model,
+                   listed, no_unit, nomodel, nomodel_names);
+            check("every weapon / shield / bow with a model has a puppet (pack, ActorInfo entry, coop_gear.txt); none without one", total > 150 && listed == with_model);
+            check("weapons without mainModel (Weapon_Sword_014 ...): model folder alone, no Unit list, as their own model list", no_unit >= 10 && nounit_ok == no_unit);
+            char l14[] = "\nDm_CoopW_Sword_014\n";
+            check("Dm_CoopW_Sword_014 exists and is listed", gtxt && strstr(gtxt, l14) && entry_exists(acts, "Dm_CoopW_Sword_014"));
+        }
+        free(gtxt);
     }
 
     // idempotent

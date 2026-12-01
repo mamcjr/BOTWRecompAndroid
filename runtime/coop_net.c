@@ -50,7 +50,7 @@ typedef int CoopSocket;
 #include "rt.h"
 
 #define COOP_MAGIC 0x4f435753u  // "SWCO"
-#define COOP_VERSION 101 // 101: held items' scale (in the name's last 4 bytes); 4: session identity and reciprocal acknowledgement; 5: enemy positions; 6: enemy AS; 7: body pos+rot;
+#define COOP_VERSION 102 // 102: reliable event COOP_EV_THROW_FLY 39 (thrown weapons and sword beams in flight), arrow STOP reasons, gear pad[0] (weapon glow); 101: held items' scale (in the name's last 4 bytes); 4: session identity and reciprocal acknowledgement; 5: enemy positions; 6: enemy AS; 7: body pos+rot;
                         // 8: sword attack anims; 9: enemy ownership flags; 10: hour of day;
                         // 11: weapon name in the state packet; 12: run-time enemies (names), reliable events;
                         // 13: world events carry their area; 14: shared physics objects (branch coop) / the avatar's
@@ -1612,8 +1612,9 @@ bool coop_tree_hit_ok(const CoopTreeHit *e) {
 }
 _Static_assert(sizeof(CoopArrowFly) == 40 && sizeof(CoopArrowFly) <= COOP_EVENT_DATA, "co-op arrow fly layout (74)");
 bool coop_arrow_fly_ok(const CoopArrowFly *e) {
-    if (!e->id || !e->area || e->kind >= COOP_ARROW_TYPES || e->pad[0] || e->pad[1]) return false;
+    if (!e->id || !e->area || e->kind >= COOP_ARROW_TYPES || e->stop >= COOP_ARROW_STOPS || e->pad) return false;
     if (e->flags != COOP_ARROW_FLY_SHOT && e->flags != COOP_ARROW_FLY_STOP) return false;
+    if (e->stop && e->flags != COOP_ARROW_FLY_STOP) return false;
     for (int k = 0; k < 3; k++)
         if (!isfinite(e->pos[k]) || fabsf(e->pos[k]) > 100000.0f) return false;
     if (e->flags == COOP_ARROW_FLY_STOP) {
@@ -1627,6 +1628,28 @@ bool coop_arrow_fly_ok(const CoopArrowFly *e) {
         v2 += e->vel[k] * e->vel[k];
     }
     return v2 > 1.0f && isfinite(e->gravity) && e->gravity >= -50.0f && e->gravity <= 0.0f;
+}
+_Static_assert(sizeof(CoopThrowFly) == 92 && sizeof(CoopThrowFly) <= COOP_EVENT_DATA, "co-op throw fly layout (102)");
+bool coop_throw_fly_ok(const CoopThrowFly *e) {
+    bool weapon = e->what == COOP_THROW_WEAPON, stop = e->op == COOP_THROW_STOP;
+    if (!e->id || !e->area || (!weapon && e->what != COOP_THROW_BEAM) || weapon != ((e->id & COOP_DROP_ID) != 0)) return false;
+    if (e->op < COOP_THROW_SHOT || e->op > COOP_THROW_STOP || e->stop >= COOP_THROW_STOPS || (e->stop && !stop) || e->pad) return false;
+    float qn = 0;
+    for (int k = 0; k < 3; k++) {
+        if (!isfinite(e->pos[k]) || fabsf(e->pos[k]) > 100000.0f) return false;
+        if (!isfinite(e->vel[k]) || fabsf(e->vel[k]) > 200.0f || !isfinite(e->spin[k]) || fabsf(e->spin[k]) > 100.0f) return false;
+        if (stop && (e->vel[k] != 0.0f || e->spin[k] != 0.0f)) return false;
+    }
+    if (!isfinite(e->gravity) || e->gravity < -50.0f || e->gravity > 0.0f || (stop && e->gravity != 0.0f)) return false;
+    for (int k = 0; k < 4; k++) qn += (float)e->q[k] * (float)e->q[k] / (32767.0f * 32767.0f);
+    if (qn < 0.9f || qn > 1.1f) return false;
+    if (!weapon || e->op != COOP_THROW_SHOT) {
+        for (unsigned i = 0; i < sizeof e->name; i++)
+            if (e->name[i]) return false;
+        return true;
+    }
+    const char *end = memchr(e->name, 0, sizeof e->name);
+    return end && end - e->name > 7 && !strncmp(e->name, "Weapon_", 7) && weapon_name_ok(e->name);
 }
 bool coop_trunk_ok(const CoopTrunk *e) {
     if (!e->hash || !e->area || !e->gen || (e->flags & ~(COOP_TRUNK_REST | COOP_TRUNK_GONE)) || e->pad) return false;
@@ -3692,6 +3715,12 @@ bool coop_net_start(const CoopNetConfig *cfg) {
 void coop_net_stop(void) {
     if (!running) return;
     coop_upnp_stop();
+    // (the others are told: our state with no area and no world, a few times, so our Link leaves their games at once)
+    pthread_mutex_lock(&lock);
+    local.area = 0, local.flags &= ~COOP_FLAG_IN_WORLD;
+    pthread_mutex_unlock(&lock);
+    struct timespec bye = {0, 160000000};
+    nanosleep(&bye, NULL);
     stop_req = true;
     pthread_join(net_tid, NULL);
     pthread_mutex_lock(&lock);

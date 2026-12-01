@@ -570,17 +570,41 @@ bool coop_tree_hit_ok(const CoopTreeHit *e);
 // (STOP: matching id). Receivers fly a physics-free visual copy (Dm_CoopW_*Arrow) that never deals damage.
 #define COOP_EV_ARROW_FLY 22
 enum { COOP_ARROW_FLY_SHOT = 1, COOP_ARROW_FLY_STOP = 2 };
+// (102) how it stopped: gone with no hit (or a stuck one removed), stuck where it hit, or hit something and gone at once
+enum { COOP_ARROW_STOP_GONE, COOP_ARROW_STOP_STUCK, COOP_ARROW_STOP_HIT, COOP_ARROW_STOPS };
 typedef struct {
     uint32_t id;       // sender's arrow process id (nonzero)
     uint32_t area;     // sender's area CRC (nonzero)
     uint8_t kind;      // COOP_ARROW_* (< COOP_ARROW_TYPES)
     uint8_t flags;     // COOP_ARROW_FLY_SHOT or COOP_ARROW_FLY_STOP
-    uint8_t pad[2];    // 0
-    float pos[3];      // start position (SHOT) or stop position (STOP); finite, |x| <= 100000
+    uint8_t stop;      // (102) STOP: COOP_ARROW_STOP_*; SHOT: 0
+    uint8_t pad;       // 0
+    float pos[3];      // start position (SHOT; the same id again: where it is now) or stop position (STOP); finite, |x| <= 100000
     float vel[3];      // m/s (SHOT: finite, |v| <= 300, speed > 1; STOP: 0)
     float gravity;     // m/s^2 (SHOT: finite, -50..0; STOP: 0)
 } CoopArrowFly;
 bool coop_arrow_fly_ok(const CoopArrowFly *e);  // (the receiver's validation; tests)
+// (protocol 102) A thrown weapon or the Master Sword's thrown beam (the game's actor PlayerBeam) in flight (runtime/
+// coop_thrown.inc, SAVAGEWIND_COOP_THROWN / _SWORDBEAM): SHOT when it leaves the hand (pose, velocity, spin, gravity, a weapon's
+// name), MOVE when the flight differs from what the others reckon, STOP at its end. The others show a puppet, no damage.
+#define COOP_EV_THROW_FLY 39
+enum { COOP_THROW_WEAPON = 1, COOP_THROW_BEAM = 2 };
+enum { COOP_THROW_SHOT = 1, COOP_THROW_MOVE = 2, COOP_THROW_STOP = 3 };
+enum { COOP_THROW_STOP_LANDED, COOP_THROW_STOP_GONE, COOP_THROW_STOP_CAUGHT, COOP_THROW_STOPS };
+typedef struct {
+    uint32_t id;       // nonzero; a weapon: the id its drop will have (COOP_DROP_ID set), a beam: without that bit
+    uint32_t area;     // sender's area CRC (nonzero)
+    uint8_t what;      // COOP_THROW_WEAPON / _BEAM
+    uint8_t op;        // COOP_THROW_SHOT / _MOVE / _STOP
+    uint8_t stop, pad; // STOP: COOP_THROW_STOP_*, else 0; pad 0
+    float pos[3];      // finite, |x| <= 100000
+    float vel[3];      // m/s, finite, |x| <= 200 (STOP: 0)
+    float spin[3];     // rad/s about the world axes, finite, |x| <= 100 (STOP: 0)
+    float gravity;     // m/s^2, -50..0 (STOP: 0)
+    int16_t q[4];      // rotation quaternion x y z w * 32767; length ~1
+    char name[32];     // SHOT of a weapon: its actor name, Weapon_ and letters/digits/_ only, NUL-terminated; else all 0
+} CoopThrowFly;
+bool coop_throw_fly_ok(const CoopThrowFly *e);  // (the receiver's validation; tests)
 // (protocol 67) A felled tree's trunk (runtime/coop/trees.inc, SAVAGEWIND_COOP_TRUNKS): the game that moves it last
 // ("owner", first the one whose player cut the tree) sends its pose while it moves and once more when it rests; the
 // other game holds its own trunk of the same tree there. GONE: it was cut into pieces there.

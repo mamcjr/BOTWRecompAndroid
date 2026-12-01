@@ -1098,6 +1098,7 @@ static void share_reset(void) {
 static void arrows_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin);
 static void shots_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin);
 static void gbm_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin);  // coop_beams.inc
+static void thrown_event(uint16_t type, const uint8_t *data, int len, int origin);  // coop_thrown.inc
 static void marks_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin);  // coop_marks.inc
 static void celem_foe_hit(unsigned arrow);  // coop_elem.inc (used by coop_arrows.inc / coop_shots.inc)
 static void share_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
@@ -1162,6 +1163,7 @@ static void share_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
             beast_event(type, data, len), lightning_event(c, type, data, len), dish_event(type, data, len, origin);
             if (type == COOP_EV_GYRO) gyro_ev(data, len, origin);
             arrows_event(c, type, data, len, origin), shots_event(c, type, data, len, origin), gbm_event(c, type, data, len, origin);
+            thrown_event(type, data, len, origin);
             pvp_event(c, type, data, len, origin), marks_event(c, type, data, len, origin);
             if (type == COP_EV_SWITCH || type == COP_EV_SWITCH_HIT) switches_event(type, data, len, origin);
             else if (type == COOP_EV_WATERPUZ) water_event(data, len);

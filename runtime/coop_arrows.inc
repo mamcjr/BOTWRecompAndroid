@@ -4,8 +4,7 @@
 // arrows_ev). Elsewhere: the friendly-fire half (our arrow hurting another player: coop_pvp.inc, AREAFX kind 1, which tracks
 // our arrows with this file's arrows[]), the guard sparkles (coop_pvp.inc: pvp_guard_fx_req), the elemental status of an enemy's
 // fire / ice / shock arrow (coop_elem.inc: celem_foe_hit; a friendly one has none), the arrow on the string shown as a carried prop
-// (coop_avatar.inc: avx_arrow_publish, SAVAGEWIND_COOP_ARROWSHOW=0 off; the receiver is gear_puppet in coop.c). Not ported:
-// `coop arrowtrace` (a dev probe).
+// (arrows_publish / arrow_string_frame here, SAVAGEWIND_COOP_ARROWSHOW=0 off). Not ported: `coop arrowtrace` (a dev probe).
 //
 // Order of the include: before coop_shots.inc, which uses the proj_* helpers defined here (shared by both files).
 //
@@ -17,6 +16,10 @@
 //    shows it: a physics-free puppet (Dm_CoopW_*Arrow, coop_overlay.c) flown along the ballistic arc. The puppet has no
 //    physics body and no attack sensor: it never hurts anything, and the damage of a real arrow is decided in the game
 //    that shot it, so nothing is doubled. Any player's arrows are shown (the slot is keyed by sender and arrow id).
+//    (protocol 102, the user's wish; not in the reference) The STOP says how it ended: stuck (the puppet stays there ARROW_STUCK_NS,
+//    or until the real one goes), hit and gone, or just gone. A SHOT of the same id again corrects the flight (slow motion in the
+//    air). The puppet fires its arrow's own effect keys: ArrowTail, ArrowHead (elemental tip), Spark (bomb), Shot, ArrowHit /
+//    Chemical_Explosion with its sound (SAVAGEWIND_COOP_ARROWFX=0: off; inert without effect sets in the overlay).
 // 2. Enemy arrows (COOP_AREAFX_FOE_ARROW). In the game that runs an enemy's AI (coop_enemies.inc: e->mine, not
 //    following) the other player is only a copy of the enemy's victim: its arrows would fly at the avatar and hurt nobody.
 //    An arrow that appears within ARROW_FOE_M of such an enemy (and not on our own bow) is followed every frame; when it
@@ -42,6 +45,7 @@
 // (+0x40 reaction level 1 / 2, +0x44 damage in quarter hearts, +0x48 power, +0x54 kind, +0x5c source 2 / 7, +0x8c flags;
 // the game resets them the next frame; source 7 with bit 6 of the u16 at +0x216 takes its direction from +0xcc), +0x848 life.
 
+static void pvp_blast_near(int origin, const float pos[3], float radius, int damage);  // (coop_pvp.inc)
 #define PROJ_RECEIVER 0x840
 #define PROJ_LIFE 0x848
 #define PROJ_BODY_LO 0.25f   // the avatar's capsule axis: feet + LO .. feet + HI
@@ -307,7 +311,7 @@ static void proj_hit_restore(void) {
 }
 
 // ---- puppets (a flying arrow / rock shown here): spawn_now + the matrices written; parked far under our Link when not needed
-typedef struct { uint64_t actor, unit, retry_ns; uint32_t id; bool said; char name[48]; } ProjPup;
+typedef struct { uint64_t actor, unit, retry_ns, made; uint32_t id; bool said; char name[48]; } ProjPup;  // (made: net_frames)
 static bool proj_pup_alive(const ProjPup *p) {
     if (!in_window(p->actor) || !in_window(p->unit)) return false;
     return LD32(p->unit + UNIT_ID) == p->id && LD64(p->unit + UNIT_ACTOR) == p->actor && LD8(p->actor + PROC_STATE) != 3;
@@ -324,9 +328,12 @@ static bool proj_pup_exists(const char *name) { return astree_names_load() && in
 static bool proj_pup_make(Cpu *c, ProjPup *p, const char *name, const float at[3], const char *what) {
     uint64_t now = plat_now_ns();
     if (p->actor && !proj_pup_alive(p)) proj_pup_forget(p);
-    if (p->actor && strcmp(p->name, name)) proj_pup_drop(c, p);
+    if (p->actor && strcmp(p->name, name)) {
+        if (proj_hold()) return false;
+        proj_pup_drop(c, p);
+    }
     if (p->actor) return true;
-    if (now < p->retry_ns || now - proj_gap_ns < PROJ_GAP_NS || proj_hold()) return false;
+    if (now < p->retry_ns || now - proj_gap_ns < PROJ_GAP_NS || proj_hold() || !spawn_turn()) return false;
     p->retry_ns = now + 2000000000ull;
     proj_gap_ns = now;
     p->actor = spawn_now(c, name, at);
@@ -334,7 +341,7 @@ static bool proj_pup_make(Cpu *c, ProjPup *p, const char *name, const float at[3
         if (!p->said) p->said = true, LOG("[coop] %s: could not create %s\n", what, name);
         return false;
     }
-    p->unit = LD64(p->actor + PROC_UNIT), p->id = LD32(p->actor + PROC_ID);
+    p->unit = LD64(p->actor + PROC_UNIT), p->id = LD32(p->actor + PROC_ID), p->made = net_frames, p->retry_ns = now + 500000000ull;
     snprintf(p->name, sizeof p->name, "%s", name);
     return true;
 }
@@ -350,7 +357,7 @@ static void proj_park(const ProjPup *p, const float me[3]) {
 }
 
 // ---- arrows
-#define ARROW_MAX 16
+#define ARROW_MAX 32
 #define ARROW_STOP_R 1.0f     // an arrow that stopped dead this close to the avatar's axis (stuck in / off its body) = a hit
 #define ARROW_BODY_R 0.6f     // the arrow's path this close to the avatar's body axis = a hit
 #define ARROW_OURS_M 2.5f     // a new arrow this close to our Link (on the bow string) is ours
@@ -359,6 +366,8 @@ static void proj_park(const ProjPup *p, const float me[3]) {
 #define ARROW_FORGET_NS 3000000000ull
 #define ARROW_FOE_M 3.0f      // a new arrow this close to an enemy we run is its
 #define ARROW_FOE_DMG 4       // an enemy bow's power when no bow was found near its arrow: a heart
+#define ARROW_NEW_M 25.0f     // an arrow new since the last scan and already flying: looked at this far from our Link
+#define ARROW_HIT_NS 3000000000ull  // an arrow of ours that vanishes this soon after its shot hit something
 #define ARROW_FOE_IDLE_NS 6000000000ull  // an enemy's arrow that has not flown after this long is let go
 static const char *const arrow_names[COOP_ARROW_TYPES] = {"NormalArrow", "BombArrow_A", "AncientArrow",
                                                           "FireArrow",   "IceArrow",    "ElectricArrow"};
@@ -377,10 +386,14 @@ static struct ArrowTrack {
     uint32_t id;
     uint8_t type;
     bool flew, done, fly_sent, fly_stopped;
+    bool cand;        // ours?: found already flying (its first path tells), no arrow of ours yet
+    bool stuck_sent;  // the STOP said it is stuck: its vanishing is told too
+    uint8_t away, shots;
     uint32_t fly_area;
     int power;
     float prev[3], top_v, fly_dir[3], dir3[3], src[3];  // (src: where its enemy shooter was last seen, +1 m)
-    uint64_t last_ns, still_since_ns;
+    float from_was, sent_pos[3], sent_vel[3], sent_g;   // (the flight the others reckon: from sent_ns on)
+    uint64_t last_ns, still_since_ns, sent0_ns, sent_ns, told_ns;
     char bow[32], foe_name[48];
 } arrows[ARROW_MAX];
 
@@ -414,45 +427,63 @@ static void arrow_retire(struct ArrowTrack *r) {
     memset(r, 0, sizeof *r);
 }
 
-static void arrow_fly_send_shot(struct ArrowTrack *r, const float pos[3], const float vel_in[3]) {
-    if (!arrow_fly_on() || r->foe || r->fly_sent || !r->id) return;
+// (at_ns: when it was at pos)
+static void arrow_fly_send_shot(struct ArrowTrack *r, const float pos[3], const float vel_in[3], uint64_t at_ns, uint64_t now) {
+    if (!arrow_fly_on() || r->foe || r->fly_stopped || !r->id) return;
     uint32_t area = local_area();
     float vel[3] = {vel_in[0], vel_in[1], vel_in[2]};
     float spd = sqrtf(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
-    if (!isfinite(spd) || spd <= 1.0f) return;
+    if (!isfinite(spd) || spd <= 1.05f) return;
     if (spd > 250.0f) {
         float sc = 250.0f / spd;
         vel[0] *= sc, vel[1] *= sc, vel[2] *= sc, spd = 250.0f;
     }
-    CoopArrowFly e = {r->id, area, r->type, COOP_ARROW_FLY_SHOT, {0, 0},
-                      {pos[0], pos[1], pos[2]}, {vel[0], vel[1], vel[2]}, arrow_bow_gravity(r->bow)};
-    bool ok = coop_arrow_fly_ok(&e) && coop_net_send_event(COOP_EV_ARROW_FLY, &e, sizeof e);
+    CoopArrowFly e = {.id = r->id, .area = area, .kind = r->type, .flags = COOP_ARROW_FLY_SHOT,
+                      .pos = {pos[0], pos[1], pos[2]}, .vel = {vel[0], vel[1], vel[2]}, .gravity = arrow_bow_gravity(r->bow)};
+    bool ok = coop_arrow_fly_ok(&e) && coop_net_send_event(COOP_EV_ARROW_FLY, &e, sizeof e), again = r->fly_sent;
+    memcpy(r->sent_pos, pos, 12), memcpy(r->sent_vel, vel, 12);
+    r->sent_g = e.gravity, r->sent_ns = at_ns, r->told_ns = now, r->shots++;
+    if (!again) r->sent0_ns = now;
     r->fly_sent = true, r->fly_area = area;
     static unsigned said;
-    if (said++ < 60)
-        LOG("[coop] arrows: fly shot %s (%x) at %.1f %.1f %.1f, %.0f m/s (g %.1f): %s\n", arrow_names[r->type], r->id,
-            pos[0], pos[1], pos[2], spd, e.gravity, ok ? "sent" : "NOT sent");
+    if (said++ < 100)
+        LOG("[coop] arrows: fly %s %s (%x) at %.1f %.1f %.1f, %.0f m/s (g %.1f): %s\n", again ? "correction" : "shot",
+            arrow_names[r->type], r->id, pos[0], pos[1], pos[2], spd, e.gravity, ok ? "sent" : "NOT sent");
 }
-static void arrow_fly_send_stop(struct ArrowTrack *r, const float pos[3]) {
-    if (!r->fly_sent || r->fly_stopped || !r->id || !r->fly_area) return;
-    r->fly_stopped = true;
-    CoopArrowFly e = {r->id, r->fly_area, r->type, COOP_ARROW_FLY_STOP, {0, 0},
-                      {pos[0], pos[1], pos[2]}, {0, 0, 0}, 0.0f};
-    if (coop_arrow_fly_ok(&e)) coop_net_send_event(COOP_EV_ARROW_FLY, &e, sizeof e);
+static void arrow_fly_send_stop(struct ArrowTrack *r, const float pos[3], int how) {
+    if (!r->fly_sent || !r->id || !r->fly_area) return;
+    if (r->fly_stopped && !(r->stuck_sent && how != COOP_ARROW_STOP_STUCK)) return;  // (a stuck one that goes away is told too)
+    bool again = r->fly_stopped;
+    r->fly_stopped = true, r->stuck_sent = how == COOP_ARROW_STOP_STUCK;
+    if (again) how = COOP_ARROW_STOP_GONE;
+    CoopArrowFly e = {.id = r->id, .area = r->fly_area, .kind = r->type, .flags = COOP_ARROW_FLY_STOP, .stop = (uint8_t)how,
+                      .pos = {pos[0], pos[1], pos[2]}};
+    bool ok = coop_arrow_fly_ok(&e) && coop_net_send_event(COOP_EV_ARROW_FLY, &e, sizeof e);
+    static unsigned said;
+    if (said++ < 100)
+        LOG("[coop] arrows: fly stop %s (%x): %s%s: %s\n", arrow_names[r->type], r->id,
+            how == COOP_ARROW_STOP_STUCK ? "stuck" : how == COOP_ARROW_STOP_HIT ? "hit and gone" : "gone",
+            again ? " (was stuck)" : "", ok ? "sent" : "NOT sent");
 }
 
-// New arrows (the process ring): ours near our Link (on the string), or an enemy's near an enemy we run. The enemy bows
-// seen on the way give a new enemy arrow its power (the nearest one).
+// New arrows (the process ring): ours near our Link (on the string), an enemy's near an enemy we run, or one made since the
+// last scan and already away (the 2nd..5th arrow of a multishot bow are made at the release; a shot between two scans): that
+// one is ours if its first path leads back to our Link. The enemy bows seen on the way give a new enemy arrow its power.
+static uint32_t arrow_seen_id;   // the newest process id at the last scan
+static uint64_t arrow_scan_ns;   // when that was
 struct ArrowScan {
     const float *me;
     uint64_t now;
-    bool ours_ok, foes_ok;
+    bool ours_ok, foes_ok, late_ok;
+    uint32_t id_max;
     struct { float p[3]; char name[32]; } bows[16];
     int nbows, nnew, new_foe[ARROW_MAX];
 };
 static void arrow_scan_cb(uint64_t a, uint64_t u, const char *nm, void *vc) {
     struct ArrowScan *sc = vc;
     const float *m = (const float *)(uintptr_t)(a + ACTOR_MTX);
+    uint32_t id = LD32(a + PROC_ID);
+    if (id > sc->id_max) sc->id_max = id;
     if (sc->foes_ok && sc->nbows < 16 && !strncmp(nm, "Weapon_Bow_", 11) && strnlen(nm, 32) < 32) {
         sc->bows[sc->nbows].p[0] = m[3], sc->bows[sc->nbows].p[1] = m[7], sc->bows[sc->nbows].p[2] = m[11];
         snprintf(sc->bows[sc->nbows++].name, 32, "%s", nm);
@@ -462,19 +493,21 @@ static void arrow_scan_cb(uint64_t a, uint64_t u, const char *nm, void *vc) {
     if (t < 0) return;
     bool known = false;
     for (int i = 0; i < ARROW_MAX; i++) {
-        if (arrows[i].actor == a && arrows[i].id == LD32(a + PROC_ID)) known = true;
-        if (free_i < 0 && (!arrows[i].actor || !arrow_alive(&arrows[i]))) free_i = i;
+        if (arrows[i].actor == a && arrows[i].id == id) known = true;
+        // (one that just went away still has its STOP to send)
+        if (free_i < 0 && (!arrows[i].actor || (!arrow_alive(&arrows[i]) && !arrows[i].fly_sent))) free_i = i;
     }
-    float p[3] = {m[3], m[7], m[11]};
-    uint32_t id = LD32(a + PROC_ID);
+    float p[3] = {m[3], m[7], m[11]}, away = proj_dist3(p, sc->me);
     bool fresh = !known && free_i >= 0 && !arrow_was_done(id);
-    bool ours = fresh && sc->ours_ok && proj_dist3(p, sc->me) < ARROW_OURS_M;
+    bool ours = fresh && sc->ours_ok && away < ARROW_OURS_M;
     struct Enemy *foe = fresh && !ours && sc->foes_ok ? proj_foe(p, ARROW_FOE_M) : NULL;
-    if (!foe && !ours) return;
+    bool cand = fresh && !ours && !foe && sc->ours_ok && sc->late_ok && id > arrow_seen_id && away < ARROW_NEW_M;
+    if (!foe && !ours && !cand) return;
     struct ArrowTrack *r = &arrows[free_i];
     memset(r, 0, sizeof *r);
-    r->actor = a, r->unit = u, r->id = id, r->type = (uint8_t)t;
+    r->actor = a, r->unit = u, r->id = id, r->type = (uint8_t)t, r->cand = cand;
     memcpy(r->prev, p, 12);
+    r->from_was = away;
     r->last_ns = r->still_since_ns = sc->now;  // (still_since: when it was found, for ARROW_FOE_IDLE_NS)
     if (foe) {
         r->foe = foe->actor;
@@ -486,12 +519,16 @@ static void arrow_scan_cb(uint64_t a, uint64_t u, const char *nm, void *vc) {
         const Held *b = &held[COOP_GEAR_BOW];
         snprintf(r->bow, sizeof r->bow, "%s", !strncmp(b->name, "Weapon_Bow_", 11) ? b->name : "");
         static unsigned said;
-        if (said++ < 60) LOG("[coop] arrows: our %s on the string (%llx, bow %s)\n", nm, (unsigned long long)a, r->bow[0] ? r->bow : "?");
+        if (said++ < 100)
+            LOG("[coop] arrows: %s %s %s (%llx, bow %s, %.1f m from us)\n", cand ? "a new" : "our", nm, cand ? "in flight" : "on the string",
+                (unsigned long long)a, r->bow[0] ? r->bow : "?", away);
     }
 }
 static void arrows_scan(uint64_t pa, const float me[3], uint64_t now, bool ours_ok, bool foes_ok) {
     struct ArrowScan sc = {.me = me, .now = now, .ours_ok = ours_ok, .foes_ok = foes_ok};
+    sc.late_ok = arrow_seen_id && now - arrow_scan_ns < 250000000ull;
     proj_ring(pa, arrow_scan_cb, &sc);
+    if (sc.id_max) arrow_seen_id = sc.id_max, arrow_scan_ns = now;
     for (int k = 0; k < sc.nnew; k++) {  // (enemy arrows found now: the power of the bow nearest to them)
         struct ArrowTrack *r = &arrows[sc.new_foe[k]];
         int bi = -1;
@@ -508,11 +545,39 @@ static void arrows_scan(uint64_t pa, const float me[3], uint64_t now, bool ours_
     }
 }
 
+// The arrow on our string, sent as the carried gear on the hand nearest to it (the receiver: arrow_string_frame).
+// SAVAGEWIND_COOP_ARROWSHOW=0: off.
+static int arrow_show_c = -1;
+static void arrows_publish(CoopState *s) {
+    if (!arrow_fly_on() || !proj_sw("SAVAGEWIND_COOP_ARROWSHOW", &arrow_show_c) || !proj_ready || s->gear[COOP_GEAR_CARRIED].name[0]) return;
+    const struct ArrowTrack *best = NULL;
+    float bd = 0.9f;
+    int bone = COOP_BONE_NONE;
+    for (int i = 0; i < ARROW_MAX; i++) {
+        const struct ArrowTrack *r = &arrows[i];
+        if (!r->actor || r->foe || r->cand || r->flew || !arrow_alive(r)) continue;
+        const float *m = (const float *)(uintptr_t)(r->actor + ACTOR_MTX);
+        for (int b = COOP_BONE_WEAPON_R; b <= COOP_BONE_WEAPON_L; b++) {
+            if (!bone_have[b]) continue;
+            float p[3] = {m[3], m[7], m[11]}, q[3] = {bone_now[b][3], bone_now[b][7], bone_now[b][11]}, d = proj_dist3(p, q);
+            if (d < bd) bd = d, best = r, bone = b;
+        }
+    }
+    float inv[12];
+    if (!best || !mtx_inv(bone_now[bone], inv)) return;
+    CoopGear *g = &s->gear[COOP_GEAR_CARRIED];
+    mtx_mul(inv, (const float *)(uintptr_t)(best->actor + ACTOR_MTX), g->rel);
+    for (int k = 0; k < 12; k++)
+        if (!isfinite(g->rel[k]) || fabsf(g->rel[k]) > 10.0f) { memset(g, 0, sizeof *g); return; }
+    snprintf(g->name, sizeof g->name, "%s", arrow_names[best->type]);
+    g->bone = (uint8_t)bone;
+}
+
 // An enemy's arrow hit a player's avatar here: told to that player's game (which hurts its Link by its own rules)
 static void arrow_hit_send(struct ArrowTrack *r, const ProjTarget *t, const float p[3], const float dir_in[3], float dist,
                            float v, const char *how) {
     r->done = true;
-    arrow_fly_send_stop(r, p);
+    arrow_fly_send_stop(r, p, COOP_ARROW_STOP_HIT);
     float dir[3] = {dir_in[0], 0, dir_in[2]};
     if (r->fly_dir[0] || r->fly_dir[2]) dir[0] = r->fly_dir[0], dir[2] = r->fly_dir[2];
     int power = r->power > 400 ? 400 : r->power < 0 ? 0 : r->power;
@@ -524,20 +589,60 @@ static void arrow_hit_send(struct ArrowTrack *r, const ProjTarget *t, const floa
 }
 
 // ---- the arrows of other players, shown here (receiver)
-#define ARROW_FLY_MAX 8
+#define ARROW_FLY_MAX 16
 #define ARROW_FLY_MAX_NS 4000000000ull
 #define ARROW_FLY_STOP_CAP_NS 500000000ull
 #define ARROW_FLY_KEEP_NS 20000000000ull
 #define ARROW_FLY_RANGE_M 250.0f
+#define ARROW_STUCK_NS 10000000000ull
+#define ARROW_BURST_NS 1200000000ull  // (an arrow that hit and is gone: its puppet, too small to see, stays this long for the effect)
+#define ARROW_WARM_FRAMES 4           // (a new puppet's effect user is up by then)
+#define ARROW_FX_N 4                  // effect handles per slot: tail, head, fuse, one-shots
+#define ARROW_FX_ONE 3
+enum { AF_IDLE, AF_FLY, AF_STUCK, AF_BURST };
 static struct ArrowFlySlot {
     ProjPup p;
-    bool active, has_stop, shown;
+    uint8_t st;  // AF_*
+    bool has_stop, shown, tail_on, shot_due, hit_due, tiny;
     int origin;
     uint32_t id, area;
-    uint8_t kind;
-    float pos[3], vel[3], gravity, stop_pos[3];
-    uint64_t born_ns, last_ns, stop_ns, used_ns;
+    uint8_t kind, how;
+    float pos[3], vel[3], gravity, stop_pos[3], start[12];
+    uint64_t born_ns, last_ns, stop_ns, used_ns, end_ns;
 } arrow_fly[ARROW_FLY_MAX];
+static struct ArrowStr { ProjPup p; bool shown, head; uint64_t used_ns; } arrow_str[FIGURES];  // (the arrow on each figure's string)
+
+// ---- effects on our puppets (the overlay gives the arrow puppets their arrow's effect / sound sets; inert without them)
+static bool avx_event_h(Cpu *c, uint64_t actor, const char *key, int mode, uint64_t handle);  // (coop_avatar.inc)
+static bool avx_event(Cpu *c, uint64_t actor, const char *key, int mode);
+static uint64_t avx_live(uint64_t h);
+static void avx_kill(Cpu *c, uint64_t h);
+static int arrow_fx_c = -1;
+static bool arrow_fx_on(void) { return proj_sw("SAVAGEWIND_COOP_ARROWFX", &arrow_fx_c); }
+static uint64_t arrow_fx_mem;  // guest memory: the handles, 0x20 bytes each
+static uint64_t arrow_fx_handle(int slot, int k) {  // (slot ARROW_FLY_MAX + f: figure f's string arrow)
+    if (!arrow_fx_mem) arrow_fx_mem = (uint64_t)(uintptr_t)hle_alloc(0x20 * ARROW_FX_N * (ARROW_FLY_MAX + FIGURES));
+    return arrow_fx_mem ? arrow_fx_mem + (uint64_t)(slot * ARROW_FX_N + k) * 0x20 : 0;
+}
+// Fires an effect key with a handle (zeroed first); at: its own place instead of the actor's (NULL: the actor's)
+static bool proj_fx(Cpu *c, uint64_t actor, const char *key, uint64_t h, const float at[12]) {
+    if (!h) return false;
+    memset((void *)(uintptr_t)h, 0, 0x20);
+    if (!avx_event_h(c, actor, key, 0, h)) return false;
+    uint64_t ev = at ? avx_live(h) : 0;
+    if (ev && in_window(ev + 0x188)) {
+        float one = 1.0f;
+        memcpy((void *)(uintptr_t)(ev + 0xc0), at, 48);
+        for (int k = 0; k < 3; k++) memcpy((void *)(uintptr_t)(ev + 0xb4 + (uint64_t)k * 4), &one, 4);
+        ST32(ev + 0x180, LD32(ev + 0x180) | 8);
+    }
+    return true;
+}
+static void proj_scale(uint64_t actor, float sc) {
+    float v[3] = {sc, sc, sc};
+    memcpy((void *)(uintptr_t)(actor + ACTOR_SCALE), v, sizeof v);
+}
+static bool arrow_elemental(int kind) { return kind == COOP_ARROW_FIRE || kind == COOP_ARROW_ICE || kind == COOP_ARROW_SHOCK; }
 
 // A 3x4 world matrix with local +Z (arrow shaft -> tip) along vel
 static void arrow_fly_mtx(float m[12], const float pos[3], const float vel[3]) {
@@ -555,6 +660,15 @@ static void arrow_fly_mtx(float m[12], const float pos[3], const float vel[3]) {
     m[8] = r[2];  m[9] = up[2];  m[10] = f[2];  m[11] = pos[2];
 }
 
+// It is where it stops: what is seen of it from now on
+static void arrow_fly_land(struct ArrowFlySlot *s, uint64_t now) {
+    memcpy(s->pos, s->stop_pos, 12);
+    s->has_stop = false;
+    if (s->how == COOP_ARROW_STOP_STUCK) s->st = AF_STUCK, s->end_ns = now + ARROW_STUCK_NS, s->hit_due = true;
+    else if (s->how == COOP_ARROW_STOP_HIT) s->st = AF_BURST, s->end_ns = now + ARROW_BURST_NS, s->hit_due = true;
+    else s->st = AF_IDLE;
+}
+
 // COOP_EV_ARROW_FLY from another player (game thread, from the event dispatch; origin: the sender's player id)
 static void arrow_fly_ev(const uint8_t *data, int len, int origin) {
     if (!arrow_fly_on() || len != (int)sizeof(CoopArrowFly) || !proj_ready) return;
@@ -562,83 +676,134 @@ static void arrow_fly_ev(const uint8_t *data, int len, int origin) {
     memcpy(&e, data, sizeof e);
     if (!coop_arrow_fly_ok(&e) || e.area != local_area()) return;
     uint64_t now = plat_now_ns();
+    struct ArrowFlySlot *have = NULL;
+    for (int i = 0; i < ARROW_FLY_MAX && !have; i++)
+        if (arrow_fly[i].st != AF_IDLE && arrow_fly[i].origin == origin && arrow_fly[i].id == e.id) have = &arrow_fly[i];
     if (e.flags == COOP_ARROW_FLY_STOP) {
-        for (int i = 0; i < ARROW_FLY_MAX; i++) {
-            struct ArrowFlySlot *s = &arrow_fly[i];
-            if (!s->active || s->origin != origin || s->id != e.id) continue;
-            float vl = sqrtf(s->vel[0] * s->vel[0] + s->vel[1] * s->vel[1] + s->vel[2] * s->vel[2]);
-            float dx = e.pos[0] - s->pos[0], dy = e.pos[1] - s->pos[1], dz = e.pos[2] - s->pos[2];
-            float along = vl > 1e-3f ? (dx * s->vel[0] + dy * s->vel[1] + dz * s->vel[2]) / vl : 0.0f;
-            if (along <= 0.5f) {
-                s->active = false;
-            } else {
-                // (a short shot where SHOT and STOP arrived together / early: let the visual reach stop_pos)
-                s->has_stop = true;
-                memcpy(s->stop_pos, e.pos, 12);
-                s->stop_ns = now;
-            }
+        struct ArrowFlySlot *s = have;
+        if (!s) return;
+        if (s->st != AF_FLY) {  // (a stuck one went away there)
+            if (e.stop != COOP_ARROW_STOP_STUCK && s->st == AF_STUCK) s->st = AF_IDLE;
             return;
         }
+        float vl = sqrtf(s->vel[0] * s->vel[0] + s->vel[1] * s->vel[1] + s->vel[2] * s->vel[2]);
+        float dx = e.pos[0] - s->pos[0], dy = e.pos[1] - s->pos[1], dz = e.pos[2] - s->pos[2];
+        float along = vl > 1e-3f ? (dx * s->vel[0] + dy * s->vel[1] + dz * s->vel[2]) / vl : 0.0f;
+        memcpy(s->stop_pos, e.pos, 12);
+        s->how = e.stop, s->has_stop = true, s->stop_ns = now;
+        // (a short shot where SHOT and STOP arrived together / early: the visual reaches stop_pos first)
+        if (along <= 0.5f) arrow_fly_land(s, now);
         return;
     }
     uint64_t pinfo = proj_pinfo();
     if (!pinfo || e.kind >= COOP_ARROW_TYPES || proj_dist3(e.pos, (const float *)(uintptr_t)(pinfo + PINFO_POS)) > ARROW_FLY_RANGE_M)
         return;
+    if (have && have->st == AF_FLY && have->kind == e.kind) {  // (a correction: slow motion, a bounce...)
+        memcpy(have->pos, e.pos, 12), memcpy(have->vel, e.vel, 12);
+        have->gravity = e.gravity, have->last_ns = now;
+        return;
+    }
     const char *want = arrow_pup_names[e.kind];
-    int pick = -1;
+    int pick = have ? (int)(have - arrow_fly) : -1;
     // (prefer a free slot that already owns a parked puppet of that kind: no creation then)
     for (int i = 0; i < ARROW_FLY_MAX && pick < 0; i++)
-        if (!arrow_fly[i].active && arrow_fly[i].p.actor && !strcmp(arrow_fly[i].p.name, want)) pick = i;
+        if (arrow_fly[i].st == AF_IDLE && arrow_fly[i].p.actor && !strcmp(arrow_fly[i].p.name, want)) pick = i;
     for (int i = 0; i < ARROW_FLY_MAX && pick < 0; i++)
-        if (!arrow_fly[i].active && !arrow_fly[i].p.actor) pick = i;
+        if (arrow_fly[i].st == AF_IDLE && !arrow_fly[i].p.actor) pick = i;
     for (int i = 0; i < ARROW_FLY_MAX && pick < 0; i++)
-        if (!arrow_fly[i].active) pick = i;
-    if (pick < 0) {
-        pick = 0;
-        for (int i = 1; i < ARROW_FLY_MAX; i++)
-            if (arrow_fly[i].born_ns < arrow_fly[pick].born_ns) pick = i;
-    }
+        if (arrow_fly[i].st == AF_IDLE) pick = i;
+    for (int pass = 0; pass < 2 && pick < 0; pass++)  // (the oldest one that does not fly any more, then the oldest one)
+        for (int i = 0; i < ARROW_FLY_MAX; i++)
+            if ((pass || arrow_fly[i].st != AF_FLY) && (pick < 0 || arrow_fly[i].born_ns < arrow_fly[pick].born_ns)) pick = i;
     struct ArrowFlySlot *s = &arrow_fly[pick];
-    s->active = true, s->has_stop = false, s->shown = false;
-    s->origin = origin, s->id = e.id, s->area = e.area, s->kind = e.kind;
+    s->st = AF_FLY, s->has_stop = s->shown = s->hit_due = false, s->shot_due = true;
+    s->origin = origin, s->id = e.id, s->area = e.area, s->kind = e.kind, s->how = COOP_ARROW_STOP_GONE;
     memcpy(s->pos, e.pos, 12);
     memcpy(s->vel, e.vel, 12);
     s->gravity = e.gravity;
+    arrow_fly_mtx(s->start, e.pos, e.vel);
     s->born_ns = s->last_ns = s->used_ns = now;
     s->stop_ns = 0;
 }
 
-static void arrow_fly_frame(Cpu *c, const float me[3], uint64_t now) {
+static bool arrow_pup_have(int kind) {
     static int have[COOP_ARROW_TYPES];  // 0 unknown, 1 in the overlay, -1 not
+    if (!have[kind]) {
+        have[kind] = proj_pup_exists(arrow_pup_names[kind]) ? 1 : -1;
+        if (have[kind] < 0) LOG("[coop] arrows: no %s in the overlay: not shown\n", arrow_pup_names[kind]);
+    }
+    return have[kind] > 0;
+}
+static void arrow_tail_end(Cpu *c, struct ArrowFlySlot *s, int i) {
+    if (!s->tail_on) return;
+    s->tail_on = false;
+    for (int k = 0; k < ARROW_FX_ONE; k++) avx_kill(c, arrow_fx_handle(i, k));  // (checks the generation itself)
+}
+// The effects of a shown arrow (its puppet stands at m)
+static void arrow_fly_fx(Cpu *c, struct ArrowFlySlot *s, int i, const float m[12], uint64_t now) {
+    if (!arrow_fx_on() || net_frames - s->p.made < ARROW_WARM_FRAMES) return;
+    static unsigned said;
+    if (s->st == AF_FLY) {
+        if (s->shot_due) {
+            s->shot_due = false;
+            if (arrow_elemental(s->kind) && now - s->born_ns < 400000000ull)
+                proj_fx(c, s->p.actor, "Shot", arrow_fx_handle(i, ARROW_FX_ONE), s->start);
+        }
+        if (!s->tail_on) {
+            s->tail_on = true;
+            bool ok = proj_fx(c, s->p.actor, "ArrowTail", arrow_fx_handle(i, 0), NULL);
+            if (arrow_elemental(s->kind)) proj_fx(c, s->p.actor, "ArrowHead", arrow_fx_handle(i, 1), NULL);
+            if (s->kind == COOP_ARROW_BOMB) proj_fx(c, s->p.actor, "Spark", arrow_fx_handle(i, 2), NULL);
+            if (said++ < 60) LOG("[coop] arrows: %s (%x) trail: %s\n", s->p.name, s->id, ok ? "on" : "no effect set");
+        }
+        return;
+    }
+    arrow_tail_end(c, s, i);
+    if (!s->hit_due) return;
+    s->hit_due = false;
+    const char *key = s->kind == COOP_ARROW_BOMB && s->st == AF_BURST ? "Chemical_Explosion" : "ArrowHit";
+    float at[12];  // (at the tip)
+    memcpy(at, m, sizeof at);
+    if (s->kind == COOP_ARROW_BOMB && s->st == AF_BURST) {  // (another player's bomb arrow: its blast hits us as ours does)
+        float bp[3] = {m[3], m[7], m[11]};
+        pvp_blast_near(s->origin, bp, 3.0f, 6);
+    }
+    if (s->st == AF_STUCK)
+        for (int r = 0; r < 3; r++) at[r * 4 + 3] += m[r * 4 + 2] * ARROW_LEN;
+    bool ok = proj_fx(c, s->p.actor, key, arrow_fx_handle(i, ARROW_FX_ONE), at), snd = avx_event(c, s->p.actor, key, 1);
+    if (said++ < 60)
+        LOG("[coop] arrows: %s (%x) %s: %s%s%s\n", s->p.name, s->id, s->st == AF_STUCK ? "stuck" : "hit", key, ok ? "" : " (no effect set)",
+            snd ? "" : " (no sound set)");
+}
+static void arrow_fly_frame(Cpu *c, const float me[3], uint64_t now) {
     uint32_t here = local_area();
     bool on = arrow_fly_on();
     for (int i = 0; i < ARROW_FLY_MAX; i++) {
         struct ArrowFlySlot *s = &arrow_fly[i];
-        if (s->p.actor && !proj_pup_alive(&s->p)) proj_pup_forget(&s->p), s->shown = false;
-        if (!on) s->active = false;
-        if (s->active) {
-            if (s->area != here || now - s->born_ns > ARROW_FLY_MAX_NS || proj_dist3(s->pos, me) > ARROW_FLY_RANGE_M ||
-                (s->has_stop && now - s->stop_ns > ARROW_FLY_STOP_CAP_NS)) {
-                s->active = false;
-            } else {
-                float dt = now > s->last_ns ? (float)((now - s->last_ns) / 1e9) : 0.0f;
-                if (dt > 0.1f) dt = 0.1f;
-                s->last_ns = now;
-                s->pos[0] += s->vel[0] * dt;
-                s->pos[1] += s->vel[1] * dt + 0.5f * s->gravity * dt * dt;
-                s->pos[2] += s->vel[2] * dt;
-                s->vel[1] += s->gravity * dt;
-                if (s->has_stop) {
-                    float dx = s->stop_pos[0] - s->pos[0], dy = s->stop_pos[1] - s->pos[1], dz = s->stop_pos[2] - s->pos[2];
-                    if (dx * s->vel[0] + dy * s->vel[1] + dz * s->vel[2] <= 0.0f) s->active = false;
-                }
-            }
-        }
-        if (!s->active) {  // (park it, or let it go after a while)
+        if (s->p.actor && !proj_pup_alive(&s->p)) proj_pup_forget(&s->p), s->shown = s->tail_on = s->tiny = false;
+        if (!on || s->area != here || (s->st != AF_IDLE && proj_dist3(s->pos, me) > ARROW_FLY_RANGE_M)) s->st = AF_IDLE;
+        if (s->st == AF_FLY) {
+            float dt = now > s->last_ns ? (float)((now - s->last_ns) / 1e9) : 0.0f;
+            if (dt > 0.1f) dt = 0.1f;
+            s->last_ns = now;
+            s->pos[0] += s->vel[0] * dt;
+            s->pos[1] += s->vel[1] * dt + 0.5f * s->gravity * dt * dt;
+            s->pos[2] += s->vel[2] * dt;
+            s->vel[1] += s->gravity * dt;
+            if (s->has_stop) {
+                float dx = s->stop_pos[0] - s->pos[0], dy = s->stop_pos[1] - s->pos[1], dz = s->stop_pos[2] - s->pos[2];
+                if (dx * s->vel[0] + dy * s->vel[1] + dz * s->vel[2] <= 0.0f || now - s->stop_ns > ARROW_FLY_STOP_CAP_NS)
+                    arrow_fly_land(s, now);
+            } else if (now - s->born_ns > ARROW_FLY_MAX_NS) s->st = AF_IDLE;
+        } else if (s->st != AF_IDLE && now > s->end_ns) s->st = AF_IDLE;
+        if (s->st != AF_IDLE && !arrow_pup_have(s->kind)) s->st = AF_IDLE;
+        if (s->st == AF_BURST && (!s->p.actor || strcmp(s->p.name, arrow_pup_names[s->kind]))) s->st = AF_IDLE;  // (nothing shown yet)
+        if (s->st == AF_IDLE) {  // (park it, or let it go after a while)
+            arrow_tail_end(c, s, i);
             if (!s->p.actor) continue;
-            if (now - s->used_ns > ARROW_FLY_KEEP_NS) {
+            if (now - s->used_ns > ARROW_FLY_KEEP_NS && !proj_hold()) {
                 proj_pup_drop(c, &s->p);
-                s->shown = false;
+                s->shown = s->tiny = false;
                 continue;
             }
             if (s->shown) {
@@ -646,18 +811,22 @@ static void arrow_fly_frame(Cpu *c, const float me[3], uint64_t now) {
                 if (park_said++ < 60) LOG("[coop] arrows: flying %s (%x) done (parked)\n", s->p.name, s->id);
                 s->shown = false;
             }
+            if (s->tiny) proj_scale(s->p.actor, 1.0f), s->tiny = false;
             proj_park(&s->p, me);
             continue;
         }
-        const char *name = arrow_pup_names[s->kind];
-        if (!have[s->kind]) {
-            have[s->kind] = proj_pup_exists(name) ? 1 : -1;
-            if (have[s->kind] < 0) LOG("[coop] arrows: no %s in the overlay: flying arrows not shown\n", name);
+        if (s->p.actor && strcmp(s->p.name, arrow_pup_names[s->kind])) {  // (another kind: its effects end with it)
+            arrow_tail_end(c, s, i);
+            if (proj_hold()) { proj_park(&s->p, me); continue; }
+            proj_pup_drop(c, &s->p);
+            s->shown = s->tiny = false;
         }
-        if (have[s->kind] < 0) { s->active = false; continue; }
         float m[12];
         arrow_fly_mtx(m, s->pos, s->vel);
-        if (!proj_pup_make(c, &s->p, name, s->pos, "arrows")) continue;
+        if (!proj_pup_make(c, &s->p, arrow_pup_names[s->kind], s->pos, "arrows")) continue;
+        if (s->st == AF_BURST)  // (at the tip)
+            for (int r = 0; r < 3; r++) m[r * 4 + 3] += m[r * 4 + 2] * ARROW_LEN;
+        if (s->tiny != (s->st == AF_BURST)) s->tiny = !s->tiny, proj_scale(s->p.actor, s->tiny ? 0.01f : 1.0f);
         proj_put(s->p.actor, m);
         s->used_ns = now;
         if (!s->shown) {
@@ -665,10 +834,52 @@ static void arrow_fly_frame(Cpu *c, const float me[3], uint64_t now) {
             static unsigned show_said;
             if (show_said++ < 60) {
                 float spd = sqrtf(s->vel[0] * s->vel[0] + s->vel[1] * s->vel[1] + s->vel[2] * s->vel[2]);
-                LOG("[coop] arrows: showing %s (%x, %llx) at %.1f %.1f %.1f, %.0f m/s (player %d)\n", name, s->id,
+                LOG("[coop] arrows: showing %s (%x, %llx) at %.1f %.1f %.1f, %.0f m/s (player %d)\n", s->p.name, s->id,
                     (unsigned long long)s->p.actor, s->pos[0], s->pos[1], s->pos[2], spd, s->origin);
             }
         }
+        arrow_fly_fx(c, s, i, m, now);
+    }
+}
+
+// (receiver) the arrow on each figure's string: the carried gear when it is an arrow (arrows_publish), a puppet on the sent
+// bone; the elemental glow of its tip while it is there
+static void arrow_string_frame(Cpu *c, uint64_t pinfo, const float me[3], uint64_t now) {
+    for (int f = 0; f < FIGURES; f++) {
+        struct ArrowStr *s = &arrow_str[f];
+        uint64_t h = arrow_fx_handle(ARROW_FLY_MAX + f, 0);
+        if (s->p.actor && !proj_pup_alive(&s->p)) proj_pup_forget(&s->p), s->shown = s->head = false;
+        int kind = -1;
+        float bm[12], w[12];
+        CoopState r;
+        double age = 99;
+        if (arrow_fly_on() && fig[f].pid >= 0 && fig[f].avatar && owned_alive(&fig[f].o, pinfo)) {
+            coop_net_view(fig[f].pid);
+            bool ok = coop_net_get_remote(&r, &age) && age < 1.0;
+            coop_net_view(-1);
+            const CoopGear *g = &r.gear[COOP_GEAR_CARRIED];
+            if (ok && g->bone > COOP_BONE_NONE && g->bone < COOP_BONE_COUNT && memchr(g->name, 0, sizeof g->name)) kind = arrow_type(g->name);
+            if (kind >= 0 && (!arrow_pup_have(kind) || !bone_matrix(c, fig[f].o.actor, bone_names[g->bone], bm))) kind = -1;
+            if (kind >= 0) mtx_mul(bm, g->rel, w);
+        }
+        if (s->head && (kind < 0 || strcmp(s->p.name, arrow_pup_names[kind]))) s->head = false, avx_kill(c, h);
+        if (kind < 0) {
+            s->shown = false;
+            if (!s->p.actor) continue;
+            if (now - s->used_ns > ARROW_FLY_KEEP_NS && !proj_hold()) proj_pup_drop(c, &s->p);
+            else proj_park(&s->p, me);
+            continue;
+        }
+        if (!proj_pup_make(c, &s->p, arrow_pup_names[kind], fig[f].pos, "arrows")) continue;
+        proj_put(s->p.actor, w);
+        s->used_ns = now;
+        if (!s->shown) {
+            s->shown = true;
+            static unsigned said;
+            if (said++ < 40) LOG("[coop] arrows: player %d has %s on the string\n", fig[f].pid, s->p.name);
+        }
+        if (!s->head && arrow_elemental(kind) && arrow_fx_on() && net_frames - s->p.made >= ARROW_WARM_FRAMES)
+            s->head = true, proj_fx(c, s->p.actor, "ArrowHead", h, NULL);
     }
 }
 
@@ -724,11 +935,14 @@ static void arrows_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
         proj_restore.frames = 0;
         memset(arrows, 0, sizeof arrows);
         for (int i = 0; i < ARROW_FLY_MAX; i++)
-            arrow_fly[i].active = arrow_fly[i].shown = false, proj_pup_forget(&arrow_fly[i].p);
+            arrow_fly[i].st = AF_IDLE, arrow_fly[i].shown = arrow_fly[i].tail_on = arrow_fly[i].tiny = false, proj_pup_forget(&arrow_fly[i].p);
+        for (int f = 0; f < FIGURES; f++) arrow_str[f].shown = arrow_str[f].head = false, proj_pup_forget(&arrow_str[f].p);
+        arrow_seen_id = 0;
     }
     proj_hit_restore();
     if (!ready) return;
     arrow_fly_frame(c, me, now);
+    arrow_string_frame(c, pinfo, me, now);
     bool ours_fly = arrow_fly_on();
     ProjTarget tgs[COOP_MAX_PLAYERS];
     int ntg = arrow_foe_on() ? proj_targets(pinfo, tgs, COOP_MAX_PLAYERS, multihits_on()) : 0;
@@ -739,29 +953,42 @@ static void arrows_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
     }
     uint64_t pa = LD64(pinfo + PINFO_PLAYER);
     float eye[3] = {me[0], me[1] + 1.0f, me[2]};
-    // New arrows: while our bow is out (and a little after), every 3rd frame (an arrow sits on the string ~0.3 s or more
-    // before it flies); enemy arrows every 10th frame while an enemy we run is about
+    // New arrows: while our bow is out (and a little after), every 3rd frame, every frame while an arrow is on the string or
+    // was shot a moment ago (the other arrows of a multishot bow); enemy arrows every 10th frame while an enemy we run is about
     static unsigned frame;
     static uint64_t bow_ns;
     frame++;
     if (ours_fly && held_alive(&held[COOP_GEAR_BOW])) bow_ns = now;
     bool ours_ok = ours_fly && bow_ns && now - bow_ns < 4000000000ull;
     foes_ok = foes_ok && proj_foes_here();
-    if ((ours_ok && frame % 3 == 0) || (foes_ok && frame % 10 == 0)) arrows_scan(pa, eye, now, ours_ok, foes_ok);
+    static uint64_t drawn_ns, eye_ns;
+    static float eye_was[3];
+    bool paused = framepace_in_menu();  // (the game's clock stands: an arrow in flight hangs in the air)
+    for (int i = 0; i < ARROW_MAX; i++)
+        if (arrows[i].actor && !arrows[i].foe && !arrows[i].cand && !arrows[i].flew) drawn_ns = now;
+    bool drawn = drawn_ns && now - drawn_ns < 700000000ull;
+    float lmove[3] = {0, 0, 0};  // (how our Link moved since the last frame)
+    uint64_t lmove_ns = eye_ns;
+    for (int k = 0; k < 3; k++) lmove[k] = eye[k] - eye_was[k];
+    if (!eye_ns || proj_dist3(eye, eye_was) > 20.0f) memset(lmove, 0, sizeof lmove);
+    if (now - eye_ns >= 1000000ull) eye_ns = now, memcpy(eye_was, eye, 12);
+    if ((ours_ok && (drawn || frame % 3 == 0)) || (foes_ok && frame % 10 == 0)) arrows_scan(pa, eye, now, ours_ok, foes_ok);
     for (int i = 0; i < ARROW_MAX; i++) {
         struct ArrowTrack *r = &arrows[i];
         if (!r->actor) continue;
         if (!arrow_alive(r)) {
-            arrow_fly_send_stop(r, r->prev);
+            arrow_fly_send_stop(r, r->prev, now - r->sent0_ns < ARROW_HIT_NS ? COOP_ARROW_STOP_HIT : COOP_ARROW_STOP_GONE);
             memset(r, 0, sizeof *r);
             continue;
         }
+        if (paused && !r->foe) { r->last_ns = now; continue; }
         const float *m = (const float *)(uintptr_t)(r->actor + ACTOR_MTX);
         float p[3] = {m[3], m[7], m[11]};
         double dt = now > r->last_ns ? (now - r->last_ns) / 1e9 : 0;
         if (dt < 0.001) continue;  // (the same game frame twice)
         float v = dt < 0.25 ? (float)(proj_dist3(p, r->prev) / dt) : 0;
         float prev[3];
+        uint64_t prev_ns = r->last_ns;
         memcpy(prev, r->prev, 12);
         memcpy(r->prev, p, 12);
         r->last_ns = now;
@@ -776,10 +1003,43 @@ static void arrows_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
                 }
         }
         float from_me = proj_dist3(p, r->foe ? r->src : eye);
-        if (v > ARROW_FLY_MPS && from_me > 1.5f) r->flew = true, r->still_since_ns = 0;
-        if (r->flew && !r->fly_sent && !r->foe && ours_fly && dt >= 0.004 && dt < 0.25 && v > ARROW_FLY_MPS) {
+        if (r->foe) {
+            if (v > ARROW_FLY_MPS && from_me > 1.5f) r->flew = true, r->still_since_ns = 0;
+        } else {
+            float rel[3] = {p[0] - prev[0], p[1] - prev[1], p[2] - prev[2]};
+            if (r->cand) {  // (found in flight: ours if its path comes from our Link)
+                float l = proj_dist3(p, prev), back = 0, off2 = 0;
+                for (int k = 0; k < 3; k++) back += l > 1e-3f ? (p[k] - eye[k]) * rel[k] / l : 0;
+                for (int k = 0; k < 3; k++) {
+                    float o = l > 1e-3f ? p[k] - eye[k] - rel[k] / l * back : 99;
+                    off2 += o * o;
+                }
+                bool is_ours = v > ARROW_FLY_MPS && back > 0.5f && off2 < 1.5f * 1.5f;
+                static unsigned said;
+                if (said++ < 60)
+                    LOG("[coop] arrows: the %s found in flight (%x) is %s (%.0f m/s, %.1f m away, its path %.1f m beside us)\n",
+                        arrow_names[r->type], r->id, is_ours ? "ours" : "not ours", v, back, sqrtf(off2));
+                if (!is_ours) { arrow_retire(r); continue; }
+                r->cand = false, r->flew = true, r->still_since_ns = 0;
+            }
+            // (relative to our Link: on a horse the arrow on the string moves with him)
+            if (lmove_ns == prev_ns)
+                for (int k = 0; k < 3; k++) rel[k] -= lmove[k];
+            float vr = dt < 0.25 ? (float)(sqrtf(rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2]) / dt) : 0;
+            // (in the air Link aims in slow motion and the arrow leaves slowly: away from him two frames in a row is enough)
+            r->away = from_me > 2.0f && v > 1.5f && from_me > r->from_was + 0.02f && vr > 1.5f ? r->away + 1 : 0;
+            r->from_was = from_me;
+            if (!r->flew && ((vr > ARROW_FLY_MPS && from_me > 1.5f) || r->away >= 2)) r->flew = true, r->still_since_ns = 0;
+        }
+        if (r->flew && !r->foe && ours_fly && !r->fly_stopped && dt >= 0.004 && dt < 0.25) {
             float vel[3] = {(float)((p[0] - prev[0]) / dt), (float)((p[1] - prev[1]) / dt), (float)((p[2] - prev[2]) / dt)};
-            arrow_fly_send_shot(r, proj_dist3(p, prev) < 10.0f ? prev : p, vel);
+            bool near = proj_dist3(p, prev) < 10.0f;
+            if (!r->fly_sent) arrow_fly_send_shot(r, near ? prev : p, vel, near ? prev_ns : now, now);
+            else if (r->shots < 10 && now - r->told_ns > 100000000ull) {  // (elsewhere than the others reckon: slow motion...)
+                float t = (float)((now - r->sent_ns) / 1e9), q[3];
+                for (int k = 0; k < 3; k++) q[k] = r->sent_pos[k] + r->sent_vel[k] * t + (k == 1 ? 0.5f * r->sent_g * t * t : 0);
+                if (proj_dist3(p, q) > 3.0f) arrow_fly_send_shot(r, p, vel, now, now);
+            }
         }
         if (r->flew && v > r->top_v) r->top_v = v;
         if (r->flew && v > 2 * ARROW_FLY_MPS && proj_dist3(p, prev) > 1e-3f) {
@@ -788,12 +1048,14 @@ static void arrows_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
         }
         if (r->flew && v < 1.0f && !r->still_since_ns) {
             r->still_since_ns = now;
-            arrow_fly_send_stop(r, p);
         }
+        // (a bomb arrow that blows up stands still for a frame or two first: told a moment later, as stuck only if it is still there)
+        if (r->flew && r->still_since_ns && now - r->still_since_ns >= (r->type == COOP_ARROW_BOMB ? 150000000ull : 0))
+            arrow_fly_send_stop(r, p, COOP_ARROW_STOP_STUCK);
         if (r->done || (r->flew && r->still_since_ns && now - r->still_since_ns > ARROW_FORGET_NS) ||
             (!r->flew && from_me > 4.0f) || (r->foe && !r->flew && now - r->still_since_ns > ARROW_FOE_IDLE_NS) ||
             (r->foe ? !foes_ok : !ours_fly)) {
-            arrow_fly_send_stop(r, p);
+            arrow_fly_send_stop(r, p, r->done ? COOP_ARROW_STOP_HIT : COOP_ARROW_STOP_STUCK);
             arrow_retire(r);
             continue;
         }
@@ -827,6 +1089,8 @@ static void arrows_not_in_world(void) { proj_not_in_world(); }
 static void arrows_reset(void) {
     memset(arrows, 0, sizeof arrows);
     memset(arrow_fly, 0, sizeof arrow_fly);
+    memset(arrow_str, 0, sizeof arrow_str);
+    arrow_fx_mem = 0, arrow_seen_id = 0, arrow_scan_ns = 0;
     memset(arrow_done_ids, 0, sizeof arrow_done_ids);
     memset(&proj_restore, 0, sizeof proj_restore);
     proj_epoch++, proj_ready = false, proj_since_ns = proj_done_frame = proj_gap_ns = 0;

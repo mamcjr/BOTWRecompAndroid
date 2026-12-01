@@ -475,7 +475,7 @@ static void ice_ev(Cpu *c, const uint8_t *data, int len) {
 
 // ---- remote bombs: ours
 #define RUNE_SHOTS 8
-static struct RuneShot { uint64_t actor, unit; uint32_t id; float pos[3], vel[3]; uint64_t at_ns; uint8_t kind; } rune_shots[RUNE_SHOTS];
+static struct RuneShot { uint64_t actor, unit; uint32_t id; float pos[3], vel[3]; uint64_t at_ns, held_ns; uint8_t kind; } rune_shots[RUNE_SHOTS];
 static void bombs_none(void) {
     memset(rune_shots, 0, sizeof rune_shots);
     coop_net_set_bombs((const CoopBomb[1]){{0}}, 0);
@@ -502,6 +502,7 @@ static void bombs_send_frame(uint64_t pinfo, uint64_t now, const struct ObjNear 
     for (int i = 0; i < RUNE_SHOTS; i++) {
         struct RuneShot *s = &rune_shots[i];
         if (!s->actor) continue;
+        if (s->actor == held) s->held_ns = now;
         if (obj_actor_alive(s->actor, s->unit, s->id)) {
             const float *m = (const float *)(uintptr_t)(s->actor + ACTOR_MTX);
             float np[3] = {m[3], m[7], m[11]};
@@ -525,8 +526,9 @@ static void bombs_send_frame(uint64_t pinfo, uint64_t now, const struct ObjNear 
             continue;
         }
         bool near = false;
-        for (int k = 0; k < nr->n; k++) near |= obj_dist(s->pos, nr->pos[k]) < 30.0f;
-        if (near) {  // (a bomb put away counts as a blast too)
+        for (int k = 0; k < nr->n; k++) near |= obj_dist(s->pos, nr->pos[k]) < 120.0f;
+        bool away = s->held_ns && now - s->held_ns < 300000000ull;  // (gone out of our Link's hands: put away, no blast)
+        if (near && !away) {
             CoopAreaFx e = {COOP_AREAFX_BOMB, 0, 8, {s->pos[0], s->pos[1], s->pos[2]}, {0, 0, 0}, BOMB_RADIUS};
             bool sent = coop_net_send_event(COOP_EV_AREAFX, &e, sizeof e);
             RUNES_LOG("[coop] bombs: ours blew up at %.1f %.1f %.1f: %s\n", s->pos[0], s->pos[1], s->pos[2], sent ? "sent" : "NOT queued");
@@ -556,77 +558,66 @@ static bool bomb_have(void) {  // (the overlay's model for it)
     }
     return have;
 }
-// ---- the blast of the other player's bomb (Dm_CoopBoom, SAVAGEWIND_COOP_BOOM=0: off). Ported from SavageWind-Coop's
-// pvp.inc (pvp_boom and the blast loop of pvp_bomb_view) and build_overlay.py's make_boom (coop_overlay.c builds the actor: a
-// BarrelBomb with no attack sensor, so it hurts and breaks nothing; the damage rules stay coop_pvp.inc's). Look and sound only:
-// when the bomb's end arrives (COOP_EV_AREAFX), the actor is made at the blast and set off by a hit written into its
-// received-hit record for its first frames, like the reference. NOT SEEN WORKING (the reference never saw it either): the record
-// is written only where its receiver has the vtable an enemy's has (else a barrel's memory would be written blindly); one that
-// has not gone off after BOOM_GIVE_UP_NS is deleted. The log says which: "blast ... receiver" lines. Inert without the actor in
-// the overlay (coop_gear.txt). Not during an event, a menu or a load (runes_may_spawn).
+// ---- the blast of the other player's bomb. Not the reference's way (a BarrelBomb set off by a written hit, Dm_CoopBoom: the
+// reference never saw it work): a model-less emitter with the remote bomb's own effect and sound sets (overlay: Dm_CoopFxBomb,
+// effect set "Bomb", sound set "RemoteBomb") is put where the bomb blew up and the game's own key "Chemical_Explosion" is fired
+// on it, effect and sound. Look and sound only: what the blast does is each game's own (objects, enemies: their owner's game;
+// our Link: coop_pvp.inc). Inert without the actor in the overlay (coop_gear.txt). SAVAGEWIND_COOP_BOOM=0: off.
 #define BOOM_MAX 4
-#define BOOM_KICK_FRAMES 6
-#define BOOM_GIVE_UP_NS 2000000000ull
-static struct { uint64_t actor, unit, made_ns; uint32_t id; int kick; } booms[BOOM_MAX];
-static bool boom_on(void) {  // (off until seen working: a barrel that does not go off would stand there)
-    const char *e = getenv("SAVAGEWIND_COOP_BOOM");
-    return e && !strcmp(e, "1");
-}
+#define BOOM_ACTOR "Dm_CoopFxBomb"
+#define BOOM_KEY "Chemical_Explosion"
+#define BOOM_WARM_FRAMES 4            // (its effect user is up by then)
+#define BOOM_KEEP_NS 5000000000ull    // the emitter stays for the smoke and the sound
+static bool avx_event(Cpu *c, uint64_t actor, const char *key, int mode);  // (coop_avatar.inc)
+static struct { uint64_t actor, unit, made_ns; uint32_t id; int frames; float pos[3]; bool fired; } booms[BOOM_MAX];
+static bool boom_on(void) { static int on = -1; return obj_sw("SAVAGEWIND_COOP_BOOM", &on); }
 static bool boom_have(void) {
     static int have = -1;
-    if (have < 0) have = boom_on() && in_table(gear_names, gear_count, "Dm_CoopBoom");
+    if (have < 0) {
+        have = boom_on() && in_table(gear_names, gear_count, BOOM_ACTOR);
+        LOG("[coop] bombs: the other players' blasts %s\n", have ? "shown (" BOOM_ACTOR ")" : "not shown");
+    }
     return have > 0;
 }
-// The vtable of an enemy's received-hit record, learnt from a live enemy (0: none known now)
-static uint64_t boom_receiver_vt(void) {
-    for (int i = 0; i < enemy_count; i++) {
-        if (!enemies[i].actor || !enemy_alive(&enemies[i])) continue;
-        uint64_t r = LD64(enemies[i].actor + ENEMY_RECEIVER);
-        if (in_window(r) && in_window(LD64(r))) return LD64(r);
-    }
-    return 0;
-}
-static bool boom_kick(uint64_t a) {
-    static unsigned said;
-    uint64_t vt = boom_receiver_vt(), r = in_window(a + ENEMY_RECEIVER) ? LD64(a + ENEMY_RECEIVER) : 0;
-    bool ok = vt && in_window(r) && in_window(r + 0x100) && LD64(r) == vt;
-    if (said < 3) said++, LOG("[coop] bombs: blast %llx receiver %llx: %s\n", (unsigned long long)a, (unsigned long long)r,
-                              ok ? "the enemy kind, hit written" : "not the enemy kind (or no enemy to compare with): not written");
-    if (!ok) return false;
-    ST32(r + 0x44, 100), ST32(r + 0x48, 100), ST32(r + 0x50, 0), ST32(r + 0x54, 15);
-    ST32(r + 0x5c, 2), ST32(r + 0x6c, 0), ST32(r + 0x7c, 2), ST32(r + 0x8c, 0x10);
-    return true;
+static void boom_place(int k) {
+    float m[12] = {1, 0, 0, booms[k].pos[0], 0, 1, 0, booms[k].pos[1], 0, 0, 1, booms[k].pos[2]};
+    memcpy((void *)(uintptr_t)(booms[k].actor + ACTOR_MTX), m, sizeof m);
+    memcpy((void *)(uintptr_t)(booms[k].actor + ACTOR_MTX2), m, sizeof m);
 }
 static void boom_show(Cpu *c, const float pos[3], uint64_t now) {
     static uint64_t last_ns;
-    if (!boom_have() || !runes_may_spawn(now) || !boom_receiver_vt() || now - last_ns < 200000000ull) return;
+    if (!boom_have() || !runes_may_spawn(now) || now - last_ns < 100000000ull) return;
     last_ns = now;
     int k = -1;
     for (int i = 0; i < BOOM_MAX && k < 0; i++)
         if (!booms[i].actor) k = i;
     if (k < 0) {
         k = 0;
-        if (obj_actor_alive(booms[0].actor, booms[0].unit, booms[0].id)) despawn_now(c, booms[0].actor);
+        for (int i = 1; i < BOOM_MAX; i++)
+            if (booms[i].made_ns < booms[k].made_ns) k = i;
+        if (obj_actor_alive(booms[k].actor, booms[k].unit, booms[k].id)) despawn_now(c, booms[k].actor);
     }
-    float at[3] = {pos[0], pos[1] - 0.3f, pos[2]};  // (the barrel's origin is its foot; the bomb's is its centre)
-    uint64_t a = spawn_now(c, "Dm_CoopBoom", at);
+    memset(&booms[k], 0, sizeof booms[k]);
+    uint64_t a = spawn_now(c, BOOM_ACTOR, pos);
     if (!a) { RUNES_LOG("[coop] bombs: the game refused to make the blast\n"); return; }
-    booms[k].actor = a, booms[k].unit = LD64(a + PROC_UNIT), booms[k].id = LD32(a + PROC_ID);
-    booms[k].made_ns = now, booms[k].kick = BOOM_KICK_FRAMES;
-    RUNES_LOG("[coop] bombs: blast shown at %.1f %.1f %.1f (%llx)\n", at[0], at[1], at[2], (unsigned long long)a);
+    booms[k].actor = a, booms[k].unit = LD64(a + PROC_UNIT), booms[k].id = LD32(a + PROC_ID), booms[k].made_ns = now;
+    memcpy(booms[k].pos, pos, 12);
+    boom_place(k);
 }
 static void boom_frame(Cpu *c, uint64_t now) {
     for (int i = 0; i < BOOM_MAX; i++) {
         if (!booms[i].actor) continue;
         if (!obj_actor_alive(booms[i].actor, booms[i].unit, booms[i].id)) {
-            RUNES_LOG("[coop] bombs: blast %llx gone by itself after %.2f s\n", (unsigned long long)booms[i].actor, (now - booms[i].made_ns) / 1e9);
             booms[i].actor = 0;
             continue;
         }
-        bool dud = false;
-        if (booms[i].kick > 0) booms[i].kick--, dud = !boom_kick(booms[i].actor);
-        if ((dud || now - booms[i].made_ns > BOOM_GIVE_UP_NS) && runes_may_spawn(now)) {
-            RUNES_LOG("[coop] bombs: blast %llx did not go off in %.1f s: deleted\n", (unsigned long long)booms[i].actor, (now - booms[i].made_ns) / 1e9);
+        boom_place(i);
+        if (!booms[i].fired && ++booms[i].frames >= BOOM_WARM_FRAMES) {
+            booms[i].fired = true;
+            bool ok = avx_event(c, booms[i].actor, BOOM_KEY, 2);
+            RUNES_LOG("[coop] bombs: blast at %.1f %.1f %.1f: %s\n", booms[i].pos[0], booms[i].pos[1], booms[i].pos[2], ok ? "fired" : "no effect set");
+        }
+        if (now - booms[i].made_ns > BOOM_KEEP_NS && runes_may_spawn(now)) {
             despawn_now(c, booms[i].actor);
             booms[i].actor = 0;
         }

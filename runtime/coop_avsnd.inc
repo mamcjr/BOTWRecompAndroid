@@ -232,6 +232,12 @@ static void as_wfx_start(Cpu *c, int f, AsFig *a, int i, uint64_t w, const char 
     as_wfx_stop1(c, a, i, false);  // (a fading one may still have this handle)
     memset((void *)(uintptr_t)a->wh[i], 0, 0x20);
     bool ok = avx_event_h(c, w, keys[i], 0, a->wh[i]);
+    // (some weapons' "Blur_Default" is a switch over a property only the real weapon has, the Master Sword's among them: its
+    // first child then)
+    if (i == WFX_BLUR && !as_wfx_effect(a, i)) {
+        memset((void *)(uintptr_t)a->wh[i], 0, 0x20);
+        ok = avx_event_h(c, w, "Blur_Default_00", 0, a->wh[i]);
+    }
     uint64_t effect = as_wfx_effect(a, i), trail = data ? as_wfx_trail(a) : 0;
     if (trail) {
         float life = as_blur_lifetime(c, a->actor, frames), scale = avx_f32(w + 0x418) * avx_f32(trail + 0x18);
