@@ -53,6 +53,7 @@
 #define CSW_GRACE_NS 1500000000ull    // after our hold ends: no report (the plate is still coming up)
 #define CSW_REMOTE_MAX 32
 static bool cwp_on(void);  // (coop_water.inc: the shrine puzzles are on)
+static void obj_quat_mtx(const float q[4], const float p[3], float m[12]);  // (coop_objects.inc)
 
 // ---- helpers shared with coop_water.inc (cop_: co-op operated things)
 static float cop_f(uint64_t a) {
@@ -283,6 +284,8 @@ static struct CswSw {
     bool remote_on;        // the other players' copy, as last told
     uint64_t frozen_ns;
     uint64_t sent_ns, found_ns, released_ns;
+    uint64_t nudged_ns;    // the held plate, still up, was last pushed down a little
+    float low_y;           // the lowest height seen while held (the log)
 } csw_sws[CSW_MAX];
 static int csw_n;
 static uint32_t csw_gen;
@@ -618,13 +621,26 @@ static void csw_frame(Cpu *c, uint64_t now, uint32_t here) {
         bool hold = false;
         for (int k = 0; k < CSW_REMOTE_MAX; k++) hold |= csw_remote[k].hash == s->hash && csw_remote[k].until > now;
         if (hold != s->holding) {
-            LOG("[coop] switch %s %u: %s (plate %.2f, rest %.2f)\n", s->name, s->hash,
-                hold ? "held down for the other player" : "let go", y, s->rest_y);
+            if (hold) s->low_y = y;
+            LOG("[coop] switch %s %u: %s (plate %.2f, rest %.2f, lowest %.2f)\n", s->name, s->hash,
+                hold ? "held down for the other player" : "let go", y, s->rest_y, s->low_y);
             if (!hold) s->released_ns = now;
             s->holding = hold;
         }
         if (hold) {
+            if (y < s->low_y) s->low_y = y;
             cop_rb_unfix(c, s->rb);
+            // A plate at rest is asleep, and a velocity alone does not wake it (only the first press after a load moved
+            // it: POCO, 2026-11-30). Set a little lower it wakes, and the velocity takes it down to its stop.
+            if (s->rest_y - y < CSW_PRESSED_M && now - s->nudged_ns > 250000000ull) {
+                float pos[3], rot[4], m[12];
+                memcpy(pos, (const void *)(uintptr_t)(s->body + 0x1a0), sizeof pos);
+                memcpy(rot, (const void *)(uintptr_t)(s->body + 0x1d0), sizeof rot);
+                pos[1] -= 0.1f;
+                obj_quat_mtx(rot, pos, m);
+                cop_rb_set_transform(c, s->rb, m);
+                s->nudged_ns = now;
+            }
             static const float down[3] = {0, -3.0f, 0};
             cop_rb_set_linvel(c, s->rb, down);
         } else if (y > s->rest_y && now - s->released_ns > CSW_GRACE_NS) {
