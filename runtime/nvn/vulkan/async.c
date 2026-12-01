@@ -27,6 +27,7 @@
 #include "vk.h"
 
 enum { REQ_EXEC, REQ_PRESENT, REQ_FENCE, REQ_CALL };
+static void snap_buf_put(uint8_t *b);  // (below: a list copy's buffer back to the pool)
 typedef struct { int type; uint64_t a; void *p; uint64_t id; } Req;
 
 #define QN 4096  // requests in flight (a frame has a few dozen)
@@ -99,7 +100,7 @@ static void *render_main(void *arg) {
         uint64_t t0 = plat_now_ns(), cpu0 = cpu_timing ? render_cpu_ns() : 0;
         extern void vk_tl(const char *what, uint64_t a, uint64_t b);  // (exec.c: LARECOMP_FRAME_TIMELINE)
         vk_tl(r.type == REQ_EXEC ? "render: list start" : r.type == REQ_PRESENT ? "render: present start" : "render: fence", r.id, 0);
-        if (r.type == REQ_EXEC) { vk_execute_now(r.a); free(r.p); }  // (r.p: the list copy, vk_async_execute)
+        if (r.type == REQ_EXEC) { vk_execute_now(r.a); snap_buf_put(r.p); }  // (r.p: the list copy, vk_async_execute)
         else if (r.type == REQ_PRESENT) vk_present_now((NvnTexture *)r.p, r.a);
         else if (r.type == REQ_CALL) { ((void (*)(void *))(uintptr_t)r.a)(r.p); free(r.p); }
         if (r.type == REQ_EXEC || r.type == REQ_PRESENT) vk_tl(r.type == REQ_EXEC ? "render: list end" : "render: present end", r.id, 0);
@@ -226,6 +227,61 @@ static void mark_fences(uint64_t p, uint64_t id, int depth) {
 // again - that walk was ~19% of the game's presenting thread; nfence -1: more than fit, or a call deeper than 8
 // copied as a record, walk it)
 typedef struct { uint8_t *b; size_t n, cap; size_t fence[64]; int nfence; } Snap;
+
+// The copies' buffers come from a small pool, the render thread giving each back once its list has run: a fresh buffer
+// per list grew by doubling reallocs (each copying the list so far), was shrunk by another and freed by munmap - on the
+// game's main thread, between its wait for the GPU and its next frame (TOTKDroid's PR #100 by never-stock, MIT: list
+// copies 4.2 -> 0.5 ms on a Pixel 9 Pro). A buffer starts at the last list's size. At most 4 are kept, none over 8 MB.
+// LARECOMP_AB=<n>:snappool, side 0: a buffer per list.
+#define SNAP_HDR 16  // (the buffer's capacity, before its data)
+#define SNAP_KEEP_MAX (8u << 20)
+static pthread_mutex_t snap_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *snap_pool[4];
+static int snap_npool;
+static size_t snap_hint = 0x10000;  // (snap_pool_lock)
+static size_t snap_cap(const uint8_t *b) { return *(const size_t *)(b - SNAP_HDR); }
+static bool snap_pool_on(void) {
+    extern int vk_ab(const char *what);
+    return vk_ab("snappool") != 0;
+}
+static uint8_t *snap_buf_grow(uint8_t *b, size_t want) {
+    uint8_t *h = realloc(b ? b - SNAP_HDR : NULL, SNAP_HDR + want);
+    if (!h) FATAL("vk: out of memory for a command list copy\n");
+    *(size_t *)h = want;
+    return h + SNAP_HDR;
+}
+static uint8_t *snap_buf_get(size_t want, bool pool) {
+    uint8_t *b = NULL;
+    if (pool) {
+        pthread_mutex_lock(&snap_pool_lock);
+        for (int i = 0; i < snap_npool; i++)
+            if (snap_cap(snap_pool[i]) >= want) { b = snap_pool[i]; snap_pool[i] = snap_pool[--snap_npool]; break; }
+        pthread_mutex_unlock(&snap_pool_lock);
+    }
+    return b ? b : snap_buf_grow(NULL, want);
+}
+static void snap_buf_put(uint8_t *b) {  // (the render thread, a list run)
+    if (!b) return;
+    if (snap_pool_on() && snap_cap(b) <= SNAP_KEEP_MAX) {
+        pthread_mutex_lock(&snap_pool_lock);
+        if (snap_npool < (int)(sizeof snap_pool / sizeof *snap_pool)) {
+            snap_pool[snap_npool++] = b;
+            b = NULL;
+        } else {  // (full: the smallest one goes instead, so a load's small lists don't keep the large ones out)
+            int least = 0;
+            for (int i = 1; i < snap_npool; i++)
+                if (snap_cap(snap_pool[i]) < snap_cap(snap_pool[least])) least = i;
+            if (snap_cap(b) > snap_cap(snap_pool[least])) {
+                uint8_t *old = snap_pool[least];
+                snap_pool[least] = b;
+                b = old;
+            }
+        }
+        pthread_mutex_unlock(&snap_pool_lock);
+    }
+    if (b) free(b - SNAP_HDR);
+}
+
 static void snap_add(Snap *s, uint64_t p, int depth) {
     for (int guard = 0; guard < 10000000; guard++) {
         const CmdRec *r = (const CmdRec *)(uintptr_t)p;
@@ -238,8 +294,7 @@ static void snap_add(Snap *s, uint64_t p, int depth) {
         } else {
             if (s->n + r->size > s->cap) {
                 s->cap = (s->n + r->size) * 2 > 0x10000 ? (s->n + r->size) * 2 : 0x10000;
-                s->b = realloc(s->b, s->cap);
-                if (!s->b) FATAL("vk: out of memory for a command list copy\n");
+                s->b = snap_buf_grow(s->b, s->cap);
             }
             if (r->op == CMD_FENCE_SYNC && r->x[1] && s->nfence >= 0) {
                 if (s->nfence < (int)(sizeof s->fence / sizeof *s->fence)) s->fence[s->nfence++] = s->n;
@@ -254,9 +309,20 @@ static void snap_add(Snap *s, uint64_t p, int depth) {
     }
 }
 static uint8_t *snap_list(uint64_t handle, Snap *s) {
+    bool pool = snap_pool_on();
+    pthread_mutex_lock(&snap_pool_lock);
+    size_t want = pool ? snap_hint : 0x10000;
+    pthread_mutex_unlock(&snap_pool_lock);
+    s->b = snap_buf_get(want, pool);
+    s->cap = snap_cap(s->b);
     snap_add(s, handle, 0);
-    s->b = realloc(s->b, s->n + sizeof(CmdRec));
-    if (!s->b) FATAL("vk: out of memory for a command list copy\n");
+    size_t need = s->n + sizeof(CmdRec);
+    if (need > s->cap) s->b = snap_buf_grow(s->b, s->cap = need);
+    if (pool) {  // (the next list: about this one's size)
+        pthread_mutex_lock(&snap_pool_lock);
+        snap_hint = need + need / 4;
+        pthread_mutex_unlock(&snap_pool_lock);
+    }
     memset(s->b + s->n, 0, sizeof(CmdRec));  // CMD_END
     ((CmdRec *)(s->b + s->n))->size = sizeof(CmdRec);
     return s->b;

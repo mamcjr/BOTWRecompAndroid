@@ -92,14 +92,14 @@ static void null_call(Cpu *c) {
 // With LARECOMP_CORE_LOCKS past core 0: an HLE call from the lifted game, counted as a host function (kernel.c
 // kernel_hle_enter), so a wait inside it takes the core's turn back only on the way out, with no host lock held.
 bool kernel_turns_past_core0(void);
-void kernel_hle_enter(void), kernel_hle_leave(void);
+void kernel_hle_enter(Cpu *c), kernel_hle_leave(Cpu *c);
 static void hle_counted(Cpu *c) {
     int i = (int)((c->pc - HLE_BASE) / 16);
     GuestFn f = hle_slots[i].fn;
     if (!f) unimpl_pc = c->pc, f = hle_unimplemented;
-    kernel_hle_enter();
+    kernel_hle_enter(c);
     f(c);
-    kernel_hle_leave();
+    kernel_hle_leave(c);
 }
 #endif
 
@@ -275,7 +275,7 @@ void rt_dispatch(Cpu *c) {
 }
 
 // The host function at an HLE address (native.c native_hle_c: the slots are code there)
-HostFn hle_slot_fn(uint64_t pc) {
+__attribute__((visibility("hidden"))) HostFn hle_slot_fn(uint64_t pc) {
     int i = (int)((pc - HLE_BASE) / 16);
     if (i < 0 || i >= hle_count) FATAL("[native] call to HLE slot %d of %d\n", i, hle_count);
     if (hle_slots[i].fn) return hle_slots[i].fn;
