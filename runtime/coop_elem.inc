@@ -218,7 +218,7 @@ static uint8_t celem_own_flags(uint64_t pa) {
 static struct {
     uint64_t born;           // fig[f].born the state belongs to
     uint64_t actor;
-    uint64_t fire_h, ice_h;  // effect handles (guest memory, 0x20 each)
+    uint64_t fire_h, ice_h, shock_h;  // effect handles (guest memory, 0x20 each)
     bool fire_shown, ice_shown, said_noset;
     uint8_t shock_was;
 } cel_av[FIGURES];
@@ -233,6 +233,7 @@ static void celem_avatar(Cpu *c, int f, const CoopState *rs) {
     if (cel_av[f].born != fig[f].born || cel_av[f].actor != actor) {  // (a new figure: the old one's effects went with it)
         if (cel_av[f].fire_h) memset((void *)(uintptr_t)cel_av[f].fire_h, 0, 0x20);
         if (cel_av[f].ice_h) memset((void *)(uintptr_t)cel_av[f].ice_h, 0, 0x20);
+        if (cel_av[f].shock_h) memset((void *)(uintptr_t)cel_av[f].shock_h, 0, 0x20);
         cel_av[f].fire_shown = cel_av[f].ice_shown = cel_av[f].said_noset = false, cel_av[f].shock_was = 0;
         cel_av[f].born = fig[f].born, cel_av[f].actor = actor;
     }
@@ -266,7 +267,12 @@ static void celem_avatar(Cpu *c, int f, const CoopState *rs) {
         cel_av[f].ice_shown = ice;
     }
     if (shock != (cel_av[f].shock_was != 0)) {
-        if (shock) avx_event(c, actor, "ElectricShock", 2);
+        cel_av_stop(c, &cel_av[f].shock_h);  // (the sparks go on until they are ended)
+        if (shock && !cel_av[f].shock_h) cel_av[f].shock_h = (uint64_t)(uintptr_t)hle_alloc(0x20);
+        if (shock && cel_av[f].shock_h) {
+            memset((void *)(uintptr_t)cel_av[f].shock_h, 0, 0x20);
+            avx_event_h(c, actor, "ElectricShock", 0, cel_av[f].shock_h);
+        }
         cel_av[f].shock_was = shock;
     }
 }
@@ -409,6 +415,7 @@ static void cel_forget(void) {  // (a load / an area change: its actors and effe
     for (int f = 0; f < FIGURES; f++) {
         if (cel_av[f].fire_h) memset((void *)(uintptr_t)cel_av[f].fire_h, 0, 0x20);
         if (cel_av[f].ice_h) memset((void *)(uintptr_t)cel_av[f].ice_h, 0, 0x20);
+        if (cel_av[f].shock_h) memset((void *)(uintptr_t)cel_av[f].shock_h, 0, 0x20);
         cel_av[f].born = cel_av[f].actor = 0, cel_av[f].fire_shown = cel_av[f].ice_shown = false, cel_av[f].shock_was = 0;
     }
 }

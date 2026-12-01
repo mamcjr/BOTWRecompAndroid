@@ -43,8 +43,12 @@ static bool lightning_code_ok(void) {  // (first instructions as 1.9.0 has them)
     return ok > 0;
 }
 static uint64_t lightning_args;  // guest scratch: the strike's position (reset on reboot)
-static struct { float pos[3]; uint64_t at_ns; } lightning_marks[LIGHTNING_REPLAYS];  // strikes told, and others' replayed here
+#define LIGHTNING_REPLAY_NS 5000000000ull
+static struct { float pos[3]; uint64_t at_ns; } lightning_marks[LIGHTNING_REPLAYS];  // others' strikes made here, until their element shows
 static int lightning_mark_next;
+#define LIGHTNING_ELEMENTS 32
+static struct { uint64_t el; float pos[3]; } lightning_els[LIGHTNING_ELEMENTS];      // the shock elements of the last frame
+static int lightning_els_n;
 static unsigned lightning_said;
 #define LIGHTNING_LOG(...) do { if (lightning_said < 200) lightning_said++, LOG(__VA_ARGS__); } while (0)
 
@@ -57,26 +61,37 @@ static bool lightning_weather(void) {
     uint8_t w = coop_net_is_host() ? weather_published : weather_followed;
     return w == 7 || w == 8;
 }
+static uint64_t lightning_chem(void) {  // the chemical system, or 0
+    uint64_t wm = world_mgr(), mgrs = wm ? LD64(wm + WORLD_SUBMGRS) : 0, env = in_window(mgrs) ? LD64(mgrs + 0x40) : 0;
+    uint64_t chem = in_window(env) && in_window(env + LIGHTNING_CHEM) ? LD64(env + LIGHTNING_CHEM) : 0;
+    return in_window(chem) && in_window(chem + 0x200) ? chem : 0;
+}
 static void lightning_mark(const float p[3], uint64_t now) {
     memcpy(lightning_marks[lightning_mark_next].pos, p, 12);
     lightning_marks[lightning_mark_next].at_ns = now;
     lightning_mark_next = (lightning_mark_next + 1) % LIGHTNING_REPLAYS;
 }
-static bool lightning_marked(const float p[3], uint64_t now) {  // (told already, or another player's struck here: within 5 m)
+static bool lightning_marked(const float p[3], uint64_t now, bool take) {  // another player's strike, made here a moment ago
     for (int i = 0; i < LIGHTNING_REPLAYS; i++)
-        if (lightning_marks[i].at_ns && now - lightning_marks[i].at_ns < 5000000000ull) {
+        if (lightning_marks[i].at_ns && now - lightning_marks[i].at_ns < LIGHTNING_REPLAY_NS) {
             float dx = p[0] - lightning_marks[i].pos[0], dy = p[1] - lightning_marks[i].pos[1];
             float dz = p[2] - lightning_marks[i].pos[2];
-            if (dx * dx + dy * dy + dz * dz < 25.0f) {
-                lightning_marks[i].at_ns = now;  // (its element is still there)
+            if (dx * dx + dy * dy + dz * dz < 4.0f) {
+                if (take) lightning_marks[i].at_ns = 0;
                 return true;
             }
         }
     return false;
 }
 static void lightning_found(const float p[3], uint64_t now) {
-    if (!isfinite(p[0]) || !isfinite(p[1]) || !isfinite(p[2]) || lightning_marked(p, now)) return;
-    lightning_mark(p, now);
+    if (!isfinite(p[0]) || !isfinite(p[1]) || !isfinite(p[2]) || lightning_marked(p, now, true)) return;
+    static struct { float pos[3]; uint64_t at_ns; } told[4];  // (a strike on a thing is found twice: as the target and as the element)
+    static int told_next;
+    for (int i = 0; i < 4; i++) {
+        float dx = p[0] - told[i].pos[0], dz = p[2] - told[i].pos[2];
+        if (told[i].at_ns && now - told[i].at_ns < 1000000000ull && dx * dx + dz * dz < 9.0f) return;
+    }
+    memcpy(told[told_next].pos, p, 12), told[told_next].at_ns = now, told_next = (told_next + 1) % 4;
     uint32_t here = cop_g.area, peers = coop_net_world_players(1.0);
     CoopLightning e = {.at_ns = now, .area = here, .pos = {p[0], p[1], p[2]}};
     if (!coop_lightning_ok(&e)) return;
@@ -95,18 +110,46 @@ static void lightning_found(const float p[3], uint64_t now) {
     LIGHTNING_LOG("[coop] lightning: our strike %.1f %.1f %.1f sent to %u\n", p[0], p[1], p[2], sent);
 }
 
+// The strike on a conducting thing (chemical system +0x1b0: its chemical; +0xd8 {u32 n, u32, ptr}: the conducting ones there are;
+// the target is dropped in the frame it is struck): told by its place, not waiting for a shock element (one was missed, 2026-12-01)
+#define A_CHEM_POS 0x70010f293cull  // (chemical) -> its position in s0..s2
+static struct { uint64_t t, since_ns; float pos[3]; } lightning_tgt;
+static void lightning_target(Cpu *c, uint64_t chem, uint64_t now) {
+    uint64_t t = LD64(chem + 0x1b0);
+    if (lightning_tgt.t && t != lightning_tgt.t) {
+        bool there = false;
+        uint32_t n = LD32(chem + 0xd8);
+        uint64_t p = LD64(chem + 0xe0);
+        for (uint32_t i = 0; n <= 4096 && in_window(p) && in_window(p + 8 * (uint64_t)n) && i < n && !there; i++) there = LD64(p + 8 * i) == lightning_tgt.t;
+        LIGHTNING_LOG("[coop] lightning: the target at %.1f %.1f %.1f is no more after %.1f s%s\n", lightning_tgt.pos[0], lightning_tgt.pos[1],
+                      lightning_tgt.pos[2], (now - lightning_tgt.since_ns) * 1e-9, there && !t ? ": struck" : "");
+        if (there && !t) lightning_found(lightning_tgt.pos, now);
+        lightning_tgt.t = 0;
+    }
+    if (!in_window(t) || !in_window(t + 0x1d0)) return;
+    if (!lightning_tgt.t) lightning_tgt.t = t, lightning_tgt.since_ns = now;
+    Cpu saved = *c;
+    c->x[0] = t;
+    guest_call(c, G(A_CHEM_POS));
+    for (int i = 0; i < 3; i++) memcpy(&lightning_tgt.pos[i], &c->v[i], 4);
+    *c = saved;
+}
+
 static void lightning_frame(Cpu *c) {
-    (void)c;
     if (!lightning_on() || !story_world() || !lightning_code_ok() || !lightning_weather()) return;
     uint64_t now = plat_now_ns();
     uint32_t here;
     if (!cop_gate(now, &here) || strcmp(cop_g.text, "MainField")) return;
     uint64_t wm = world_mgr();
     if (!wm || LD8(wm + WORLD_WEATHER_DEMO) || !coop_net_world_players(1.0)) return;
-    uint64_t mgrs = LD64(wm + WORLD_SUBMGRS), env = in_window(mgrs) ? LD64(mgrs + 0x40) : 0;
-    uint64_t chem = in_window(env) && in_window(env + LIGHTNING_CHEM) ? LD64(env + LIGHTNING_CHEM) : 0;
-    if (!in_window(chem) || !in_window(chem + 0x200)) return;
+    uint64_t chem = lightning_chem();
+    if (!chem) return;
+    lightning_target(c, chem, now);
     static const uint16_t lists[] = LIGHTNING_LISTS;
+    typeof(lightning_els) was;
+    int was_n = lightning_els_n;
+    memcpy(was, lightning_els, sizeof was);
+    lightning_els_n = 0;
     for (unsigned l = 0; l < sizeof lists / sizeof lists[0]; l++) {
         uint32_t n = LD32(chem + lists[l]);
         uint64_t p = LD64(chem + lists[l] + 8);
@@ -116,7 +159,14 @@ static void lightning_frame(Cpu *c) {
             if (!in_window(el) || !in_window(el + 0x60) || LD64(el) != G(LIGHTNING_SHOCK_VT)) continue;
             float pos[3];
             memcpy(pos, (const void *)(uintptr_t)(el + 0x50), 12);
-            lightning_found(pos, now);
+            bool here_already = false;  // (the same element is in more than one list)
+            for (int k = 0; k < lightning_els_n; k++) here_already |= lightning_els[k].el == el;
+            if (here_already || lightning_els_n == LIGHTNING_ELEMENTS) continue;
+            lightning_els[lightning_els_n].el = el;
+            memcpy(lightning_els[lightning_els_n++].pos, pos, 12);
+            bool old = false;
+            for (int k = 0; k < was_n; k++) old |= was[k].el == el && !memcmp(was[k].pos, pos, 12);
+            if (!old) lightning_found(pos, now);
         }
     }
 }
@@ -133,7 +183,7 @@ static void lightning_event(Cpu *c, uint16_t type, const uint8_t *data, int len)
     if (!pi || !wm || LD8(wm + WORLD_WEATHER_DEMO)) return;
     float me[3];
     memcpy(me, (const void *)(uintptr_t)(pi + PINFO_POS), 12);
-    if (!coop_lightning_ok(&e) || e.area != here || !lightning_near(e.pos, me) || lightning_marked(e.pos, now)) return;
+    if (!coop_lightning_ok(&e) || e.area != here || !lightning_near(e.pos, me) || lightning_marked(e.pos, now, false)) return;
     static uint64_t last_ns;  // (two a second at most)
     uint64_t mgrs = LD64(wm + WORLD_SUBMGRS), weather = in_window(mgrs) ? LD64(mgrs + 0x18) : 0;
     if (now - last_ns < 500000000ull || !in_window(weather)) return;
@@ -218,7 +268,8 @@ static void weather_hold_not_in_world(void) {
     if (whold.state == 1) whold.out = true;
 }
 static void lightning_reset(void) {
-    lightning_args = 0, lightning_mark_next = 0;
+    lightning_args = 0, lightning_mark_next = 0, lightning_els_n = 0;
+    memset(&lightning_tgt, 0, sizeof lightning_tgt);
     memset(lightning_marks, 0, sizeof lightning_marks);
     memset(&whold, 0, sizeof whold);
 }

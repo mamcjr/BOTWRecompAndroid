@@ -70,7 +70,7 @@
 #define AVX_AIM_SIDE_MAX 45.0f
 #define AVX_HURT_NS 800000000ull  // (24 frames at the game's 30 fps)
 #define AVX_EAT_KIND 62           // (UseItemSelector's AS input kind)
-#define AVX_HANDLES 6             // (effect handles of 0x20 bytes per figure: champion 0..3, one-shot 4, spin 5)
+#define AVX_HANDLES 7             // (effect handles of 0x20 bytes per figure: champion 0..3, one-shot 4, spin 5, shock 6)
 #define AVX_EAR_ROWS 160
 
 static bool avx_sw(const char *env, int *cache) {  // (on unless "=0", read once)
@@ -1016,7 +1016,12 @@ static void avx_status_frame(AvCtx *x, AvFig *a) {
     if (now == a->ss_was) return;
     bool ok = true;
     const char *what = "";
-    if (now == 1) what = "ElectricShock", ok = avx_event(x->c, x->actor, "ElectricShock", 2);
+    uint64_t sh = avx_handle(x->f, 6);
+    if (sh && a->ss_was == 1) avx_kill(x->c, sh);  // (the sparks go on until they are ended: they stayed on the figure, two phones, 2026-12-01)
+    if (now == 1) {
+        what = "ElectricShock", ok = avx_event(x->c, x->actor, "ElectricShock", sh ? 1 : 2);
+        if (sh) memset((void *)(uintptr_t)sh, 0, 0x20), ok |= avx_event_h(x->c, x->actor, "ElectricShock", 0, sh);
+    }
     if (now == 2) what = "FrozenStart", ok = avx_event(x->c, x->actor, "FrozenStart", 1);
     if (now == 3 || (a->ss_was == 2 && now == 0)) what = "Frozen_End", ok = avx_event(x->c, x->actor, "Frozen_End", 2);
     static unsigned said;

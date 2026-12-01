@@ -25,7 +25,7 @@
 extern "C" {
 #endif
 
-#define COOP_OVERLAY_VERSION "android-p7-1"  // (p7-1: the effect emitters Dm_CoopFxBomb / Dm_CoopFxBeam, the arrows' and bombs' effect sets, the weapons' own AS lists (coop_weapon_as.txt), the weapons without a mainModel; p6-1: the collision bodies Dm_CoopBody and Dm_CoopHorseBody; p4-1: horse puppets Dm_CoopH_*, projectile / prop puppets, weapon and enemy power tables; p5-1: held items; p5-2: the other mounts, the ears table, effect and sound sets on the avatar and the weapons)
+#define COOP_OVERLAY_VERSION "android-p7-2"  // (p7-2: the emitter Dm_CoopFxSign (the sparks before lightning); p7-1: the effect emitters Dm_CoopFxBomb / Dm_CoopFxBeam, the arrows' and bombs' effect sets, the weapons' own AS lists (coop_weapon_as.txt), the weapons without a mainModel; p6-1: the collision bodies Dm_CoopBody and Dm_CoopHorseBody; p4-1: horse puppets Dm_CoopH_*, projectile / prop puppets, weapon and enemy power tables; p5-1: held items; p5-2: the other mounts, the ears table, effect and sound sets on the avatar and the weapons)
 
 // Reads one RomFS file by path ("Pack/TitleBG.pack"); returns malloc'd bytes (*n) or NULL.
 typedef uint8_t *(*CoopRomRead)(void *ud, const char *path, size_t *n);

@@ -625,8 +625,8 @@ int main(int argc, char **argv) {
         char *gtxt = gear ? realloc(gear, gn + 1) : NULL;  // (NUL-terminated: the lines are searched as strings)
         if (gtxt) gtxt[gn] = 0;
         // (1)
-        static const char *const fxn[][3] = {{"Dm_CoopFxBomb", "Bomb", "RemoteBomb"}, {"Dm_CoopFxBeam", "PlayerBeam", "PlayerBeam"}};
-        for (int k = 0; k < 2; k++) {
+        static const char *const fxn[][3] = {{"Dm_CoopFxBomb", "Bomb", "RemoteBomb"}, {"Dm_CoopFxBeam", "PlayerBeam", "PlayerBeam"}, {"Dm_CoopFxSign", "Chemical", "Chemical"}};
+        for (int k = 0; k < 3; k++) {
             uint8_t *fr = NULL;
             SarcArchive fp = {0};
             bool fo = open_pack(out, "romfs", fxn[k][0], &fr, &fp);

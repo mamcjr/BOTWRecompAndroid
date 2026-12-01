@@ -776,7 +776,7 @@ static bool make_actorinfo(Err *e, const uint8_t *src, size_t n, Puppet **list_o
         }
     }
     {  // the effect emitters (the bomb's and the Guardian beam's effect sets): no model, no physics, only an elink / slink
-        static const char *const fxs[][3] = {{"Dm_CoopFxBeam", "PlayerBeam", "PlayerBeam"}, {"Dm_CoopFxBomb", "Bomb", "RemoteBomb"}};
+        static const char *const fxs[][3] = {{"Dm_CoopFxBeam", "PlayerBeam", "PlayerBeam"}, {"Dm_CoopFxBomb", "Bomb", "RemoteBomb"}, {"Dm_CoopFxSign", "Chemical", "Chemical"}};
         for (size_t k = 0; k < sizeof fxs / sizeof fxs[0]; k++) {
             Puppet *np_ = puppet_push(&list, &cnt, &cap);
             if (!np_) { fail(e, "out of memory"); goto done; }

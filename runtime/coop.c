@@ -708,6 +708,8 @@ static void gear_seen(uint64_t a, const char *name) {
 
 // (sender, every frame) our Link's bones, the gear scan twice a second, each piece's bone and matrix relative to it
 static uint8_t glow_read(const char *weapon, uint64_t actor);  // (coop_glow.inc)
+static uint8_t sign_read(Cpu *c, int k, uint64_t actor);       // (coop_sign.inc)
+static void sign_gear(int f, int k, uint8_t v);
 static void gear_read(Cpu *c, uint64_t pa, CoopState *s) {
     for (int b = 1; b < COOP_BONE_COUNT; b++) bone_have[b] = bone_matrix(c, pa, bone_names[b], bone_now[b]);
     if (net_frames % 15 == 2) {
@@ -757,6 +759,7 @@ static void gear_read(Cpu *c, uint64_t pa, CoopState *s) {
         snprintf(g->name, sizeof g->name, "%s", held[k].name);
         g->bone = (uint8_t)b;
         if (!strncmp(g->name, "Weapon_", 7)) g->pad[0] = glow_read(g->name, held[k].actor);  // (its glow: coop_glow.inc)
+        if (!strncmp(g->name, "Weapon_", 7)) g->pad[1] = sign_read(c, k, held[k].actor);  // (the sparks before lightning: coop_sign.inc)
         mtx_mul(inv, m, g->rel);
     }
 }
@@ -919,6 +922,7 @@ static void gear_frame(Cpu *c, int f, const CoopState *r, uint64_t pinfo) {
         memcpy((void *)(uintptr_t)(p->o.actor + ACTOR_MTX), w, 48);
         memcpy((void *)(uintptr_t)(p->o.actor + ACTOR_MTX2), w, 48);
         glow_frame(c, f, k, p->o.actor, nm, g->pad[0], p->frames);
+        sign_gear(f, k, g->pad[1]);
     }
 }
 
@@ -1212,6 +1216,7 @@ static void figure_animate(Cpu *c, int f, bool resync) {
 #include "coop_dish.inc"
 #include "coop_avatar.inc"
 #include "coop_entry.inc"
+#include "coop_sign.inc"
 #include "coop_beams.inc"
 #include "coop_elem.inc"
 #include "coop_ragdoll.inc"
@@ -1278,6 +1283,7 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     uint32_t players = coop_net_players(3.0);
     bool hold = revive_holding();
     entry_frame(c, pa);
+    sign_frame(c, pinfo);
     for (int i = 0; i < FIGURES; i++) {  // (figures whose player left, went elsewhere or is silent: removed)
         if (fig[i].pid < 0) continue;
         CoopState r;
@@ -1425,7 +1431,7 @@ void rt_coop_frame(Cpu *c) {
         drops_not_in_world(), story_not_in_world(), avx_not_in_world(), gbm_not_in_world(), cel_not_in_world();
         trees_not_in_world(), grass_not_in_world(), cfire_not_in_world(), gusts_not_in_world();
         beast_not_in_world(), gyro_not_in_world(), weather_hold_not_in_world();
-        stasisfoe_not_in_world(), flame_not_in_world(), pvp_not_in_world(), entry_not_in_world();
+        stasisfoe_not_in_world(), flame_not_in_world(), pvp_not_in_world(), entry_not_in_world(), sign_not_in_world();
         at_not_in_world(), ragdoll_not_in_world(), stasisfx_not_in_world(), avsnd_not_in_world(), mounts_not_in_world(), evanim_not_in_world(), tint_not_in_world();
         ccol_park_all(c, pinfo), ccol_not_in_world();
         if (coop_net_on()) coop_net_set_hour(-1);
@@ -1456,6 +1462,6 @@ RT_ON_RESET(coop_reset) {
     drops_reset(), story_reset(), avx_reset(), gbm_reset(), cel_reset();
     trees_reset(), grass_reset(), cfire_reset(), gusts_reset();
     beast_reset(), castle_reset(), gyro_reset(), lightning_reset();
-    stasisfoe_reset(), flame_reset(), pvp_reset(), entry_reset();
+    stasisfoe_reset(), flame_reset(), pvp_reset(), entry_reset(), memset(entry_gone_h, 0, sizeof entry_gone_h), sign_reset();
     at_reset(), ragdoll_reset(), stasisfx_reset(), avsnd_reset(), mounts_reset(), evanim_reset(), tint_reset();
 }

@@ -17,14 +17,15 @@
 #define ENTRY_WAIT_NS 6000000000ull
 #define ENTRY_STEADY_NS 600000000ull
 #define ENTRY_FORM_NS 3000000000ull  // (the threads come down for ~3 s before the body)
-#define ENTRY_GONE_NS 1800000000ull
-#define ENTRY_GONE_BODY_NS 1000000000ull // the body goes this long after the effect of a leave begins
+#define ENTRY_GONE_NS 800000000ull       // the effect of a leave is ended then, it fades ~1 s more (left alone it went on for ~4 s: the user, 2026-12-01)
+#define ENTRY_GONE_BODY_NS 450000000ull  // the body goes this long after it begins
 #define ENTRY_SILENT_S 1.2             // nothing heard of a player for this long: it leaves
 #define ENTRY_SETTLE_NS 5000000000ull
 #define ENTRY_NEAR_M 80.0f
 #define ENTRY_JUMP_M 40.0f  // a figure that moves this far between two states has travelled
 
 static struct { uint64_t since_ns, gone_ns, steady_ns, form_ns; bool parked; uint8_t fire; float last[3]; bool have_last; } entry_fig[FIGURES];
+static uint64_t entry_gone_h[FIGURES];  // the handle of a leave's effect (guest memory, 0x20 each)
 static uint64_t entry_world_ns;  // our world is up since
 static bool entry_local;         // our own Link's arrival effect is due
 
@@ -43,7 +44,11 @@ static void entry_reset(void) {
     memset(entry_fig, 0, sizeof entry_fig);
     entry_world_ns = 0, entry_local = false;
 }
-static void entry_not_in_world(void) { entry_reset(); }
+static void entry_not_in_world(void) {
+    entry_reset();
+    for (int f = 0; f < FIGURES; f++)
+        if (entry_gone_h[f]) memset((void *)(uintptr_t)entry_gone_h[f], 0, 0x20);
+}
 static void entry_body(Cpu *c, uint64_t actor, bool visible) {  // (every hideable material group of Link's model)
     uint64_t model = in_window(actor) ? LD64(actor + ACTOR_MODEL) : 0;
     if (!in_window(model)) return;
@@ -54,8 +59,9 @@ static void entry_body(Cpu *c, uint64_t actor, bool visible) {  // (every hideab
 }
 static void entry_mine(void) { entry_local = true; }  // (coop_looks.inc: our Link was put beside another player)
 
-static void entry_fire(Cpu *c, uint64_t actor, const char *key, const char *who, int pid) {
-    bool ok = avx_event(c, actor, key, 2);
+static void entry_fire(Cpu *c, uint64_t actor, const char *key, const char *who, int pid, uint64_t handle) {
+    bool ok = avx_event(c, actor, key, handle ? 1 : 2);
+    if (handle) memset((void *)(uintptr_t)handle, 0, 0x20), ok |= avx_event_h(c, actor, key, 0, handle);
     static unsigned said;
     if (said++ < 40) LOG("[coop] entry: %s %d %s%s\n", who, pid, !strcmp(key, ENTRY_APPEAR) ? "arrives" : "leaves", ok ? "" : " (no effect set)");
 }
@@ -66,7 +72,7 @@ static void entry_frame(Cpu *c, uint64_t pa) {
     if (!entry_world_ns) entry_world_ns = now;
     if (entry_local && in_window(pa) && !load_on) {
         entry_local = false;
-        if (entry_on()) entry_fire(c, pa, ENTRY_APPEAR, "our Link, player", coop_net_my_id());
+        if (entry_on()) entry_fire(c, pa, ENTRY_APPEAR, "our Link, player", coop_net_my_id(), 0);
     }
 }
 // Figure f's actor was just made
@@ -101,7 +107,7 @@ static void entry_lower(uint64_t a) {
 // After the figure, its clothes and gear were placed and animated
 static void entry_effect(Cpu *c, int f, uint64_t pinfo) {
     if (!fig[f].o.actor) return;
-    if (entry_fig[f].fire && !--entry_fig[f].fire) entry_fire(c, fig[f].o.actor, ENTRY_APPEAR, "player", fig[f].pid);
+    if (entry_fig[f].fire && !--entry_fig[f].fire) entry_fire(c, fig[f].o.actor, ENTRY_APPEAR, "player", fig[f].pid, 0);
     if (!entry_fig[f].form_ns) return;
     bool forming = plat_now_ns() - entry_fig[f].form_ns < ENTRY_FORM_NS;
     entry_body(c, fig[f].o.actor, !forming);
@@ -126,7 +132,8 @@ static bool entry_leaving(Cpu *c, int f, uint64_t pinfo, const float me[3]) {
     if (!entry_fig[f].gone_ns) {
         if (entry_fig[f].parked || !entry_settled(now) || !entry_near(fig[f].pos, me)) return false;
         entry_fig[f].gone_ns = now;
-        entry_fire(c, fig[f].o.actor, ENTRY_VANISH, "player", fig[f].pid);
+        if (!entry_gone_h[f]) entry_gone_h[f] = (uint64_t)(uintptr_t)hle_alloc(0x20);
+        entry_fire(c, fig[f].o.actor, ENTRY_VANISH, "player", fig[f].pid, entry_gone_h[f]);
     }
     if (now - entry_fig[f].gone_ns > ENTRY_GONE_BODY_NS) {
         entry_body(c, fig[f].o.actor, false);
@@ -135,5 +142,7 @@ static bool entry_leaving(Cpu *c, int f, uint64_t pinfo, const float me[3]) {
         for (int k = 0; k < COOP_GEAR_COUNT; k++)
             if (owned_alive(&fig[f].gear[k].o, pinfo)) entry_sink(fig[f].gear[k].o.actor, fig[f].pos[1]);
     }
-    return now - entry_fig[f].gone_ns < ENTRY_GONE_NS;
+    if (now - entry_fig[f].gone_ns < ENTRY_GONE_NS) return true;
+    avx_kill(c, entry_gone_h[f]);
+    return false;
 }

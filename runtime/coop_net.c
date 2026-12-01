@@ -50,7 +50,7 @@ typedef int CoopSocket;
 #include "rt.h"
 
 #define COOP_MAGIC 0x4f435753u  // "SWCO"
-#define COOP_VERSION 102 // 102: reliable event COOP_EV_THROW_FLY 39 (thrown weapons and sword beams in flight), arrow STOP reasons, gear pad[0] (weapon glow); 101: held items' scale (in the name's last 4 bytes); 4: session identity and reciprocal acknowledgement; 5: enemy positions; 6: enemy AS; 7: body pos+rot;
+#define COOP_VERSION 103 // 103: COOP_EV_LIGHTNING from every player, gear pad[1] (the sparks before lightning); 102: reliable event COOP_EV_THROW_FLY 39 (thrown weapons and sword beams in flight), arrow STOP reasons, gear pad[0] (weapon glow); 101: held items' scale (in the name's last 4 bytes); 4: session identity and reciprocal acknowledgement; 5: enemy positions; 6: enemy AS; 7: body pos+rot;
                         // 8: sword attack anims; 9: enemy ownership flags; 10: hour of day;
                         // 11: weapon name in the state packet; 12: run-time enemies (names), reliable events;
                         // 13: world events carry their area; 14: shared physics objects (branch coop) / the avatar's
@@ -3235,8 +3235,17 @@ static void handle_datagram(const unsigned char *wire, int n, struct sockaddr_in
     }
 }
 
+#ifdef __ANDROID__
+bool nvn_background_paused(void) __attribute__((weak));  // (not in tools/coop_bot.c's build)
+#endif
 static void send_local(uint32_t *seq) {
     pthread_mutex_lock(&lock);
+#ifdef __ANDROID__
+    // The app in the background (the game stands still, this thread goes on): our Link leaves the others' games at once, as
+    // when it leaves the world. Before, it stood there until Android froze us, 8 s on an S23 (two phones, 2026-12-01). The
+    // game's next frame sets the state again.
+    if (nvn_background_paused && nvn_background_paused()) local.area = 0, local.flags &= ~COOP_FLAG_IN_WORLD;
+#endif
     CoopPacket p = {0};
     p.magic = COOP_MAGIC; p.version = COOP_VERSION; p.flags = local.flags; p.anim = local.anim; p.anim_seq = local.anim_seq;
     p.anim_upper = local.anim_upper; p.anim_upper_seq = local.anim_upper_seq; p.face = local.face; p.seq = ++*seq;
