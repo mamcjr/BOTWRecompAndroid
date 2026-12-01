@@ -1126,6 +1126,7 @@ static void figure_animate(Cpu *c, int f, bool resync) {
 }
 
 // name tags, the map arrows, the death rule (runtime/coop_looks.inc, coop_map.inc; drawn by ui/coop_draw.mm)
+#include "coop_anim.inc"
 #include "coop_looks.inc"
 #include "coop_map.inc"
 #include "coop_world.inc"
@@ -1191,6 +1192,7 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     stasisfx_publish(c, &s);
     stasisfoe_publish(c, &s);
     flame_publish(c, &s);
+    canim_publish(pa, p, &s);  // (coop_anim.inc: what our Link is doing)
     coop_net_set_local(&s);
     astree_send(pinfo);
     rg_publish(c, pinfo);
