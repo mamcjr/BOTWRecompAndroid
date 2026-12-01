@@ -665,6 +665,25 @@ static int nearest_bone(const float m[12], float *dist) {
     return best;
 }
 
+// (gear k) A weapon, shield or bow that is not on the back (stowed, they are within 0.25 m of a Pod bone or the chest) and not
+// right on a hand either: the nearer hand. A Guardian sword held back for a charged attack was on no bone and not sent: the
+// other players saw an empty hand (the user, 2026-12-01)
+#define GEAR_STOWED_M 0.3f
+#define GEAR_HAND_M 0.8f
+static int gear_bone(int k, const float m[12], float *dist) {
+    int best = nearest_bone(m, dist);
+    if (k > COOP_GEAR_BOW || best == COOP_BONE_WEAPON_R || best == COOP_BONE_WEAPON_L || *dist < GEAR_STOWED_M) return best;
+    float near = GEAR_HAND_M;
+    for (int b = COOP_BONE_WEAPON_R; b <= COOP_BONE_WEAPON_L; b++) {
+        if (!bone_have[b]) continue;
+        float dx = m[3] - bone_now[b][3], dy = m[7] - bone_now[b][7], dz = m[11] - bone_now[b][11];
+        float d = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (d < near) near = d, best = b;
+    }
+    if (near < GEAR_HAND_M) *dist = near;
+    return best;
+}
+
 // Every live actor (game thread): fn(actor, name) for those `want` keeps
 static void walk_actors(Cpu *c, uint64_t pa, int (*want)(const char *), void (*fn)(uint64_t, const char *)) {
     uint64_t start = in_window(pa) ? LD64(pa + PROC_UNIT) : 0;
@@ -699,8 +718,9 @@ static void gear_seen(uint64_t a, const char *name) {
     int k = gear_kind(name);
     float m[12], d;
     memcpy(m, (void *)(uintptr_t)(a + ACTOR_MTX), sizeof m);
-    nearest_bone(m, &d);
-    if (k < 0 || d >= held_find[k].best) return;
+    if (k < 0) return;
+    gear_bone(k, m, &d);
+    if (d >= held_find[k].best) return;
     Held *h = &held_find[k];
     h->best = d, h->actor = a, h->unit = LD64(a + PROC_UNIT), h->id = LD32(a + PROC_ID);
     snprintf(h->name, sizeof h->name, "%s", name);
@@ -726,7 +746,7 @@ static void gear_read(Cpu *c, uint64_t pa, CoopState *s) {
         if (!held[k].name[0] || !held_alive(&held[k])) continue;
         float m[12], d, inv[12];
         memcpy(m, (void *)(uintptr_t)(held[k].actor + ACTOR_MTX), sizeof m);
-        int b = nearest_bone(m, &d);
+        int b = gear_bone(k, m, &d);
         if (b == COOP_BONE_NONE || d > gear_near_m(k) * 1.5f) continue;
         // keep the bone it had unless another is clearly nearer (the Slate on the hip flipped Spine_2 / Pod_B at
         // 0.33 / 0.35 m several times a second, 2026-11-28; upstream does the same)
