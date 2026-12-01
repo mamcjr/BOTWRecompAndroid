@@ -253,7 +253,8 @@ static void spawned_owner(Cpu *c, Enemy *e, uint64_t now) {
         bool fights = !e->animal || animal_fights(e->name);
         if (fights && as[0] && (battle_as(as) || !strncmp(e->name, "Enemy_Chuchu_", 13) || !strncmp(e->name, "Enemy_Keese", 11))) e->fight_ns = now;
         if (fights && e->fight_ns && now - e->fight_ns < FIGHT_NS && own < OWNER_FAR) {
-            if (fight_handover(e, now, own, other, e->guest_runs, can, as)) e->guest_runs = !e->guest_runs;
+            bool host = coop_net_is_host();
+            if (fight_handover(e, now, host ? dm : dp, host ? dp : dm, host ? e->guest_runs : !e->guest_runs, can, as)) e->guest_runs = !e->guest_runs;
         } else if (now - e->owner_ns > OWNER_HOLD_NS && can && other + OWNER_MARGIN < own) {
             e->guest_runs = !e->guest_runs;
         }

@@ -173,9 +173,30 @@ static void cel_link_apply(Cpu *c, uint64_t pa, unsigned i) {
         if (kind == CEL_ICE) cel_ice_release(status);
     }
 }
-// The statuses we started that are still on, as state flags (net_frame, with the state packet); the end is polled here
-static uint8_t celem_link_flags(uint64_t pa) {
-    if (!cel_link_on() || !cel_link.owned || !cel_link_code_ok()) return 0;
+// The statuses of our Link, as state flags (net_frame, with the state packet): those the game started itself too (the heat of a
+// Divine Beast, a fire he walked into, a frozen lake: the user missed the flames on the other phone, 2026-12-01), and his body
+// burning (its chemical state, polled 4 times a second); the end of those we started is polled here
+static uint8_t celem_own_flags(uint64_t pa);
+static uint8_t celem_link_flags(Cpu *c, uint64_t pa) {
+    if (!cel_link_on() || !cel_link_code_ok()) return 0;
+    static uint64_t next_ns;
+    static bool burns;
+    uint64_t now = plat_now_ns(), st = cel_link_status(pa);
+    uint8_t flags = celem_own_flags(pa);
+    unsigned active = st ? (LD16(st + 8) >> CEL_FIRST) & ((1u << CEL_COUNT) - 1) : 0;
+    for (unsigned i = 0; i < CEL_COUNT; i++)
+        if (active & (1u << i)) flags |= cel_link_flag[i];
+    if (now >= next_ns) {
+        next_ns = now + 250000000ull;
+        bool was = burns;
+        burns = in_window(pa) && !load_on && cfire_code_ok() && cfire_burning(cfire_chem(c, pa));
+        if (burns != was) LOG("[coop] elem: our Link's body %s\n", burns ? "burns" : "burns no more");
+    }
+    if (burns) flags |= COOP_FLAG_LINK_FIRE;
+    return flags;
+}
+static uint8_t celem_own_flags(uint64_t pa) {
+    if (!cel_link.owned) return 0;
     uint64_t status = pa == cel_link.player ? cel_link_status(pa) : 0;
     uint8_t flags = 0;
     if (!status || LD32(pa + PROC_ID) != cel_link.unit_id) {

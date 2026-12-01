@@ -104,7 +104,15 @@ static void load_frame(void) {
     static bool away;
     uint64_t now = plat_now_ns();
     uint32_t loads = fs_save_loads();
-    if (loads != load_count) {
+    // (read while we had no world - the title screen: this world is that save's, up since our first frame. Taken for a load, it
+    // held everything for LOAD_NONE_NS at the start: the arrival effect, the enemies, the townspeople: two phones, 2026-12-01)
+    static uint64_t frame_ns;
+    bool fresh = !frame_ns || now - frame_ns > 1500000000ull;
+    frame_ns = now;
+    if (loads != load_count && fresh && !load_on) {
+        LOG("[coop] load: the save was read before this world\n");
+        load_count = loads;
+    } else if (loads != load_count) {
         LOG("[coop] load: the game reads a save\n");
         load_count = loads, load_on = true, read_ns = now, back_ns = 0, away = false;
     }

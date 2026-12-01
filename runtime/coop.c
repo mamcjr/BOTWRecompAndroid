@@ -1251,7 +1251,7 @@ static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     if (in_window(pa) && !getenv("LARECOMP_COOP_NO_GEAR")) gear_read(c, pa, &s), at_slate_gear(&s);
     runes_publish(&s);
     if (in_window(pa)) avx_publish(c, pa, &s);
-    s.flags |= celem_link_flags(pa);  // (coop_elem.inc: our Link's status for the others)
+    s.flags |= celem_link_flags(c, pa);  // (coop_elem.inc: our Link's status for the others)
     stasisfx_publish(c, &s);
     stasisfoe_publish(c, &s);
     flame_publish(c, &s);

@@ -52,12 +52,11 @@
 #define OWNER_MARGIN 6.0f                  // the guest takes an enemy when its Link is this much nearer than the host's
 #define OWNER_HOLD_NS 3000000000ull        // at most one hand-over per this
 #define FIGHTSWAP_NEAR 20.0f                // in a fight: the other player this near the enemy, and ...
-#define FIGHTSWAP_MARGIN 2.5f              // ... this much nearer than the one whose game runs it, for FIGHTSWAP_NS
+#define FIGHTSWAP_MARGIN 3.5f              // ... this much nearer than the one whose game runs it, for FIGHTSWAP_NS
 #define FIGHTSWAP_NS 700000000ull
 #define FIGHTSWAP_HOLD_NS 2500000000ull
 #define FIGHTSWAP_HIT_NS 4000000000ull     // the player who hit it last (within this) counts as the nearer one
-#define FIGHTSWAP_TURN_M 8.0f
-#define FIGHTSWAP_TURN_NS 7000000000ull
+#define FIGHTSWAP_TIE 1.5f                 // less than this between the two: the host's
 #define FIGHTSWAP_ACT_NS 3000000000ull     // it waits for the end of an attack at most this long
 #define FIGHT_HIT_NS 10000000000ull        // a hit this recent: taken over mid-fight
 #define OWNER_FAR 40.0f                    // in a fight, a distance hand-over only when its runner's player is this far
@@ -548,20 +547,20 @@ static int enemy_pick_guest(Enemy *e, uint32_t worlds, uint64_t now) {
     return want;
 }
 
-// In a fight: should it change hands now? own / other: how far the player of the game running it and the other one are from it;
-// given: the other side runs it already; can: it could be handed over (it has a position to send). Counts the waiting itself.
-static bool fight_handover(Enemy *e, uint64_t now, float own, float other, bool given, bool can, const char *as) {
-    // (whom it attacks is whose game runs it: the AI puts its own Link back as its target at once, so pointing it at
-    // a figure - coop_target.inc - did not turn it: two phones, 2026-12-01, "they attack with their backs to us")
-    uint64_t hh = e->hurt_ns, gh = e->peer_hit_ns;  // (our player's last hit on it, the other's)
-    uint64_t ownhit = given ? gh : hh, otherhit = given ? hh : gh;
-    bool hit = otherhit && now - otherhit < FIGHTSWAP_HIT_NS && otherhit > ownhit && other < own + 6.0f;
-    bool kept = ownhit && now - ownhit < FIGHTSWAP_HIT_NS && ownhit > otherhit && own < other + 6.0f;
-    // both players close: it takes turns (the reference's "bored"), or it stood with its back to one of them for good
-    if (!e->owner_ns) e->owner_ns = now;
-    bool bored = other < FIGHTSWAP_TURN_M && other < own + 2.0f && now - e->owner_ns > FIGHTSWAP_TURN_NS + (e->hash % 5) * 1000000000ull;
-    bool want = !kept && other < FIGHTSWAP_NEAR && (hit || bored || other + FIGHTSWAP_MARGIN < own);
+// In a fight: should it change hands now? dh / dg: how far the host's player and the guest's are from it; guest_runs: whose game
+// runs it; can: it could be handed over (it has a position to send). Counts the waiting itself. Whom it attacks is whose game
+// runs it: the AI puts its own Link back as its target at once, so pointing it at a figure - coop_target.inc - did not turn it
+// (two phones, 2026-12-01). About as near to both (FIGHTSWAP_TIE): the host's. With turns (it went back and forth every few
+// seconds) an enemy between two players went in circles and attacked nobody (the user, the same day).
+static bool fight_handover(Enemy *e, uint64_t now, float dh, float dg, bool guest_runs, bool can, const char *as) {
+    bool host = coop_net_is_host();
+    uint64_t hh = host ? e->hurt_ns : e->peer_hit_ns, gh = host ? e->peer_hit_ns : e->hurt_ns;  // (the host's last hit on it, the guest's)
+    bool hhit = hh && now - hh < FIGHTSWAP_HIT_NS && hh > gh, ghit = gh && now - gh < FIGHTSWAP_HIT_NS && gh > hh;
+    bool to_guest = dg < FIGHTSWAP_NEAR && !hhit && (dg + FIGHTSWAP_MARGIN < dh || (ghit && dg + FIGHTSWAP_TIE < dh));
+    bool to_host = dh < FIGHTSWAP_NEAR && !to_guest && (dh < dg + FIGHTSWAP_TIE || (hhit && dh < dg + 6.0f));
+    bool want = guest_runs ? to_host : to_guest;
     bool act = committed_as(as) && e->swap_ns && now - e->swap_ns < FIGHTSWAP_ACT_NS;
+    if (!e->owner_ns) e->owner_ns = now;
     if (!want || !can) {
         e->swap_ns = 0;
     } else if (!e->swap_ns) {
@@ -625,11 +624,10 @@ static void enemy_owner(Cpu *c, Enemy *e, uint64_t now) {
         if (battle_as(as) && (!e->animal || animal_fights(e->name))) e->fight_ns = now;
         bool fighting = e->fight_ns && now - e->fight_ns < FIGHT_NS && (e->guest_runs ? dg : dh) < OWNER_FAR;
         if (fighting && !env_off_once("LARECOMP_COOP_NO_FIGHTSWAP", &fightswap)) {
-            float own = e->guest_runs ? dg : dh, other = e->guest_runs ? dh : dg;
-            if (fight_handover(e, now, own, other, e->guest_runs, e->guest_runs || body, as)) {
+            if (fight_handover(e, now, dh, dg, e->guest_runs, e->guest_runs || body, as)) {
                 e->guest_runs = !e->guest_runs;
-                LOG("[coop] enemy %s %u: in a fight, the %s is the nearer player (%.1f m vs %.1f m): hand-over\n", e->name,
-                    e->hash, e->guest_runs ? "guest" : "host", other, own);
+                LOG("[coop] enemy %s %u: in a fight, the %s is the one it goes for (host %.1f m, guest %.1f m): hand-over\n", e->name,
+                    e->hash, e->guest_runs ? "guest" : "host", dh, dg);
             }
         }
         if (!fighting && now - e->owner_ns > OWNER_HOLD_NS) {

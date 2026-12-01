@@ -17,8 +17,8 @@
 #define ENTRY_WAIT_NS 6000000000ull
 #define ENTRY_STEADY_NS 600000000ull
 #define ENTRY_FORM_NS 3000000000ull  // (the threads come down for ~3 s before the body)
-#define ENTRY_GONE_NS 1500000000ull
-#define ENTRY_GONE_BODY_NS 500000000ull  // the body goes this long after the effect of a leave begins
+#define ENTRY_GONE_NS 1800000000ull
+#define ENTRY_GONE_BODY_NS 1000000000ull // the body goes this long after the effect of a leave begins
 #define ENTRY_SILENT_S 1.2             // nothing heard of a player for this long: it leaves
 #define ENTRY_SETTLE_NS 5000000000ull
 #define ENTRY_NEAR_M 80.0f
