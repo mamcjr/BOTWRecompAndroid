@@ -52,6 +52,8 @@ struct KThread {
     bool core0_evicted;    // atomic request to reconcile core ownership at the next guest safe point
     int lock_core;         // (core0_held) whose turn it holds: 0, or 1-3 with LARECOMP_CORE_LOCKS
     KThread *core0_next;   // a core's runnable queue (c0_m)
+    int hle_depth;         // kernel.c kernel_hle_enter: host functions the game has called and not returned from
+    bool turn_owed;        // ... and a wait ended inside one: its core's turn is taken back on the way out
 #endif
 };
 
