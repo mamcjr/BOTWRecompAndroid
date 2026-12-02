@@ -60,6 +60,7 @@ typedef VkSpan CbwinSpan;
 static const uint64_t hud_scene_shader = 0x058188a1db3e22e9ull;
 static const uint64_t hud_final_shader = 0x90b79e85a3d120e3ull;
 static bool hud_frame_enabled;
+static uint64_t hud_unmapped_store_seq;
 static void hud_frame_begin(void);
 static void hud_capture_reset(void);
 static bool hud_capture_tracking(void);
@@ -7310,6 +7311,15 @@ static void vc_mark_sbufs(int stage) {
     }
 }
 
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+static void hud_note_unmapped_store(const ShaderInfo *shader) {
+    // Direct-heap code, including cached shaders, may omit the explicit store bit. Track its sequence even
+    // with separation disabled so a later mode switch can safely inspect coherent geometry.
+    if (!shader->uses_gmem_store && botw_hud_stage_may_store(shader->uses_gmem, shader->uses_gmem_map, false))
+        hud_unmapped_store_seq = vk_pending_seq();
+}
+#endif
+
 static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
     if (vc_on < 0) {
         const char *e = getenv("LARECOMP_VK_VCACHE");
@@ -8094,6 +8104,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->p.layout, 0, 1, &ds, 0, NULL);
     vkCmdDispatch(cb, gx, gy, gz);
 #if defined(__ANDROID__) && defined(BOTW_LSFG)
+    hud_note_unmapped_store(cp->si);
     hud_note_image_writes(cp->si, 5);
 #endif
 #ifdef __ANDROID__
@@ -9087,6 +9098,10 @@ static void draw_(CmdRec *r, bool indexed) {
     }
     if (pr->vi->uses_gmem_store) vc_mark_sbufs(0), note_gmem_store(0);
     if (pr->fi->uses_gmem_store) vc_mark_sbufs(1), note_gmem_store(1);
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+    hud_note_unmapped_store(pr->vi);
+    hud_note_unmapped_store(pr->fi);
+#endif
 
     uint64_t prof_t2_ = prof ? SDL_GetTicksNS() : 0;
     // ---- indices (copied; the largest index bounds the vertex data copied below)

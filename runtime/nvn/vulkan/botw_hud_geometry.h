@@ -23,6 +23,17 @@ static inline bool botw_hud_cpu_pages(const uint8_t *gpu_writes, size_t page_cou
     return true;
 }
 
+static inline bool botw_hud_geometry_sync_result(HudLayerState *capture, uint64_t *visible_store,
+                                                 uint64_t store, bool done) {
+    if (done) *visible_store = store;
+    else hud_layer_invalidate(capture, capture->target);
+    return done;
+}
+
+static inline bool botw_hud_stage_may_store(bool uses_heap, bool uses_heap_map, bool reports_store) {
+    return reports_store || (uses_heap && !uses_heap_map);
+}
+
 static inline bool botw_hud_scene_triangle(const float vertices[4][3], const unsigned indices[3]) {
     static const float corners[3][2] = {{-0.5f, 0.5f}, {1.5f, 0.5f}, {-0.5f, -1.5f}};
     unsigned used = 0;

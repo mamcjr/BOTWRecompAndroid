@@ -47,6 +47,21 @@ int main(void) {
     assert(!botw_hud_cpu_pages(gpu_writes, 3, 4096, UINT64_MAX - 4, 16, true, 4, 4));
     assert(!botw_hud_cpu_pages(gpu_writes, 3, 4096, 16, 6, false, 4, 4));
     assert(!botw_hud_cpu_pages(gpu_writes, 3, 4096, 16, 6, true, 5, 4));
+
+    // A real wait timeout cancels the original frame even when the renderer already staged the geometry.
+    HudLayerState capture = {0};
+    uint64_t host_visible = 4;
+    assert(!botw_hud_geometry_sync_result(&capture, &host_visible, 5, false));
+    assert(capture.phase == HUD_LAYER_INVALID && host_visible == 4);
+    hud_layer_scene(&capture, 8, 1);
+    assert(botw_hud_geometry_sync_result(&capture, &host_visible, 5, true));
+    assert(capture.phase == HUD_LAYER_COLLECTING && host_visible == 5);
+    assert(!botw_hud_geometry_sync_result(&capture, &host_visible, 6, false));
+    assert(capture.phase == HUD_LAYER_INVALID && host_visible == 5);
+    assert(botw_hud_stage_may_store(true, false, false));
+    assert(botw_hud_stage_may_store(true, true, true));
+    assert(!botw_hud_stage_may_store(true, true, false));
+    assert(!botw_hud_stage_may_store(false, false, false));
     puts("PASS: BOTW HUD geometry, target selection and GPU-write provenance");
     return 0;
 }

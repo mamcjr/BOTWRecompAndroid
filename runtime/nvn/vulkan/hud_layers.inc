@@ -29,6 +29,7 @@ static void hud_frame_begin(void) {
 static void hud_capture_reset(void) {
     memset(&hud, 0, sizeof hud);
     hud_host_visible_store = 0;
+    hud_unmapped_store_seq = 0;
     hud_frame_enabled = false;
     vk_fg_hud_reset();
 }
@@ -76,9 +77,8 @@ static bool hud_replayable(const Prog *pr, const Pipe *pp) {
     return pp->k.ncolor == 1 && pp->k.samples == VK_SAMPLE_COUNT_1_BIT &&
            pp->k.depth == VK_FORMAT_UNDEFINED && pp->k.stencil == VK_FORMAT_UNDEFINED &&
            !ss.dt && !ss.dw && !ss.sten && !nfeedback && !ninplace &&
-           (!pr->vi->uses_gmem || pr->vi->uses_gmem_map) && (!pr->fi->uses_gmem || pr->fi->uses_gmem_map) &&
-           hud_layer_replay_memory(pr->vi->uses_gmem | pr->fi->uses_gmem,
-                                   pr->vi->uses_gmem_store | pr->fi->uses_gmem_store);
+           !botw_hud_stage_may_store(pr->vi->uses_gmem, pr->vi->uses_gmem_map, pr->vi->uses_gmem_store) &&
+           !botw_hud_stage_may_store(pr->fi->uses_gmem, pr->fi->uses_gmem_map, pr->fi->uses_gmem_store);
 }
 
 static bool hud_samples_target(ShaderInfo *si, int stage, const NvnTexture *t, VkImage image) {
@@ -100,8 +100,13 @@ static bool hud_range_pages(uint64_t addr, uint64_t bytes) {
                                                     hud_heap_coherent, 0, 0);
 }
 
+static uint64_t hud_last_heap_store(void) {
+    uint64_t store = vk_last_gmem_store_seq();
+    return store > hud_unmapped_store_seq ? store : hud_unmapped_store_seq;
+}
+
 static bool hud_cpu_range(uint64_t addr, uint64_t bytes) {
-    return vk_last_gmem_store_seq() <= hud_host_visible_store && hud_range_pages(addr, bytes);
+    return hud_last_heap_store() <= hud_host_visible_store && hud_range_pages(addr, bytes);
 }
 
 static bool hud_geometry_layout(const Prog *pr, bool final) {
@@ -119,7 +124,8 @@ static bool hud_prepare_geometry(const Prog *pr, const CmdRec *r, bool indexed) 
     if ((!final && g_cur_fs_hash != hud_scene_shader) || g_debug_frame || !gmem_buf || !hud_heap_coherent ||
         !indexed || r->x[0] != 4 || (r->x[1] != 1 && r->x[1] != 2) || r->x[2] != (final ? 6 : 3) ||
         r->x[4] || r->x[5] || r->x[6] > 1 || st.prim_restart || st.rt.ncolor != 1 || st.rt.depth ||
-        !st.rt.color[0] || pr->fi->uses_gmem_store || framepace_in_menu()) return false;
+        !st.rt.color[0] || botw_hud_stage_may_store(pr->fi->uses_gmem, pr->fi->uses_gmem_map, pr->fi->uses_gmem_store) ||
+        framepace_in_menu()) return false;
     NvnTexture *target = st.rt.color[0];
     TexBackend *b = target->backend;
     if (!hud_single_image(b) || vk_texture_scale_group(target) != RS_OUT ||
@@ -131,7 +137,7 @@ static bool hud_prepare_geometry(const Prog *pr, const CmdRec *r, bool indexed) 
     if (r->x[3] % isz || st.vbuf[0].size != (final ? 128 : 96) ||
         !hud_range_pages(st.vbuf[0].addr, st.vbuf[0].size) || !hud_range_pages(r->x[3], r->x[2] * isz)) return false;
 
-    uint64_t store = vk_last_gmem_store_seq();
+    uint64_t store = hud_last_heap_store();
     if (store <= hud_host_visible_store) return true;
     // Storage shaders can address outside their declared buffers. Publish all earlier writes to the coherent
     // host mapping before capturing the exact CPU inputs. Do this before recording the original draw's bindings.
@@ -162,8 +168,9 @@ static bool hud_prepare_geometry(const Prog *pr, const CmdRec *r, bool indexed) 
                 (unsigned long long)hud.frame, final ? "output" : "scene", elapsed / 1e6,
                 (unsigned long long)store, (unsigned long long)seq);
     }
-    if (done) hud_host_visible_store = store;
-    return done;
+    // A renderer-provided staging span can independently meet the coverage checks. Keep a failed wait latched
+    // through both boundaries so such a span cannot make the original frame eligible again.
+    return botw_hud_geometry_sync_result(&hud.policy, &hud_host_visible_store, store, done);
 }
 
 static const float *hud_cb3_snapshot(const VkDescriptorBufferInfo *binding, uint64_t bytes) {
