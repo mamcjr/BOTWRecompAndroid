@@ -411,14 +411,19 @@ static __thread int blocking_depth;
 // game reaches host functions through rt_dispatch, not native_hle_c (dispatch.c hle_counted wraps those calls;
 // the second try, without it, stopped at frame 60 the same way: t82 back from push with p_lock, t87 in
 // vk_async_call waiting for p_lock while holding core 1's turn).
-static __thread int hle_depth;
-static __thread bool turn_owed;
+// Both are in the KThread (Cpu.thread), not in TLS: native_hle_c runs them for every call into the runtime, and a
+// __thread access in a dlopened library goes through the dynamic TLS resolver - three a call, ~6-8% of the game's
+// threads (simpleperf, POCO F7 Ultra, 1.9.0, 2026-11-30). A thread without a KThread has no turn to take back.
 bool kernel_turns_past_core0(void) { return (core_locks & ~1u) != 0; }
-void kernel_hle_enter(void) { hle_depth++; }
-void kernel_hle_leave(void) {
-    if (--hle_depth > 0 || !turn_owed) return;
-    turn_owed = false;
-    core0_acquire(t_cur);
+__attribute__((visibility("hidden"))) void kernel_hle_enter(Cpu *c) {
+    KThread *t = c->thread;
+    if (t) t->hle_depth++;
+}
+__attribute__((visibility("hidden"))) void kernel_hle_leave(Cpu *c) {
+    KThread *t = c->thread;
+    if (!t || --t->hle_depth > 0 || !t->turn_owed) return;
+    t->turn_owed = false;
+    core0_acquire(t);
 }
 void kernel_blocking_begin(void) {
     if (blocking_depth++) return;
@@ -427,7 +432,7 @@ void kernel_blocking_begin(void) {
 }
 void kernel_blocking_end(void) {
     if (blocking_depth <= 0 || --blocking_depth) return;
-    if (hle_depth > 0 && (core_locks & ~1u)) turn_owed = true;
+    if (t_cur && t_cur->hle_depth > 0 && (core_locks & ~1u)) t_cur->turn_owed = true;
     else core0_acquire(t_cur);
     if (blocking_t0) g_blocked_ns += plat_now_ns() - blocking_t0;
     blocking_t0 = 0;

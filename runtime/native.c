@@ -89,14 +89,15 @@ void native_call(Cpu *c, uint64_t addr) {
 // ---- the gates' C side (on the host stack; c holds the guest's registers)
 void native_svc_c(Cpu *c, uint32_t imm) { rt_svc(c, imm, c->x[30]); }
 
-HostFn hle_slot_fn(uint64_t pc);  // dispatch.c
-void kernel_hle_enter(void), kernel_hle_leave(void);  // kernel.c (a core's turn owed by a wait in the call)
+// (hidden: called for every call into the runtime, and a call through the PLT cost ~1% of the game's threads)
+__attribute__((visibility("hidden"))) HostFn hle_slot_fn(uint64_t pc);  // dispatch.c
+__attribute__((visibility("hidden"))) void kernel_hle_enter(Cpu *c), kernel_hle_leave(Cpu *c);  // kernel.c (a core's turn owed by a wait in the call)
 void native_hle_c(Cpu *c, uint32_t i) {
-    rt_unwind_point();
+    if (__builtin_expect(g_rt_unwind, 0)) rt_unwind_point();
     HostFn f = hle_slot_fn(HLE_BASE + 16ull * i);
-    kernel_hle_enter();
+    kernel_hle_enter(c);
     f(c);
-    kernel_hle_leave();
+    kernel_hle_leave(c);
 }
 
 // ---- the rewriter

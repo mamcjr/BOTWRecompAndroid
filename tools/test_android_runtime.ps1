@@ -25,10 +25,12 @@ try {
     $vulkanTests = @('test_bc_shadow', 'test_buffer_copy', 'test_mali_rp_default', 'test_rt_load_upload', 'test_bc_parallel', 'test_warm_cache_fastpath')
     $haveVulkanHeaders = Test-Path -LiteralPath 'android/deps/out/volk/volk.h'
     $haveSdlHeaders = Test-Path -LiteralPath 'android/deps/out/include/SDL3/SDL.h'
-    foreach ($testName in @('test_kernel_affinity', 'test_bc_shadow', 'test_buffer_copy', 'test_mali_rp_default', 'test_rt_load_upload', 'test_cbwin_snap', 'test_nvn_lifetime', 'test_object_cache', 'test_benchmark_trace', 'test_bc_parallel', 'test_motion', 'test_warm_cache_fastpath')) {
+    foreach ($testName in @('test_kernel_affinity', 'test_bc_shadow', 'test_buffer_copy', 'test_mali_rp_default', 'test_rt_load_upload', 'test_cbwin_snap', 'test_nvn_lifetime', 'test_object_cache', 'test_benchmark_trace', 'test_bc_parallel', 'test_native_gate', 'test_motion', 'test_warm_cache_fastpath')) {
         if (-not $haveVulkanHeaders -and $vulkanTests -contains $testName) { Write-Host "SKIP: $testName (no android/deps/out: build the app once)"; continue }
         if (-not $haveSdlHeaders -and $testName -eq 'test_motion') { Write-Host "SKIP: $testName (no android/deps/out: build the app once)"; continue }
-        & $compilerPath --target=aarch64-linux-android30 -O1 -g -ffunction-sections -fdata-sections '-Wl,--gc-sections' -Wno-format -Iruntime -Iruntime/nvn -Iandroid/deps/out/include -Iandroid/deps/out/volk -DVK_NO_PROTOTYPES "tools/$testName.c" -lm -o "android/out/$testName"
+        $extraSources = @()
+        if ($testName -eq 'test_native_gate') { $extraSources = @('runtime/native_gate.S') }
+        & $compilerPath --target=aarch64-linux-android30 -O1 -g -ffunction-sections -fdata-sections '-Wl,--gc-sections' -Wno-format -Iruntime -Iruntime/nvn -Iandroid/deps/out/include -Iandroid/deps/out/volk -DVK_NO_PROTOTYPES "tools/$testName.c" $extraSources -lm -o "android/out/$testName"
         if ($LASTEXITCODE -ne 0) { throw "Compilation failed: $testName" }
         & $adbPath @deviceArgs push "android/out/$testName" "$deviceDir/$testName"
         if ($LASTEXITCODE -ne 0) { throw "Upload failed: $testName" }
