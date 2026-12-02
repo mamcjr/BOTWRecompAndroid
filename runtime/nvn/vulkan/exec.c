@@ -43,6 +43,9 @@ typedef VkSpan CbwinSpan;
 #endif
 #define MW_META_BUILD_ID BENCHMARK_COMMIT ":" MW_TRANSLATOR_ID
 #include "buffer_copy.h"
+#ifdef __ANDROID__
+#include "device_compat.h"
+#endif
 #include "timing_trace.h"
 #include "object_cache.h"
 #include "dyn_vi.h"
@@ -1143,9 +1146,9 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     cur_sub = (cur_sub + 1) % SUBS;
     stat_flushes++;
     cum_submits++;
-    ring_retire();
     vk_collect_dead();
     g_exec_s = (uint32_t)(SDL_GetTicksNS() / 1000000000ull);  // (Prog.used_s)
+    ring_retire();
     pipe_evict();
     prog_evict();
 }
@@ -1224,7 +1227,7 @@ VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {
 
 // ================================================================== transient memory ring
 // 64 MB host-visible chunks (device-local when the GPU exposes resizable BAR); a chunk is reused once every
-// submission that allocated from it has completed, and given back after 10 s unused (down to RING_KEEP of them).
+// submission that allocated from it has completed. The default policy returns extra chunks after 300 unused presents.
 // On devices sold with up to 4 GB of RAM (reported MemTotal below 4 GiB), 16 MB chunks and 2 kept - the 64 MB ones, 4
 // kept, were a quarter of the GPU memory the Android killed the game over, as the world loaded (Galaxy Tab A9+,
 // 2026-11-08). Leave 6 GB devices on the normal path. Video > "RAM saving" (g_settings.low_ram: Automatic / On / Off)
@@ -1262,7 +1265,18 @@ bool vk_low_ram(void) {
 }
 #define CHUNK_SIZE (vk_low_ram() ? 16ull << 20 : 64ull << 20)
 #define RING_KEEP (vk_low_ram() ? 2 : 4)
-typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t size, used, seq, frame; } Chunk;  // frame: last picked
+#ifdef __ANDROID__
+static bool mali_transient_trim;
+#endif
+typedef struct {
+    VkBuffer buf;
+    VmaAllocation mem;
+    uint8_t *ptr;
+    uint64_t size, used, seq, frame;
+#ifdef __ANDROID__
+    uint32_t used_s;
+#endif
+} Chunk;
 static Chunk *chunks;
 static int nchunks, active = -1;
 
@@ -1290,7 +1304,40 @@ static int new_chunk(uint64_t size) {
     return nchunks++;
 }
 
-static void ring_retire(void) {}  // chunks are recycled lazily in vk_transient
+static void ring_remove(int i) {
+    vmaDestroyBuffer(g_vk.vma, chunks[i].buf, chunks[i].mem);
+    chunks[i] = chunks[--nchunks];
+    if (active == i) active = -1;
+    else if (active == nchunks) active = i;
+}
+
+static void ring_retire(void) {
+#ifdef __ANDROID__
+    // Age by seconds even at low frame rates. A loading burst can leave the active chunk oversized and the
+    // normal allocator may never visit its slow path again. The submission sequence protects even that chunk.
+    static uint32_t last_check;
+    if (!mali_transient_trim || !nchunks || last_check == g_exec_s) return;
+    last_check = g_exec_s;
+    uint64_t target = CHUNK_SIZE, done = 0, freed = 0;
+    int regular = 0;
+    for (int i = 0; i < nchunks; i++) regular += chunks[i].size <= target;
+    bool checked = false, retired_copybacks = false;
+    for (int i = nchunks - 1; i >= 0; i--) {
+        Chunk *c = &chunks[i];
+        bool usual_size = c->size <= target;
+        if (g_exec_s - c->used_s < 10 || (usual_size && regular <= 2)) continue;
+        if (!checked) { done = vk_completed_seq(); checked = true; }
+        if (c->seq > done) continue;
+        if (!retired_copybacks) { gcopy_retire(done); retired_copybacks = true; }
+        freed += c->size;
+        regular -= usual_size;
+        ring_remove(i);
+    }
+    if (freed)
+        LOG("[mali-ring] retired %llu MiB of idle transient buffers; %d chunks left\n",
+            (unsigned long long)(freed >> 20), nchunks);
+#endif
+}
 
 VkSpan vk_transient(uint64_t size, uint64_t align) {
     if (align < 16) align = 16;
@@ -1301,6 +1348,9 @@ VkSpan vk_transient(uint64_t size, uint64_t align) {
         if (off + size <= c->size) {
             c->used = off + size;
             c->seq = pending;
+#ifdef __ANDROID__
+            if (mali_transient_trim) c->used_s = g_exec_s;
+#endif
             stat_upload_bytes += size;
             return (VkSpan){c->buf, off, c->ptr + off};
         }
@@ -1309,24 +1359,32 @@ VkSpan vk_transient(uint64_t size, uint64_t align) {
 #ifdef __ANDROID__
     gcopy_retire(done);  // (copies back out of chunks about to be reused)
 #endif
-    // Chunks idle for 10 s go back to the driver: a burst of copies (hundreds of MB a frame after a load on a Mali, #89)
-    // grew the ring for good, and the app's memory with it - 256 MB steps up to the crash in #131. The first free one
-    // is always picked, so after a burst the extra chunks stay unpicked.
+    // Legacy policy: reclaim excess chunks after 300 presents when entering the allocation slow path.
     uint64_t now = renderer_present_count();
-    for (int i = nchunks - 1; i >= 0 && nchunks > RING_KEEP; i--) {
-        if (i == active || chunks[i].seq > done || now - chunks[i].frame < 300) continue;
-        vmaDestroyBuffer(g_vk.vma, chunks[i].buf, chunks[i].mem);
-        chunks[i] = chunks[--nchunks];
-        if (active == nchunks) active = i;
+    bool size_aware = false;
+#ifdef __ANDROID__
+    size_aware = mali_transient_trim;
+#endif
+    if (!size_aware) {
+        for (int i = nchunks - 1; i >= 0 && nchunks > RING_KEEP; i--) {
+            if (i == active || chunks[i].seq > done || now - chunks[i].frame < 300) continue;
+            ring_remove(i);
+        }
     }
     int pick = -1;
-    for (int i = 0; i < nchunks; i++)
-        if (i != active && chunks[i].seq <= done && chunks[i].size >= size) { pick = i; break; }
+    for (int i = 0; i < nchunks; i++) {
+        if (i == active || chunks[i].seq > done || chunks[i].size < size) continue;
+        if (!size_aware) { pick = i; break; }
+        if (pick < 0 || chunks[i].size < chunks[pick].size) pick = i;
+    }
     if (pick < 0) pick = new_chunk(size > CHUNK_SIZE ? size : CHUNK_SIZE);
     active = pick;
     chunks[pick].used = size;
     chunks[pick].seq = pending;
     chunks[pick].frame = now;
+#ifdef __ANDROID__
+    if (mali_transient_trim) chunks[pick].used_s = g_exec_s;
+#endif
     stat_upload_bytes += size;
     return (VkSpan){chunks[pick].buf, 0, chunks[pick].ptr};
 }
@@ -2051,6 +2109,10 @@ void vk_exec_init(void) {
     vk_memfd_probe();  // (LARECOMP_MEMFD_PROBE=1: memfd_probe.c)
     gcopy_mode = !g_vk.host_import && !getenv("LARECOMP_VK_NO_GCOPY");
     if (gcopy_mode) LOG("[vk] no heap import: shader global memory through CPU copies\n");
+    bool trim = false;
+    mali_transient_trim = vk_compat_parse_env_bool(getenv("LARECOMP_MALI_TRANSIENT_TRIM"), &trim) &&
+                          trim && vk_driver_is_mali();
+    if (mali_transient_trim) LOG("[mali-ring] periodic trim enabled\n");
     // (for good, without placed memory: the vertex cache and the texture checks fed by write tracking - vc_flush)
     // (nor with an exported file to map there: vk_heap_place turns it on if that fails)
     extern bool vk_heap_file_asked(void);
