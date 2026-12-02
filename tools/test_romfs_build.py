@@ -38,6 +38,12 @@ for rel, size in files.items():
 versioned = out / 'game_v' / 'System' / 'Version.txt'  # (romfs_check_dir: a romfs/ of another version)
 versioned.parent.mkdir(parents=True, exist_ok=True)
 versioned.write_bytes(b'1.6.0\n')
+for d, rels in {'game_dlc': ('System/Version.txt', 'System/AocVersion.txt', 'Pack/a.pack'),  # (the DLC's files mixed in)
+                'game_mod': ('System/Version.txt', 'System/AocVersion.txt.bak', 'Mods/System/AocVersion.txt', 'AocVersion.txt')}.items():
+    for rel in rels:
+        f = out / d / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b'1.9.0')
 entries = sorted(files)  # (the order the activity lists them in doesn't matter: shuffle it a little)
 entries = entries[1::2] + entries[::2]
 
@@ -112,6 +118,28 @@ static int set_checks(const char *game) {
     }
     return bad;
 }
+// The DLC's files mixed in (romfs_path_is_dlc, romfs_image_has_dlc): an image with its System/AocVersion.txt, one
+// without, one with files of nearly that name (a mod's), one that isn't an image
+static int dlc_check(const char *path, bool want) {
+    int fd = open(path, O_RDONLY);
+    bool has = romfs_image_has_dlc(fd);
+    close(fd);
+    if (has != want) printf("dlc in %s: %d, wanted %d\n", path, has, want);
+    return has != want;
+}
+static int dlc_checks(const char *plain_image, const char *game) {
+    int bad = dlc_check(plain_image, false) + dlc_check(__FILE__, false);
+    const char *const kinds[] = {"dlc", "mod"};
+    for (int i = 0; i < 2; i++) {
+        char dir[1024], img[1100], why[256];
+        snprintf(dir, sizeof dir, "%s_%s", game, kinds[i]), snprintf(img, sizeof img, "%s.bin", dir);
+        if (!romfs_build(dir, img, NULL, why, sizeof why)) { printf("%s: %s\n", dir, why); return 1; }
+        bad += dlc_check(img, i == 0);
+    }
+    bad += !romfs_path_is_dlc("System/AocVersion.txt") || romfs_path_is_dlc("System/Version.txt") ||
+           romfs_path_is_dlc("Mods/System/AocVersion.txt");
+    return bad;
+}
 int main(int argc, char **argv) {
     base = argv[1];
     char why[256] = "";
@@ -131,7 +159,7 @@ int main(int argc, char **argv) {
     if (romfs_build_entries(e, n, open_fd, e, shortp, argv[5], keep, NULL, why, sizeof why)) { printf("short file accepted\n"); return 1; }
     e[0].size -= 2;  // and longer than listed
     if (romfs_build_entries(e, n, open_fd, e, shortp, argv[5], keep, NULL, why, sizeof why)) { printf("long file accepted\n"); return 1; }
-    return set_checks(argv[1]) ? 1 : 0;
+    return set_checks(argv[1]) + dlc_checks(argv[3], argv[1]) ? 1 : 0;
 }
 '''
 (out / 'harness.c').write_text('#include <stdlib.h>\n' + harness)
@@ -157,4 +185,4 @@ assert (keep_dir / 'region_common/movie/title.webm').read_bytes() == (game / 're
 assert (keep_dir / 'region_common/ui/Game.arc').read_bytes() == (game / 'region_common/ui/Game.arc').read_bytes()
 print('6 romfs image checks passed: folder build unchanged, entry list identical, a failed read tried again, short and '
       'long files rejected, loose copies as picked; 9 setup checks: other version, missing files, more files, Version.txt '
-      'trimmed, a folder on disk')
+      'trimmed, a folder on disk; 5 checks of the DLC mixed in: its marker, images with and without it')

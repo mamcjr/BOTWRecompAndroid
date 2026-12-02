@@ -401,6 +401,9 @@ static void rom_index(int fd) {
         rom_files[rom_nfiles++] = (RomFile){rom_data_off + data, size, path, (uint32_t)o};
         o += 0x20 + ((namelen + 3) & ~3u);
     }
+    for (int i = 0; i < rom_nfiles && !R->dlc; i++)
+        if (romfs_path_is_dlc(rom_files[i].path))  // (#615 #617: 47749 files, a white screen after the intro)
+            LOG("[fs] the DLC's files are mixed into the game's (%d files, with %s)\n", rom_nfiles, rom_files[i].path);
     // Mods: replacement files are served from the mods folder (LARECOMP_MODS), then from the game mods turned on in
     // the menu's Mods page (runtime/mods.c: mods/<mod>/romfs, Android). The file-meta table is patched (in a copy) to
     // point them at data appended past the end of the image; reads there go to host files.
