@@ -2218,7 +2218,7 @@ static VkSampler make_sampler(const NvnSamplerDesc *d, bool compare) {
     return s;
 }
 
-VkSampler vk_default_sampler(bool linear) {
+static VkSampler default_sampler(bool linear, bool optional) {
     static VkSampler s[2];
     if (!s[linear]) {
         VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -2227,9 +2227,16 @@ VkSampler vk_default_sampler(bool linear) {
                                   .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                                   .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                                   .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 0.25f};
-        VK_CHECK(vkCreateSampler(g_vk.dev, &si, NULL, &s[linear]));
+        VkSampler sampler;
+        VkResult result = vkCreateSampler(g_vk.dev, &si, NULL, &sampler);
+        if (optional && result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) return VK_NULL_HANDLE;
+        VK_CHECK(result);
+        s[linear] = sampler;
     }
     return s[linear];
 }
+
+VkSampler vk_default_sampler(bool linear) { return default_sampler(linear, false); }
+VkSampler vk_try_default_sampler(bool linear) { return default_sampler(linear, true); }
 
 void vk_texture_views_drop(TexBackend *b) { views_forget(b); }

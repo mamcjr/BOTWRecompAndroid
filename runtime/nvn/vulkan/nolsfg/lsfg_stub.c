@@ -11,3 +11,4 @@ int vk_fg_frame(TexBackend *game, TexBackend **gen, uint64_t *hold_ns, uint64_t 
     return 0;
 }
 const char *vk_fg_dll_path(void) { return NULL; }
+void vk_fg_dll_imported(void) {}

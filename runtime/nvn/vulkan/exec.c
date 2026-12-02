@@ -51,6 +51,27 @@ typedef VkSpan CbwinSpan;
 #include "../../settings.h"
 #include "../../paths.h"
 
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+#include "botw_hud_geometry.h"
+#include "lsfg/lsfg.h"
+#endif
+
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+static const uint64_t hud_scene_shader = 0x058188a1db3e22e9ull;
+static const uint64_t hud_final_shader = 0x90b79e85a3d120e3ull;
+static bool hud_frame_enabled;
+static uint64_t hud_unmapped_store_seq;
+static void hud_frame_begin(void);
+static void hud_capture_reset(void);
+static bool hud_capture_tracking(void);
+static void hud_note_image_writes(ShaderInfo *shader, int stage);
+static void hud_invalidate_target(NvnTexture *t);
+#else
+static void hud_frame_begin(void) {}
+static void hud_capture_reset(void) {}
+static void hud_invalidate_target(NvnTexture *t) { (void)t; }
+#endif
+
 // LARECOMP_AB (vk_ab, below): AB() costs no call while it is not set - it is asked per constant buffer and per pass
 static int ab_n = -1;  // (LARECOMP_AB's frame count; 0: no A/B)
 int vk_ab(const char *what);
@@ -246,13 +267,15 @@ static void seq_submitted(uint64_t s) {
     pthread_mutex_unlock(&sw_m);
 }
 // The waiter thread has seen submission seq finish (false: it broke - device lost - or 10 s went by)
-static bool seq_wait_done(uint64_t seq) {
+static bool seq_wait_done_for(uint64_t seq, uint64_t timeout_ns) {
 #ifdef __ANDROID__
     WdMark wm = vk_wd_enter(WD_R_SEQ_WAIT, seq);  // (freeze watchdog)
 #endif
     struct timespec until;
     clock_gettime(CLOCK_REALTIME, &until);
-    until.tv_sec += 10;
+    until.tv_nsec += (long)(timeout_ns % 1000000000ull);
+    until.tv_sec += (time_t)(timeout_ns / 1000000000ull) + until.tv_nsec / 1000000000l;
+    until.tv_nsec %= 1000000000l;
     pthread_mutex_lock(&sw_m);
     int r = 0;
     while (atomic_load(&done_cached) < seq && !seq_thread_broken && r != ETIMEDOUT) r = pthread_cond_timedwait(&done_cv, &sw_m, &until);
@@ -263,6 +286,7 @@ static bool seq_wait_done(uint64_t seq) {
 #endif
     return ok;
 }
+static bool seq_wait_done(uint64_t seq) { return seq_wait_done_for(seq, 10000000000ull); }
 // The fence for submission seq, unsignalled: its slot's last user (seq - SEQ_FENCES) finished first
 static VkFence seq_fence_for(uint64_t seq) {
     if (!seq_thread_on() || !seq_fences_on) return VK_NULL_HANDLE;
@@ -1200,27 +1224,41 @@ void renderer_wait_seq(uint64_t seq) {
                  (unsigned long long)s, (SDL_GetTicksNS() - t0) / 1e6, (unsigned long long)vk_frame_counter());
 }
 
-VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {
+static VkDescriptorSet alloc_set(VkDescriptorSetLayout layout, bool optional) {
     Sub *s = sub();
-    for (;;) {
-        if (s->cur_pool == s->npools) {
-            if (s->npools == 16) FATAL("descriptor pools exhausted\n");
+    // A failed fit for an optional set need not exhaust a pool for later original draws.
+    for (unsigned pool_index = s->cur_pool;; pool_index++) {
+        if (pool_index == s->npools) {
+            if (s->npools == 16) {
+                if (optional) return VK_NULL_HANDLE;
+                FATAL("descriptor pools exhausted\n");
+            }
             VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32768}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096},
                                             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32768},
                                             {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_SAMPLER, 1024},
                                             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768}};
             VkDescriptorPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 8192,
                                              .poolSizeCount = 6, .pPoolSizes = sizes};
-            VK_CHECK(vkCreateDescriptorPool(g_vk.dev, &ci, NULL, &s->pools[s->npools++]));
+            VkDescriptorPool pool;
+            VkResult result = vkCreateDescriptorPool(g_vk.dev, &ci, NULL, &pool);
+            if (optional && result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) return VK_NULL_HANDLE;
+            VK_CHECK(result);
+            s->pools[s->npools++] = pool;
         }
         VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-                                          .descriptorPool = s->pools[s->cur_pool], .descriptorSetCount = 1, .pSetLayouts = &layout};
+                                          .descriptorPool = s->pools[pool_index], .descriptorSetCount = 1, .pSetLayouts = &layout};
         VkDescriptorSet set;
         VkResult r = vkAllocateDescriptorSets(g_vk.dev, &ai, &set);
         if (r == VK_SUCCESS) return set;
-        s->cur_pool++;
+        if (optional && r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) {
+            if (r == VK_ERROR_DEVICE_LOST) VK_CHECK(r);
+            return VK_NULL_HANDLE;
+        }
+        if (!optional) s->cur_pool = pool_index + 1;
     }
 }
+
+VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) { return alloc_set(layout, false); }
 
 // ================================================================== transient memory ring
 // 64 MB host-visible chunks (device-local when the GPU exposes resizable BAR); a chunk is reused once every
@@ -2656,7 +2694,8 @@ static void begin_pass(void) {
         ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         bool fresh = (int)renderer_texture_level_fresh(t) | (int)renderer_texture_frame_fresh(t);  // both: each marks its state
-        if ((renderer_texture_first_write(t) || fresh) && !bc_shadow) {  // (a shadow holds the blocks: bc_shadow_fill)
+        if ((renderer_texture_first_write(t) || fresh) && !bc_shadow) {
+            hud_invalidate_target(t);  // (a shadow holds the blocks: bc_shadow_fill)
             ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
             ca[i].clearValue.color.float32[3] = fresh ? 0.0f : 1.0f;
         }
@@ -3031,6 +3070,7 @@ static VkPipeline clear_pipeline(int index, int kind, uint32_t mask, bool depth,
 
 static void clear(int index, int kind, const void *color, uint32_t mask, bool depth, float dval, bool stencil, uint32_t sval,
                   uint32_t smask) {
+    if (index >= 0 && index < st.rt.ncolor && (mask & 0xF)) hud_invalidate_target(st.rt.color[index]);
     begin_pass();
     if (!in_pass) return;
     for (int i = 0; i < nlclear; i++) {  // (done by the pass's load operations: begin_pass - each once)
@@ -4508,18 +4548,18 @@ static struct { NvnTexture *t; TexBackend *img; VkImageView view; float sx, sy; 
 // That upscaled image seen through the game's own swizzle for the scene texture. BOTW's quick menu (weapons, shields)
 // draws its 1280x720 copy of the world full-screen like a scene composite, through a view forcing alpha to one; the
 // copy's alpha is 0, so the plain view drew it transparent - a black background.
-static VkImageView scene_up_view(const NvnTexEntry *e) {
+static VkImageView scene_sample_view(const NvnTexEntry *e, TexBackend *image, VkImageView identity) {
     const uint8_t *s = e->has_view && (e->view.setmask & 8) ? e->view.swizzle : e->tex->swizzle;
     uint8_t c[4];
     for (int i = 0; i < 4; i++) c[i] = s[i] <= 5 ? s[i] : (uint8_t)(2 + i);
     if (!(c[0] || c[1] || c[2] || c[3])) c[0] = 2, c[1] = 3, c[2] = 4, c[3] = 5;  // (never set: identity)
     if (vk_format_alpha_one(e->tex->format))
         for (int i = 0; i < 4; i++) if (c[i] == 5) c[i] = 1;
-    if (c[0] == 2 && c[1] == 3 && c[2] == 4 && c[3] == 5) return scene_up.view;
+    if (c[0] == 2 && c[1] == 3 && c[2] == 4 && c[3] == 5) return identity;
     // NVN swizzle 0 zero, 1 one, 2..5 r,g,b,a == VkComponentSwizzle - 1
     VkComponentMapping sw = {(VkComponentSwizzle)(c[0] + 1), (VkComponentSwizzle)(c[1] + 1), (VkComponentSwizzle)(c[2] + 1),
                              (VkComponentSwizzle)(c[3] + 1)};
-    return vk_image_view(scene_up.img, VK_IMAGE_VIEW_TYPE_2D, scene_up.img->format, 0, 1, 0, 1, sw, VK_IMAGE_ASPECT_COLOR_BIT);
+    return vk_image_view(image, VK_IMAGE_VIEW_TYPE_2D, image->format, 0, 1, 0, 1, sw, VK_IMAGE_ASPECT_COLOR_BIT);
 }
 static void scene_upscale(Prog *pr, CmdRec *r);
 
@@ -5642,6 +5682,9 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
 // memory. The import pins its pages, so it covers only the heap the game set up (SetHeapSize), made on first use.
 // LARECOMP_VK_NO_GMEM=1: no import, reads return zero.
 static VkBuffer gmem_buf;
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+static bool hud_heap_coherent;
+#endif
 static VkDeviceMemory gmem_mem;
 static uint64_t gmem_size;
 #ifdef __ANDROID__
@@ -5811,6 +5854,11 @@ static bool gmem_import(uint64_t size) {
     gmem_buf = buf;
     gmem_mem = mem;
     gmem_size = size;
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+    VkPhysicalDeviceMemoryProperties memory;
+    vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &memory);
+    hud_heap_coherent = (memory.memoryTypes[ai.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+#endif
     LOG("[vk] guest heap imported for shader global memory: %llu MB\n", (unsigned long long)(size >> 20));
     return true;
 }
@@ -5991,6 +6039,9 @@ bool vk_heap_place(uint64_t size) {
     gmem_buf = buf;
     gmem_mem = mem;
     gmem_size = size;
+#ifdef BOTW_LSFG
+    hud_heap_coherent = (mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+#endif
     gmem_placed = true;
     gcopy_mode = false;
     gwin_mode = size > g_vk.props.limits.maxStorageBufferRange && !getenv("LARECOMP_VK_NO_GWIN");
@@ -6036,10 +6087,20 @@ static VkDescriptorBufferInfo gmem_info(void) {
 static VkBuffer gfast_buf;
 static VmaAllocation gfast_mem;
 static uint32_t gmap_tab[(GMAP_MAX + 1) * 4];  // this dispatch's table (stage_set copies it into binding 20)
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+static void vc_mark_gpu(uint64_t lo, uint64_t hi);
+#endif
+
 // (a region of zero bytes: not allowed, and one reached vkCmdCopyBuffer about once in six validation runs on Mali-G925,
 // from where isn't known: dropped and named here)
 #define copy_buffer(cb, src, dst, n, regions) copy_buffer_(cb, src, dst, n, regions, __LINE__)
 static void copy_buffer_(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, uint32_t n, const VkBufferCopy *regions, int line) {
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+    if (dst && dst == gmem_buf)
+        for (uint32_t i = 0; i < n; i++)
+            if (regions[i].size && regions[i].dstOffset < HEAP_MAX && regions[i].size <= HEAP_MAX - regions[i].dstOffset)
+                vc_mark_gpu(regions[i].dstOffset, regions[i].dstOffset + regions[i].size);
+#endif
     for (uint32_t i = 0; i < n; i++)
         if (!regions[i].size) {
             VkBufferCopy kept[n];
@@ -7176,9 +7237,18 @@ static bool vc_drop(VcEnt *e) {  // (freed once the submissions that may read it
     return true;
 }
 
-// The page tables (vc_page_gen / vc_page_gpu) exist whenever the OS gives write tracking: the vertex cache and the
-// texture upload checks (vk_pages_changed) share them. Each write tracking query resets the OS bits, so every query
-// stamps the pages it saw written with a new generation, and each user compares against the generation it last saw.
+// GPU writes are recorded by the renderer. They do not depend on whether the OS can report CPU writes.
+static bool vc_gpu_pages_init(void) {
+    static bool failed;
+    if (!vc_page_gpu && !failed) {
+        vc_page_gpu = calloc(HEAP_MAX / VC_PAGE, 1);
+        failed = !vc_page_gpu;
+    }
+    return vc_page_gpu != NULL;
+}
+
+// The vertex cache and texture upload checks share the CPU write generations. Each write query resets the OS bits,
+// so every query stamps the pages it saw written and each user compares against the generation it last saw.
 static int pt_state = -1;  // 1: tracking, 0: none
 static bool pt_init(void) {
     if (pt_state >= 0) return pt_state;
@@ -7187,7 +7257,12 @@ static bool pt_init(void) {
     pt_state = n >= 0 && pg == VC_PAGE;
     if (!pt_state) { LOG("[vk] no page write tracking (%d, page %llu)\n", n, (unsigned long long)pg); return false; }
     vc_page_gen = calloc(HEAP_MAX / VC_PAGE, sizeof *vc_page_gen);
-    vc_page_gpu = calloc(HEAP_MAX / VC_PAGE, 1);
+    if (!vc_page_gen || !vc_gpu_pages_init()) {
+        free(vc_page_gen);
+        vc_page_gen = NULL;
+        pt_state = 0;
+        return false;
+    }
     vc_page_gen[0] = ++vc_gen;  // (the probe took page 0's tracking)
     return true;
 }
@@ -7216,7 +7291,11 @@ int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now
 
 // Heap pages [lo, hi) (offsets) written by the GPU: never cached from now on.
 static void vc_mark_gpu(uint64_t lo, uint64_t hi) {
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+    if (!vc_gpu_pages_init()) return;
+#else
     if (!pt_init()) return;
+#endif
     for (uint64_t p = lo / VC_PAGE; p < (hi + VC_PAGE - 1) / VC_PAGE && p < HEAP_MAX / VC_PAGE; p++) vc_page_gpu[p] = 1;
     vc_epoch++;
 }
@@ -7245,6 +7324,15 @@ static void vc_mark_sbufs(int stage) {
         if (a >= HEAP_BASE && sz && a - HEAP_BASE < HEAP_MAX) vc_mark_gpu(a - HEAP_BASE, a - HEAP_BASE + sz);
     }
 }
+
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+static void hud_note_unmapped_store(const ShaderInfo *shader) {
+    // Direct-heap code, including cached shaders, may omit the explicit store bit. Track its sequence even
+    // with separation disabled so a later mode switch can safely inspect coherent geometry.
+    if (!shader->uses_gmem_store && botw_hud_stage_may_store(shader->uses_gmem, shader->uses_gmem_map, false))
+        hud_unmapped_store_seq = vk_pending_seq();
+}
+#endif
 
 static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
     if (vc_on < 0) {
@@ -7400,6 +7488,7 @@ static int compute_reset(void);  // (below compute_program)
 // heap import.
 void vk_exec_reset(void) {
     jobs_drain();
+    hud_capture_reset();
 #ifdef __ANDROID__
     prewarm_reset();
     vk_warm_budget_reset(&warm_budget);
@@ -7441,6 +7530,9 @@ void vk_exec_reset(void) {
         gmem_mem = VK_NULL_HANDLE;
     }
     gmem_size = gmem_tried = 0;
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+    hud_heap_coherent = false;
+#endif
     g_inplace_copy = -1;  // (the next boot reads the setting again: resolve_feedback)
     cbpatch_dedupe_reset(&g_cbpatch_dedupe);
 #ifdef __ANDROID__
@@ -7541,7 +7633,7 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
                 memo[ms].type = (uint8_t)st_->type; memo[ms].has_view = e->has_view; memo[ms].tfmt = tfmt; memo[ms].view = view;
             }
             renderer_texture_scale(e->tex, &sc[0], &sc[1]);
-            if (e->tex == scene_up.t && stage == 1) { view = scene_up_view(e); sc[0] = scene_up.sx; sc[1] = scene_up.sy; }
+            if (e->tex == scene_up.t && stage == 1) { view = scene_sample_view(e, scene_up.img, scene_up.view); sc[0] = scene_up.sx; sc[1] = scene_up.sy; }
             wh[0] = e->tex->width; wh[1] = e->tex->height;
             for (int k = 0; k < nfeedback; k++)
                 if (e->tex == feedback_tex[k] && is_attachment_entry(e) && (st_->type == TEXTYPE_2D || st_->type == TEXTYPE_2D_ARRAY)) {
@@ -7607,7 +7699,7 @@ static bool is_ubo(VkDescriptorType t) { return t == VK_DESCRIPTOR_TYPE_UNIFORM_
 // dyn / ndyn: the set's dynamic uniform buffer offsets, in binding order (its bindings of that type: compile_program)
 static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t set, int stage, ShaderInfo *si, const float *rscale_row0,
                                  const float tint[8], uint32_t gx, uint32_t gy, uint32_t gz, const VkDescriptorImageInfo *pre_ii,
-                                 uint32_t *dyn, uint32_t *ndyn) {
+                                 uint32_t *dyn, uint32_t *ndyn, VkDescriptorBufferInfo *vertex_cb3) {
 #ifdef __ANDROID__
     VkDescriptorSet ds = VK_NULL_HANDLE;  // (allocated at the end, unless this submission already wrote the same set)
 #else
@@ -7727,6 +7819,11 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
         }
         w[n].pBufferInfo = &bi[n];
         n++;
+    }
+    if (vertex_cb3) {
+        *vertex_cb3 = (VkDescriptorBufferInfo){0};
+        for (int i = 0; i < n; i++)
+            if (w[i].dstBinding == 3 && is_ubo(w[i].descriptorType)) *vertex_cb3 = bi[i];
     }
     {   // dynamic uniform buffers: their offsets out of the set (in binding order), the descriptors at offset 0
         uint32_t nd = 0, bind[MAX_BIND];
@@ -8016,10 +8113,14 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     }
 #endif
     if (cp->si->uses_gmem_map && !cs_snapped && !gcopied) gfast_prepare(cb);
-    VkDescriptorSet ds = stage_set(&cp->p, cp->p.set_layout[0], 0, 5, cp->si, NULL, NULL, gx, gy, gz, NULL, NULL, NULL);
+    VkDescriptorSet ds = stage_set(&cp->p, cp->p.set_layout[0], 0, 5, cp->si, NULL, NULL, gx, gy, gz, NULL, NULL, NULL, NULL);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->p.layout, 0, 1, &ds, 0, NULL);
     vkCmdDispatch(cb, gx, gy, gz);
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+    hud_note_unmapped_store(cp->si);
+    hud_note_image_writes(cp->si, 5);
+#endif
 #ifdef __ANDROID__
     if (cs_snapped) {
         cs_snap_finish(cb, cp->si->uses_gmem_store);
@@ -8059,6 +8160,22 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
 
 // ================================================================== draws
 static void debug_draw(Prog *pr, CmdRec *r, bool indexed);
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+typedef struct {
+    const void *indices, *positions;
+    uint64_t position_bytes;
+    VkDescriptorBufferInfo vertex_cb3;
+    VkIndexType index_type;
+    uint32_t count, instances, first, base_instance;
+    int32_t base_vertex;
+    bool indexed;
+} HudGeometry;
+
+static bool hud_prepare_geometry(const Prog *pr, const CmdRec *r, bool indexed);
+static bool hud_cpu_range(uint64_t addr, uint64_t bytes);
+static void hud_after_draw(Prog *pr, Pipe *pp, const VkDynVi *vi, const VkDescriptorImageInfo *textures,
+                           uint32_t writes, const HudGeometry *geometry);
+#endif
 
 // Quads / fans / polygons as a 32-bit triangle index list.
 static uint32_t *expand_indices(uint32_t mode, uint32_t count, const void *indices, int itype, uint32_t first, uint32_t *out_count) {
@@ -8557,6 +8674,9 @@ static void draw_(CmdRec *r, bool indexed) {
                 }
         }
     }
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+    bool hud_snapshot = hud_frame_enabled && hud_prepare_geometry(pr, r, indexed);
+#endif
     if (ct_on()) ct_draw(pr, "draw");
     alias_draw_check();
     // (the attachments this draw writes: once a draw - the targets and masks don't change before it is recorded; three
@@ -8886,7 +9006,13 @@ static void draw_(CmdRec *r, bool indexed) {
     uint32_t dyn[64], ndv = 0, ndf = 0;  // (the sets' dynamic uniform buffer offsets: vertex, then fragment)
     memset(cbw_patch[0].m, 0, sizeof cbw_patch[0].m);  // (cbwin_bind fills them while the sets are written)
     memset(cbw_patch[1].m, 0, sizeof cbw_patch[1].m);
-    VkDescriptorSet vset = stage_set(pr, pr->set_layout[0], 0, 0, pr->vi, NULL, NULL, 0, 0, 0, NULL, dyn, &ndv);
+    VkDescriptorBufferInfo *vertex_cb3 = NULL;
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+    HudGeometry hud_geometry = {0};
+    if (hud_frame_enabled && (g_cur_fs_hash == hud_scene_shader || g_cur_fs_hash == hud_final_shader))
+        vertex_cb3 = &hud_geometry.vertex_cb3;
+#endif
+    VkDescriptorSet vset = stage_set(pr, pr->set_layout[0], 0, 0, pr->vi, NULL, NULL, 0, 0, 0, NULL, dyn, &ndv, vertex_cb3);
     PROF_ADD(prof_sets);
     VkDescriptorImageInfo fii[64];
     uint64_t prof_tx_ = prof ? SDL_GetTicksNS() : 0;
@@ -8911,7 +9037,7 @@ static void draw_(CmdRec *r, bool indexed) {
             ndv = 0;  // (the vertex set again, with its constants patched)
             memset(cbw_patch[0].m, 0, sizeof cbw_patch[0].m);
             memset(cbw_patch[1].m, 0, sizeof cbw_patch[1].m);
-            vset = stage_set(pr, pr->set_layout[0], 0, 0, pr->vi, NULL, NULL, 0, 0, 0, NULL, dyn, &ndv);
+            vset = stage_set(pr, pr->set_layout[0], 0, 0, pr->vi, NULL, NULL, 0, 0, 0, NULL, dyn, &ndv, vertex_cb3);
         }
     }
     if (prof) prof_tex += SDL_GetTicksNS() - prof_tx_;
@@ -8970,7 +9096,7 @@ static void draw_(CmdRec *r, bool indexed) {
     apply_scissor();
     float rs0[4] = {vp_sx, vp_sy, vp_ox, vp_oy};
     uint64_t prof_t1_ = prof ? SDL_GetTicksNS() : 0;
-    VkDescriptorSet fset = stage_set(pr, pr->set_layout[1], 1, 1, pr->fi, rs0, tint, 0, 0, 0, fii, dyn + ndv, &ndf);
+    VkDescriptorSet fset = stage_set(pr, pr->set_layout[1], 1, 1, pr->fi, rs0, tint, 0, 0, 0, fii, dyn + ndv, &ndf, NULL);
     up_fix.sx = 0;
     if (prof) prof_sets += SDL_GetTicksNS() - prof_t1_;
     VkDescriptorSet sets[2] = {vset, fset};
@@ -8986,6 +9112,10 @@ static void draw_(CmdRec *r, bool indexed) {
     }
     if (pr->vi->uses_gmem_store) vc_mark_sbufs(0), note_gmem_store(0);
     if (pr->fi->uses_gmem_store) vc_mark_sbufs(1), note_gmem_store(1);
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+    hud_note_unmapped_store(pr->vi);
+    hud_note_unmapped_store(pr->fi);
+#endif
 
     uint64_t prof_t2_ = prof ? SDL_GetTicksNS() : 0;
     // ---- indices (copied; the largest index bounds the vertex data copied below)
@@ -9018,7 +9148,12 @@ static void draw_(CmdRec *r, bool indexed) {
             itype_vk = itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
             icount = count;
             if (iaddr % isz == 0 && guest_direct(iaddr, (uint64_t)count * isz, &ib.buf, &ib.off)) {
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+                if (hud_snapshot && ib.buf == gmem_buf && hud_cpu_range(iaddr, (uint64_t)count * isz))
+                    ib = vk_transient_copy(src, (uint64_t)count * isz, 4);
+#endif
                 scan_src = src; scan_isz = isz; scan_restart = restart;  // max_index only if a stream gets copied
+                if (ib.ptr) scan_src = ib.ptr;
             } else {
                 ib = vk_transient_copy(src, (uint64_t)count * isz + 4, 4);
 #ifdef __ANDROID__
@@ -9113,7 +9248,21 @@ static void draw_(CmdRec *r, bool indexed) {
                 }
                 continue;
             }
-            if (v.addr && v.size && guest_direct(v.addr, v.size, &dbuf, &doff)) {
+            bool direct = v.addr && v.size && guest_direct(v.addr, v.size, &dbuf, &doff);
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+            unsigned bounded_indices[6];
+            unsigned index_size = itype_vk == VK_INDEX_TYPE_UINT16 ? 2 : 4;
+            if (direct && hud_snapshot && !s && dbuf == gmem_buf && hud_cpu_range(v.addr, v.size) &&
+                botw_hud_snapshot_indices(ib.ptr, index_size, icount, (unsigned)(v.size / 32), bounded_indices)) {
+                // Bind the same host snapshot that establishes coverage for the generated draw.
+                VkSpan snapshot = vk_transient_copy((const void *)(uintptr_t)v.addr, v.size, 16);
+                hud_geometry.positions = snapshot.ptr;
+                hud_geometry.position_bytes = v.size;
+                dbuf = snapshot.buf;
+                doff = snapshot.off;
+            }
+#endif
+            if (direct) {
                 if (ss_on && (ss.vb_known >> s & 1) && ss.vb[s] == dbuf && ss.vo[s] == doff) continue;
                 ss.vb[s] = dbuf; ss.vo[s] = doff; ss.vb_known |= 1u << s;
                 vkCmdBindVertexBuffers(cb, (uint32_t)s, 1, &dbuf, &doff);
@@ -9133,6 +9282,12 @@ static void draw_(CmdRec *r, bool indexed) {
             if (v.size && need > v.size) need = v.size;
             if (!v.addr) { static const uint8_t zero[256]; sp = vk_transient_copy(zero, 256, 16); }
             else sp = guest_copy(v.addr, need ? need : 16);
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+            if (vertex_cb3 && !s) {
+                hud_geometry.positions = sp.ptr;
+                hud_geometry.position_bytes = need ? need : 16;
+            }
+#endif
         }
         VkDeviceSize off = sp.off;
         if (ss_on && (ss.vb_known >> s & 1) && ss.vb[s] == sp.buf && ss.vo[s] == off) continue;
@@ -9144,7 +9299,6 @@ static void draw_(CmdRec *r, bool indexed) {
     // ---- draw
     if (!use_index) vkCmdDraw(cb, count, inst, first, base_inst);
     else vkCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
-    if (g_debug_frame) pick_after_draw();
     pass_written |= draw_w;
     stat_draws++;
     cum_draws++;
@@ -9162,6 +9316,20 @@ static void draw_(CmdRec *r, bool indexed) {
                     use_index ? icount : count, inst, use_index ? " idx" : "");
 #endif
     }
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+    if (hud_frame_enabled) {
+        hud_geometry.indices = ib.ptr;
+        hud_geometry.index_type = itype_vk;
+        hud_geometry.indexed = use_index;
+        hud_geometry.count = use_index ? icount : count;
+        hud_geometry.instances = inst;
+        hud_geometry.first = first;
+        hud_geometry.base_vertex = base_vertex;
+        hud_geometry.base_instance = base_inst;
+        hud_after_draw(pr, pp, &cur_vi, fii, draw_w, &hud_geometry);
+    }
+#endif
+    if (g_debug_frame) pick_after_draw();
 }
 
 static void debug_draw(Prog *pr, CmdRec *r, bool indexed) {
@@ -9353,6 +9521,7 @@ static void copy_region_dims(NvnTexture *t, const TexRefRec *ref, const FormatIn
 }
 
 static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
+    hud_invalidate_target((NvnTexture *)(uintptr_t)dst->tex);
     snap_reason = "buf2tex"; snapshots_invalidate(NULL);
     NvnTexture *t = (NvnTexture *)(uintptr_t)dst->tex;
     {   extern uint64_t nvn_watch_texaddr(void);
@@ -9488,6 +9657,7 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst) {
 }
 
 static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t flags) {
+    hud_invalidate_target((NvnTexture *)(uintptr_t)dst->tex);
     {   extern uint64_t nvn_watch_texaddr(void);
         NvnTexture *ws = (NvnTexture *)(uintptr_t)src->tex, *wd = (NvnTexture *)(uintptr_t)dst->tex;
         uint64_t wa = nvn_watch_texaddr();
@@ -9659,7 +9829,7 @@ static VkImageView raw_view(TexBackend *b) {
 static VkPipelineLayout post_layout;
 static VkDescriptorSetLayout post_set_layout;
 
-static VkPipeline post_pipeline(const char *fs, VkFormat fmt) {
+static VkPipeline post_pipeline(const char *fs, VkFormat fmt, bool optional) {
     static struct { const char *fs; VkFormat f; VkPipeline p; } cache[16];
     for (int i = 0; i < 16; i++) if (cache[i].p && cache[i].fs == fs && cache[i].f == fmt) return cache[i].p;
     if (!post_layout) {
@@ -9667,17 +9837,31 @@ static VkPipeline post_pipeline(const char *fs, VkFormat fmt) {
         for (uint32_t i = 0; i < 3; i++)
             b[i] = (VkDescriptorSetLayoutBinding){i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
         VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 3, .pBindings = b};
-        VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &li, NULL, &post_set_layout));
+        VkDescriptorSetLayout set_layout;
+        VkResult result = vkCreateDescriptorSetLayout(g_vk.dev, &li, NULL, &set_layout);
+        if (optional && result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) return VK_NULL_HANDLE;
+        VK_CHECK(result);
         VkPushConstantRange r = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32};
         VkPipelineLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
-                                         .pSetLayouts = &post_set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &r};
-        VK_CHECK(vkCreatePipelineLayout(g_vk.dev, &ci, NULL, &post_layout));
+                                         .pSetLayouts = &set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &r};
+        VkPipelineLayout layout;
+        result = vkCreatePipelineLayout(g_vk.dev, &ci, NULL, &layout);
+        if (optional && result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
+            vkDestroyDescriptorSetLayout(g_vk.dev, set_layout, NULL);
+            return VK_NULL_HANDLE;
+        }
+        VK_CHECK(result);
+        post_set_layout = set_layout;
+        post_layout = layout;
     }
+    VkShaderModule vertex = optional ? vk_try_builtin_shader("post.vert") : vk_builtin_shader("post.vert");
+    VkShaderModule fragment = optional ? vk_try_builtin_shader(fs) : vk_builtin_shader(fs);
+    if (!vertex || !fragment) return VK_NULL_HANDLE;
     VkPipelineShaderStageCreateInfo stages[2] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
-         .module = vk_builtin_shader("post.vert"), .pName = "main"},
+         .module = vertex, .pName = "main"},
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-         .module = vk_builtin_shader(fs), .pName = "main"}};
+         .module = fragment, .pName = "main"}};
     VkPipelineVertexInputStateCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
                                                  .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
@@ -9705,6 +9889,7 @@ static VkPipeline post_pipeline(const char *fs, VkFormat fmt) {
     }
     VkPipeline p = VK_NULL_HANDLE;
     if (vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p) != VK_SUCCESS || !p) {
+        if (p) vkDestroyPipeline(g_vk.dev, p, NULL);
         LOG("[vk] post pipeline failed\n");
         return VK_NULL_HANDLE;
     }
@@ -9714,7 +9899,15 @@ static VkPipeline post_pipeline(const char *fs, VkFormat fmt) {
 
 // Post image `i` at w x h in format f (kept until the size or format changes). 0, 1: SMAA edges / weights, 2: SMAA
 // output, 3, 4: FSR EASU / RCAS (or SGSR) of the presented image; 5, 6: the same of the 3D scene (scene_upscale).
-enum { POST_IMAGES = 7 };
+enum {
+    POST_GAME_IMAGES = 7,
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+    HUD_ENCODED = POST_GAME_IMAGES, HUD_GENERATED,
+    POST_IMAGES = HUD_GENERATED + LSFG_MAX_GENERATIONS
+#else
+    POST_IMAGES = POST_GAME_IMAGES
+#endif
+};
 static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) {
     static TexBackend img[POST_IMAGES];
     TexBackend *d = &img[i];
@@ -9735,7 +9928,14 @@ static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) {
                                 .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                                 .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-        VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL));
+        VkResult result = vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL);
+        if (i >= POST_GAME_IMAGES && result != VK_SUCCESS) {
+            LOG("[lsfg-hud] could not allocate %ux%u capture image (format %d): %d\n", w, h, f, result);
+            d->image = VK_NULL_HANDLE;
+            d->mem = NULL;
+            return NULL;
+        }
+        VK_CHECK(result);
         d->format = f; d->width = w; d->height = h; d->depth = 1; d->layers = 1; d->levels = 1;
         d->samples = 1; d->aspect = VK_IMAGE_ASPECT_COLOR_BIT; d->base_type = VK_IMAGE_VIEW_TYPE_2D;
         vk_image_init_layout(vk_cmd(), d->image, d->aspect);
@@ -9775,23 +9975,34 @@ static VkImageView smaa_lut(int i) {
 
 // One post pass (outside the window image's rendering): srcs (bindings 0..n-1) -> dst, fragment shader `fs`.
 // clear: start from zero (SMAA's edge pass only writes edge pixels; its weights / output read them).
-static void post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *srcs, int n, TexBackend *dst, const float pc[8],
-                      bool clear) {
-    VkPipeline pipe = post_pipeline(fs, dst->format);  // (before the rendering begins: created inside it, the NVIDIA driver crashed)
-    if (!pipe) return;
+static bool post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *srcs, int n, TexBackend *dst, const float pc[8],
+                      bool clear, bool optional) {
+    VkPipeline pipe = post_pipeline(fs, dst->format, optional);  // (before the rendering begins: created inside it, the NVIDIA driver crashed)
+    if (!pipe) return false;
+    VkImageView dst_view = post_view(dst);
+    if (!dst_view) return false;
+    for (int i = 0; i < n; i++) if (!srcs[i]) return false;
+    VkDescriptorSet ds = VK_NULL_HANDLE;
+    VkSampler sampler = VK_NULL_HANDLE;
+    if (optional) {
+        ds = alloc_set(post_set_layout, true);
+        if (!ds) return false;
+        sampler = vk_try_default_sampler(true);
+        if (!sampler) return false;
+    }
     vk_full_barrier(cb);
-    VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = post_view(dst),
+    VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dst_view,
                                     .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
                                     .loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
                                     .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {dst->width, dst->height}},
                           .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca};
-    if (!vk_begin_rendering(cb, &ri, &dst->format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) return;
-    VkDescriptorSet ds = vk_alloc_set(post_set_layout);
+    if (!vk_begin_rendering(cb, &ri, &dst->format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) return false;
+    if (!optional) ds = vk_alloc_set(post_set_layout);
     VkDescriptorImageInfo ii[3];
     VkWriteDescriptorSet w[3];
     for (int i = 0; i < n; i++) {
-        ii[i] = (VkDescriptorImageInfo){vk_default_sampler(true), srcs[i], VK_IMAGE_LAYOUT_GENERAL};
+        ii[i] = (VkDescriptorImageInfo){optional ? sampler : vk_default_sampler(true), srcs[i], VK_IMAGE_LAYOUT_GENERAL};
         w[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = (uint32_t)i,
                                       .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                       .pImageInfo = &ii[i]};
@@ -9807,7 +10018,12 @@ static void post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *src
     ss_forget();  // (static-VI pipeline and another layout: draws re-bind state)
     vkCmdDraw(cb, 3, 1, 0, 0);
     vk_end_rendering(cb);
+    return true;
 }
+
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+#include "hud_layers.inc"
+#endif
 
 // The view the present samples: the game image, or its anti-aliased / upscaled version. ow x oh: the whole image's
 // size in the window (its crop is drawn into the viewport).
@@ -9843,18 +10059,18 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
         TexBackend *edges = post_image(0, b->width, b->height, VK_FORMAT_R8G8B8A8_UNORM), *weights = post_image(1, b->width, b->height, VK_FORMAT_R8G8B8A8_UNORM);
         TexBackend *out = post_image(2, b->width, b->height, VK_FORMAT_R8G8B8A8_UNORM);
         VkImageView in[3] = {v};
-        post_pass(cb, "smaa_edge.frag", in, 1, edges, m, true);
+        post_pass(cb, "smaa_edge.frag", in, 1, edges, m, true, false);
         VkImageView wi[3] = {post_view(edges), smaa_lut(0), smaa_lut(1)};
-        post_pass(cb, "smaa_weight.frag", wi, 3, weights, m, true);
+        post_pass(cb, "smaa_weight.frag", wi, 3, weights, m, true, false);
         VkImageView bi[3] = {v, post_view(weights)};
-        post_pass(cb, "smaa_blend.frag", bi, 2, out, m, false);
+        post_pass(cb, "smaa_blend.frag", bi, 2, out, m, false, false);
         v = post_view(out);
     } else if (fxaa) {  // FXAA (shaders.c fxaa.frag): one pass
         float w = (float)b->width, h = (float)b->height;
         float m[8] = {1.0f / w, 1.0f / h, w, h};
         TexBackend *out = post_image(2, b->width, b->height, VK_FORMAT_R8G8B8A8_UNORM);
         VkImageView in[3] = {v};
-        post_pass(cb, "fxaa.frag", in, 1, out, m, false);
+        post_pass(cb, "fxaa.frag", in, 1, out, m, false, false);
         v = post_view(out);
     }
     if (fsr) gp_mark(cb, "present: upscale");  // ([gpuprof]: the AA pass's own row above, the upscale's here)
@@ -9863,17 +10079,17 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
         TexBackend *o = post_image(3, ow, oh, VK_FORMAT_R8G8B8A8_UNORM);
         float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh};
         VkImageView si[3] = {v};
-        post_pass(cb, "sgsr1.frag", si, 1, o, ps, false);
+        post_pass(cb, "sgsr1.frag", si, 1, o, ps, false, false);
         v = post_view(o);
     } else if (fsr) {
         float iw = (float)b->width, ih = (float)b->height;
         TexBackend *e = post_image(3, ow, oh, VK_FORMAT_R8G8B8A8_UNORM), *r = post_image(4, ow, oh, VK_FORMAT_R8G8B8A8_UNORM);
         float pe[8] = {iw / ow, ih / oh, 0.5f * iw / ow - 0.5f, 0.5f * ih / oh - 0.5f, iw, ih};
         VkImageView ei[3] = {v};
-        post_pass(cb, "easu.frag", ei, 1, e, pe, false);
+        post_pass(cb, "easu.frag", ei, 1, e, pe, false, false);
         float pr[8] = {exp2f(-0.2f), 0, 0, 0, (float)ow, (float)oh};  // (sharpness 0.2 stops: AMD's default)
         VkImageView ri_[3] = {post_view(e)};
-        post_pass(cb, "rcas.frag", ri_, 1, r, pr, false);
+        post_pass(cb, "rcas.frag", ri_, 1, r, pr, false, false);
         v = post_view(r);
     }
     vk_full_barrier(cb);
@@ -9931,15 +10147,15 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
         gp_mark(cb, "scene upscale %ux%u -> %ux%u: %s", b->width, b->height, ow, oh, mode == UPSCALE_SGSR1 ? "sgsr1" : "easu");
         if (mode == UPSCALE_SGSR1) {
             float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh};
-            post_pass(cb, "sgsr1.frag", in, 1, o, ps, false);
+            post_pass(cb, "sgsr1.frag", in, 1, o, ps, false, false);
         } else {
             TexBackend *e = post_image(5, ow, oh, b->format);
             float pe[8] = {iw / ow, ih / oh, 0.5f * iw / ow - 0.5f, 0.5f * ih / oh - 0.5f, iw, ih};
-            post_pass(cb, "easu.frag", in, 1, e, pe, false);
+            post_pass(cb, "easu.frag", in, 1, e, pe, false, false);
             gp_mark(cb, "scene upscale: rcas");
             float pr_[8] = {exp2f(-0.2f), 0, 0, 0, (float)ow, (float)oh};  // (sharpness 0.2 stops: AMD's default)
             VkImageView ri[3] = {post_view(e)};
-            post_pass(cb, "rcas.frag", ri, 1, o, pr_, false);
+            post_pass(cb, "rcas.frag", ri, 1, o, pr_, false, false);
         }
         vk_full_barrier(cb);
         scene_up.t = t;
@@ -10452,6 +10668,7 @@ void backend_execute(uint64_t handle) {
     static int log_lists = -1;  // LARECOMP_LOG_LISTS=1: the command lists of one frame in 120 (draws, passes, time)
     if (log_lists < 0) log_lists = getenv("LARECOMP_LOG_LISTS") != NULL;
     uint64_t ll_d = stat_draws, ll_p = stat_passes, ll_t = log_lists ? plat_now_ns() : 0;
+    hud_frame_begin();
     exec_list(handle, 0);
     if (log_lists && renderer_present_count() % 120 == 0)
         LOG("[lists] frame %llu: list %llx %llu draws %llu passes %.2f ms\n", (unsigned long long)renderer_present_count(),

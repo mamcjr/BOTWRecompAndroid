@@ -64,6 +64,7 @@ Settings g_settings = {
     .touch_aim_sens = 1.0f,
     .touch_talk = true,
     .touch_minimap_top = true,
+    .lsfg_hud = false,
     .lsfg_mult = 2,
     .lsfg_flow = 75,
     .gpu_heap = -1,
@@ -247,6 +248,7 @@ void settings_reset_defaults(void) {
     g_settings.pad_gyro_axes = d->pad_gyro_axes;
     g_settings.pad_gyro_axes_rev = d->pad_gyro_axes_rev;
     g_settings.lsfg = d->lsfg;
+    g_settings.lsfg_hud = d->lsfg_hud;
     g_settings.lsfg_mult = d->lsfg_mult;
     g_settings.lsfg_flow = d->lsfg_flow;
 #ifdef __ANDROID__
@@ -304,6 +306,7 @@ void settings_load(void) {
         else if (!strcmp(key, "pad_gyro_axes")) g_settings.pad_gyro_axes = atoi(val) >= 0 && atoi(val) <= 3 ? atoi(val) : 0;
         else if (!strcmp(key, "pad_gyro_axes_rev")) g_settings.pad_gyro_axes_rev = atoi(val), pad_gyro_axes_rev_key = true;
         else if (!strcmp(key, "frame_generation")) g_settings.lsfg = atoi(val) != 0;
+        else if (!strcmp(key, "lsfg_hud")) g_settings.lsfg_hud = atoi(val) != 0;
         else if (!strcmp(key, "frame_generation_mult")) g_settings.lsfg_mult = atoi(val);
         else if (!strcmp(key, "frame_generation_flow")) g_settings.lsfg_flow = atoi(val);
 #ifdef __ANDROID__
@@ -446,8 +449,8 @@ static void settings_save_locked(void) {
     if (g_settings.pad_gyro_axes_rev >= PAD_GYRO_AXES_REV || g_settings.pad_gyro_axes == 0)
         fprintf(f, "pad_gyro_axes_rev = %d\n",
                 g_settings.pad_gyro_axes_rev >= PAD_GYRO_AXES_REV ? g_settings.pad_gyro_axes_rev : PAD_GYRO_AXES_REV);
-    fprintf(f, "frame_generation = %d\nframe_generation_mult = %d\nframe_generation_flow = %d\n", g_settings.lsfg,
-            g_settings.lsfg_mult, g_settings.lsfg_flow);
+    fprintf(f, "frame_generation = %d\nframe_generation_mult = %d\nframe_generation_flow = %d\nlsfg_hud = %d\n",
+            g_settings.lsfg, g_settings.lsfg_mult, g_settings.lsfg_flow, g_settings.lsfg_hud);
 #ifdef __ANDROID__
     fprintf(f, "overlay = %s\n", g_settings.overlay_style == 1 ? "compact" : "full");
     fprintf(f, "overlay_pos = %.4f,%.4f\n", g_settings.overlay_pos[0], g_settings.overlay_pos[1]);
