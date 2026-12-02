@@ -260,6 +260,7 @@ void room_name_now(char out[COOP_NAME_LEN]);  // (below)
 bool start_net(const CoopNetConfig &cfg, const char *name) {
     coop_menu_leave();
     coop_net_set_name(name);
+    coop_net_set_pc_mode(g_settings.coop_pc);  // (PC compatibility mode: fixed for this room)
     coop_net_set_tint(g_settings.coop_tint);
     if (!coop_net_start(&cfg)) {
         const char *why = coop_net_error();
@@ -325,7 +326,7 @@ void do_host(void) {
     cfg.mode = COOP_MODE_HOST;
     cfg.port = port;
     snprintf(cfg.code, sizeof cfg.code, "%s", g_host_code);
-    cfg.open_room = !g_host_code[strspn(g_host_code, " \t")];  // (no password: open - not a random code)
+    cfg.open_room = !g_settings.coop_pc && !g_host_code[strspn(g_host_code, " \t")];  // (no password: open - not a random code; a PC room: random)
     snprintf(cfg.name, sizeof cfg.name, "%s", name);
     room_name_now(cfg.room_name);  // (the name in the LAN list)
     g_name_taken = false;
@@ -588,6 +589,61 @@ void internet_section(bool host) {
     opt_group_end();
 }
 
+// ------------------------------------------------------------------------------------------------------ PC compatibility mode
+// "Play with PC": a PC running Savage Wind Co-op 0.3.0 (coop_net.h: coop_net_set_pc_mode). Two players, joined by IPv4 address and
+// room code: no room list, invite codes or host's world.
+void do_join_pc(void) {
+    char name[COOP_NAME_LEN];
+    if (!clean_name(name)) return say("Type a nickname first.");
+    char addr[128], code[64];
+    int port = 0;
+    if (!coop_link_parse(g_join, addr, sizeof addr, &port, code, sizeof code) || strchr(addr, ':'))
+        return say("Type the PC's IPv4 address, like 192.168.1.20 or 192.168.1.20:47000.");
+    if (!port) port = kDefaultPort;
+    if (code[0]) snprintf(g_join_code, sizeof g_join_code, "%s", code);
+    if (!g_join_code[strspn(g_join_code, " 	")]) return say("Type the PC room's code first.");
+    CoopNetConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.mode = COOP_MODE_JOIN;
+    snprintf(cfg.peer, sizeof cfg.peer, "%s:%d", addr, port);
+    snprintf(cfg.code, sizeof cfg.code, "%s", g_join_code);
+    snprintf(cfg.name, sizeof cfg.name, "%s", name);
+    g_name_taken = false;
+    if (!start_net(cfg, name)) return;
+    g_joining = true, g_just_connect = true;  // (a PC has no world to offer)
+    g_peer_invite = g_peer_internet = g_want_reply = false;
+    g_join_room[0] = 0;
+    snprintf(g_peer, sizeof g_peer, "%s", cfg.peer);
+    snprintf(g_settings.coop_addr, sizeof g_settings.coop_addr, "%s", cfg.peer);
+    settings_save();
+}
+
+void pc_section(void) {
+    opt_section("Play with a PC");
+    opt_text("PC address", g_join, sizeof g_join, "192.168.1.20:47000",
+             "The IP address and port of the PC that hosts, as its Co-op menu shows them.");
+    opt_text("Room code", g_join_code, sizeof g_join_code, "ABCDEFGH",
+             "The room code of the PC host (8 letters). Leave it empty only for an open room.");
+    opt_group_end();
+    ui::actions_begin();
+    ui::actions_next("Join PC room", ui::B_PRIMARY, ui::I_ARROW_RIGHT);
+    if (ui::button("Join PC room", ui::B_PRIMARY, ui::I_ARROW_RIGHT, true)) do_join_pc();
+    ui::actions_end();
+    opt_section("Host a room for a PC");
+    if (opt_text("Port", g_port_buf, sizeof g_port_buf, "47000", "Default 47000. From 1024 to 65535.", OPT_TEXT_NUMBER)) {
+        int p = atoi(g_port_buf);
+        if (p >= 1024 && p <= 65535) g_settings.coop_port = p, settings_save();
+    }
+    opt_text("Room code", g_host_code, sizeof g_host_code, "Random",
+             "The PC player types this phone's address and this code. Leave it empty to get a random code.");
+    opt_group_end();
+    if (!can_host()) ImGui::Dummy(ImVec2(0, 18 * ui::k)), ui::notice("Load your save first, then create the room.");
+    ui::actions_begin();
+    ui::actions_next("Create PC room", ui::B_PRIMARY, ui::I_ARROW_RIGHT);
+    if (ui::button("Create PC room", ui::B_PRIMARY, ui::I_ARROW_RIGHT, true, !can_host())) do_host();
+    ui::actions_end();
+}
+
 // ------------------------------------------------------------------------------------------------------ the host's world
 const char *session_error(int e) {
     switch (e) {
@@ -695,9 +751,10 @@ void room_section(void) {
     int n = coop_net_lobby(lobby, COOP_MAX_PLAYERS);
     if (n < 0) n = 0;
     bool host = coop_net_is_host();
+    bool pc = coop_net_pc_mode();  // (a PC room: Savage Wind Co-op 0.3.0 on the other side)
     bool in_world = ses.state == COOP_SES_IN || ses.state == COOP_SES_LEAVING;
     if (in_world) session_banner(ses);
-    else if (!host && (ses.state != COOP_SES_OFF || (ses.connected && !g_just_connect))) enter_card(ses);
+    else if (!pc && !host && (ses.state != COOP_SES_OFF || (ses.connected && !g_just_connect))) enter_card(ses);
     opt_section("Room");
     const char *rn = host ? coop_net_room_name() : g_join_room;
     if (rn && *rn) opt_info("Room name", rn);
@@ -711,7 +768,14 @@ void room_section(void) {
         SDL_SetClipboardText(addr);
         ui::toast("Address copied.");
     }
-    if (host) {
+    if (host && pc) {  // (the PC player types the address and this code)
+        const char *code = coop_net_room_code();
+        if (opt_action("Room code", code && *code ? code : tr("Open, no password"), "Type this code on the PC to join. Press to copy.") &&
+            code && *code) {
+            SDL_SetClipboardText(code);
+            ui::toast("Code copied.");
+        }
+    } else if (host) {
         const char *code = coop_net_room_code();
         opt_info("Room password", code && *code ? "Protected" : "Open, no password",
                  code && *code ? "Players need this password to join." : "Anyone who knows your address can join.");
@@ -729,7 +793,7 @@ void room_section(void) {
     } else {
         opt_info("Connection", n > 1 ? "Connected" : "Connecting...");
     }
-    if (host || g_peer_invite || g_peer_internet) internet_section(host);
+    if (!pc && (host || g_peer_invite || g_peer_internet)) internet_section(host);
     opt_section("Players");
     for (int i = 0; i < n; i++) {
         const CoopLobbyEntry &p = lobby[i];
@@ -743,8 +807,16 @@ void room_section(void) {
     }
     opt_group_end();
     if (in_world) return session_leave_button(ses);
+    if (pc) ui::notice(host ? "On the PC (Savage Wind Co-op 0.3.0), join with this phone's address and the room code. Two players only."
+                            : "Playing with a PC (Savage Wind Co-op 0.3.0): two players, each in their own world.", false);
+    if (pc && !host) {
+        int hp = -1, rv = -1;
+        coop_net_pc_host_settings(&hp, &rv);
+        if (hp > 0 || rv > 0)
+            ui::notice("The PC host changed enemy life or what happens when a player dies. This phone does not support that, so shared enemies may die sooner and nobody can be revived.", true);
+    }
     ui::actions_begin();
-    if (!host && g_just_connect) {
+    if (!pc && !host && g_just_connect) {
         ui::actions_next("Enter the host's world", ui::B_SECONDARY);
         if (ui::button("Enter the host's world", ui::B_SECONDARY)) g_just_connect = false;
     }
@@ -785,6 +857,11 @@ void coop_menu_draw(float scale, bool in_game) {
     opt_section("Multiplayer");
     if (opt_toggle("Enable co-op", &g_settings.coop_enabled, false,
                    "Prepares the game for co-op at the next start. Turn it off to play solo as usual."))
+        settings_save();
+    if (coop_net_on()) opt_disable_next();  // (the mode is fixed while a room is open)
+    if (opt_toggle("Play with PC (Savage Wind Co-op 0.3.0)", &g_settings.coop_pc, false,
+                   "Connects to a PC running Savage Wind Co-op 0.3.0: two players, by IP address and room code. No room list, "
+                   "invite codes or host's world. Leave the room to change it."))
         settings_save();
     bool ready = g_settings.coop_enabled && rt_coop_wanted();  // (the overlay was built at this boot)
     if (g_settings.coop_enabled && !rt_coop_wanted() && in_game) {
@@ -850,6 +927,9 @@ void coop_menu_draw(float scale, bool in_game) {
         ui::notice("Create or join a room from this page once the game is running. Your nickname and colour can be set now.");
     } else if (!ready) {
         coop_menu_leave();
+    } else if (g_settings.coop_pc) {  // (a PC: its address and room code; no LAN list, invite codes or host's world)
+        coop_menu_leave();
+        pc_section();
     } else {
         rooms_section();
         join_section();

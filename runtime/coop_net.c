@@ -50,7 +50,7 @@ typedef int CoopSocket;
 #include "rt.h"
 
 #define COOP_MAGIC 0x4f435753u  // "SWCO"
-#define COOP_VERSION 103 // 103: COOP_EV_LIGHTNING from every player, gear pad[1] (the sparks before lightning); 102: reliable event COOP_EV_THROW_FLY 39 (thrown weapons and sword beams in flight), arrow STOP reasons, gear pad[0] (weapon glow); 101: held items' scale (in the name's last 4 bytes); 4: session identity and reciprocal acknowledgement; 5: enemy positions; 6: enemy AS; 7: body pos+rot;
+#define COOP_VERSION_OWN 103 // 103: COOP_EV_LIGHTNING from every player, gear pad[1] (the sparks before lightning); 102: reliable event COOP_EV_THROW_FLY 39 (thrown weapons and sword beams in flight), arrow STOP reasons, gear pad[0] (weapon glow); 101: held items' scale (in the name's last 4 bytes); 4: session identity and reciprocal acknowledgement; 5: enemy positions; 6: enemy AS; 7: body pos+rot;
                         // 8: sword attack anims; 9: enemy ownership flags; 10: hour of day;
                         // 11: weapon name in the state packet; 12: run-time enemies (names), reliable events;
                         // 13: world events carry their area; 14: shared physics objects (branch coop) / the avatar's
@@ -172,6 +172,14 @@ typedef int CoopSocket;
                         // 100: (public 0.1.0, security review 3) the room-code key is stretched (2^20 SipHash rounds): a
                         //      captured datagram no longer lets someone guess the 8-letter code offline in hours;
                         //      same datagram sizes (a 99 peer just looks like a wrong code)
+// (BOTWRecompAndroid, 2026-12-02) PC compatibility mode: this build talks to a PC running Savage Wind Co-op 0.3.0, whose
+// protocol 105 is not ours (101..103 mean other things there). The version on the wire is then 105 and the datagrams are
+// translated at the edges (pc_out / pc_in / pc_event_*, below): everything above them stays in our own format.
+#define COOP_VERSION_PC 105
+static bool pc_mode;    // set by coop_net_start: pc_wanted (the menu) or SAVAGEWIND_COOP_PC=1
+static bool pc_wanted;  // coop_net_set_pc_mode
+static bool pc_quirks;  // SAVAGEWIND_COOP_PC_QUIRKS=1 (tools/coop_bot -P, tests): send what a PC sends that we never would
+#define COOP_VERSION (pc_mode ? COOP_VERSION_PC : COOP_VERSION_OWN)
 #define SEND_INTERVAL_MS 50
 
 typedef struct {
@@ -642,8 +650,11 @@ static uint16_t wire_next_id;
 static int rx_wire_n;  // the datagram being handled arrived in this many bytes (an answer must not be larger)
 // Send one datagram with its tag. Packed and, when still above WIRE_LIMIT, in fragments (coop_wire.inc), unless the
 // peer speaks the old plain form (then: len + COOP_TAG bytes, as before). Returns len, or -1.
+static const void *pc_out(const void *buf, int len, void *scratch);  // (PC mode: below)
 static int coop_sendto(CoopSocket s, const void *buf, int len, const struct sockaddr_in *to) {
     if (len < 1 || len > (int)MAX_DATAGRAM) return -1;
+    uint64_t pcw[(MAX_DATAGRAM + 7) / 8];
+    if (pc_mode) buf = pc_out(buf, len, pcw);
     uint64_t now = plat_now_ns();
     wire_tx_plain += (uint64_t)len, wire_tx_msgs++;
     if (wire_send_plain(to->sin_addr.s_addr, to->sin_port, now)) {
@@ -756,6 +767,187 @@ static volatile bool refuse_pending;  // (guest) the host refused our name: the 
 static bool running, have_peer, host_mode;  // host_mode: no SAVAGEWIND_COOP_PEER, the peer is whoever calls
 static struct sockaddr_in peer;
 static CoopSocket sock = COOP_BAD_SOCKET;
+
+// ---- (BOTWRecompAndroid, 2026-12-02) PC compatibility mode: the differences from Savage Wind Co-op 0.3.0 (protocol 105)
+// A PC's 0.3.0 wire differs from ours in:
+//  - the version byte (105);
+//  - a held item: name[24] + pos[3] + int16 rot[4] (a quaternion; all 0 or unit length, else the PC drops the WHOLE state
+//    packet), where ours is name[28] + pos[3] + float scale;
+//  - the name packet: pad2 is the host's enemy life percent + 1 (u16) and its "when a player dies" mode + 1 (u16); an entry's
+//    tint carries the player's look in bit 4 (0x10);
+//  - an armor name's byte 30: that piece's dye (1..16) after a shorter name;
+//  - event 39 is COOP_EV_REVIVE (ours: COOP_EV_THROW_FLY); COOP_EV_LIGHTNING only from the host;
+//  - CoopDrop (event 10) is 92 bytes: ours 80 + vel[3] (m/s, finite, |x| <= 60).
+// Sent: held items as name[24] with no rotation, pad2 = (1, 1) as a host ("off": what we do not have), event 39 (ours) and a
+// guest's lightning swallowed, drops padded with a zero speed. Received: everything above accepted and turned into ours.
+typedef struct { char name[24]; float pos[3]; int16_t rot[4]; } PcHeldItem;
+_Static_assert(sizeof(PcHeldItem) == sizeof(CoopHeldItem) && sizeof(PcHeldItem) == 44, "PC held item layout");
+_Static_assert(sizeof(CoopDrop) == 80 && sizeof(CoopThrowFly) == 92, "event sizes the PC mode relies on");
+#define PC_LOOK_BIT 0x10
+#define PC_DROP_BYTES 92
+#define PC_ARMOR_STAIN 30
+#define PC_ENEMY_HP_MAX 400
+static CoopPcSeen pc_seen;  // (tests, the bot: what a PC sent that we had to translate)
+static int pc_host_hp = -1, pc_host_revive = -1;  // (what a PC host's name packets say; -1 not heard)
+void coop_net_pc_seen(CoopPcSeen *out) { *out = pc_seen; }
+void coop_net_pc_host_settings(int *enemy_hp, int *revive) { *enemy_hp = pc_host_hp, *revive = pc_host_revive; }
+void coop_net_set_pc_mode(bool on) { pc_wanted = on; }
+bool coop_net_pc_mode(void) { return pc_mode; }
+
+static bool weapon_name_ok(const char *w);
+// The PC's held_ok (SavageWind-Coop 0.3.0, runtime/coop_net.c:301-310)
+static bool pc_held_ok(const PcHeldItem *h) {
+    if (!memchr(h->name, 0, sizeof h->name) || !weapon_name_ok(h->name)) return false;
+    if (h->rot[0] || h->rot[1] || h->rot[2] || h->rot[3]) {
+        float n = 0;
+        for (int i = 0; i < 4; i++) n += (h->rot[i] / 32767.0f) * (h->rot[i] / 32767.0f);
+        if (n < 0.9f || n > 1.1f) return false;
+    }
+    for (int i = 0; i < 3; i++)
+        if (!isfinite(h->pos[i]) || fabsf(h->pos[i]) > 5) return false;
+    return true;
+}
+// (a name that does not fit the PC's 24 bytes is not sent: truncated it would name another item)
+static void held_to_pc(const CoopHeldItem *o, PcHeldItem *p) {
+    memset(p, 0, sizeof *p);
+    size_t n = strnlen(o->name, sizeof o->name);
+    if (!n || n > sizeof p->name - 1) return;
+    memcpy(p->name, o->name, n);
+    memcpy(p->pos, o->pos, sizeof p->pos);
+    if (pc_quirks) p->rot[3] = 32767;  // (what a PC sends for an upright item: the identity)
+}
+static void held_from_pc(const PcHeldItem *p, CoopHeldItem *o) {
+    memset(o, 0, sizeof *o);
+    memcpy(o->name, p->name, sizeof p->name);
+    memcpy(o->pos, p->pos, sizeof o->pos);
+    o->scale = 1.0f;  // (the rotation has no place in ours: ignored)
+    if (p->rot[0] || p->rot[1] || p->rot[2] || p->rot[3]) pc_seen.held_rot++;
+}
+// A datagram for a PC: our state / name packet in the PC's form (in `scratch`, MAX_DATAGRAM bytes; others as they are)
+static const void *pc_out(const void *buf, int len, void *scratch) {
+    uint32_t magic;
+    if (len < 4) return buf;
+    memcpy(&magic, buf, 4);
+    if (magic == COOP_MAGIC && len == (int)sizeof(CoopPacket)) {
+        CoopPacket *p = scratch;
+        memcpy(p, buf, sizeof *p);
+        for (int i = 0; i < COOP_HELD_ITEMS; i++) {
+            CoopHeldItem o = p->held[i];
+            PcHeldItem h;
+            held_to_pc(&o, &h);
+            memcpy(&p->held[i], &h, sizeof h);
+        }
+        for (int i = 0; i < COOP_ARMOR_SLOTS; i++) {
+            p->armor[i][31] = 0;
+            if (strnlen(p->armor[i], PC_ARMOR_STAIN) < PC_ARMOR_STAIN) p->armor[i][PC_ARMOR_STAIN] = pc_quirks && p->armor[i][0] ? 5 : 0;
+
+        }
+        return p;
+    }
+    if (magic == COOP_NAME_MAGIC && len == (int)sizeof(CoopNamePacket)) {
+        CoopNamePacket *p = scratch;
+        memcpy(p, buf, sizeof *p);
+        // (enemy_hp u16, revive u16: percent / mode + 1, 1 = off; a guest sends 0, "not set")
+        p->pad2 = host_mode ? (pc_quirks ? 51u | (2u << 16) : 1u | (1u << 16)) : 0;
+        if (pc_quirks)
+            for (int i = 0; i < p->count && i < COOP_MAX_PLAYERS; i++) p->e[i].tint |= PC_LOOK_BIT;
+        return p;
+    }
+    return buf;
+}
+// A datagram from a PC (n bytes at w, our copy to change): false: the PC's own receiver would drop it
+static bool pc_in(unsigned char *w, int n) {
+    uint32_t magic;
+    if (n >= 8 && w[4] != COOP_VERSION_PC) return true;  // (another protocol: left alone, so the version log names it)
+    if (n < 4) return true;
+    memcpy(&magic, w, 4);
+    if (magic == COOP_MAGIC && n == (int)sizeof(CoopPacket)) {
+        CoopPacket *p = (CoopPacket *)w;
+        for (int i = 0; i < COOP_HELD_ITEMS; i++) {
+            PcHeldItem h;
+            memcpy(&h, &p->held[i], sizeof h);
+            if (!pc_held_ok(&h)) return false;
+            CoopHeldItem o;
+            held_from_pc(&h, &o);
+            memcpy(&p->held[i], &o, sizeof o);
+        }
+        for (int i = 0; i < COOP_ARMOR_SLOTS; i++)
+            if (strnlen(p->armor[i], PC_ARMOR_STAIN) < PC_ARMOR_STAIN) {
+                if (p->armor[i][PC_ARMOR_STAIN]) pc_seen.dye++;
+                p->armor[i][PC_ARMOR_STAIN] = 0;  // (the dye: not drawn here)
+            }
+        return true;
+    }
+    if (magic == COOP_NAME_MAGIC && n == (int)sizeof(CoopNamePacket)) {
+        CoopNamePacket *p = (CoopNamePacket *)w;
+        unsigned hp = p->pad2 & 0xffffu, revive = p->pad2 >> 16;
+        if (hp > PC_ENEMY_HP_MAX + 1 || revive > 3) return false;  // (the PC's coop_name_packet_ok)
+        if (hp > 1 || revive > 1) pc_seen.settings++;
+        if (hp && (int)hp - 1 != pc_host_hp) {
+            pc_host_hp = (int)hp - 1;
+            if (pc_host_hp > 0) LOG("[coop] PC host: enemy life +%d%% per extra player - not applied on this device (shared enemies may die earlier there)\n", pc_host_hp);
+        }
+        if (revive && (int)revive - 1 != pc_host_revive) {
+            pc_host_revive = (int)revive - 1;
+            if (pc_host_revive > 0) LOG("[coop] PC host: when a player dies = %d (0 off, 1 revive window, 2 shared fate) - downed / revive is not supported on this device\n", pc_host_revive);
+        }
+        p->pad2 = 0;  // (the host's enemy life and death mode: not ours)
+        for (int i = 0; i < p->count && i < COOP_MAX_PLAYERS; i++)
+            if (p->e[i].tint & PC_LOOK_BIT) pc_seen.looks++, p->e[i].tint &= (uint8_t)~PC_LOOK_BIT;
+        return true;
+    }
+    return true;
+}
+// Arrows (COOP_EV_ARROW_FLY, 40 B): the PC's coop_arrow_fly_ok wants pad[0] == 0, where our byte 10 is the STOP reason
+// (STUCK / HIT): it is zeroed. A SHOT of an id already sent is our drift correction; the PC would make a second arrow of it,
+// so it is not sent. (The PC's STOP carries no reason: what comes in has stop 0, "gone", as before.)
+#define PC_ARROW_IDS 64
+static uint32_t pc_arrow_ids[PC_ARROW_IDS];
+static unsigned pc_arrow_next;
+static bool pc_arrow_out(const void **data, int *len, uint8_t *pad) {
+    if (*len != (int)sizeof(CoopArrowFly)) return true;
+    CoopArrowFly a;
+    memcpy(&a, *data, sizeof a);
+    int slot = -1;
+    for (int i = 0; i < PC_ARROW_IDS; i++)
+        if (pc_arrow_ids[i] == a.id) slot = i;
+    if (a.flags == COOP_ARROW_FLY_SHOT) {
+        if (slot >= 0) return false;
+        pc_arrow_ids[pc_arrow_next++ % PC_ARROW_IDS] = a.id;
+    } else if (slot >= 0) pc_arrow_ids[slot] = 0;
+    a.stop = 0;
+    memcpy(pad, &a, sizeof a);
+    *data = pad;
+    return true;
+}
+// An event we queue for a PC: false: do not send it (the caller reports success: nothing to retry). Drops get the PC's
+// speed field, zero.
+static bool pc_event_out(uint16_t type, const void **data, int *len, uint8_t *pad) {
+    if (type == COOP_EV_ARROW_FLY) return pc_arrow_out(data, len, pad);
+    if (type == 39 && *len == (int)sizeof(CoopThrowFly)) return false;  // (ours; the PC's 39 is a 16-byte revive)
+    if (type == COOP_EV_LIGHTNING && !host_mode) return false;         // (a PC host drops a guest's)
+    if (type == COOP_EV_DROP && *len == (int)sizeof(CoopDrop)) {
+        memcpy(pad, *data, (size_t)*len);
+        memset(pad + *len, 0, PC_DROP_BYTES - (size_t)*len);
+        *data = pad, *len = PC_DROP_BYTES;
+    }
+    return true;
+}
+// An event from a PC (our copy): false: ignored (acknowledged, not acted on)
+static bool pc_event_in(CoopEvent *e) {
+    uint16_t type = e->type & 0xff;
+    if (type == 39) return pc_seen.revive_events++, false;  // (COOP_EV_REVIVE: a downed / revive game we do not have)
+    if (type == COOP_EV_DROP && e->len == PC_DROP_BYTES) {
+        float v[3];
+        memcpy(v, e->data + sizeof(CoopDrop), sizeof v);
+        for (int k = 0; k < 3; k++)
+            if (!isfinite(v[k]) || fabsf(v[k]) > 60) return false;  // (the PC's coop_drop_ok)
+        memset(e->data + sizeof(CoopDrop), 0, sizeof v);
+        e->len = (uint16_t)sizeof(CoopDrop);
+        pc_seen.drops++;
+    }
+    return true;
+}
 
 // (protocol 56) What we know of each other player, by player id: their newest state packet and what came with it,
 // their AS tree and ragdoll pose. The partner's view is views[partner_pid] (the old single "remote").
@@ -1155,6 +1347,8 @@ static bool dish_recv_ok(int origin, uint16_t type, const void *data, int len) {
 
 bool coop_net_send_event(uint16_t type, const void *data, int len) {
     if (len < 0 || len > COOP_EVENT_DATA || type > 0xff) return false;
+    uint8_t pcpad[COOP_EVENT_DATA];
+    if (pc_mode && !pc_event_out(type, &data, &len, pcpad)) return true;  // (not for a PC: nothing to retry)
     if (dish_type(type) || shrine_type(type)) return false;  // addressed to one player
     pthread_mutex_lock(&lock);
     bool ok = false;
@@ -1181,6 +1375,8 @@ bool coop_net_send_event(uint16_t type, const void *data, int len) {
 // to that guest with our id as origin (take_events). Only to a player whose world is shared with ours.
 bool coop_net_send_event_to(int pid, uint16_t type, const void *data, int len) {
     if (len < 0 || len > COOP_EVENT_DATA || type > 0xff || pid < 0 || pid >= COOP_MAX_PLAYERS) return false;
+    uint8_t pcpad[COOP_EVENT_DATA];
+    if (pc_mode && !pc_event_out(type, &data, &len, pcpad)) return true;  // (not for a PC: nothing to retry)
     pthread_mutex_lock(&lock);
     if ((type == COOP_EV_LIGHTNING && !lightning_payload_ok(data, len)) ||
         (shrine_type(type) && !shrine_payload_ok(type, data, len)) ||
@@ -1233,6 +1429,12 @@ static void take_events(int L, const CoopEventPacket *p) {
         for (int k = 0; k < in_count; k++) waiting += in_events[k].type >> 8 == (host_mode ? L : e->type >> 8);
         if (waiting >= EVENT_QUEUE / 2) break;
         w->in_last = e->id;
+        CoopEvent pcev;  // (PC mode: the event in our form)
+        if (pc_mode) {
+            pcev = *e;
+            if (!pc_event_in(&pcev)) continue;  // (acknowledged above, not acted on)
+            e = &pcev;
+        }
         uint16_t type = e->type & 0xff;
         int target = host_mode ? e->type >> 8 : 0;  // (60) a guest's event for another player only: passed on
         const uint8_t *payload = e->data;
@@ -2662,6 +2864,7 @@ static int world_link_from(const struct sockaddr_in *from, uint64_t session, uin
 // (BOTWRecompAndroid) A room holds 4 players (a phone's memory, GPU and Wi-Fi); the wire has ids for 8.
 // SAVAGEWIND_COOP_PLAYERS=<2..8> (tests).
 static int room_max(void) {
+    if (pc_mode) return 2;  // (a PC room: the host and one guest)
     static int n = -1;
     if (n < 0) {
         const char *e = getenv("SAVAGEWIND_COOP_PLAYERS");
@@ -2850,6 +3053,7 @@ static bool name_eq(const char *a, const char *b) {
 // (host, lock held) Does another player (the host, or a guest heard within CONN_LIVE_NS: a crashed phone rejoining
 // under the same name is not blocked by its old slot for long) already use this name?
 static bool name_in_use(const char *name, int pid, uint64_t now) {
+    if (pc_mode) return false;  // (a PC host does not check names, nor do we refuse a PC guest)
     if (!name[0]) return false;
     if (pid != 0 && name_eq(name, local_name)) return true;
     for (int g = 1; g < COOP_MAX_PLAYERS; g++)
@@ -3021,6 +3225,12 @@ int coop_net_lobby(CoopLobbyEntry *out, int max) {
 #include "coop_xfer.inc"
 
 static void handle_datagram(const unsigned char *wire, int n, struct sockaddr_in from) {
+    unsigned char pcin[MAX_DATAGRAM];  // (PC mode: the datagram in our form)
+    if (pc_mode && n > 0 && n <= (int)sizeof pcin) {
+        memcpy(pcin, wire, (size_t)n);
+        if (!pc_in(pcin, n)) return;
+        wire = pcin;
+    }
     // A co-op packet of another protocol version (the other PC runs an older or newer build): say so in the log,
     // every 10 s at most - otherwise nothing at all happens and the players cannot tell why.
     uint32_t magic;
@@ -3030,9 +3240,10 @@ static void handle_datagram(const unsigned char *wire, int n, struct sockaddr_in
         uint64_t now = plat_now_ns();
         if (!said_ns || now - said_ns > 10000000000ull) {
             said_ns = now;
-            LOG("[coop] %s runs co-op protocol %u, this build has %u: both PCs need the same co-op build "
-                "(send the new SavageWind-Coop.zip and run Co-op Setup.bat again)\n",
-                addr_str(&from), (unsigned)wire[4], (unsigned)COOP_VERSION);
+            LOG("[coop] %s runs co-op protocol %u, this build has %u: %s\n", addr_str(&from), (unsigned)wire[4],
+                (unsigned)COOP_VERSION,
+                pc_mode ? "PC mode needs Savage Wind Co-op 0.3.0 (protocol 105) on the PC"
+                        : "both PCs need the same co-op build (send the new SavageWind-Coop.zip and run Co-op Setup.bat again)");
         }
         return;
     }
@@ -3531,6 +3742,12 @@ bool coop_net_start(const CoopNetConfig *cfg) {
     start_error[0] = 0;
     name_taken = false, refuse_pending = false;
     if (running) { snprintf(start_error, sizeof start_error, "already started"); return false; }
+    {   // (PC compatibility mode: fixed for this network from here)
+        const char *pc = getenv("SAVAGEWIND_COOP_PC"), *q = getenv("SAVAGEWIND_COOP_PC_QUIRKS");
+        pc_mode = pc_wanted || (pc && !strcmp(pc, "1"));
+        pc_quirks = pc_mode && q && !strcmp(q, "1");
+        memset(pc_arrow_ids, 0, sizeof pc_arrow_ids), pc_host_hp = pc_host_revive = -1;
+    }
     if (!cfg || (cfg->mode != COOP_MODE_HOST && cfg->mode != COOP_MODE_JOIN)) {
         snprintf(start_error, sizeof start_error, "solo: nothing to start");
         return false;
@@ -3564,7 +3781,7 @@ bool coop_net_start(const CoopNetConfig *cfg) {
     bool by_invite = false;
     memset(&peer_ss, 0, sizeof peer_ss);
     if (*peer_s) {
-        if (coop_net_is_invite(peer_s)) {
+        if (!pc_mode && coop_net_is_invite(peer_s)) {
             by_invite = invite_from_text(peer_s, &invite) && !invite.reply;
             if (!by_invite) {
                 snprintf(start_error, sizeof start_error, "that is a reply code, not an invite code");
@@ -3625,7 +3842,7 @@ bool coop_net_start(const CoopNetConfig *cfg) {
     sock_v6 = false;
     sock = COOP_BAD_SOCKET;
     const char *v4only = getenv("SAVAGEWIND_COOP_V4ONLY");
-    if (!cfg->loopback && !(host_mode && bind_ip && *bind_ip) && !(v4only && !strcmp(v4only, "1"))) {
+    if (!pc_mode && !cfg->loopback && !(host_mode && bind_ip && *bind_ip) && !(v4only && !strcmp(v4only, "1"))) {  // (a PC: IPv4 only)
         CoopSocket s6 = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
         if (s6 != COOP_BAD_SOCKET) {
             int off = 0;
@@ -3654,7 +3871,7 @@ bool coop_net_start(const CoopNetConfig *cfg) {
     if (!getsockname(sock, (struct sockaddr *)&bound, &addr_len))
         port = ntohs(bound.ss_family == AF_INET6 ? ((struct sockaddr_in6 *)&bound)->sin6_port : ((struct sockaddr_in *)&bound)->sin_port);
     // the host's address as the rest of the file sees it (a true IPv6 one: a book entry), or the invite's candidates
-    wire_plain_env = getenv("SAVAGEWIND_COOP_PLAIN") && !strcmp(getenv("SAVAGEWIND_COOP_PLAIN"), "1");
+    wire_plain_env = pc_mode || (getenv("SAVAGEWIND_COOP_PLAIN") && !strcmp(getenv("SAVAGEWIND_COOP_PLAIN"), "1"));  // (a PC speaks the unpacked form only)
     wire_frag_max = WIRE_FRAG_MAX;
     if (getenv("SAVAGEWIND_COOP_WIRE_FRAG")) {  // (tests only)
         int f = atoi(getenv("SAVAGEWIND_COOP_WIRE_FRAG"));
@@ -3668,7 +3885,8 @@ bool coop_net_start(const CoopNetConfig *cfg) {
         if (!peer_ok) snprintf(start_error, sizeof start_error, "this invite has no address this network can reach");
     } else if (*peer_s) {
         memset(&peer, 0, sizeof peer);
-        if (peer_ss.ss_family == AF_INET) peer = *(struct sockaddr_in *)&peer_ss;
+        if (pc_mode && peer_ss.ss_family != AF_INET) peer_ok = false, snprintf(start_error, sizeof start_error, "PC mode needs an IPv4 address (this name only has IPv6)");
+        else if (peer_ss.ss_family == AF_INET) peer = *(struct sockaddr_in *)&peer_ss;
         else if (sock_v6) peer_ok = book_add((struct sockaddr_in6 *)&peer_ss, 0, &peer);
         else peer_ok = false, snprintf(start_error, sizeof start_error, "this network has no IPv6");
         have_peer = peer_ok;
@@ -3682,7 +3900,7 @@ bool coop_net_start(const CoopNetConfig *cfg) {
                       a.sin_addr.s_addr == htonl(INADDR_LOOPBACK)) ? port : 0;
     split_room = cfg->loopback;
     bound_port = port;
-    beacon_ok = host_mode && !cfg->loopback && (ntohl(a.sin_addr.s_addr) >> 24) != 127;
+    beacon_ok = host_mode && !pc_mode && !cfg->loopback && (ntohl(a.sin_addr.s_addr) >> 24) != 127;
     coop_name_clean(host_mode ? cfg->room_name : "", room_name);  // (the beacon's name: the menu's room name)
     if (beacon_ok) {  // (the LAN room beacon goes out of this socket)
         int one = 1;

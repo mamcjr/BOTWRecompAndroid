@@ -270,6 +270,17 @@ const char *coop_net_room_code(void);  // current host code for display, empty f
 int coop_net_local_join_port(void);  // host port reachable at 127.0.0.1, or 0
 bool coop_net_split_room(void);  // room created on demand for split screen
 const char *coop_net_error(void);  // the last start failure ("" none)
+// (BOTWRecompAndroid, 2026-12-02) PC compatibility mode: play with a PC running Savage Wind Co-op 0.3.0 (protocol 105). On when
+// the next coop_net_start is after coop_net_set_pc_mode(true) (the menu's "Play with PC") or with SAVAGEWIND_COOP_PC=1. Then:
+// protocol 105, plain datagrams, IPv4, two players, no LAN beacon / name refusal / invite codes / STUN / host's world, and
+// held items, name packets, armor names and events 10 / 30 / 39 are translated at the edges (coop_net.c, pc_out / pc_in).
+// SAVAGEWIND_COOP_PC_QUIRKS=1 (with PC mode; tools/coop_bot -P, tests): also send what only a PC sends (a held item's rotation,
+// the look bit, the host's enemy life / death mode, an armor dye).
+void coop_net_set_pc_mode(bool on);
+bool coop_net_pc_mode(void);  // the running (or last) network is in PC mode
+typedef struct { uint32_t looks, held_rot, dye, settings, revive_events, drops; } CoopPcSeen;  // (tests, tools/coop_bot) PC-only fields received
+void coop_net_pc_seen(CoopPcSeen *out);
+void coop_net_pc_host_settings(int *enemy_hp, int *revive);  // a PC host's enemy life percent per extra player and death mode (COOP_REVIVE_*): -1 not heard. Not applied here
 // The co-op menu (title button, Options > Co-op): on unless SAVAGEWIND_COOP_MENU=0
 bool coop_menu_on(void);
 

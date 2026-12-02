@@ -304,6 +304,7 @@ static void stun_resolve_start(void) {
     else pthread_detach(t);
 }
 void coop_net_internet(bool on) {
+    if (pc_mode) return;  // (no STUN in PC mode)
     pthread_mutex_lock(&istun_lock);
     if (on == inet.on) { pthread_mutex_unlock(&istun_lock); return; }
     inet.on = on, inet.gen++;

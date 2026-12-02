@@ -258,7 +258,7 @@ static void xf_ask(uint64_t now) {  // (lock held) start asking (again)
 }
 bool coop_net_fetch_world(void) {
     pthread_mutex_lock(&lock);
-    bool ok = running && !host_mode && have_peer && xf.state != COOP_FETCH_ASKING && xf.state != COOP_FETCH_LOADING;
+    bool ok = running && !host_mode && !pc_mode && have_peer && xf.state != COOP_FETCH_ASKING && xf.state != COOP_FETCH_LOADING;
     if (ok) xf.again = xf.requests = 0, xf_ask(plat_now_ns());
     pthread_mutex_unlock(&lock);
     return ok;
