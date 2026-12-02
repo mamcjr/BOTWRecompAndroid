@@ -52,10 +52,14 @@ Settings g_settings = {
     .touch_scheme = 1,
     .touch_pos2 = {{-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1},
                    {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1},
-                   {-1, -1}, {-1, -1}, {-1, -1}},
+                   {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}},
     .touch_scale = 1.0f,
     .touch_opacity = 1.0f,
     .touch_drag_sens = 1.0f,
+    .touch_cam_direct = true,
+    .touch_cam_sens = 1.0f,
+    .touch_cam_sens_y = 0.75f,
+    .touch_cam_aim = 0.7f,
     .touch_aim_sens = 1.0f,
     .touch_talk = true,
     .touch_minimap_top = true,
@@ -67,6 +71,7 @@ Settings g_settings = {
     .turnip_lrz = -1,
     .present_fifo = -1,
     .dyn_render = -1,
+    .depth16 = -1,
     .event_fps_unlock = false,  // (some events count frames: hle/framepace.c in_event)
     .fps_mode = 1,  // (30: the game's own choice dropped the overworld to 20, where the GPU's clocks settled low)
     .thermal_cap = true,  // (hle/framepace.c: 60 / 45 fps drop to 30 while the phone is too hot)
@@ -324,6 +329,8 @@ void settings_load(void) {
         else if (!strcmp(key, "turnip_lrz")) g_settings.turnip_lrz = !strcmp(val, "auto") ? -1 : atoi(val) != 0;
         else if (!strcmp(key, "present_fifo")) g_settings.present_fifo = !strcmp(val, "auto") ? -1 : atoi(val) != 0;
         else if (!strcmp(key, "dyn_render")) g_settings.dyn_render = !strcmp(val, "auto") ? -1 : atoi(val) != 0;
+        else if (!strcmp(key, "depth16"))  // (auto / d16 / d32 / d24: vulkan/textures.c depth16)
+            g_settings.depth16 = !strcmp(val, "d16") ? 0 : !strcmp(val, "d32") ? 1 : !strcmp(val, "d24") ? 2 : -1;
         else if (!strcmp(key, "log_file")) g_settings.log_file = atoi(val) != 0;
         else if (!strcmp(key, "gpu_model")) snprintf(g_settings.gpu_model, sizeof g_settings.gpu_model, "%s", val);
         else if (!strcmp(key, "driver_env")) snprintf(g_settings.driver_env, sizeof g_settings.driver_env, "%s", val);
@@ -332,6 +339,10 @@ void settings_load(void) {
         else if (!strcmp(key, "touch_opacity")) g_settings.touch_opacity = (float)atof(val);
         else if (!strcmp(key, "touch_drag_camera")) g_settings.touch_drag_camera = atoi(val) != 0;
         else if (!strcmp(key, "touch_drag_sens")) g_settings.touch_drag_sens = (float)atof(val);
+        else if (!strcmp(key, "touch_cam_direct")) g_settings.touch_cam_direct = atoi(val) != 0;
+        else if (!strcmp(key, "touch_cam_sens")) g_settings.touch_cam_sens = fminf(fmaxf((float)atof(val), 0.1f), 5);
+        else if (!strcmp(key, "touch_cam_aim")) g_settings.touch_cam_aim = fminf(fmaxf((float)atof(val), 0.1f), 5);
+        else if (!strcmp(key, "touch_cam_sens_y")) g_settings.touch_cam_sens_y = fminf(fmaxf((float)atof(val), 0.1f), 5);
         else if (!strcmp(key, "stick_deadzone")) g_settings.stick_deadzone = fminf(fmaxf((float)atof(val), 0), 0.4f);
         else if (!strcmp(key, "vibration")) g_settings.vibration = atoi(val) < 0 ? 0 : atoi(val) > 100 ? 100 : atoi(val);
         else if (!strcmp(key, "vibration_phone")) g_settings.vibration_phone = atoi(val) != 0;
@@ -397,6 +408,7 @@ void settings_load(void) {
         }
         else if (!strcmp(key, "menu_tip_seen")) g_settings.menu_tip_seen = atoi(val) != 0, tip_key = true;
         else if (!strcmp(key, "mods_off")) snprintf(g_settings.mods_off, sizeof g_settings.mods_off, "%s", val);
+        else if (!strcmp(key, "mods_code")) snprintf(g_settings.mods_code, sizeof g_settings.mods_code, "%s", val);
         else if (!strcmp(key, "aspect_asked")) g_settings.aspect_asked = atoi(val) != 0, aspect_key = true;
         else bind_settings_load(key, val);  // bind_pad_* / bind_key_*: runtime/hle/bindings.c
     }
@@ -453,10 +465,16 @@ static void settings_save_locked(void) {
     fprintf(f, "low_ram = %s\n", TRI(g_settings.low_ram));
     fprintf(f, "present_fifo = %s\n", TRI(g_settings.present_fifo));
     fprintf(f, "dyn_render = %s\n", TRI(g_settings.dyn_render));
+    {
+        static const char *const d16[] = {"d16", "d32", "d24"};
+        fprintf(f, "depth16 = %s\n", g_settings.depth16 >= 0 && g_settings.depth16 <= 2 ? d16[g_settings.depth16] : "auto");
+    }
 #undef TRI
     fprintf(f, "touch_drag_camera = %d\ntouch_drag_sens = %.2f\ntouch_sticks_hidden = %d\ntouch_half_areas = %d\n",
             g_settings.touch_drag_camera, g_settings.touch_drag_sens, g_settings.touch_sticks_hidden,
             g_settings.touch_half_areas);
+    fprintf(f, "touch_cam_direct = %d\ntouch_cam_sens = %.2f\ntouch_cam_sens_y = %.2f\ntouch_cam_aim = %.2f\n",
+            g_settings.touch_cam_direct, g_settings.touch_cam_sens, g_settings.touch_cam_sens_y, g_settings.touch_cam_aim);
     fprintf(f, "touch_minimap_top = %d\n", g_settings.touch_minimap_top ? 1 : 0);
     fprintf(f, "stick_deadzone = %.2f\n", g_settings.stick_deadzone);
     fprintf(f, "vibration = %d\nvibration_phone = %d\n", g_settings.vibration, g_settings.vibration_phone ? 1 : 0);
@@ -490,6 +508,7 @@ static void settings_save_locked(void) {
     fprintf(f, "aspect_asked = %d\n", g_settings.aspect_asked);
     fprintf(f, "menu_tip_seen = %d\n", g_settings.menu_tip_seen);
     fprintf(f, "mods_off = %s\n", g_settings.mods_off);
+    fprintf(f, "mods_code = %s\n", g_settings.mods_code);
     bind_settings_save(f);
     fclose(f);
 }

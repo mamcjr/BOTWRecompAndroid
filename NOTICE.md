@@ -26,7 +26,9 @@ EddizEge): the lock test in `runtime/native.c` (`lock_without_acquire`, native m
 **From [Savage Wind Recomp](https://github.com/Revivedx/SavageWindRecomp)** (MIT, Copyright (c) 2026 Revivedx and the
 Savage Wind Recomp contributors; Copyright (c) 2026 Peiikai): the low bits of 16 / 8-bit integer colour targets on Mali
 (`rt_kind_key` in `runtime/nvn/vulkan/exec.c` and the narrow outputs in `runtime/nvn/maxwell/translate.c`) follow its
-commit 9950b9e (branch `mali-fixes`, StonedEdge).
+commit 9950b9e (branch `mali-fixes`, StonedEdge). The touch controls' direct camera (`runtime/hle/touch_cam.c`, the
+`_cam_*` patches in `tools/patches.py` and their counterparts in `runtime/native.c`) is its mouse camera (commit 58b0c1a,
+with Tempus3214).
 
 **From Swap2-Native's Banana Native** (MIT): the write-fault run in `runtime/platform/android.c` (`wt_frun`) follows its
 `fault_run` (6624426f).

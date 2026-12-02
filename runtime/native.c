@@ -22,6 +22,7 @@
 
 #include "hle.h"
 #include "kernel.h"
+#include "codemods.h"
 #include "rt.h"
 #include "settings.h"
 
@@ -247,6 +248,57 @@ static int fix_tag_null(Cpu *c) {
     c->x[0] = 0;
     return 2;
 }
+// A stale actor (tools/patches.py STALE_ACTOR_SITES, the same sites and the same check; SavageWindRecomp's, #415 #596):
+// an actor already gone, or its link (+ 0x570) or the link's + 0x88, outside the game's heap (hle/framepace.c
+// rt_actor_link_valid, which logs it). fix_tag_null above only saw the link, one instruction after the
+// `ldr x8, [x0, #0x570]` that crashed on such an actor (#611: 1.8.2 Native, guest pc 1010f7eb4); on 1.8.2 and 1.9.0
+// these take its place, so the helper still costs one trip through the gate a call, not two.
+int rt_actor_link_valid(uint64_t actor);   // hle/framepace.c
+// At the helper's `cbz x0, <none>` (the link, its second copy: answers 0) and the kind's (whose <none> answers for
+// itself): no actor or a stale one goes to <none> (the alt address), else on to the `ldr x8, [x0, #0x570]`.
+static int fix_stale_cbz_clear(Cpu *c) {
+    if (c->x[0] && rt_actor_link_valid(c->x[0])) return 3;
+    c->x[0] = 0;
+    return 1;
+}
+static int fix_stale_cbz_keep(Cpu *c) { return c->x[0] && rt_actor_link_valid(c->x[0]) ? 3 : 1; }
+// At `ldr x8, [x19, #0x570]` (x19 not null there): the camera target's copy of the helper leaves by its path of "no
+// target", the checks of an actor's flag by name by their "no such flag" (the alt address).
+static int fix_stale_link(Cpu *c) { return rt_actor_link_valid(c->x[19]) ? 0 : 1; }
+// At an AI message's `ldr x20, [x1, #0x5f0]`: a link whose actor is null sends nothing (its `strb wzr, [x0, #0x14]`,
+// then the function's false).
+static int fix_stale_ai_msg(Cpu *c) {
+    if (c->x[1]) return 0;
+    *(uint8_t *)(uintptr_t)(c->x[0] + 0x14) = 0;
+    return 1;
+}
+// The touch controls' direct camera (hle/touch_cam.c; tools/patches.py _cam_*, the same sites): the cameras' stick
+// input, the chase-like ones' squared pitch, the aiming ones' pitch scale, the game's camera inversion options.
+int rt_cam_stick(uint64_t out);
+int rt_cam_pitch(float *y);
+uint32_t rt_cam_pitch_scale(uint32_t lat, uint32_t lng);
+void rt_cam_reverse(int axis, int inverted);
+void rt_cam_speed(float s);
+static int fix_cam_speed(Cpu *c) { float s; memcpy(&s, &c->v[0], 4); rt_cam_speed(s); return 0; }  // (its end: s0)
+static int fix_cam_stick(Cpu *c) { return rt_cam_stick(c->x[0]) ? 2 : 0; }  // (the function's first instruction)
+static int fix_cam_pitch(Cpu *c) {  // fnmul s3, s0, s0 (fmul s1, s0, s0 just above)
+    float y;
+    memcpy(&y, &c->v[0], 4);
+    if (!rt_cam_pitch(&y)) return 0;
+    c->v[1] = c->v[3] = 0;
+    memcpy(&c->v[1], &y, 4), memcpy(&c->v[3], &y, 4);
+    return 3;
+}
+static int cam_pitch_scale(Cpu *c, uint64_t lng_at) {  // ldr s1, [x8]; the next parameter's pointer: lngStickScale's
+    c->v[1] = rt_cam_pitch_scale(*(const uint32_t *)(uintptr_t)c->x[8],
+                                 *(const uint32_t *)(uintptr_t)*(const uint64_t *)(uintptr_t)(c->x[19] + lng_at));
+    return 3;
+}
+static int fix_cam_pitch_aim(Cpu *c) { return cam_pitch_scale(c, 0x2d0); }
+static int fix_cam_pitch_item(Cpu *c) { return cam_pitch_scale(c, 0x2c0); }
+// At the `tbz w0, #0, <not inverted>` after the option's getter (the alt address: where that goes)
+static int fix_cam_reverse_x(Cpu *c) { rt_cam_reverse(0, c->x[0] & 1); return c->x[0] & 1 ? 3 : 1; }
+static int fix_cam_reverse_y(Cpu *c) { rt_cam_reverse(1, c->x[0] & 1); return c->x[0] & 1 ? 3 : 1; }
 // #333: observe the task's registered queue node before setup consumes it and before
 // cancellation removes it. Opt-in only; replay the original instructions unchanged.
 typedef struct { uint64_t before, after, thread, when; unsigned phase; int core; } Task160Event;
@@ -537,13 +589,47 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {182, 0x7000da13f4, 0, 0xbd409800, fix_persp_matrix, "projection matrix"},
     {182, 0x7000da13d8, 0, 0xbd40b000, fix_persp_aspect, "projection aspect"},
     {182, 0x7000e7d0b4, 0, 0x1e20400a, fix_persp_fovy, "frustum fovy"},
-    {182, 0x70010f7eb8, 0, 0xf9404500, fix_tag_null, "tag check, no target yet"},
+    {182, 0x70010f7eb0, 0x70010f7ec0, 0xb4000080, fix_stale_cbz_clear, "stale actor: helper"},
+    {182, 0x70010f89b0, 0x70010f89c8, 0xb40000c0, fix_stale_cbz_clear, "stale actor: helper2"},
+    {182, 0x70010f8f4c, 0x70010f8ff4, 0xb4000540, fix_stale_cbz_keep, "stale actor: kind"},
+    {182, 0x7000cd7160, 0x7000cd7118, 0xf942ba68, fix_stale_link, "stale actor: target"},
+    {182, 0x70010f89f0, 0x70010f8a28, 0xf942ba68, fix_stale_link, "stale actor: flag"},
+    {182, 0x70010f8a60, 0x70010f8a28, 0xf942ba68, fix_stale_link, "stale actor: flag2"},
+    {182, 0x70010f8a7c, 0x70010f8a28, 0xf942ba68, fix_stale_link, "stale actor: flag3"},
+    {182, 0x70010f8aa0, 0x70010f8a28, 0xf942ba68, fix_stale_link, "stale actor: flag4"},
+    {182, 0x7000aa8160, 0x7000aa81b0, 0xf942f834, fix_stale_ai_msg, "stale actor: ai_msg"},
+    {182, 0x7000c44d10, 0, 0xd100c3ff, fix_cam_stick, "camera stick input"},
+    {182, 0x7000c469f4, 0, 0x9100c3ff, fix_cam_speed, "camera speed option"},
+    {182, 0x7000ae1c84, 0, 0x1e208803, fix_cam_pitch, "camera pitch: chase"},
+    {182, 0x7000b06e7c, 0, 0x1e208803, fix_cam_pitch, "camera pitch: shield surfing"},
+    {182, 0x7000b0ea54, 0, 0x1e208803, fix_cam_pitch, "camera pitch: wakeboard"},
+    {182, 0x7000add54c, 0, 0xbd400101, fix_cam_pitch_aim, "camera pitch: aiming"},
+    {182, 0x7000adf55c, 0, 0xbd400101, fix_cam_pitch_item, "camera pitch: a held item"},
+    {182, 0x7000c03d98, 0x7000c03da8, 0x36000080, fix_cam_reverse_x, "camera X-axis option"},
+    {182, 0x7000c03db0, 0x7000c03dc0, 0x36000080, fix_cam_reverse_y, "camera Y-axis option"},
     {190, 0x7000e9487c, 0, 0xa9bd7bfd, fix_frame_wait, "frame wait"},
     {190, 0x700151d494, 0, 0xb9407a68, fix_vfr, "VFR ratio"},
     {190, 0x7000eb4a44, 0, 0xbd409800, fix_persp_matrix, "projection matrix"},
     {190, 0x7000eb4a28, 0, 0xbd40b000, fix_persp_aspect, "projection aspect"},
     {190, 0x7000f90da4, 0, 0x1e20400a, fix_persp_fovy, "frustum fovy"},
-    {190, 0x700120bc48, 0, 0xf9404500, fix_tag_null, "tag check, no target yet"},
+    {190, 0x700120bc40, 0x700120bc50, 0xb4000080, fix_stale_cbz_clear, "stale actor: helper"},
+    {190, 0x700120c740, 0x700120c758, 0xb40000c0, fix_stale_cbz_clear, "stale actor: helper2"},
+    {190, 0x700120ccdc, 0x700120cd84, 0xb4000540, fix_stale_cbz_keep, "stale actor: kind"},
+    {190, 0x7000dea400, 0x7000dea3b8, 0xf942ba68, fix_stale_link, "stale actor: target"},
+    {190, 0x700120c780, 0x700120c7b8, 0xf942ba68, fix_stale_link, "stale actor: flag"},
+    {190, 0x700120c7f0, 0x700120c7b8, 0xf942ba68, fix_stale_link, "stale actor: flag2"},
+    {190, 0x700120c80c, 0x700120c7b8, 0xf942ba68, fix_stale_link, "stale actor: flag3"},
+    {190, 0x700120c830, 0x700120c7b8, 0xf942ba68, fix_stale_link, "stale actor: flag4"},
+    {190, 0x7000bbb670, 0x7000bbb6c0, 0xf942f834, fix_stale_ai_msg, "stale actor: ai_msg"},
+    {190, 0x7000d57fe0, 0, 0xd100c3ff, fix_cam_stick, "camera stick input"},
+    {190, 0x7000d59cc4, 0, 0x9100c3ff, fix_cam_speed, "camera speed option"},
+    {190, 0x7000bf5334, 0, 0x1e208803, fix_cam_pitch, "camera pitch: chase"},
+    {190, 0x7000c1a52c, 0, 0x1e208803, fix_cam_pitch, "camera pitch: shield surfing"},
+    {190, 0x7000c22104, 0, 0x1e208803, fix_cam_pitch, "camera pitch: wakeboard"},
+    {190, 0x7000bf0bfc, 0, 0xbd400101, fix_cam_pitch_aim, "camera pitch: aiming"},
+    {190, 0x7000bf2c0c, 0, 0xbd400101, fix_cam_pitch_item, "camera pitch: a held item"},
+    {190, 0x7000d17028, 0x7000d17038, 0x36000080, fix_cam_reverse_x, "camera X-axis option"},
+    {190, 0x7000d17040, 0x7000d17050, 0x36000080, fix_cam_reverse_y, "camera Y-axis option"},
 };
 int native_patch_c(Cpu *c, uint32_t i) { return fixes[i].fn(c); }
 
@@ -606,8 +692,23 @@ static void prepare_module(Module *m) {
     }
     bool is_main = m->base == MAIN_BASE;
     uint64_t nfix = sizeof fixes / sizeof *fixes;
-    uint64_t area = (m->base + m->size + 0xFFFF) & ~0xFFFFull, asize = (nsites * 80 + nfix * 128 + 0x3FFF) & ~0x3FFFull;
+    uint64_t asize = (nsites * 80 + nfix * 128 + 0x3FFF) & ~0x3FFFull;
     if (!asize) asize = 0x4000;
+    // After the module - and after code mods' modules, which sit right after main (runtime/codemods.h) - and clear of
+    // the areas already placed this boot
+    static struct { uint64_t lo, hi; } taken[8];
+    static int ntaken;
+    if (m == &g_modules[0]) ntaken = 0;
+    uint64_t end = m->base + m->size;
+    for (int k = 0; k < g_nmodules; k++)
+        if (g_modules[k].base >= end && g_modules[k].base < end + 0x100000) end = g_modules[k].base + g_modules[k].size;
+    uint64_t area = (end + 0xFFFF) & ~0xFFFFull;
+    for (bool moved = true; moved;) {
+        moved = false;
+        for (int k = 0; k < ntaken; k++)
+            if (area < taken[k].hi && area + asize > taken[k].lo) area = (taken[k].hi + 0xFFFF) & ~0xFFFFull, moved = true;
+    }
+    if (ntaken < 8) taken[ntaken].lo = area, taken[ntaken++].hi = area + asize;
     plat_commit(area, asize);
     uint64_t at = area;
     unsigned nsvc = 0, ntls = 0, ncnt = 0, nfrq = 0, nlock = 0;
@@ -653,6 +754,10 @@ static void prepare_module(Module *m) {
         uint64_t site = MAIN_BASE + (fixes[f].addr - 0x7000000000ull);
         uint64_t alt = fixes[f].alt ? MAIN_BASE + (fixes[f].alt - 0x7000000000ull) : 0;
         uint32_t *w = (uint32_t *)(uintptr_t)site;
+        if (*w != fixes[f].word && g_codemods_active) {  // (a code mod changed that instruction: its code stays)
+            LOG("[native] fix '%s' at %llx left out: a code mod changed it\n", fixes[f].what, (unsigned long long)fixes[f].addr);
+            continue;
+        }
         if (*w != fixes[f].word) FATAL("[native] fix '%s' at %llx: %08x, not %08x\n", fixes[f].what,
                                        (unsigned long long)fixes[f].addr, *w, fixes[f].word);
         at += stub_fix((uint32_t *)(uintptr_t)at, at, site, f, *w, alt);
