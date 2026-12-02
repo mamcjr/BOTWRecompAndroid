@@ -2,7 +2,7 @@
 
 **English** | [Português](README.pt-BR.md)
 
-[![Listed on PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/754-the-legend-of-zelda-breath-of-the-wild/)
+[![Listed on PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/754-the-legend-of-zelda-breath-of-the-wild/) [![Discord](https://img.shields.io/badge/Discord-Mamcjr%20Ports-5865F2?logo=discord&logoColor=white)](https://discord.gg/XvfThEkx8S)
 
 A port of *The Legend of Zelda: Breath of the Wild* (Nintendo Switch, versions **1.0.0, 1.6.0, 1.8.2 and 1.9.0**) for
 Android. This is **not Switch emulation**: the game code can be recompiled into C for the phone or, in the experimental
@@ -14,7 +14,7 @@ It is built on the engine of **[LAS Recomp](https://github.com/peiikai/LASRecomp
 > [!WARNING]
 > **Beta.** Tested primarily on one phone (POCO F7 Ultra, Adreno 830, Mesa Turnip driver). Performance and compatibility
 > vary by device; expect bugs, especially on GPUs that have not been tested on physical hardware. See the
-> [0.5.3-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.5.3-beta) and the
+> [0.5.4-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.5.4-beta) and the
 > [development notes](docs/BOTW-PORT.md) (in Portuguese).
 
 ## Supported platform
@@ -107,6 +107,10 @@ Windows, Linux or macOS may still be used as development hosts with the Android 
   crash with the Sheikah Slate's targets covered (#401). Game code must be built again once.
 - **0.5.3:** Driver compatibility > **16-bit depth (shadows)**: D16, D32 or D24. Huawei Maleoon's Automatic is now D24
   instead of D32, which left whole scenes dark (#516; the 920C of #240 rejects D16 and D32).
+- **0.5.4:** a mod's own code (`exefs/subsdkN` modules) loads only when you turn on its new row on the Mods page -
+  Switch-only modules like BOTW Optimizer's stopped the game after Play (#602); the stale-actor crash guarded at nine
+  places, in Native mode too (#611, #401); Huawei Maleoon no longer takes Mali's paths (#240); ADPF fix (#544). Game
+  code must be built again once.
 - **Known issues:** short grass appears only up close; water reflections can move with the camera; the pause menu
   background can be black on Qualcomm's stock driver; Link may flicker on the first hit in Native Mode; rain falls
   slower than on the console.
@@ -161,8 +165,7 @@ icons read from your game files. The game's menus keep the classic buttons.
    Files > Vulkan driver**. If the app reports that the Vulkan driver is too old at startup, long-press the app icon
    and choose **Choose driver** before launching the game.
 
-Updating to 0.5.3-beta from 0.5.2 needs no game code rebuild; from older versions it does, once (the start screen
-asks for it). Shaders compile
+Updating to 0.5.4-beta requires building the game code again once (the start screen asks for it). Shaders compile
 again once, so the first minutes may stutter. To report a problem, open an [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) with
 your phone, GPU, driver, game version and a log from **Settings > Files > Save a log file**.
 

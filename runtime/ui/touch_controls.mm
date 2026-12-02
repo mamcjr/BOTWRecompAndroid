@@ -5,8 +5,9 @@
 // (g_touch_buttons, g_touch_lx / ly, g_touch_rx / ry). Both sticks float: the left one starts where a finger lands in
 // the left part of the screen, the right one (BOTW's camera) where it lands on the right, off the buttons. With the
 // menu or the name entry up, touches stay mouse clicks for the menu. The Android back button opens the menu too.
-// FPS-style options (Controls tab): the camera by dragging (drag_frame), the sticks drawn only while touched, and each
-// stick's area a whole half of the screen.
+// FPS-style options (Controls tab): the camera by dragging - by the finger's travel where the game version has the hooks
+// (hle/touch_cam.c, cam_drag), else its speed as the stick's tilt (drag_frame) -, the sticks drawn only while touched,
+// and each stick's area a whole half of the screen.
 // The layout is the player's (the Controls tab, ui/controls_ui.mm): each control's place (g_settings.touch_pos, a
 // share of the screen; negative: the default), their size and opacity. Editing it (touch_edit_begin) closes the menu
 // and lets the controls be dragged; a bar on the screen saves, resets or cancels.
@@ -32,6 +33,7 @@
 extern "C" {
 #include "settings.h"
 #include "paths.h"
+#include "touch_cam.h"
 uint64_t vk_imgui_texture_rgba(const void *rgba, int w, int h);
 bool menu_input_captured(void);  // ui/menu.mm
 void menu_test_open(void);       // ui/menu.mm: opens the in-game menu
@@ -60,7 +62,7 @@ _Static_assert(K_N == TOUCH_NCTL, "settings.h TOUCH_NCTL");
 // The icon layout's controls, in g_settings.touch_pos2 order (TOUCH_NCTL2 entries): what each holds (a Switch button
 // bit, -1 none), its default place (a share of the screen) and radius (a share of its height)
 enum { I_MOVE, I_CROUCH, I_WEAPON, I_SHIELD, I_WHISTLE, I_SLATE, I_SCOPE, I_INVENTORY, I_ATTACK, I_POWER, I_BLOCK, I_BOW,
-       I_JUMP, I_SPRINT, I_A, I_R, I_MENU, I_PUSH, I_PULL, I_MLEFT, I_MRIGHT, I_CANCEL, I_ARROWS, I_ALBUM, I_N };
+       I_JUMP, I_SPRINT, I_A, I_R, I_MENU, I_PUSH, I_PULL, I_MLEFT, I_MRIGHT, I_CANCEL, I_ARROWS, I_ALBUM, I_MAP, I_N };
 _Static_assert(I_N == TOUCH_NCTL2, "settings.h TOUCH_NCTL2");
 static const struct { int bit; float x, y, r; } IC[I_N] = {
     {-1, 0.09f, 0.77f, 0},               // the left stick's resting place
@@ -89,6 +91,8 @@ static const struct { int bit; float x, y, r; } IC[I_N] = {
                                          //   left with the bow drawn), picked by the same finger's drag as the weapons
     {TB_MINUS, 0.735f, 0.44f, 0.045f},   // the album (Minus): only with the camera rune selected, where Magnesis's cross
                                          //   sits - the map moved to the minimap and left the camera without it (#202)
+    {TB_MINUS, 0.62f, 0.90f, 0.043f},    // the map (Minus): while there is no minimap up top to tap twice (map_button) -
+                                         //   a Divine Beast's hologram, a shrine, the HUD off (#623, #629)
 };
 enum { C_ICON = 300, C_EDIT2 = 400 };  // (a finger's ctl: an icon control, C_ICON + I_*; dragged while editing, C_EDIT2 + I_*)
 #define POWER_HOLD_MS 280  // (the power held this long: the rune wheel, and no L)
@@ -98,7 +102,8 @@ typedef struct { float x, y, r; int bit; const char *label; bool rect; float w, 
 
 static pthread_mutex_t t_lock = PTHREAD_MUTEX_INITIALIZER;
 // (icon gestures: sx / sy where the finger landed, t0 when, wheel: the power held into the rune wheel)
-static struct { SDL_FingerID id; int ctl; float x, y, dx, dy, sx, sy; uint64_t t0; bool wheel; } fingers[10];
+// (cam: a finger that turns the camera by its travel, latched as it lands: touch_cam_live)
+static struct { SDL_FingerID id; int ctl; float x, y, dx, dy, sx, sy; uint64_t t0; bool wheel, cam; } fingers[10];
 static uint64_t pulse_until[16];  // (icon layout) button bits still held after a short tap, until then (ms)
 static uint64_t keep_icons_until;  // (icon layout) kept through a game menu until then (ms): mode_check
 // Shield surfing (the game's: shield up, jump, then A in the air): the shield button tapped twice and held - the
@@ -230,6 +235,7 @@ static int hit2(float x, float y, int *k) {
     float bd = 1e30f;
     for (int i = 0; i < I_N; i++) {
         if (i == I_MOVE || !shown2(i)) continue;
+        if (i == I_MAP && best >= 0 && !editing) continue;  // (a control moved to its place goes first: no map by accident)
         float cx, cy, r = radius2(i) * 1.25f;  // (thumbs)
         pos_of2(i, &cx, &cy);
         float d = ((x - cx) * (x - cx) + (y - cy) * (y - cy)) / (r * r);
@@ -327,6 +333,17 @@ static void drag_frame(void) {  // (t_lock held) once a presented frame
     g_touch_rx = (int32_t)(drag_vx * k * 32767), g_touch_ry = (int32_t)(drag_vy * k * 32767);
 }
 
+// The direct camera (g_settings.touch_cam_direct, hle/touch_cam.c): a finger's travel as a turn - half the screen's width
+// is half a turn at sensitivity 1, the same for the pitch times its own share. Aiming (the bow's and the throw's drag,
+// or the camera's finger while their camera or the scope's runs), times the aim sensitivity (those cameras turn 0.7 and
+// less of the rest already). The drag's tilt (drag_frame) goes on meanwhile for
+// whatever else reads the right stick; the cameras don't see it while the finger has them.
+static void cam_drag(float dx, float dy, bool aims) {  // (t_lock held) pixels
+    float sens = !aims && !touch_cam_aiming() ? 1.0f : g_settings.touch_cam_aim > 0.05f ? g_settings.touch_cam_aim : 1.0f;
+    float k = 360.0f / fmaxf(disp_w, disp_h) * (g_settings.touch_cam_sens > 0.05f ? g_settings.touch_cam_sens : 1.0f) * sens;
+    touch_cam_move(dx * k, -dy * k * (g_settings.touch_cam_sens_y > 0.05f ? g_settings.touch_cam_sens_y : 1.0f));
+}
+
 static void stick_release(int s) {  // (t_lock held)
     stick[s].on = false;
     if (s) g_touch_rx = 0, g_touch_ry = 0, drag_dx = drag_dy = drag_vx = drag_vy = 0;
@@ -334,6 +351,7 @@ static void stick_release(int s) {  // (t_lock held)
 }
 
 static bool aiming;  // (icon layout) a gesture finger tilts the right stick
+static bool cam_busy;  // (icon layout) a picker or the rune wheel has the right stick: no finger turns the camera
 
 // The rune wheel in steps: the game's moves one rune a tilt of the right stick, and a tilt that followed the finger
 // overshot. Each WHEEL_STEP of the screen's width the power's finger slides sideways is one short tilt that way.
@@ -367,6 +385,19 @@ static int rune_now = -1;  // the game's selected rune (0-7; -1 unknown)
 static bool bow_held;  // (icon layout) a finger holds the bow or throw (recompute)
 static bool bow_drawn;  // (icon layout) a finger holds the bow (recompute)
 
+// (icon layout) the map's button is on the screen: no minimap up top for a moment, so there's nothing to tap twice - in
+// the Divine Beasts (the game draws a hologram of the Beast there, not the disc), shrines, with "Minimap at the top" off,
+// the game's HUD off (Pro), before 1.8.2. Not for a minimap away only while an aim or a talk lasts.
+#define MAP_BUTTON_MS 700
+static bool map_button;
+static void map_button_frame(void) {  // once a presented frame
+    static uint64_t up_ms;
+    float x, y, r;
+    uint64_t now = SDL_GetTicks();
+    if (!icons_on || widescreen_minimap_at(disp_w, disp_h, &x, &y, &r) || ((bow_held || talk_on()) && !map_button)) up_ms = now;
+    map_button = now - up_ms > MAP_BUTTON_MS;
+}
+
 // (icon layout) a control on screen: Magnesis's d-pad (up pushes, down pulls; #199) only while it's the rune selected,
 // the cancel only while the bow or a throw is held (or editing the layout); the others always, but the old scope's place
 static bool shown2(int k) {
@@ -377,6 +408,7 @@ static bool shown2(int k) {
     if (k == I_CANCEL) return editing || bow_held;
     if (k == I_ARROWS) return editing || bow_drawn;
     if (k == I_ALBUM) return editing || rune_now == 5;
+    if (k == I_MAP) return editing || map_button;
     return true;
 }
 
@@ -443,8 +475,10 @@ static void recompute(void) {  // (t_lock held; also once a frame: the power's h
     fan_open = false;
     bow_held = bow_drawn = false;
     int pick = -1;  // (a picker's finger: its drag picks, before the bow's aims)
+    bool cam_hold = false;  // (a finger has the camera by its travel)
     for (int i = 0; i < nfingers && !editing; i++) {
         int c = fingers[i].ctl;
+        if (c == C_RSTICK && fingers[i].cam) cam_hold = true;
         if (c >= 0 && c < 16) b |= 1ull << c;
         if (c < C_ICON || c >= C_ICON + I_N) continue;
         int k = c - C_ICON;
@@ -457,7 +491,10 @@ static void recompute(void) {  // (t_lock held; also once a frame: the power's h
         }
         if (IC[k].bit >= 0 && IC[k].bit < 16) b |= 1ull << IC[k].bit;
         if (k == I_WEAPON || k == I_SHIELD || k == I_ARROWS) aim = pick = i;
-        if ((k == I_BOW || k == I_R) && !g_settings.motion) aim = i;  // (with motion controls on, the phone aims)
+        if ((k == I_BOW || k == I_R) && !g_settings.motion) {  // (with motion controls on, the phone aims)
+            if (fingers[i].cam) cam_hold = true;  // (its travel: the motion event)
+            else aim = i;
+        }
         if (k == I_BOW || k == I_R) bow_held = true;
         if (k == I_BOW) bow_drawn = true;
     }
@@ -467,6 +504,9 @@ static void recompute(void) {  // (t_lock held; also once a frame: the power's h
     bool goal = goal_step(now);
     if (goal) b |= 1ull << TB_UP;
     g_touch_buttons = b;
+    // (a picker or the rune wheel held: the right stick is theirs)
+    cam_busy = goal || wheel >= 0 || pick >= 0;
+    touch_cam_hold(cam_hold && !cam_busy);
     if (goal) { aiming = true; return; }
     if (wheel >= 0) { wheel_steps(fingers[wheel].x, wheel_start, now); aiming = true; return; }
     // Another finger on the right half (the camera's) while one holds a control: the game's pickers (weapon, shield)
@@ -513,7 +553,7 @@ static bool icon_release(int f, bool cancelled) {  // (t_lock held)
     else if (IC[k].bit >= 0 && IC[k].bit < 16 && now - fingers[f].t0 < PULSE_MS) pulse_until[IC[k].bit] = fingers[f].t0 + PULSE_MS;
     // (mode_check: the icon layout stays until the game is back in the world - at most 5 s - unless a real menu follows)
     if (k == I_WEAPON || k == I_SHIELD || k == I_ARROWS || (k == I_POWER && fingers[f].wheel)) keep_icons_until = now + 5000;
-    if (k == I_INVENTORY) keep_icons_until = 0;
+    if (k == I_INVENTORY || k == I_MAP) keep_icons_until = 0;
     if (k == I_BLOCK) block_up_ms = now;  // (a second touch soon: shield surfing)
     return false;
 }
@@ -524,7 +564,8 @@ static void release_all(void) {
     stick_release(0);
     stick_release(1);
     memset(pulse_until, 0, sizeof pulse_until), surf_a_at = 0;
-    aiming = false, fan_open = false, rune_goal = -1;
+    aiming = false, fan_open = false, rune_goal = -1, cam_busy = false;
+    touch_cam_reset();
     g_touch_buttons = 0;
     pthread_mutex_unlock(&t_lock);
 }
@@ -693,7 +734,10 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
         if (k >= 0 && icons_on) pos_of2(k, &cx, &cy);
         else if (k >= 0) pos_of(k, &cx, &cy);
         else cx = x, cy = y;
-        fingers[nfingers] = {e->tfinger.fingerID, ctl, x, y, cx - x, cy - y, x, y, SDL_GetTicks(), false};
+        fingers[nfingers] = {e->tfinger.fingerID, ctl, x, y, cx - x, cy - y, x, y, SDL_GetTicks(), false, false};
+        // (the camera by its travel: a drag on the right half, and the bow's and the throw's)
+        if (!editing && touch_cam_live())
+            fingers[nfingers].cam = (ctl == C_RSTICK && drag_camera()) || ctl == C_ICON + I_BOW || ctl == C_ICON + I_R;
         if (!editing && ctl == C_ICON + I_BLOCK && SDL_GetTicks() - block_up_ms < SURF_TAP_MS) {  // (shield surfing)
             uint64_t now = SDL_GetTicks();
             pulse_until[TB_X] = now + PULSE_MS, surf_a_at = now + SURF_A_MS;
@@ -725,6 +769,11 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                 if (now - parry_ms > PARRY_MS) pulse_until[TB_A] = now + PULSE_MS, parry_ms = now;
                 fingers[f].sx = x, fingers[f].sy = y;
             }
+        }
+        if (fingers[f].cam && !editing && !cam_busy) {  // (its travel turns the camera: cam_drag)
+            bool aims = fingers[f].ctl != C_RSTICK;
+            // (motion controls on, or a finger on the camera: those aim)
+            if (!aims || (!g_settings.motion && !stick[1].on)) cam_drag(x - px, y - py, aims);
         }
         if (fingers[f].ctl == C_RSTICK && drag_camera()) {  // (its travel: drag_frame turns it into the tilt)
             drag_dx += x - px, drag_dy += y - py;
@@ -958,6 +1007,18 @@ static void spyglass(ImDrawList *dl, ImVec2 p, float r, ImU32 col) {
     dl->AddLine(ImVec2(p.x + r * 0.12f, p.y + r * 0.12f), ImVec2(p.x + r * 0.45f, p.y + r * 0.45f), col, t * 1.6f);
 }
 
+// The map: a sheet folded in three
+static void folded_map(ImDrawList *dl, ImVec2 p, float r, ImU32 col) {
+    float t = fmaxf(1.5f, r * 0.08f), w = r * 0.17f, h = r * 0.34f, f = r * 0.11f;
+    ImVec2 top[4], bottom[4];
+    for (int i = 0; i < 4; i++) {
+        float x = p.x + (2 * i - 3) * w, d = i & 1 ? f : -f;
+        top[i] = ImVec2(x, p.y - h + d), bottom[i] = ImVec2(x, p.y + h + d);
+        dl->AddLine(top[i], bottom[i], col, t);
+        if (i) dl->AddLine(top[i - 1], top[i], col, t), dl->AddLine(bottom[i - 1], bottom[i], col, t);
+    }
+}
+
 // (icon layout) its controls and the left stick; the right one only while a finger holds it
 static void draw_icons(ImDrawList *dl, ImFont *font, float alpha, float op, ImU32 fill, ImU32 fill_on, ImU32 line, ImU32 text) {
     load_icon_art();
@@ -1005,8 +1066,9 @@ static void draw_icons(ImDrawList *dl, ImFont *font, float alpha, float op, ImU3
         else if (it) dl->AddImage(it, ia, ib, ImVec2(0, 0), ImVec2(1, 1), img);
         else if (gi >= 0 && gi_tex[gi]) dl->AddImage(gi_tex[gi], ia, ib, ImVec2(0, 0), ImVec2(1, 1), img);
         else if (k == I_SCOPE) spyglass(dl, c, r, text);
+        else if (k == I_MAP) folded_map(dl, c, r, text);
         else {  // (no picture: interact and throw, or the game's icons not read yet)
-            static const char *const label[I_N] = {"", "L3", ">", "<", "v", "R3", "", "+", "Y", "L", "ZL", "ZR", "X", "B", "A", "R", "", "^", "v", "<", ">", "B", "<", "-"};
+            static const char *const label[I_N] = {"", "L3", ">", "<", "v", "R3", "", "+", "Y", "L", "ZL", "ZR", "X", "B", "A", "R", "", "^", "v", "<", ">", "B", "<", "-", "-"};
             float fs = r * 0.9f;
             ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0, label[k]);
             dl->AddText(font, fs, ImVec2(x - ts.x / 2, y - ts.y / 2), text, label[k]);
@@ -1053,6 +1115,7 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
     pthread_mutex_lock(&t_lock);
     drag_frame();
     recompute();  // (the power held into the rune wheel, the taps' pulses ending)
+    map_button_frame();
     pthread_mutex_unlock(&t_lock);
     if (!touch_controls_visible()) return;
     load_touch_skin();

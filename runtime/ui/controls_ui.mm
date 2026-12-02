@@ -14,6 +14,7 @@
 extern "C" {
 #include "../input_bind.h"
 #include "../settings.h"
+#include "../touch_cam.h"
 }
 
 static void cell(int dev, int slot, int fam, int cap_dev, int cap_slot, int ms_left) {
@@ -88,8 +89,9 @@ static void touch_layout_draw(void) {
         settings_save();
     }
     if (icons) {  // (the bow and throw buttons' drag: ui/touch_controls.mm recompute)
-        if (!(g_settings.touch_aim_sens > 0.1f)) g_settings.touch_aim_sens = 1.0f;
-        pct_row("Aim sensitivity (bow, throw)", &g_settings.touch_aim_sens, 25, 200, NULL);
+        float *aim = touch_cam_supported() && g_settings.touch_cam_direct ? &g_settings.touch_cam_aim : &g_settings.touch_aim_sens;
+        if (!(*aim > 0.1f)) *aim = 1.0f;
+        pct_row("Aim sensitivity (bow, throw)", aim, 25, 200, NULL);
         if (opt_toggle("Simple controls in talks", &g_settings.touch_talk, false,
                        "In a conversation only the stick, A and B stay on the screen. Off: all the buttons stay."))
             settings_save();
@@ -102,8 +104,20 @@ static void touch_layout_draw(void) {
                    "The camera turns while a finger moves on the right half of the screen and stops when it stops, as in "
                    "phone shooters, instead of a stick held to one side."))
         settings_save();
-    if (g_settings.touch_drag_camera || g_settings.touch_scheme == 1)  // (the action layout's camera drags too: #199)
-        pct_row("Drag sensitivity", &g_settings.touch_drag_sens, 25, 400, NULL);
+    bool drags = g_settings.touch_drag_camera || g_settings.touch_scheme == 1;  // (the action layout's camera drags too: #199)
+    bool direct = touch_cam_supported();
+    if (drags && direct) {  // (hle/touch_cam.c)
+        if (opt_toggle("Direct camera", &g_settings.touch_cam_direct, false,
+                       "The camera follows the finger: how far it moves is how far the camera turns, with no acceleration or "
+                       "top speed. Off: the drag moves the right stick."))
+            settings_save();
+        direct = g_settings.touch_cam_direct;
+        if (direct) {
+            pct_row("Camera sensitivity", &g_settings.touch_cam_sens, 25, 400, NULL);
+            pct_row("Vertical sensitivity", &g_settings.touch_cam_sens_y, 25, 200, NULL);
+        }
+    }
+    if (drags && !direct) pct_row("Drag sensitivity", &g_settings.touch_drag_sens, 25, 400, NULL);
     if (opt_toggle("Sticks only while touched", &g_settings.touch_sticks_hidden, false,
                    "The sticks are drawn only while a finger holds them, for a cleaner screen."))
         settings_save();

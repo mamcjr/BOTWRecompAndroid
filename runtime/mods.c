@@ -4,6 +4,10 @@
 #include <stdio.h>
 #include <string.h>
 
+bool mods_module_file(const char *f) {
+    return !strncmp(f, "subsdk", 6) && f[6] >= '1' && f[6] <= '9' && !f[7];
+}
+
 #ifdef __ANDROID__
 #include <ctype.h>
 #include <dirent.h>
@@ -13,9 +17,10 @@
 #include "hle.h"
 #include "settings.h"
 
-static bool is_off(const char *name) {  // (mods_off: names separated by '|')
+// mods_off, mods_code: folder names separated by '|'
+static bool in_list(const char *list, const char *name) {
     size_t n = strlen(name);
-    for (const char *s = g_settings.mods_off; *s;) {
+    for (const char *s = list; *s;) {
         const char *e = strchr(s, '|');
         size_t l = e ? (size_t)(e - s) : strlen(s);
         if (l == n && !strncmp(s, name, n)) return true;
@@ -23,6 +28,36 @@ static bool is_off(const char *name) {  // (mods_off: names separated by '|')
         s = e + 1;
     }
     return false;
+}
+
+static void list_set(char *dst, size_t cap, const char *name, bool in) {
+    char list[512] = "";
+    for (const char *s = dst; *s;) {  // the others as they were
+        const char *e = strchr(s, '|');
+        size_t l = e ? (size_t)(e - s) : strlen(s);
+        if (l && !(l == strlen(name) && !strncmp(s, name, l))) {
+            size_t k = strlen(list);
+            if (k + l + 2 < sizeof list) snprintf(list + k, sizeof list - k, "%s%.*s", k ? "|" : "", (int)l, s);
+        }
+        if (!e) break;
+        s = e + 1;
+    }
+    size_t k = strlen(list);
+    if (in && k + strlen(name) + 2 < sizeof list) snprintf(list + k, sizeof list - k, "%s%s", k ? "|" : "", name);
+    snprintf(dst, cap, "%s", list);
+}
+
+// The mod's exefs/ has an extra module (subsdk1-9)
+static bool has_modules(const char *base) {
+    char dir[1100];
+    snprintf(dir, sizeof dir, "%s/exefs", base);
+    DIR *d = opendir(dir);
+    if (!d) return false;
+    bool any = false;
+    struct dirent *e;
+    while (!any && (e = readdir(d))) any = mods_module_file(e->d_name);
+    closedir(d);
+    return any;
 }
 
 static int by_name(const void *a, const void *b) { return strcmp(((const ModInfo *)a)->name, ((const ModInfo *)b)->name); }
@@ -67,7 +102,9 @@ int mods_list(ModInfo *out, int max) {
         for (int k = 0; k < n && !dup; k++) dup = !strcmp(out[k].name, name);
         if (dup) continue;
         snprintf(out[n].name, sizeof out[n].name, "%s", name);
-        out[n].on = !is_off(name);  // (by the mod's name: a .link's file name stayed on for good - #167, #190)
+        out[n].on = !in_list(g_settings.mods_off, name);  // (by the mod's name: a .link's file name stayed on for good - #167, #190)
+        out[n].modules = has_modules(base);
+        out[n].code = out[n].modules && in_list(g_settings.mods_code, name);
         n++;
     }
     closedir(d);
@@ -75,22 +112,9 @@ int mods_list(ModInfo *out, int max) {
     return n;
 }
 
-void mods_set(const char *name, bool on) {
-    char list[sizeof g_settings.mods_off] = "";
-    for (const char *s = g_settings.mods_off; *s;) {  // the others as they were
-        const char *e = strchr(s, '|');
-        size_t l = e ? (size_t)(e - s) : strlen(s);
-        if (l && !(l == strlen(name) && !strncmp(s, name, l))) {
-            size_t k = strlen(list);
-            if (k + l + 2 < sizeof list) snprintf(list + k, sizeof list - k, "%s%.*s", k ? "|" : "", (int)l, s);
-        }
-        if (!e) break;
-        s = e + 1;
-    }
-    size_t k = strlen(list);
-    if (!on && k + strlen(name) + 2 < sizeof list) snprintf(list + k, sizeof list - k, "%s%s", k ? "|" : "", name);
-    snprintf(g_settings.mods_off, sizeof g_settings.mods_off, "%s", list);
-}
+void mods_set(const char *name, bool on) { list_set(g_settings.mods_off, sizeof g_settings.mods_off, name, !on); }
+
+void mods_set_code(const char *name, bool on) { list_set(g_settings.mods_code, sizeof g_settings.mods_code, name, on); }
 
 // ---- the files of the mods that are on: (path in the RomFS, host path), sorted by path; the first mod wins
 typedef struct { char *rel, *host; int rank; } ModFile;  // (rank: the mod's place by name)
@@ -221,6 +245,7 @@ const char *mods_note(const char *name, char *buf, size_t cap) {
 #else
 int mods_list(ModInfo *out, int max) { (void)out, (void)max; return 0; }
 void mods_set(const char *name, bool on) { (void)name, (void)on; }
+void mods_set_code(const char *name, bool on) { (void)name, (void)on; }
 void mods_scan(void) {}
 bool mods_romfs_override(const char *path, char *out, size_t cap) { (void)path, (void)out, (void)cap; return false; }
 int mods_file_count(void) { return 0; }
