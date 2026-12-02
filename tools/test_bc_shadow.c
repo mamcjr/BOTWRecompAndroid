@@ -7,6 +7,7 @@
 #define TEXTURES_C "../runtime/nvn/vulkan/textures.c"
 #endif
 #include TEXTURES_C
+#include "bc_astc_v3_stub.h"
 #include "../runtime/nvn/tegra.c"
 #include "../runtime/settings.h"
 

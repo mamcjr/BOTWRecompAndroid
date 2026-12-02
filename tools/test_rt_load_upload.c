@@ -19,6 +19,7 @@
 #define EXEC_C "../runtime/nvn/vulkan/exec.c"
 #endif
 #include TEXTURES_C
+#include "bc_astc_v3_stub.h"
 #include EXEC_C
 
 // ---- external runtime stubs
