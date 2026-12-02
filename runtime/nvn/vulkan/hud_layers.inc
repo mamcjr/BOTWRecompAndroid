@@ -2,12 +2,16 @@
 // in the submission that recorded the corresponding game draw, while its descriptors and buffers are still live.
 static const uint64_t hud_scene_shader = 0x058188a1db3e22e9ull;
 static const uint64_t hud_final_shader = 0x90b79e85a3d120e3ull;
+static const uint64_t hud_scene_vertex = 0xc0fd18c638a4dc1eull;
+static const uint64_t hud_final_vertex = 0x8add2a357e13b02bull;
 static struct {
     HudLayerState policy;
     uint64_t frame;
     bool frame_valid;
     const NvnTexture *scene, *output;
     VkImage scene_image, output_image;
+    uint32_t width, height;
+    const TexBackend *output_backend;
     TexBackend *intermediate[LSFG_MAX_GENERATIONS], *generated[LSFG_MAX_GENERATIONS];
     VkImageView srgb[LSFG_MAX_GENERATIONS];
     int count;
@@ -47,6 +51,16 @@ static void hud_invalidate_target(NvnTexture *t) {
         (t == hud.output || (b && b->image && b->image == hud.output_image))) vk_hud_invalidate_frame();
 }
 
+static void hud_note_image_writes(ShaderInfo *shader, int stage) {
+    if (!hud_capture_tracking()) return;
+    for (int i = 0; i < shader->ntex; i++) {
+        if (!shader->tex[i].is_image) continue;
+        NvnTexture *texture = shader_texture_object(stage, &shader->tex[i]);
+        if (texture) hud_invalidate_target(texture);
+        else vk_hud_invalidate_frame();
+    }
+}
+
 static bool hud_single_image(const TexBackend *b) {
     return b && b->image && b->base_type == VK_IMAGE_VIEW_TYPE_2D && b->aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
            b->layers == 1 && b->levels == 1 && b->samples == 1 && b->depth == 1 && !b->skip;
@@ -79,6 +93,56 @@ static bool hud_samples_target(ShaderInfo *si, int stage, const NvnTexture *t, V
 }
 
 typedef struct {
+    const void *indices;
+    VkIndexType index_type;
+    uint32_t count, instances, first, base_instance;
+    int32_t base_vertex;
+    bool indexed;
+} HudGeometry;
+
+static bool hud_guest_range(Range range, uint64_t bytes) {
+    return range.addr >= GUEST_LO && range.addr < GUEST_HI && bytes <= range.size && bytes <= GUEST_HI - range.addr;
+}
+
+static bool hud_fullscreen_geometry(const Prog *pr, const Pipe *pp, const HudGeometry *draw, bool final) {
+    unsigned count = final ? 6 : 3;
+    if (!draw->indexed || !draw->indices || draw->count != count || draw->instances != 1 || draw->first ||
+        draw->base_vertex || draw->base_instance || st.prim_restart || ss.topo != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
+        ss.cull != (final ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE) || !pp->k.poly_fill ||
+        pr->vi->attr_mask != (final ? 1u : 3u) || pr->vi->uses_gmem || pr->fi->uses_discard ||
+        !pr->vkey.depth_minus_one || pr->vkey.flip_x || pr->vkey.flip_y || !pr->code[0]) return false;
+    uint64_t vs = hmix(1469598103934665603ull, (const void *)(uintptr_t)(pr->code[0] + 0x30), 0x200);
+    if (vs != (final ? hud_final_vertex : hud_scene_vertex) ||
+        st.nattrib < 1 || st.attrib[0] != 0x22 || st.nstream < 1 || st.stream[0][0] != 32 || st.stream[0][1] ||
+        !hud_guest_range(st.vbuf[0], final ? 128 : 96) || !hud_guest_range(st.ubuf[0][0], final ? 80 : 88)) return false;
+
+    unsigned indices[6];
+    const uint8_t *src = draw->indices;
+    for (unsigned i = 0; i < count; i++) {
+        if (draw->index_type == VK_INDEX_TYPE_UINT16) {
+            uint16_t index;
+            memcpy(&index, src + i * sizeof index, sizeof index);
+            indices[i] = index;
+        } else if (draw->index_type == VK_INDEX_TYPE_UINT32) {
+            uint32_t index;
+            memcpy(&index, src + i * sizeof index, sizeof index);
+            indices[i] = index;
+        } else return false;
+    }
+    float vertices[4][3] = {0};
+    const uint8_t *positions = (const void *)(uintptr_t)st.vbuf[0].addr;
+    for (unsigned i = 0; i < (final ? 4u : 3u); i++) memcpy(vertices[i], positions + 32 * i, sizeof vertices[i]);
+
+    // These shader variants use CB3 for clip-space z (scene) and for all four clip coordinates (final).
+    const float *cb3 = (const void *)(uintptr_t)st.ubuf[0][0].addr;
+    if (!final) return cb3[21] >= -1 && cb3[21] <= 1 && botw_hud_scene_triangle(vertices, indices);
+    static const float matrix[16] = {2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, -1, 0, 0, 0, 1};
+    for (unsigned i = 0; i < 16; i++) if (cb3[4 + i] != matrix[i]) return false;
+    // Vulkan's negative-height viewport and framebuffer winding convention cancel each other's sign reversal.
+    return botw_hud_final_quad(vertices, indices, ss.ff == VK_FRONT_FACE_COUNTER_CLOCKWISE);
+}
+
+typedef struct {
     __typeof__(ss) state;
     const VkDynVi *vi;
     uint32_t streams, count, instances, first, base_instance;
@@ -88,6 +152,7 @@ typedef struct {
 
 static bool hud_replay(VkCommandBuffer cb, TexBackend *dst, VkImageView view, VkFormat format, VkAttachmentLoadOp load,
                        const HudDraw *draw, VkDescriptorSet fragment) {
+    if (!view) return false;
     vk_full_barrier(cb);
     VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
         .imageView = view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
@@ -134,24 +199,16 @@ static bool hud_replay(VkCommandBuffer cb, TexBackend *dst, VkImageView view, Vk
     return true;
 }
 
-static void hud_start_scene(Prog *pr, Pipe *pp, NvnTexture *target, TexBackend *b, uint32_t count, uint32_t instances) {
-    // BOTW 1.9.0 Odin 3 trace: a fullscreen three-vertex scene sample writes RGB to an RS_OUT 10-bit intermediate.
-    // Hearts, ability indicators and the minimap follow on that same intermediate. The title and pause paths differ.
-    extern bool framepace_in_menu(void);
+static void hud_start_scene(NvnTexture *target, TexBackend *b) {
     if (hud.policy.phase != HUD_LAYER_NONE) {
         vk_hud_invalidate_frame();
         return;
     }
-    if (framepace_in_menu() || !hud_single_image(b) || b->format != VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
-        pp->k.color[0] != b->format || pp->k.blend_on || (pp->k.write_mask[0] & 7) != 7 ||
-        count != 3 || instances != 1 || pr->fi->ntex != 1 || !hud_full_target(b) ||
-        vk_texture_scale_group(target) != RS_OUT || !hud_replayable(pr, pp)) return;
-    NvnTexture *source = shader_texture_object(1, &pr->fi->tex[0]);
-    if (!source || pr->fi->tex[0].is_image || vk_texture_scale_group(source) != RS_SCENE) return;
-
     vk_end_pass();
     hud.scene = target;
     hud.scene_image = b->image;
+    hud.width = b->width;
+    hud.height = b->height;
     hud_layer_scene(&hud.policy, hud.frame, (uint64_t)(uintptr_t)target);
     TexBackend *encoded = post_image(HUD_ENCODED, b->width, b->height, VK_FORMAT_R8G8B8A8_UNORM);
     const float pc[8] = {0};
@@ -170,6 +227,17 @@ static void hud_start_scene(Prog *pr, Pipe *pp, NvnTexture *target, TexBackend *
         }
         hud.intermediate[i] = intermediate;
     }
+}
+
+static bool hud_clean_composite(Prog *pr, Pipe *pp, NvnTexture *target, TexBackend *b, const HudGeometry *geometry) {
+    // The 1.9.0 scene composite is an opaque fullscreen draw from RS_SCENE into the 10-bit RS_OUT intermediate.
+    extern bool framepace_in_menu(void);
+    if (!hud_single_image(b) || b->format != VK_FORMAT_A2B10G10R10_UNORM_PACK32 || pp->k.color[0] != b->format ||
+        pp->k.blend_on || (pp->k.write_mask[0] & 7) != 7 || pr->fi->ntex != 1 || pr->fi->tex[0].is_image ||
+        vk_texture_scale_group(target) != RS_OUT || !hud_full_target(b) || !hud_replayable(pr, pp) ||
+        !hud_fullscreen_geometry(pr, pp, geometry, false) || framepace_in_menu()) return false;
+    NvnTexture *source = shader_texture_object(1, &pr->fi->tex[0]);
+    return source && vk_texture_scale_group(source) == RS_SCENE;
 }
 
 static VkDescriptorSet hud_final_set(const Prog *pr, const HudDraw *draw, VkSampler sampler, VkImageView view) {
@@ -191,19 +259,26 @@ static VkDescriptorSet hud_final_set(const Prog *pr, const HudDraw *draw, VkSamp
 }
 
 static void hud_finish_scene(Prog *pr, Pipe *pp, NvnTexture *target, TexBackend *b, const HudDraw *draw,
-                             const VkDescriptorImageInfo *textures) {
+                             const VkDescriptorImageInfo *textures, const HudGeometry *geometry) {
     // Verified final BOTW draw: one sampled scene/HUD image, rendered into the presented RGBA8 UNORM image via sRGB.
     NvnTexEntry *entry = pr->fi->ntex == 1 ? shader_texture_entry(1, &pr->fi->tex[0]) : NULL;
     TexBackend *source = entry && entry->tex ? entry->tex->backend : NULL;
     if (hud.policy.phase != HUD_LAYER_COLLECTING || !entry || entry->tex != hud.scene ||
         !source || source->image != hud.scene_image || !hud_single_image(b) || vk_texture_scale_group(target) != RS_OUT ||
         b->format != VK_FORMAT_R8G8B8A8_UNORM || pp->k.color[0] != VK_FORMAT_R8G8B8A8_SRGB ||
-        !hud_layer_output_size(source->width, source->height, b->width, b->height) ||
-        pp->k.blend_on || pp->k.write_mask[0] != 0xf || draw->count != 6 || draw->instances != 1 ||
+        pp->k.blend_on || pp->k.write_mask[0] != 0xf ||
+        !hud_fullscreen_geometry(pr, pp, geometry, true) ||
         !hud_full_target(b) || !hud_replayable(pr, pp) || pr->fi->tex[0].is_image ||
         pr->fi->tex[0].type != TEXTYPE_2D || pr->fi->tex[0].shadow || !textures[0].sampler ||
+        !textures[0].imageView || textures[0].imageLayout != VK_IMAGE_LAYOUT_GENERAL ||
         vk_sampled_format(entry->tex, &entry->view, entry->has_view) != source->format ||
         hud_samples_target(pr->vi, 0, hud.scene, hud.scene_image)) {
+        vk_hud_invalidate_frame();
+        return;
+    }
+    // texture_info can substitute an alias, feedback or dummy view even when the logical texture entry matches.
+    VkImageView expected = vk_view(entry->tex, &entry->view, entry->has_view, false, TEXTYPE_2D);
+    if (!expected || textures[0].imageView != expected) {
         vk_hud_invalidate_frame();
         return;
     }
@@ -228,6 +303,10 @@ static void hud_finish_scene(Prog *pr, Pipe *pp, NvnTexture *target, TexBackend 
         for (int i = 0; i < hud.count; i++) {
             TexBackend *scene = hud.intermediate[i];
             VkImageView sampled = scene_sample_view(entry, scene, post_view(scene));
+            if (!sampled || !hud.srgb[i]) {
+                vk_hud_invalidate_frame();
+                return;
+            }
             VkDescriptorSet fragment = hud_final_set(pr, draw, textures[0].sampler, sampled);
             if (!hud_replay(cb, hud.generated[i], hud.srgb[i], pp->k.color[0], VK_ATTACHMENT_LOAD_OP_DONT_CARE,
                             draw, fragment)) {
@@ -243,22 +322,16 @@ static void hud_finish_scene(Prog *pr, Pipe *pp, NvnTexture *target, TexBackend 
     }
     hud.output = target;
     hud.output_image = b->image;
+    hud.output_backend = b;
 }
 
 static void hud_after_draw(Prog *pr, Pipe *pp, const VkDynVi *vi, const VkDescriptorImageInfo *textures,
                            uint32_t writes, bool indexed, uint32_t count, uint32_t instances, uint32_t first,
-                           int32_t base_vertex, uint32_t base_instance) {
+                           int32_t base_vertex, uint32_t base_instance, const void *indices, VkIndexType index_type) {
     if (hud.policy.phase == HUD_LAYER_INVALID || g_debug_frame) return;
-    if (hud_capture_tracking()) {
-        ShaderInfo *stages[] = {pr->vi, pr->fi};
-        for (int stage = 0; stage < 2; stage++)
-            for (int i = 0; i < stages[stage]->ntex; i++)
-                if (stages[stage]->tex[i].is_image) {
-                    NvnTexture *t = shader_texture_object(stage, &stages[stage]->tex[i]);
-                    if (t) hud_invalidate_target(t);
-                    else vk_hud_invalidate_frame();
-                }
-    }
+    hud_note_image_writes(pr->vi, 0);
+    hud_note_image_writes(pr->fi, 1);
+    if (hud.policy.phase == HUD_LAYER_INVALID) return;
     if (st.rt.ncolor != 1) {
         for (int i = 0; i < st.rt.ncolor; i++)
             if (writes & (1u << i)) hud_invalidate_target(st.rt.color[i]);
@@ -267,17 +340,23 @@ static void hud_after_draw(Prog *pr, Pipe *pp, const VkDynVi *vi, const VkDescri
     NvnTexture *target = st.rt.color[0];
     if (!target || !(writes & 1)) return;
     TexBackend *b = target->backend;
+    HudGeometry geometry = {.indices = indices, .index_type = index_type, .count = count, .instances = instances,
+        .first = first, .base_instance = base_instance, .base_vertex = base_vertex, .indexed = indexed};
     if (g_cur_fs_hash == hud_scene_shader) {
-        hud_start_scene(pr, pp, target, b, count, instances);
+        if (hud_clean_composite(pr, pp, target, b, &geometry)) hud_start_scene(target, b);
+        else hud_invalidate_target(target);
         return;
     }
+    // The same fragment shader also creates small HUD effects. Only a same-size RS_OUT draw can be the final conversion.
+    bool final = g_cur_fs_hash == hud_final_shader && b && b->format == VK_FORMAT_R8G8B8A8_UNORM &&
+                 botw_hud_final_target(vk_texture_scale_group(target) == RS_OUT, hud.width, hud.height, b->width, b->height);
     if (hud.policy.phase == HUD_LAYER_READY) {
-        if (g_cur_fs_hash == hud_final_shader) vk_hud_invalidate_frame();
+        if (final) vk_hud_invalidate_frame();
         else hud_invalidate_target(target);
         return;
     }
     if (hud.policy.phase != HUD_LAYER_COLLECTING || !b) return;
-    if (g_cur_fs_hash != hud_final_shader && target != hud.scene) {
+    if (!final && target != hud.scene) {
         hud_invalidate_target(target);
         return;
     }
@@ -285,8 +364,8 @@ static void hud_after_draw(Prog *pr, Pipe *pp, const VkDynVi *vi, const VkDescri
     HudDraw draw = {.state = ss, .vi = vi, .streams = g_vk.dyn_vi ? vi->used_streams : pp->k.used_streams,
         .count = count, .instances = instances, .first = first, .base_instance = base_instance,
         .base_vertex = base_vertex, .indexed = indexed};
-    if (g_cur_fs_hash == hud_final_shader) {
-        hud_finish_scene(pr, pp, target, b, &draw, textures);
+    if (final) {
+        hud_finish_scene(pr, pp, target, b, &draw, textures, &geometry);
         return;
     }
     bool supported = b->image == hud.scene_image && pp->k.color[0] == b->format && hud_replayable(pr, pp) &&
@@ -317,7 +396,8 @@ static void hud_after_draw(Prog *pr, Pipe *pp, const VkDynVi *vi, const VkDescri
 
 bool vk_hud_take_present(TexBackend *game, TexBackend **gen, uint64_t *hold, int *count) {
     uint64_t frame = renderer_present_count();
-    bool ready = hud_layer_present_ready(&hud.policy, frame) && game && game->image && game->image == hud.output_image;
+    bool ready = hud_layer_present_ready(&hud.policy, frame) && game && game == hud.output_backend &&
+                 game->image && game->image == hud.output_image;
     static uint64_t captured, fallback;
     static int last_count = -1;
     captured += ready;

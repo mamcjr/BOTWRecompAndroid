@@ -52,7 +52,7 @@ typedef VkSpan CbwinSpan;
 #include "../../paths.h"
 
 #if defined(__ANDROID__) && defined(BOTW_LSFG)
-#include "../../lsfg_hud_common/policy.h"
+#include "botw_hud_geometry.h"
 #include "lsfg/lsfg.h"
 #endif
 
@@ -61,11 +61,11 @@ static bool hud_frame_enabled;
 static void hud_frame_begin(void);
 static void hud_capture_reset(void);
 static bool hud_capture_tracking(void);
+static void hud_note_image_writes(ShaderInfo *shader, int stage);
 static void hud_invalidate_target(NvnTexture *t);
 #else
 static void hud_frame_begin(void) {}
 static void hud_capture_reset(void) {}
-static bool hud_capture_tracking(void) { return false; }
 static void hud_invalidate_target(NvnTexture *t) { (void)t; }
 #endif
 
@@ -8041,9 +8041,9 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->p.layout, 0, 1, &ds, 0, NULL);
     vkCmdDispatch(cb, gx, gy, gz);
-    if (hud_capture_tracking())
-        for (int i = 0; i < cp->si->ntex; i++)
-            if (cp->si->tex[i].is_image) hud_invalidate_target(shader_texture_object(5, &cp->si->tex[i]));
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+    hud_note_image_writes(cp->si, 5);
+#endif
 #ifdef __ANDROID__
     if (cs_snapped) {
         cs_snap_finish(cb, cp->si->uses_gmem_store);
@@ -8086,7 +8086,7 @@ static void debug_draw(Prog *pr, CmdRec *r, bool indexed);
 #if defined(__ANDROID__) && defined(BOTW_LSFG)
 static void hud_after_draw(Prog *pr, Pipe *pp, const VkDynVi *vi, const VkDescriptorImageInfo *textures,
                            uint32_t writes, bool indexed, uint32_t count, uint32_t instances, uint32_t first,
-                           int32_t base_vertex, uint32_t base_instance);
+                           int32_t base_vertex, uint32_t base_instance, const void *indices, VkIndexType index_type);
 #endif
 
 // Quads / fans / polygons as a 32-bit triangle index list.
@@ -9191,8 +9191,11 @@ static void draw_(CmdRec *r, bool indexed) {
 #endif
     }
 #if defined(__ANDROID__) && defined(BOTW_LSFG)
-    if (hud_frame_enabled)
-        hud_after_draw(pr, pp, &cur_vi, fii, draw_w, use_index, use_index ? icount : count, inst, first, base_vertex, base_inst);
+    if (hud_frame_enabled) {
+        const void *indices = ib.ptr ? ib.ptr : indexed ? (const void *)(uintptr_t)r->x[3] : NULL;
+        hud_after_draw(pr, pp, &cur_vi, fii, draw_w, use_index, use_index ? icount : count,
+                       inst, first, base_vertex, base_inst, indices, itype_vk);
+    }
 #endif
     if (g_debug_frame) pick_after_draw();
 }
@@ -9829,8 +9832,11 @@ static bool post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *src
                       bool clear) {
     VkPipeline pipe = post_pipeline(fs, dst->format);  // (before the rendering begins: created inside it, the NVIDIA driver crashed)
     if (!pipe) return false;
+    VkImageView dst_view = post_view(dst);
+    if (!dst_view) return false;
+    for (int i = 0; i < n; i++) if (!srcs[i]) return false;
     vk_full_barrier(cb);
-    VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = post_view(dst),
+    VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dst_view,
                                     .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
                                     .loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
                                     .storeOp = VK_ATTACHMENT_STORE_OP_STORE};

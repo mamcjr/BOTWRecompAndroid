@@ -28,7 +28,7 @@ static struct {
     lsfg_chain *chain;
     VkExtent2D ext;
     int flow;
-    bool scene_outputs, prime_history;
+    bool enabled, scene_outputs, prime_history;
     HudLayerMode hud_mode;
     VkImage out[LSFG_MAX_GENERATIONS];
     VmaAllocation out_mem[LSFG_MAX_GENERATIONS];
@@ -154,8 +154,11 @@ void vk_fg_hud_reset(void) {
 
 bool vk_fg_hud_enabled(uint64_t frame) {
     if (!F.hud_mode.initialized || F.hud_mode.frame != frame) {
-        bool requested = g_settings.lsfg_hud && env_int("LARECOMP_LSFG", g_settings.lsfg) != 0;
-        if (hud_layer_mode_update(&F.hud_mode, frame, requested)) vk_fg_hud_reset();
+        bool enabled = env_int("LARECOMP_LSFG", g_settings.lsfg) != 0;
+        bool changed = F.hud_mode.initialized && enabled != F.enabled;
+        F.enabled = enabled;
+        if (hud_layer_mode_update(&F.hud_mode, frame, enabled && g_settings.lsfg_hud) || changed)
+            vk_fg_hud_reset();
     }
     return F.hud_mode.enabled;
 }
@@ -320,7 +323,7 @@ int vk_fg_frame(TexBackend *game, TexBackend **gen, uint64_t *hold_ns, uint64_t 
     *hold_ns = 0;
     uint64_t frame = renderer_present_count();
     bool separate = vk_fg_hud_enabled(frame);
-    if (!separate && !env_int("LARECOMP_LSFG", g_settings.lsfg)) {
+    if (!F.enabled) {
         if (F.chain) { teardown(); LOG("[lsfg] frame generation off\n"); }
         F.generating = 0;
         return 0;
