@@ -1487,6 +1487,9 @@ static void save_window_image(VkCommandBuffer cb, VkSpan *out) {
 // frame to its queueBuffer (the median of the last 9: after a load the render thread's backlog runs to tens of ms,
 // and an average of it kept moving for seconds after), ns. vs_fit: the latest frame reached the screen on the grid.
 static uint64_t vs_anchor, vs_period, vs_delay;
+#ifdef BOTW_LSFG
+uint64_t vk_fg_vsync_period(void) { return __atomic_load_n(&vs_period, __ATOMIC_RELAXED); }
+#endif
 static bool vs_fit;
 static uint32_t present_id;
 static uint64_t present_asked;  // when the game's thread handed over the frame being presented (vk_present_now)
@@ -1726,15 +1729,40 @@ void backend_present(NvnTexture *t) {
     // Frame generation (lsfg/lsfg_present.c, Video > Frame generation): the frames between the previous game frame and
     // this one, each presented as a frame of its own through the same upscaler and overlay - placed as the last game
     // frame was - and held for its share of the game's frame; the game's frame last, so the picture is a frame behind
-    static struct { bool ok; float vx, vy, vw, vh, pv[8]; } fg_place;
+    static struct {
+        bool ok;
+        float vx, vy, vw, vh, pv[8];
+#ifdef BOTW_LSFG
+        VkSwapchainKHR swapchain;
+        uint32_t game_width, game_height;
+#endif
+    } fg_place;
     {
         extern int vk_fg_frame(TexBackend *game, TexBackend **gen, uint64_t *hold_ns, uint64_t vsync_ns);
         TexBackend *gen[3];
         uint64_t hold = 0;
+#ifdef BOTW_LSFG
+        bool split = vk_fg_hud_enabled(total_frames);
+        if (split) {
+            int w = 0, h = 0;
+            SDL_GetWindowSizeInPixels(window, &w, &h);
+            if (!fg_place.ok || fg_place.swapchain != g_vk.swapchain || fg_place.game_width != b->width ||
+                fg_place.game_height != b->height || w != (int)g_vk.sc_extent.width || h != (int)g_vk.sc_extent.height) {
+                vk_hud_invalidate_frame();
+                vk_fg_hud_reset();
+            }
+        }
+#endif
         int ng = fg_place.ok ? vk_fg_frame(b, gen, &hold, __atomic_load_n(&vs_period, __ATOMIC_RELAXED)) : 0;
         uint64_t base = plat_now_ns();
         for (int g = 0; g < ng; g++) {
-            if (!vk_frame_begin(black)) { ng = g; break; }
+            if (!vk_frame_begin(black)) {
+#ifdef BOTW_LSFG
+                if (split) vk_fg_hud_reset();
+#endif
+                ng = g;
+                break;
+            }
             VkCommandBuffer cb = vk_cmd();
             vk_present_draw(cb, gen[g], fg_place.vx, fg_place.vy, fg_place.vw, fg_place.vh, fg_place.pv);
             menu_render((void *)cb, g_vk.sc_extent.width, g_vk.sc_extent.height);
@@ -1746,6 +1774,12 @@ void backend_present(NvnTexture *t) {
 #endif
     uint64_t t0 = SDL_GetTicksNS();
     bool have = vk_frame_begin(black);
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+    if (!have && vk_fg_hud_enabled(total_frames)) {
+        fg_place.ok = false;
+        vk_fg_hud_reset();
+    }
+#endif
     uint64_t nd = SDL_GetTicksNS() - t0;
     if (nd > 30000000) {
         static int warned;
@@ -1810,6 +1844,11 @@ void backend_present(NvnTexture *t) {
 #ifdef __ANDROID__
         fg_place.ok = true, fg_place.vx = (float)vx, fg_place.vy = (float)vy, fg_place.vw = (float)vw, fg_place.vh = (float)vh;
         memcpy(fg_place.pv, pv, sizeof pv);
+#ifdef BOTW_LSFG
+        fg_place.swapchain = g_vk.swapchain;
+        fg_place.game_width = b->width;
+        fg_place.game_height = b->height;
+#endif
 #endif
         extern void vk_gp_note(VkCommandBuffer cb, const char *what);  // (LARECOMP_GPUPROF_AT: the present's own rows)
         vk_gp_note(cb, "present: the image into the window");

@@ -1,0 +1,336 @@
+// The LSFG input is the clean composite. Each generated scene receives the original HUD draws and final conversion
+// in the submission that recorded the corresponding game draw, while its descriptors and buffers are still live.
+static const uint64_t hud_scene_shader = 0x058188a1db3e22e9ull;
+static const uint64_t hud_final_shader = 0x90b79e85a3d120e3ull;
+static struct {
+    HudLayerState policy;
+    uint64_t frame;
+    bool frame_valid;
+    const NvnTexture *scene, *output;
+    VkImage scene_image, output_image;
+    TexBackend *intermediate[LSFG_MAX_GENERATIONS], *generated[LSFG_MAX_GENERATIONS];
+    VkImageView srgb[LSFG_MAX_GENERATIONS];
+    int count;
+    uint64_t hold;
+} hud;
+
+static void hud_frame_begin(void) {
+    uint64_t frame = renderer_present_count();
+    if (hud.frame_valid && hud.frame == frame) return;
+    memset(&hud, 0, sizeof hud);
+    hud.frame = frame;
+    hud.frame_valid = true;
+    hud_frame_enabled = vk_fg_hud_enabled(frame);
+}
+
+static void hud_capture_reset(void) {
+    memset(&hud, 0, sizeof hud);
+    hud_frame_enabled = false;
+    vk_fg_hud_reset();
+}
+
+static bool hud_capture_tracking(void) {
+    return hud_frame_enabled &&
+           (hud.policy.phase == HUD_LAYER_COLLECTING || hud.policy.phase == HUD_LAYER_READY);
+}
+
+void vk_hud_invalidate_frame(void) {
+    if (hud.frame_valid) hud_layer_invalidate(&hud.policy, hud.policy.target);
+}
+
+static void hud_invalidate_target(NvnTexture *t) {
+    if (!t || !hud_capture_tracking()) return;
+    TexBackend *b = t->backend;
+    if (hud.policy.phase == HUD_LAYER_COLLECTING &&
+        (t == hud.scene || (b && b->image && b->image == hud.scene_image))) vk_hud_invalidate_frame();
+    if (hud.policy.phase == HUD_LAYER_READY &&
+        (t == hud.output || (b && b->image && b->image == hud.output_image))) vk_hud_invalidate_frame();
+}
+
+static bool hud_single_image(const TexBackend *b) {
+    return b && b->image && b->base_type == VK_IMAGE_VIEW_TYPE_2D && b->aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+           b->layers == 1 && b->levels == 1 && b->samples == 1 && b->depth == 1 && !b->skip;
+}
+
+static bool hud_full_target(const TexBackend *b) {
+    return ss.vp.x == 0 && ss.vp.y == (float)b->height && ss.vp.width == (float)b->width &&
+           ss.vp.height == -(float)b->height && ss.sc.offset.x == 0 && ss.sc.offset.y == 0 &&
+           ss.sc.extent.width == b->width && ss.sc.extent.height == b->height;
+}
+
+static bool hud_replayable(const Prog *pr, const Pipe *pp) {
+    return pp->k.ncolor == 1 && pp->k.samples == VK_SAMPLE_COUNT_1_BIT &&
+           pp->k.depth == VK_FORMAT_UNDEFINED && pp->k.stencil == VK_FORMAT_UNDEFINED &&
+           !ss.dt && !ss.dw && !ss.sten && !nfeedback && !ninplace &&
+           hud_layer_replay_memory(pr->vi->uses_gmem | pr->fi->uses_gmem,
+                                   pr->vi->uses_gmem_store | pr->fi->uses_gmem_store);
+}
+
+static bool hud_samples_target(ShaderInfo *si, int stage, const NvnTexture *t, VkImage image) {
+    for (int i = 0; i < si->ntex; i++) {
+        ShaderTexture *texture = &si->tex[i];
+        if (texture->is_image) return true;
+        NvnTexture *sample = shader_texture_object(stage, texture);
+        if (sample && naliases) sample = alias_read(sample);
+        TexBackend *b = sample ? sample->backend : NULL;
+        if (sample == t || (b && b->image && b->image == image)) return true;
+    }
+    return false;
+}
+
+typedef struct {
+    __typeof__(ss) state;
+    const VkDynVi *vi;
+    uint32_t streams, count, instances, first, base_instance;
+    int32_t base_vertex;
+    bool indexed;
+} HudDraw;
+
+static bool hud_replay(VkCommandBuffer cb, TexBackend *dst, VkImageView view, VkFormat format, VkAttachmentLoadOp load,
+                       const HudDraw *draw, VkDescriptorSet fragment) {
+    vk_full_barrier(cb);
+    VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .loadOp = load, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = {{0, 0}, {dst->width, dst->height}}, .layerCount = 1,
+        .colorAttachmentCount = 1, .pColorAttachments = &ca};
+    if (!vk_begin_rendering(cb, &ri, &format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) return false;
+
+    const __typeof__(ss) *s = &draw->state;
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pipe);
+    if (g_vk.dyn_vi)
+        vkCmdSetVertexInputEXT(cb, draw->vi->nb, draw->vi->nb ? draw->vi->vb : NULL,
+                              draw->vi->na, draw->vi->na ? draw->vi->va : NULL);
+    if (g_vk.eds) {
+        vkCmdSetDepthTestEnable(cb, s->dt);
+        vkCmdSetDepthWriteEnable(cb, s->dw);
+        vkCmdSetDepthCompareOp(cb, s->dop);
+        vkCmdSetStencilTestEnable(cb, s->sten);
+        vkCmdSetCullMode(cb, s->cull);
+        vkCmdSetFrontFace(cb, s->ff);
+        vkCmdSetPrimitiveTopology(cb, s->topo);
+    }
+    if (g_vk.eds2) {
+        vkCmdSetPrimitiveRestartEnable(cb, s->pre);
+        vkCmdSetDepthBiasEnable(cb, s->dbe);
+    }
+    vkCmdSetDepthBias(cb, s->db[1], s->db[2], s->db[0]);
+    vkCmdSetBlendConstants(cb, s->bc);
+    vkCmdSetViewport(cb, 0, 1, &s->vp);
+    vkCmdSetScissor(cb, 0, 1, &s->sc);
+    VkDescriptorSet sets[2] = {s->sets[0], fragment ? fragment : s->sets[1]};
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s->layout, 0, 2, sets, s->ndyn, s->dyn);
+    for (uint32_t i = 0; i < 17; i++) if (draw->streams & (1u << i))
+        vkCmdBindVertexBuffers(cb, i, 1, &s->vb[i], &s->vo[i]);
+    if (draw->indexed) {
+        vkCmdBindIndexBuffer(cb, s->ib, s->io, s->it);
+        vkCmdDrawIndexed(cb, draw->count, draw->instances, 0, draw->base_vertex, draw->base_instance);
+    } else {
+        vkCmdDraw(cb, draw->count, draw->instances, draw->first, draw->base_instance);
+    }
+    vk_end_rendering(cb);
+    ss_forget();
+    return true;
+}
+
+static void hud_start_scene(Prog *pr, Pipe *pp, NvnTexture *target, TexBackend *b, uint32_t count, uint32_t instances) {
+    // BOTW 1.9.0 Odin 3 trace: a fullscreen three-vertex scene sample writes RGB to an RS_OUT 10-bit intermediate.
+    // Hearts, ability indicators and the minimap follow on that same intermediate. The title and pause paths differ.
+    extern bool framepace_in_menu(void);
+    if (hud.policy.phase != HUD_LAYER_NONE) {
+        vk_hud_invalidate_frame();
+        return;
+    }
+    if (framepace_in_menu() || !hud_single_image(b) || b->format != VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+        pp->k.color[0] != b->format || pp->k.blend_on || (pp->k.write_mask[0] & 7) != 7 ||
+        count != 3 || instances != 1 || pr->fi->ntex != 1 || !hud_full_target(b) ||
+        vk_texture_scale_group(target) != RS_OUT || !hud_replayable(pr, pp)) return;
+    NvnTexture *source = shader_texture_object(1, &pr->fi->tex[0]);
+    if (!source || pr->fi->tex[0].is_image || vk_texture_scale_group(source) != RS_SCENE) return;
+
+    vk_end_pass();
+    hud.scene = target;
+    hud.scene_image = b->image;
+    hud_layer_scene(&hud.policy, hud.frame, (uint64_t)(uintptr_t)target);
+    TexBackend *encoded = post_image(HUD_ENCODED, b->width, b->height, VK_FORMAT_R8G8B8A8_UNORM);
+    const float pc[8] = {0};
+    VkImageView original = post_view(b);
+    if (!encoded || !post_pass(vk_cmd(), "hud_encode.frag", &original, 1, encoded, pc, false)) {
+        vk_hud_invalidate_frame();
+        return;
+    }
+    hud.count = vk_fg_hud_prepare(encoded, hud.generated, hud.srgb, &hud.hold);
+    for (int i = 0; i < hud.count; i++) {
+        TexBackend *intermediate = post_image(HUD_GENERATED + i, b->width, b->height, b->format);
+        VkImageView input[2] = {post_view(hud.generated[i]), original};
+        if (!intermediate || !post_pass(vk_cmd(), "hud_decode.frag", input, 2, intermediate, pc, false)) {
+            vk_hud_invalidate_frame();
+            return;
+        }
+        hud.intermediate[i] = intermediate;
+    }
+}
+
+static VkDescriptorSet hud_final_set(const Prog *pr, const HudDraw *draw, VkSampler sampler, VkImageView view) {
+    VkCopyDescriptorSet copies[MAX_BIND];
+    uint32_t n = 0;
+    for (int i = 0; i < pr->nbinds; i++) {
+        const VkBindingInfo *b = &pr->binds[i];
+        if (b->set != 1 || b->binding == 32) continue;
+        copies[n++] = (VkCopyDescriptorSet){.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+            .srcSet = draw->state.sets[1], .srcBinding = b->binding, .dstBinding = b->binding, .descriptorCount = 1};
+    }
+    VkDescriptorSet set = vk_alloc_set(pr->set_layout[1]);
+    for (uint32_t i = 0; i < n; i++) copies[i].dstSet = set;
+    VkDescriptorImageInfo input = {sampler, view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 32,
+        .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &input};
+    vkUpdateDescriptorSets(g_vk.dev, 1, &write, n, copies);
+    return set;
+}
+
+static void hud_finish_scene(Prog *pr, Pipe *pp, NvnTexture *target, TexBackend *b, const HudDraw *draw,
+                             const VkDescriptorImageInfo *textures) {
+    // Verified final BOTW draw: one sampled scene/HUD image, rendered into the presented RGBA8 UNORM image via sRGB.
+    NvnTexEntry *entry = pr->fi->ntex == 1 ? shader_texture_entry(1, &pr->fi->tex[0]) : NULL;
+    TexBackend *source = entry && entry->tex ? entry->tex->backend : NULL;
+    if (hud.policy.phase != HUD_LAYER_COLLECTING || !entry || entry->tex != hud.scene ||
+        !source || source->image != hud.scene_image || !hud_single_image(b) || vk_texture_scale_group(target) != RS_OUT ||
+        b->format != VK_FORMAT_R8G8B8A8_UNORM || pp->k.color[0] != VK_FORMAT_R8G8B8A8_SRGB ||
+        !hud_layer_output_size(source->width, source->height, b->width, b->height) ||
+        pp->k.blend_on || pp->k.write_mask[0] != 0xf || draw->count != 6 || draw->instances != 1 ||
+        !hud_full_target(b) || !hud_replayable(pr, pp) || pr->fi->tex[0].is_image ||
+        pr->fi->tex[0].type != TEXTYPE_2D || pr->fi->tex[0].shadow || !textures[0].sampler ||
+        vk_sampled_format(entry->tex, &entry->view, entry->has_view) != source->format ||
+        hud_samples_target(pr->vi, 0, hud.scene, hud.scene_image)) {
+        vk_hud_invalidate_frame();
+        return;
+    }
+    bool input_binding = false;
+    for (int i = 0; i < pr->nbinds; i++) {
+        const VkBindingInfo *binding = &pr->binds[i];
+        if (binding->set == 1 && binding->binding == 32 && binding->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+            input_binding = true;
+    }
+    if (!input_binding) {
+        vk_hud_invalidate_frame();
+        return;
+    }
+    uint64_t seq = vk_pending_seq();
+    if (hud.count) {
+        vk_end_pass();
+        if (vk_pending_seq() != seq) {
+            vk_hud_invalidate_frame();
+            return;
+        }
+        VkCommandBuffer cb = vk_cmd();
+        for (int i = 0; i < hud.count; i++) {
+            TexBackend *scene = hud.intermediate[i];
+            VkImageView sampled = scene_sample_view(entry, scene, post_view(scene));
+            VkDescriptorSet fragment = hud_final_set(pr, draw, textures[0].sampler, sampled);
+            if (!hud_replay(cb, hud.generated[i], hud.srgb[i], pp->k.color[0], VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                            draw, fragment)) {
+                vk_hud_invalidate_frame();
+                return;
+            }
+        }
+        vk_full_barrier(cb);
+    }
+    if (!hud_layer_finish(&hud.policy, hud.frame, (uint64_t)(uintptr_t)hud.scene, seq)) {
+        vk_hud_invalidate_frame();
+        return;
+    }
+    hud.output = target;
+    hud.output_image = b->image;
+}
+
+static void hud_after_draw(Prog *pr, Pipe *pp, const VkDynVi *vi, const VkDescriptorImageInfo *textures,
+                           uint32_t writes, bool indexed, uint32_t count, uint32_t instances, uint32_t first,
+                           int32_t base_vertex, uint32_t base_instance) {
+    if (hud.policy.phase == HUD_LAYER_INVALID || g_debug_frame) return;
+    if (hud_capture_tracking()) {
+        ShaderInfo *stages[] = {pr->vi, pr->fi};
+        for (int stage = 0; stage < 2; stage++)
+            for (int i = 0; i < stages[stage]->ntex; i++)
+                if (stages[stage]->tex[i].is_image) {
+                    NvnTexture *t = shader_texture_object(stage, &stages[stage]->tex[i]);
+                    if (t) hud_invalidate_target(t);
+                    else vk_hud_invalidate_frame();
+                }
+    }
+    if (st.rt.ncolor != 1) {
+        for (int i = 0; i < st.rt.ncolor; i++)
+            if (writes & (1u << i)) hud_invalidate_target(st.rt.color[i]);
+        return;
+    }
+    NvnTexture *target = st.rt.color[0];
+    if (!target || !(writes & 1)) return;
+    TexBackend *b = target->backend;
+    if (g_cur_fs_hash == hud_scene_shader) {
+        hud_start_scene(pr, pp, target, b, count, instances);
+        return;
+    }
+    if (hud.policy.phase == HUD_LAYER_READY) {
+        if (g_cur_fs_hash == hud_final_shader) vk_hud_invalidate_frame();
+        else hud_invalidate_target(target);
+        return;
+    }
+    if (hud.policy.phase != HUD_LAYER_COLLECTING || !b) return;
+    if (g_cur_fs_hash != hud_final_shader && target != hud.scene) {
+        hud_invalidate_target(target);
+        return;
+    }
+
+    HudDraw draw = {.state = ss, .vi = vi, .streams = g_vk.dyn_vi ? vi->used_streams : pp->k.used_streams,
+        .count = count, .instances = instances, .first = first, .base_instance = base_instance,
+        .base_vertex = base_vertex, .indexed = indexed};
+    if (g_cur_fs_hash == hud_final_shader) {
+        hud_finish_scene(pr, pp, target, b, &draw, textures);
+        return;
+    }
+    bool supported = b->image == hud.scene_image && pp->k.color[0] == b->format && hud_replayable(pr, pp) &&
+                     !hud_samples_target(pr->fi, 1, hud.scene, hud.scene_image) &&
+                     !hud_samples_target(pr->vi, 0, hud.scene, hud.scene_image);
+    hud_layer_draw(&hud.policy, hud.frame, (uint64_t)(uintptr_t)target, supported);
+    if (!supported) {
+        static unsigned logs;
+        if (logs++ < 8) LOG("[lsfg-hud] unsupported BOTW UI draw %016llx\n", (unsigned long long)g_cur_fs_hash);
+        return;
+    }
+    if (!hud.count) return;
+    uint64_t seq = vk_pending_seq();
+    vk_end_pass();
+    if (vk_pending_seq() != seq) {
+        vk_hud_invalidate_frame();
+        return;
+    }
+    VkCommandBuffer cb = vk_cmd();
+    for (int i = 0; i < hud.count; i++) {
+        TexBackend *dst = hud.intermediate[i];
+        if (!hud_replay(cb, dst, post_view(dst), dst->format, VK_ATTACHMENT_LOAD_OP_LOAD, &draw, VK_NULL_HANDLE)) {
+            vk_hud_invalidate_frame();
+            return;
+        }
+    }
+}
+
+bool vk_hud_take_present(TexBackend *game, TexBackend **gen, uint64_t *hold, int *count) {
+    uint64_t frame = renderer_present_count();
+    bool ready = hud_layer_present_ready(&hud.policy, frame) && game && game->image && game->image == hud.output_image;
+    static uint64_t captured, fallback;
+    static int last_count = -1;
+    captured += ready;
+    fallback += !ready;
+    int generated = ready ? hud.count : 0;
+    if (frame % 120 == 0 || generated != last_count)
+        LOG("[lsfg-hud] BOTW frame %llu: split %llu fallback %llu, UI draws %u, phase %d, generated %d\n",
+            (unsigned long long)frame, (unsigned long long)captured, (unsigned long long)fallback,
+            hud.policy.draws, hud.policy.phase, generated);
+    last_count = generated;
+    if (!ready) return false;
+    memcpy(gen, hud.generated, (size_t)generated * sizeof *gen);
+    *hold = hud.hold;
+    *count = generated;
+    return true;
+}

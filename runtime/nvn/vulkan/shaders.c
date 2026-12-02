@@ -7,6 +7,9 @@
 
 #include "shaders.h"
 #include "shader_cache.h"
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+#include "../../lsfg_hud_common/shaders.h"
+#endif
 
 void vk_shaders_init(void) {  // (compilers are per thread: check shaderc works at all)
     shaderc_compiler_t c = shaderc_compiler_initialize();
@@ -292,6 +295,10 @@ VkDescriptorSetLayout vk_set_layout(const VkBindingInfo *b, int n, uint32_t set,
 
 // ================================================================== built-in shaders
 static const char *builtin_src(const char *name, int *stage) {
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+    if (!strcmp(name, "hud_encode.frag")) { *stage = STAGE_FRAGMENT; return hud_encode_glsl; }
+    if (!strcmp(name, "hud_decode.frag")) { *stage = STAGE_FRAGMENT; return hud_decode_glsl; }
+#endif
     if (!strcmp(name, "present.vert")) {
         *stage = STAGE_VERTEX;
         // pv[0].x: flip (lower-left origin), pv[1]: uv crop (origin, size). Fullscreen triangle; Vulkan NDC y points down.

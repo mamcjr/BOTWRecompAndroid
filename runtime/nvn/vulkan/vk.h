@@ -142,6 +142,15 @@ typedef struct TexBackend {
     int reg;  // slot in textures.c's live list + 1 (a reboot destroys them all)
 } TexBackend;
 
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+bool vk_fg_hud_enabled(uint64_t frame);
+void vk_fg_hud_reset(void);
+int vk_fg_hud_prepare(TexBackend *scene, TexBackend **gen, VkImageView *srgb, uint64_t *hold_ns);
+uint64_t vk_fg_vsync_period(void);
+bool vk_hud_take_present(TexBackend *game, TexBackend **gen, uint64_t *hold_ns, int *count);
+void vk_hud_invalidate_frame(void);
+#endif
+
 TexBackend *vk_tex(NvnTexture *t, bool for_render);  // backend image (uploads CPU contents unless for_render)
 void vk_tex_upload_for_mips(NvnTexture *t);  // (drawn into at a level past 0: the CPU's contents first, if never uploaded)
 bool vk_tex_upload_for_load(NvnTexture *t);  // (write-back target before gpu_owned LOAD_OP_LOAD: CPU contents synced)

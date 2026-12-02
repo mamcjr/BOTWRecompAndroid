@@ -51,6 +51,24 @@ typedef VkSpan CbwinSpan;
 #include "../../settings.h"
 #include "../../paths.h"
 
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+#include "../../lsfg_hud_common/policy.h"
+#include "lsfg/lsfg.h"
+#endif
+
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+static bool hud_frame_enabled;
+static void hud_frame_begin(void);
+static void hud_capture_reset(void);
+static bool hud_capture_tracking(void);
+static void hud_invalidate_target(NvnTexture *t);
+#else
+static void hud_frame_begin(void) {}
+static void hud_capture_reset(void) {}
+static bool hud_capture_tracking(void) { return false; }
+static void hud_invalidate_target(NvnTexture *t) { (void)t; }
+#endif
+
 // LARECOMP_AB (vk_ab, below): AB() costs no call while it is not set - it is asked per constant buffer and per pass
 static int ab_n = -1;  // (LARECOMP_AB's frame count; 0: no A/B)
 int vk_ab(const char *what);
@@ -2656,7 +2674,8 @@ static void begin_pass(void) {
         ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         bool fresh = (int)renderer_texture_level_fresh(t) | (int)renderer_texture_frame_fresh(t);  // both: each marks its state
-        if ((renderer_texture_first_write(t) || fresh) && !bc_shadow) {  // (a shadow holds the blocks: bc_shadow_fill)
+        if ((renderer_texture_first_write(t) || fresh) && !bc_shadow) {
+            hud_invalidate_target(t);  // (a shadow holds the blocks: bc_shadow_fill)
             ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
             ca[i].clearValue.color.float32[3] = fresh ? 0.0f : 1.0f;
         }
@@ -3031,6 +3050,7 @@ static VkPipeline clear_pipeline(int index, int kind, uint32_t mask, bool depth,
 
 static void clear(int index, int kind, const void *color, uint32_t mask, bool depth, float dval, bool stencil, uint32_t sval,
                   uint32_t smask) {
+    if (index >= 0 && index < st.rt.ncolor && (mask & 0xF)) hud_invalidate_target(st.rt.color[index]);
     begin_pass();
     if (!in_pass) return;
     for (int i = 0; i < nlclear; i++) {  // (done by the pass's load operations: begin_pass - each once)
@@ -4508,18 +4528,18 @@ static struct { NvnTexture *t; TexBackend *img; VkImageView view; float sx, sy; 
 // That upscaled image seen through the game's own swizzle for the scene texture. BOTW's quick menu (weapons, shields)
 // draws its 1280x720 copy of the world full-screen like a scene composite, through a view forcing alpha to one; the
 // copy's alpha is 0, so the plain view drew it transparent - a black background.
-static VkImageView scene_up_view(const NvnTexEntry *e) {
+static VkImageView scene_sample_view(const NvnTexEntry *e, TexBackend *image, VkImageView identity) {
     const uint8_t *s = e->has_view && (e->view.setmask & 8) ? e->view.swizzle : e->tex->swizzle;
     uint8_t c[4];
     for (int i = 0; i < 4; i++) c[i] = s[i] <= 5 ? s[i] : (uint8_t)(2 + i);
     if (!(c[0] || c[1] || c[2] || c[3])) c[0] = 2, c[1] = 3, c[2] = 4, c[3] = 5;  // (never set: identity)
     if (vk_format_alpha_one(e->tex->format))
         for (int i = 0; i < 4; i++) if (c[i] == 5) c[i] = 1;
-    if (c[0] == 2 && c[1] == 3 && c[2] == 4 && c[3] == 5) return scene_up.view;
+    if (c[0] == 2 && c[1] == 3 && c[2] == 4 && c[3] == 5) return identity;
     // NVN swizzle 0 zero, 1 one, 2..5 r,g,b,a == VkComponentSwizzle - 1
     VkComponentMapping sw = {(VkComponentSwizzle)(c[0] + 1), (VkComponentSwizzle)(c[1] + 1), (VkComponentSwizzle)(c[2] + 1),
                              (VkComponentSwizzle)(c[3] + 1)};
-    return vk_image_view(scene_up.img, VK_IMAGE_VIEW_TYPE_2D, scene_up.img->format, 0, 1, 0, 1, sw, VK_IMAGE_ASPECT_COLOR_BIT);
+    return vk_image_view(image, VK_IMAGE_VIEW_TYPE_2D, image->format, 0, 1, 0, 1, sw, VK_IMAGE_ASPECT_COLOR_BIT);
 }
 static void scene_upscale(Prog *pr, CmdRec *r);
 
@@ -7400,6 +7420,7 @@ static int compute_reset(void);  // (below compute_program)
 // heap import.
 void vk_exec_reset(void) {
     jobs_drain();
+    hud_capture_reset();
 #ifdef __ANDROID__
     prewarm_reset();
     vk_warm_budget_reset(&warm_budget);
@@ -7541,7 +7562,7 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
                 memo[ms].type = (uint8_t)st_->type; memo[ms].has_view = e->has_view; memo[ms].tfmt = tfmt; memo[ms].view = view;
             }
             renderer_texture_scale(e->tex, &sc[0], &sc[1]);
-            if (e->tex == scene_up.t && stage == 1) { view = scene_up_view(e); sc[0] = scene_up.sx; sc[1] = scene_up.sy; }
+            if (e->tex == scene_up.t && stage == 1) { view = scene_sample_view(e, scene_up.img, scene_up.view); sc[0] = scene_up.sx; sc[1] = scene_up.sy; }
             wh[0] = e->tex->width; wh[1] = e->tex->height;
             for (int k = 0; k < nfeedback; k++)
                 if (e->tex == feedback_tex[k] && is_attachment_entry(e) && (st_->type == TEXTYPE_2D || st_->type == TEXTYPE_2D_ARRAY)) {
@@ -8020,6 +8041,9 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->p.layout, 0, 1, &ds, 0, NULL);
     vkCmdDispatch(cb, gx, gy, gz);
+    if (hud_capture_tracking())
+        for (int i = 0; i < cp->si->ntex; i++)
+            if (cp->si->tex[i].is_image) hud_invalidate_target(shader_texture_object(5, &cp->si->tex[i]));
 #ifdef __ANDROID__
     if (cs_snapped) {
         cs_snap_finish(cb, cp->si->uses_gmem_store);
@@ -8059,6 +8083,11 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
 
 // ================================================================== draws
 static void debug_draw(Prog *pr, CmdRec *r, bool indexed);
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+static void hud_after_draw(Prog *pr, Pipe *pp, const VkDynVi *vi, const VkDescriptorImageInfo *textures,
+                           uint32_t writes, bool indexed, uint32_t count, uint32_t instances, uint32_t first,
+                           int32_t base_vertex, uint32_t base_instance);
+#endif
 
 // Quads / fans / polygons as a 32-bit triangle index list.
 static uint32_t *expand_indices(uint32_t mode, uint32_t count, const void *indices, int itype, uint32_t first, uint32_t *out_count) {
@@ -9144,7 +9173,6 @@ static void draw_(CmdRec *r, bool indexed) {
     // ---- draw
     if (!use_index) vkCmdDraw(cb, count, inst, first, base_inst);
     else vkCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
-    if (g_debug_frame) pick_after_draw();
     pass_written |= draw_w;
     stat_draws++;
     cum_draws++;
@@ -9162,6 +9190,11 @@ static void draw_(CmdRec *r, bool indexed) {
                     use_index ? icount : count, inst, use_index ? " idx" : "");
 #endif
     }
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+    if (hud_frame_enabled)
+        hud_after_draw(pr, pp, &cur_vi, fii, draw_w, use_index, use_index ? icount : count, inst, first, base_vertex, base_inst);
+#endif
+    if (g_debug_frame) pick_after_draw();
 }
 
 static void debug_draw(Prog *pr, CmdRec *r, bool indexed) {
@@ -9353,6 +9386,7 @@ static void copy_region_dims(NvnTexture *t, const TexRefRec *ref, const FormatIn
 }
 
 static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
+    hud_invalidate_target((NvnTexture *)(uintptr_t)dst->tex);
     snap_reason = "buf2tex"; snapshots_invalidate(NULL);
     NvnTexture *t = (NvnTexture *)(uintptr_t)dst->tex;
     {   extern uint64_t nvn_watch_texaddr(void);
@@ -9488,6 +9522,7 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst) {
 }
 
 static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t flags) {
+    hud_invalidate_target((NvnTexture *)(uintptr_t)dst->tex);
     {   extern uint64_t nvn_watch_texaddr(void);
         NvnTexture *ws = (NvnTexture *)(uintptr_t)src->tex, *wd = (NvnTexture *)(uintptr_t)dst->tex;
         uint64_t wa = nvn_watch_texaddr();
@@ -9714,7 +9749,15 @@ static VkPipeline post_pipeline(const char *fs, VkFormat fmt) {
 
 // Post image `i` at w x h in format f (kept until the size or format changes). 0, 1: SMAA edges / weights, 2: SMAA
 // output, 3, 4: FSR EASU / RCAS (or SGSR) of the presented image; 5, 6: the same of the 3D scene (scene_upscale).
-enum { POST_IMAGES = 7 };
+enum {
+    POST_GAME_IMAGES = 7,
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+    HUD_ENCODED = POST_GAME_IMAGES, HUD_GENERATED,
+    POST_IMAGES = HUD_GENERATED + LSFG_MAX_GENERATIONS
+#else
+    POST_IMAGES = POST_GAME_IMAGES
+#endif
+};
 static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) {
     static TexBackend img[POST_IMAGES];
     TexBackend *d = &img[i];
@@ -9735,7 +9778,14 @@ static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) {
                                 .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                                 .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-        VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL));
+        VkResult result = vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL);
+        if (i >= POST_GAME_IMAGES && result != VK_SUCCESS) {
+            LOG("[lsfg-hud] could not allocate %ux%u capture image (format %d): %d\n", w, h, f, result);
+            d->image = VK_NULL_HANDLE;
+            d->mem = NULL;
+            return NULL;
+        }
+        VK_CHECK(result);
         d->format = f; d->width = w; d->height = h; d->depth = 1; d->layers = 1; d->levels = 1;
         d->samples = 1; d->aspect = VK_IMAGE_ASPECT_COLOR_BIT; d->base_type = VK_IMAGE_VIEW_TYPE_2D;
         vk_image_init_layout(vk_cmd(), d->image, d->aspect);
@@ -9775,10 +9825,10 @@ static VkImageView smaa_lut(int i) {
 
 // One post pass (outside the window image's rendering): srcs (bindings 0..n-1) -> dst, fragment shader `fs`.
 // clear: start from zero (SMAA's edge pass only writes edge pixels; its weights / output read them).
-static void post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *srcs, int n, TexBackend *dst, const float pc[8],
+static bool post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *srcs, int n, TexBackend *dst, const float pc[8],
                       bool clear) {
     VkPipeline pipe = post_pipeline(fs, dst->format);  // (before the rendering begins: created inside it, the NVIDIA driver crashed)
-    if (!pipe) return;
+    if (!pipe) return false;
     vk_full_barrier(cb);
     VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = post_view(dst),
                                     .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
@@ -9786,7 +9836,7 @@ static void post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *src
                                     .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {dst->width, dst->height}},
                           .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca};
-    if (!vk_begin_rendering(cb, &ri, &dst->format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) return;
+    if (!vk_begin_rendering(cb, &ri, &dst->format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) return false;
     VkDescriptorSet ds = vk_alloc_set(post_set_layout);
     VkDescriptorImageInfo ii[3];
     VkWriteDescriptorSet w[3];
@@ -9807,7 +9857,12 @@ static void post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *src
     ss_forget();  // (static-VI pipeline and another layout: draws re-bind state)
     vkCmdDraw(cb, 3, 1, 0, 0);
     vk_end_rendering(cb);
+    return true;
 }
+
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+#include "hud_layers.inc"
+#endif
 
 // The view the present samples: the game image, or its anti-aliased / upscaled version. ow x oh: the whole image's
 // size in the window (its crop is drawn into the viewport).
@@ -10452,6 +10507,7 @@ void backend_execute(uint64_t handle) {
     static int log_lists = -1;  // LARECOMP_LOG_LISTS=1: the command lists of one frame in 120 (draws, passes, time)
     if (log_lists < 0) log_lists = getenv("LARECOMP_LOG_LISTS") != NULL;
     uint64_t ll_d = stat_draws, ll_p = stat_passes, ll_t = log_lists ? plat_now_ns() : 0;
+    hud_frame_begin();
     exec_list(handle, 0);
     if (log_lists && renderer_present_count() % 120 == 0)
         LOG("[lists] frame %llu: list %llx %llu draws %llu passes %.2f ms\n", (unsigned long long)renderer_present_count(),
