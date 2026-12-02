@@ -1810,13 +1810,21 @@ void backend_present(NvnTexture *t) {
     }
 #endif
     uint64_t t0 = SDL_GetTicksNS();
-    if (!have) have = vk_frame_begin(black);
+    if (!have) {
 #if defined(__ANDROID__) && defined(BOTW_LSFG)
-    if (!have && vk_fg_hud_enabled(total_frames)) {
-        fg_place.ok = false;
-        vk_fg_hud_reset();
-    }
+        uint64_t acquire_generation = swapchain_generation;
 #endif
+        have = vk_frame_begin(black);
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+        if (vk_fg_hud_enabled(total_frames) && (!have || swapchain_generation != acquire_generation)) {
+            // The original may recreate the swapchain even if no generated images were acquired.
+            if (!have) fg_place.ok = false;
+            g_present_at = 0;
+            vk_hud_invalidate_frame();
+            vk_fg_hud_reset();
+        }
+#endif
+    }
     uint64_t nd = SDL_GetTicksNS() - t0;
     if (nd > 30000000) {
         static int warned;
