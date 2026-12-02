@@ -281,7 +281,7 @@ static void hud_start_scene(NvnTexture *target, TexBackend *b) {
     TexBackend *encoded = post_image(HUD_ENCODED, b->width, b->height, VK_FORMAT_R8G8B8A8_UNORM);
     const float pc[8] = {0};
     VkImageView original = post_view(b);
-    if (!encoded || !post_pass(vk_cmd(), "hud_encode.frag", &original, 1, encoded, pc, false)) {
+    if (!encoded || !post_pass(vk_cmd(), "hud_encode.frag", &original, 1, encoded, pc, false, true)) {
         vk_hud_invalidate_frame();
         return;
     }
@@ -289,7 +289,7 @@ static void hud_start_scene(NvnTexture *target, TexBackend *b) {
     for (int i = 0; i < hud.count; i++) {
         TexBackend *intermediate = post_image(HUD_GENERATED + i, b->width, b->height, b->format);
         VkImageView input[2] = {post_view(hud.generated[i]), original};
-        if (!intermediate || !post_pass(vk_cmd(), "hud_decode.frag", input, 2, intermediate, pc, false)) {
+        if (!intermediate || !post_pass(vk_cmd(), "hud_decode.frag", input, 2, intermediate, pc, false, true)) {
             vk_hud_invalidate_frame();
             return;
         }
@@ -317,7 +317,8 @@ static VkDescriptorSet hud_final_set(const Prog *pr, const HudDraw *draw, VkSamp
         copies[n++] = (VkCopyDescriptorSet){.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
             .srcSet = draw->state.sets[1], .srcBinding = b->binding, .dstBinding = b->binding, .descriptorCount = 1};
     }
-    VkDescriptorSet set = vk_alloc_set(pr->set_layout[1]);
+    VkDescriptorSet set = alloc_set(pr->set_layout[1], true);
+    if (!set) return VK_NULL_HANDLE;
     for (uint32_t i = 0; i < n; i++) copies[i].dstSet = set;
     VkDescriptorImageInfo input = {sampler, view, VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 32,
@@ -376,7 +377,7 @@ static void hud_finish_scene(Prog *pr, Pipe *pp, NvnTexture *target, TexBackend 
                 return;
             }
             VkDescriptorSet fragment = hud_final_set(pr, draw, textures[0].sampler, sampled);
-            if (!hud_replay(cb, hud.generated[i], hud.srgb[i], pp->k.color[0], VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            if (!fragment || !hud_replay(cb, hud.generated[i], hud.srgb[i], pp->k.color[0], VK_ATTACHMENT_LOAD_OP_DONT_CARE,
                             draw, fragment)) {
                 vk_hud_invalidate_frame();
                 return;

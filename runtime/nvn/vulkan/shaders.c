@@ -790,15 +790,21 @@ static const char *builtin_src(const char *name, int *stage) {
     return NULL;
 }
 
-VkShaderModule vk_builtin_shader(const char *name) {
+VkShaderModule vk_try_builtin_shader(const char *name) {
     static struct { char name[32]; VkShaderModule m; } cache[64];
     static int n;
     for (int i = 0; i < n; i++) if (!strcmp(cache[i].name, name)) return cache[i].m;
     int stage = 0;
     const char *src = builtin_src(name, &stage);
-    if (!src) FATAL("no built-in shader %s\n", name);
+    if (!src) return VK_NULL_HANDLE;
     VkShaderModule m = vk_compile_glsl(src, stage, name);
-    if (!m) FATAL("built-in shader %s failed to compile\n", name);
+    if (!m) return VK_NULL_HANDLE;
     if (n < 64) { snprintf(cache[n].name, sizeof cache[n].name, "%s", name); cache[n++].m = m; }
     return m;
+}
+
+VkShaderModule vk_builtin_shader(const char *name) {
+    VkShaderModule shader = vk_try_builtin_shader(name);
+    if (!shader) FATAL("built-in shader %s unavailable\n", name);
+    return shader;
 }
