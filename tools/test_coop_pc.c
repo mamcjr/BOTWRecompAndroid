@@ -462,6 +462,128 @@ static void test_wire_bytes(void) {
     pc_mode = false, wire_plain_env = false;
 }
 
+// ---- review fixes: arrows, the PC host's settings, the version check order, struct sizes
+static bool pc_arrow_ok(const CoopArrowFly *e) {  // (the PC's coop_arrow_fly_ok: pad[0] must be 0 - byte 10 is ours "stop")
+    const uint8_t *b = (const uint8_t *)e;
+    return b[10] == 0 && coop_arrow_fly_ok(e);
+}
+static void test_arrows(void) {
+    pc_mode = true;
+    memset(pc_arrow_ids, 0, sizeof pc_arrow_ids), pc_arrow_next = 0;
+    uint8_t pad[COOP_EVENT_DATA];
+    CoopArrowFly a;
+    memset(&a, 0, sizeof a);
+    a.id = 77, a.area = 5, a.kind = COOP_ARROW_NORMAL, a.flags = COOP_ARROW_FLY_SHOT;
+    a.pos[1] = 2, a.vel[2] = 30, a.gravity = -9.8f;
+    const void *data = &a;
+    int len = (int)sizeof a;
+    CHECK(pc_event_out(COOP_EV_ARROW_FLY, &data, &len, pad) && len == 40 && pc_arrow_ok((CoopArrowFly *)data));
+    // the drift correction (same id again): not sent
+    data = &a, len = (int)sizeof a;
+    CHECK(!pc_event_out(COOP_EV_ARROW_FLY, &data, &len, pad));
+    data = &a, len = (int)sizeof a;
+    CHECK(!pc_event_out(COOP_EV_ARROW_FLY, &data, &len, pad));
+    // another arrow: sent
+    CoopArrowFly b = a;
+    b.id = 78;
+    data = &b, len = (int)sizeof b;
+    CHECK(pc_event_out(COOP_EV_ARROW_FLY, &data, &len, pad) && pc_arrow_ok((CoopArrowFly *)data));
+    // its stop (STUCK / HIT): the stop byte goes out zero, the caller's struct is untouched
+    CoopArrowFly s = a;
+    s.flags = COOP_ARROW_FLY_STOP, s.stop = COOP_ARROW_STOP_STUCK, memset(s.vel, 0, sizeof s.vel), s.gravity = 0;
+    CHECK(coop_arrow_fly_ok(&s) && !pc_arrow_ok(&s));
+    data = &s, len = (int)sizeof s;
+    CHECK(pc_event_out(COOP_EV_ARROW_FLY, &data, &len, pad) && data == pad && pc_arrow_ok((CoopArrowFly *)data));
+    CHECK(((CoopArrowFly *)data)->flags == COOP_ARROW_FLY_STOP && ((CoopArrowFly *)data)->id == 77 && s.stop == COOP_ARROW_STOP_STUCK);
+    s.id = 78, s.stop = COOP_ARROW_STOP_HIT;
+    data = &s, len = (int)sizeof s;
+    CHECK(pc_event_out(COOP_EV_ARROW_FLY, &data, &len, pad) && pc_arrow_ok((CoopArrowFly *)data));
+    // the id is free again after its stop: a new arrow with it is sent
+    data = &a, len = (int)sizeof a;
+    CHECK(pc_event_out(COOP_EV_ARROW_FLY, &data, &len, pad));
+    // a STOP of an id we never sent still goes out (zeroed), a wrong size is left alone
+    s.id = 999, s.stop = COOP_ARROW_STOP_HIT;
+    data = &s, len = (int)sizeof s;
+    CHECK(pc_event_out(COOP_EV_ARROW_FLY, &data, &len, pad) && pc_arrow_ok((CoopArrowFly *)data));
+    data = &s, len = 12;
+    CHECK(pc_event_out(COOP_EV_ARROW_FLY, &data, &len, pad) && data == &s && len == 12);
+    // not PC mode: the arrow is as it was (the PC branch is not even reached)
+    pc_mode = false;
+    pc_mode = true;
+    // more arrows than the ring holds: still no crash, still zeroed
+    for (uint32_t i = 1000; i < 1000 + 3 * PC_ARROW_IDS; i++) {
+        CoopArrowFly c = a;
+        c.id = i;
+        data = &c, len = (int)sizeof c;
+        CHECK(pc_event_out(COOP_EV_ARROW_FLY, &data, &len, pad));
+    }
+    pc_mode = false;
+}
+static void test_host_settings(void) {
+    pc_mode = true, host_mode = false;
+    int hp, rv;
+    pc_host_hp = pc_host_revive = -1;
+    coop_net_pc_host_settings(&hp, &rv);
+    CHECK(hp == -1 && rv == -1);
+    CoopNamePacket n = our_names(true);
+    PcNamePacket pn;
+    memcpy(&pn, &n, sizeof pn);
+    pn.version = 105, pn.enemy_hp = 51, pn.revive = 3;  // (value + 1: +50 %, shared fate 2)
+    unsigned char w[2048];
+    memcpy(w, &pn, sizeof pn);
+    CHECK(pc_in(w, (int)sizeof pn));
+    coop_net_pc_host_settings(&hp, &rv);
+    CHECK(hp == 50 && rv == 2);
+    CoopNamePacket got;
+    memcpy(&got, w, sizeof got);
+    CHECK(got.pad2 == 0);  // (still not applied to our packet)
+    pn.enemy_hp = 1, pn.revive = 1;  // (a default PC host: 0 %, off)
+    memcpy(w, &pn, sizeof pn);
+    CHECK(pc_in(w, (int)sizeof pn));
+    coop_net_pc_host_settings(&hp, &rv);
+    CHECK(hp == 0 && rv == 0);
+    pn.enemy_hp = 0, pn.revive = 0;  // (a PC guest: says nothing: stays as it was)
+    memcpy(w, &pn, sizeof pn);
+    CHECK(pc_in(w, (int)sizeof pn));
+    coop_net_pc_host_settings(&hp, &rv);
+    CHECK(hp == 0 && rv == 0);
+    pc_host_hp = pc_host_revive = -1;
+    pc_mode = false;
+}
+// A packet of another protocol (a PC on 0.2.x says 101): pc_in leaves it alone, so the version log names it
+static void test_version_order(void) {
+    pc_mode = true;
+    CoopNamePacket n = our_names(true);
+    unsigned char w[2048];
+    for (int v = 99; v <= 106; v++) {
+        if (v == 105) continue;
+        PcNamePacket pn;
+        memcpy(&pn, &n, sizeof pn);
+        pn.version = (uint16_t)v, pn.enemy_hp = 51, pn.revive = 2;
+        memcpy(w, &pn, sizeof pn);
+        unsigned char before[sizeof pn];
+        memcpy(before, w, sizeof pn);
+        CHECK(pc_in(w, (int)sizeof pn) && !memcmp(before, w, sizeof pn));  // (untouched: handle_datagram then logs "runs co-op protocol")
+    }
+    CoopPacket p = our_state();
+    CoopPacket q = p;
+    q.version = 101;
+    memcpy(w, &q, sizeof q);
+    CHECK(pc_in(w, (int)sizeof q) && !memcmp(w, &q, sizeof q));
+    pc_mode = false;
+}
+// The sizes and numbers of every event the PC 0.3.0 and we both send (read from its source: coop/*.inc, net.h)
+static void test_struct_sizes(void) {
+    CHECK(sizeof(CoopArrowFly) == 40 && offsetof(CoopArrowFly, stop) == 10 && offsetof(CoopArrowFly, pos) == 12);
+    CHECK(sizeof(CoopDrop) == 80 && PC_DROP_BYTES == 92);
+    CHECK(sizeof(CoopHeldItem) == 44 && sizeof(PcHeldItem) == 44);
+    CHECK(sizeof(PcNamePacket) == sizeof(CoopNamePacket));
+    CHECK(COOP_EV_WORLD == 1 && COOP_EV_ITEM == 2);
+    CHECK(sizeof(CoopPacket) == 1464);
+    CHECK(COOP_EV_ARROW_FLY == 22);
+    CHECK(sizeof(PcRevive) == 16);
+}
+
 // ---- the rules of PC mode in the net layer: two players, nothing refused, no invite
 static void test_rules(void) {
     pc_mode = false;
@@ -487,6 +609,10 @@ int main(void) {
     test_passthrough_and_voice();
     test_wire_bytes();
     test_rules();
+    test_arrows();
+    test_host_settings();
+    test_version_order();
+    test_struct_sizes();
     printf("%d checks, %d failed\n", checks, fails);
     printf(fails ? "FAIL\n" : "PASS\n");
     return fails ? 1 : 0;

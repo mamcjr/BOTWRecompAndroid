@@ -1145,3 +1145,7 @@
  "PC (Savage Wind Co-op 0.3.0) で、この端末のアドレスとルームコードを使って参加してください。2人まで。"},
 {"Playing with a PC (Savage Wind Co-op 0.3.0): two players, each in their own world.",
  "PC (Savage Wind Co-op 0.3.0) と遊び中: 2人、それぞれ自分のワールドです。"},
+{"Type the PC room's code first.",
+ "先にPCのルームコードを入力してください。"},
+{"The PC host changed enemy life or what happens when a player dies. This phone does not support that, so shared enemies may die sooner and nobody can be revived.",
+ "PCのホストが敵の体力やプレイヤー死亡時の動作を変更しました。このスマホは非対応のため、共有の敵が早く倒れることがあり、蘇生もできません。"},

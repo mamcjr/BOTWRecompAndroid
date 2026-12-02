@@ -1145,3 +1145,7 @@
  "PC(Savage Wind Co-op 0.3.0)에서 이 기기의 주소와 방 코드로 참가하세요. 2인 전용입니다."},
 {"Playing with a PC (Savage Wind Co-op 0.3.0): two players, each in their own world.",
  "PC(Savage Wind Co-op 0.3.0)와 플레이 중: 2인, 각자 자기 월드에서 플레이합니다."},
+{"Type the PC room's code first.",
+ "먼저 PC 방 코드를 입력하세요."},
+{"The PC host changed enemy life or what happens when a player dies. This phone does not support that, so shared enemies may die sooner and nobody can be revived.",
+ "PC 호스트가 적 체력 또는 플레이어 사망 시 동작을 변경했습니다. 이 휴대폰은 이를 지원하지 않아 공유 적이 더 빨리 죽을 수 있고 부활도 할 수 없습니다."},

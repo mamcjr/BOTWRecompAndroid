@@ -280,6 +280,7 @@ void coop_net_set_pc_mode(bool on);
 bool coop_net_pc_mode(void);  // the running (or last) network is in PC mode
 typedef struct { uint32_t looks, held_rot, dye, settings, revive_events, drops; } CoopPcSeen;  // (tests, tools/coop_bot) PC-only fields received
 void coop_net_pc_seen(CoopPcSeen *out);
+void coop_net_pc_host_settings(int *enemy_hp, int *revive);  // a PC host's enemy life percent per extra player and death mode (COOP_REVIVE_*): -1 not heard. Not applied here
 // The co-op menu (title button, Options > Co-op): on unless SAVAGEWIND_COOP_MENU=0
 bool coop_menu_on(void);
 

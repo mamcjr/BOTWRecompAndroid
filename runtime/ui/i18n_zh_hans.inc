@@ -1145,3 +1145,7 @@
  "在电脑 (Savage Wind Co-op 0.3.0) 上，用本设备的地址和房间码加入。仅限两人。"},
 {"Playing with a PC (Savage Wind Co-op 0.3.0): two players, each in their own world.",
  "正在与电脑 (Savage Wind Co-op 0.3.0) 一起玩：两人，各在自己的世界中。"},
+{"Type the PC room's code first.",
+ "请先输入电脑房间的代码。"},
+{"The PC host changed enemy life or what happens when a player dies. This phone does not support that, so shared enemies may die sooner and nobody can be revived.",
+ "电脑主机更改了敌人生命值或玩家死亡时的处理方式。此手机不支持，因此共享的敌人可能更早死亡，且无法复活。"},

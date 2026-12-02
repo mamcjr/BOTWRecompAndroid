@@ -1161,3 +1161,7 @@
  "En el PC (Savage Wind Co-op 0.3.0), únete con la dirección de este móvil y el código de sala. Solo dos jugadores."},
 {"Playing with a PC (Savage Wind Co-op 0.3.0): two players, each in their own world.",
  "Jugando con un PC (Savage Wind Co-op 0.3.0): dos jugadores, cada uno en su propio mundo."},
+{"Type the PC room's code first.",
+ "Escribe primero el código de la sala del PC."},
+{"The PC host changed enemy life or what happens when a player dies. This phone does not support that, so shared enemies may die sooner and nobody can be revived.",
+ "El anfitrión del PC cambió la vida de los enemigos o lo que pasa cuando un jugador muere. Este teléfono no lo admite, así que los enemigos compartidos pueden morir antes y nadie puede ser revivido."},

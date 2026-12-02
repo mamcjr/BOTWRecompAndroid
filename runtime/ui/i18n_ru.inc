@@ -1145,3 +1145,7 @@
  "На ПК (Savage Wind Co-op 0.3.0) подключитесь по адресу этого телефона и коду комнаты. Только два игрока."},
 {"Playing with a PC (Savage Wind Co-op 0.3.0): two players, each in their own world.",
  "Игра с ПК (Savage Wind Co-op 0.3.0): два игрока, у каждого свой мир."},
+{"Type the PC room's code first.",
+ "Сначала введите код комнаты на ПК."},
+{"The PC host changed enemy life or what happens when a player dies. This phone does not support that, so shared enemies may die sooner and nobody can be revived.",
+ "Хост на ПК изменил здоровье врагов или то, что происходит при смерти игрока. Этот телефон этого не поддерживает, поэтому общие враги могут умирать раньше, а воскрешение невозможно."},

@@ -601,6 +601,7 @@ void do_join_pc(void) {
         return say("Type the PC's IPv4 address, like 192.168.1.20 or 192.168.1.20:47000.");
     if (!port) port = kDefaultPort;
     if (code[0]) snprintf(g_join_code, sizeof g_join_code, "%s", code);
+    if (!g_join_code[strspn(g_join_code, " 	")]) return say("Type the PC room's code first.");
     CoopNetConfig cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.mode = COOP_MODE_JOIN;
@@ -808,6 +809,12 @@ void room_section(void) {
     if (in_world) return session_leave_button(ses);
     if (pc) ui::notice(host ? "On the PC (Savage Wind Co-op 0.3.0), join with this phone's address and the room code. Two players only."
                             : "Playing with a PC (Savage Wind Co-op 0.3.0): two players, each in their own world.", false);
+    if (pc && !host) {
+        int hp = -1, rv = -1;
+        coop_net_pc_host_settings(&hp, &rv);
+        if (hp > 0 || rv > 0)
+            ui::notice("The PC host changed enemy life or what happens when a player dies. This phone does not support that, so shared enemies may die sooner and nobody can be revived.", true);
+    }
     ui::actions_begin();
     if (!pc && !host && g_just_connect) {
         ui::actions_next("Enter the host's world", ui::B_SECONDARY);
