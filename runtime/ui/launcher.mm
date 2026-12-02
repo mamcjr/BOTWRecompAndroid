@@ -15,6 +15,7 @@
 #include <SDL3/SDL.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -250,6 +251,37 @@ static std::string check_copied_files(const std::string &root) {
     if (!romfs_image_ok((root + "/romfs.bin").c_str(), why, sizeof why)) return "Game data incomplete: set up the game files again";
     return "";
 }
+
+// The DLC's files mixed into the game's, copied or in place (romfs_build.h): said on the start screen, the game still
+// starts. Two players' game stopped at a white screen after the intro with a romfs/ of 6,687 files too many (#615 #617).
+// Looked at once a second, an image's list again when the file changes (its size, its time). The start screen's thread.
+static bool dlc_mixed_in(const std::string &root, bool again = false) {
+    static std::string for_root, seen;
+    static double next;
+    static off_t seen_size;
+    static time_t seen_time;
+    static bool mixed;
+    double now = ImGui::GetTime();
+    if (!again && for_root == root && now < next) return mixed;
+    for_root = root, next = now + 1.0;
+    std::string at = romfs_link_target(root);
+    if (at.empty()) at = root + "/romfs.bin";
+    struct stat st;
+    if (stat(at.c_str(), &st) != 0) { seen.clear(); return mixed = false; }
+    if (S_ISDIR(st.st_mode)) { seen.clear(); return mixed = file_exists(at + "/System/AocVersion.txt"); }
+    if (seen != at || seen_size != st.st_size || seen_time != st.st_mtime) {
+        seen = at, seen_size = st.st_size, seen_time = st.st_mtime;
+        int fd = open(at.c_str(), O_RDONLY);
+        mixed = fd >= 0 && romfs_image_has_dlc(fd);
+        if (fd >= 0) close(fd);
+    }
+    return mixed;
+}
+static const char k_dlc_mixed[] = "The DLC's files are mixed into the game's";
+static const char k_dlc_mixed_hint[] =
+    "The game may stop at a white screen after the intro. Set up the game files again from a folder with only the game and "
+    "its update, and install the DLC on its own in Settings > Files.";
+static std::atomic<bool> g_dlc_mixed;  // the setup's romfs/ has them (while it runs: nothing to look at yet)
 
 extern "C" bool native_wanted(void);  // (Native game code: nothing to build - runtime/native.c)
 
@@ -487,6 +519,7 @@ static void *extract_thread(void *) {
         char why[256] = "";
         int r = romfs_check_dir(v, romfs.c_str(), why, sizeof why);
         if (!romfs_check_result(r, why, -1, "")) goto done;  // (before an earlier setup is removed)
+        g_dlc_mixed = file_exists(romfs + "/System/AocVersion.txt");
         mkdir(vr, 0755);
         dest = std::string(vr) + "/extracted";
     }
@@ -533,6 +566,7 @@ done:
     g_set_up_version = ok ? rt_game_dir_version(dest.c_str()) : 0;
     g_dest.clear();
     pthread_mutex_unlock(&g_lock);
+    g_dlc_mixed = false;  // (the set up files are looked at from here on: dlc_mixed_in)
     return NULL;
 }
 
@@ -823,7 +857,12 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_botwrecompandroid_BOTWRecompAndro
     char why[256] = "";
     int r = romfs_check_set(version, p.data(), n, txt.c_str(), why, sizeof why);
     while (!txt.empty() && (txt.back() == '\n' || txt.back() == '\r' || txt.back() == ' ')) txt.pop_back();
-    return romfs_check_result(r, why, n, txt.c_str());
+    if (!romfs_check_result(r, why, n, txt.c_str())) return false;
+    bool dlc = false;
+    for (const char *path : p) dlc |= romfs_path_is_dlc(path);
+    if (dlc) fprintf(stderr, "[launcher] the DLC's files are mixed into that romfs/\n");
+    g_dlc_mixed = dlc;
+    return true;
 }
 
 static bool keep_loose(const char *rel);
@@ -835,9 +874,13 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_botwrecompandroid_BOTWRecompAndro
                                                                                                               jint version, jint fd) {
     char why[256] = "";
     int r = romfs_check_image(version, fd, why, sizeof why);
+    bool dlc = r == ROMFS_SET_OK && romfs_image_has_dlc(fd);
     close(fd);
     if (r != ROMFS_SET_OK) fprintf(stderr, "[launcher] romfs.bin: %s\n", why);
-    return romfs_check_result(r, why, -1, "");
+    if (!romfs_check_result(r, why, -1, "")) return false;
+    if (dlc) fprintf(stderr, "[launcher] the DLC's files are mixed into that romfs.bin\n");
+    g_dlc_mixed = dlc;
+    return true;
 }
 
 // The few files the runtime opens by path (keep_loose: the movies), out of a ready-made romfs.bin (its descriptor,
@@ -1051,6 +1094,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidAc
     }
     pthread_mutex_lock(&g_lock);
     g_busy = false;
+    g_dlc_mixed = false;
     g_dest.clear();
     std::string detail = g_fail_detail;
     g_fail_detail.clear();
@@ -2457,12 +2501,14 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
     y += text(dl, F_VALUE, ImVec2(x, y), UI_RGBA(0xB5, 0xC5, 0xB9, 0xFF), tr("Hyrule in the palm of your hand."), hero_w, 1.5f);
     y += (low ? 12 : 22) * k;
     {   // the installation's state: ready, what's missing, setting up (a pulsing dot), the failure
-        std::string st = state == 0 ? tr("Everything is ready to start.") : state == 2 ? tr("Setting up the game files...")
+        bool dlc = state == 0 && dlc_mixed_in(g_root);  // (#632)
+        std::string st = dlc ? std::string(tr(k_dlc_mixed)) + ". " + tr(k_dlc_mixed_hint)
+                       : state == 0 ? tr("Everything is ready to start.") : state == 2 ? tr("Setting up the game files...")
                        : state == 3 && !job.empty() ? tr(job.c_str()) : tr(status.c_str());
-        ImU32 c = state == 0 ? UI_RGBA(0xBD, 0xCE, 0xBD, 0xFF) : state == 3 ? col::error_text : col::notice_text;
+        ImU32 c = dlc ? col::notice_text : state == 0 ? UI_RGBA(0xBD, 0xCE, 0xBD, 0xFF) : state == 3 ? col::error_text : col::notice_text;
         SizeOverride so(13);
         float sh = text_size(F_SESSION, st.c_str(), hero_w - 14 * k, 1.5f).y, cy = y + fmaxf(24 * k, sh) * 0.5f;
-        ImU32 dot = state == 0 ? UI_RGBA(0xA7, 0xC8, 0xA3, 0xFF) : state == 3 ? col::error_text : col::status_connecting;
+        ImU32 dot = dlc ? col::status_connecting : state == 0 ? UI_RGBA(0xA7, 0xC8, 0xA3, 0xFF) : state == 3 ? col::error_text : col::status_connecting;
         if (state == 2) dot = alpha(dot, 0.3f + 0.7f * (0.5f + 0.5f * cosf((float)ImGui::GetTime() * 6.2832f)));
         dl->AddCircleFilled(ImVec2(x + 3 * k, cy), 3 * k, dot, 12);
         text(dl, F_SESSION, ImVec2(x + 14 * k, cy - sh * 0.5f), c, st.c_str(), hero_w - 14 * k, 1.5f);
@@ -2715,7 +2761,8 @@ extern "C" void launcher_run(const char *root) {
             status = check_game_files(g_root);
             // (a failure stays on the page with its cause: with this version's files ready, a setup of another folder
             // that failed went back to the start screen without a word)
-            if (status.empty() && !g_switching_to && !failed) { load_background(dev); page = MAIN; }
+            // (the DLC's files mixed in: it stays too, saying so)
+            if (status.empty() && !g_switching_to && !failed) { load_background(dev); if (!dlc_mixed_in(g_root, true)) page = MAIN; }
         }
         was_busy = busy;
         banner_upload(dev);
@@ -3081,6 +3128,12 @@ extern "C" void launcher_run(const char *root) {
                     }
                     if (answer) g_confirm_delete = false;
                 }
+                if (status.empty() && !busy && dlc_mixed_in(g_root)) {  // (#632: the DLC's files mixed into the game's)
+                    opt_group_end();
+                    ImGui::Dummy(ImVec2(0, 14 * ui::k));
+                    std::string line = std::string(tr(k_dlc_mixed)) + "\n" + tr(k_dlc_mixed_hint);
+                    ui::notice(line.c_str(), false);
+                }
                 if (!job_line.empty()) {  // the current step / result (a notice: gold while it runs or done, red on failure)
                     opt_group_end();
                     ImGui::Dummy(ImVec2(0, 14 * ui::k));
@@ -3117,8 +3170,10 @@ extern "C" void launcher_run(const char *root) {
                     // (while the game code is built: what's happening, on whose files - runtime/gamebuild.c)
                     bool recompiling = g_build_frac >= 0;
                     const char *title = tr(recompiling ? "Recompiling the game" : "Setting up the game files");
-                    const char *const notes[] = {tr("This only needs to be done once and may take a while.")};
-                    int nnotes = recompiling ? 1 : 0;
+                    const char *notes[2];
+                    int nnotes = 0;
+                    if (recompiling) notes[nnotes++] = tr("This only needs to be done once and may take a while.");
+                    if (g_dlc_mixed) notes[nnotes++] = tr(k_dlc_mixed);
                     float tfs = g_font_menu->FontSize * 0.75f, sfs = g_font_small->FontSize * 0.85f;
                     ImVec2 ts = g_font_menu->CalcTextSizeA(tfs, FLT_MAX, 0, title);
                     float line_h = g_font_small->CalcTextSizeA(sfs, FLT_MAX, 0, "A").y;
@@ -3167,7 +3222,11 @@ extern "C" void launcher_run(const char *root) {
             if (page == MAIN && !v2_home) {
             ImGui::PushFont(g_font_small);
             ImGui::SetCursorPos(ImVec2(x0, ds.y - 118 * s));
-            if (status.empty()) {
+            if (status.empty() && dlc_mixed_in(g_root)) {  // (what to do: Settings > Files > Versions and setup)
+                ImGui::TextColored(ImVec4(1, 0.72f, 0.4f, 1), "!  %s", tr(k_dlc_mixed));
+                ImGui::SetCursorPosX(x0);
+                ImGui::TextColored(ImVec4(0.66f, 0.76f, 0.98f, 1), "Nintendo Switch  \xc2\xb7  v%s", version_name(rt_game_version()));
+            } else if (status.empty()) {
                 {  // a drawn check mark (the Switch font has no ✓)
                     ImVec2 p = ImGui::GetCursorScreenPos();
                     float u = ImGui::GetTextLineHeight();

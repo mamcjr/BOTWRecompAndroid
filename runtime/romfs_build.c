@@ -410,6 +410,17 @@ int romfs_check_image(int version, int fd, char *why, size_t why_size) {
     return r;
 }
 
+bool romfs_path_is_dlc(const char *path) { return !strcmp(path, "System/AocVersion.txt"); }
+static void img_dlc_one(void *ud, const char *path, uint64_t off, uint64_t size) {
+    (void)off, (void)size;
+    if (romfs_path_is_dlc(path)) *(bool *)ud = true;
+}
+bool romfs_image_has_dlc(int fd) {
+    bool has = false;
+    char why[128];
+    return romfs_image_files(fd, img_dlc_one, &has, why, sizeof why) && has;
+}
+
 // The files keep(path) picks, out of the image into keep_dir/path (the movies, opened by path: hle/movie.c)
 typedef struct { int fd; const char *dir; bool (*keep)(const char *); bool ok; char *why; size_t why_size; } ImgOut;
 static void img_out_one(void *ud, const char *path, uint64_t off, uint64_t size) {
