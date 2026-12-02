@@ -47,6 +47,7 @@ uint64_t vk_scene_frame(void) { return scene; }
 uint64_t renderer_present_count(void) { return frame; }
 bool touch_hud_top(void) { return touch; }
 bool vk_low_ram(void) { return low_ram_flag; }
+void rt_coop_persp(uint64_t proj) { (void)proj; }  // (runtime/coop_looks.inc: names over heads)
 
 static float from_bits(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 static void eqf(float a, float b) {
