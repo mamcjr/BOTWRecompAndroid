@@ -1,11 +1,26 @@
 // BOTW 1.9.0 fullscreen geometry. The matched vertex shaders map the positions below from half-unit space to clip space.
 #pragma once
 
+#include <stddef.h>
+#include <string.h>
+
 #include "../../lsfg_hud_common/policy.h"
 
 static inline bool botw_hud_final_target(bool output_target, uint32_t scene_w, uint32_t scene_h,
                                          uint32_t target_w, uint32_t target_h) {
     return output_target && hud_layer_output_size(scene_w, scene_h, target_w, target_h);
+}
+
+static inline bool botw_hud_cpu_pages(const uint8_t *gpu_writes, size_t page_count, uint64_t page_size,
+                                      uint64_t offset, uint64_t bytes, bool coherent,
+                                      uint64_t last_store, uint64_t complete) {
+    if (!coherent || last_store > complete || !gpu_writes || !page_size || !bytes || bytes - 1 > UINT64_MAX - offset)
+        return false;
+    uint64_t last = (offset + bytes - 1) / page_size;
+    if (last >= page_count) return false;
+    for (uint64_t page = offset / page_size; page <= last; page++)
+        if (gpu_writes[page]) return false;
+    return true;
 }
 
 static inline bool botw_hud_scene_triangle(const float vertices[4][3], const unsigned indices[3]) {
@@ -18,6 +33,23 @@ static inline bool botw_hud_scene_triangle(const float vertices[4][3], const uns
             if (p[0] == corners[j][0] && p[1] == corners[j][1]) used |= 1u << j;
     }
     return used == 0x7;
+}
+
+static inline bool botw_hud_snapshot_indices(const void *data, unsigned size, unsigned count, unsigned vertices,
+                                               unsigned indices[6]) {
+    if (!data || (size != 2 && size != 4) || count > 6) return false;
+    const uint8_t *src = data;
+    for (unsigned i = 0; i < count; i++) {
+        uint32_t index;
+        if (size == 2) {
+            uint16_t small;
+            memcpy(&small, src + i * size, sizeof small);
+            index = small;
+        } else memcpy(&index, src + i * size, sizeof index);
+        if (index >= vertices) return false;
+        indices[i] = index;
+    }
+    return true;
 }
 
 static inline bool botw_hud_final_quad(const float vertices[4][3], const unsigned indices[6], bool front_ccw) {

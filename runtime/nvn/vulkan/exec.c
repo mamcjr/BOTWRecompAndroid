@@ -57,6 +57,8 @@ typedef VkSpan CbwinSpan;
 #endif
 
 #if defined(__ANDROID__) && defined(BOTW_LSFG)
+static const uint64_t hud_scene_shader = 0x058188a1db3e22e9ull;
+static const uint64_t hud_final_shader = 0x90b79e85a3d120e3ull;
 static bool hud_frame_enabled;
 static void hud_frame_begin(void);
 static void hud_capture_reset(void);
@@ -264,13 +266,15 @@ static void seq_submitted(uint64_t s) {
     pthread_mutex_unlock(&sw_m);
 }
 // The waiter thread has seen submission seq finish (false: it broke - device lost - or 10 s went by)
-static bool seq_wait_done(uint64_t seq) {
+static bool seq_wait_done_for(uint64_t seq, uint64_t timeout_ns) {
 #ifdef __ANDROID__
     WdMark wm = vk_wd_enter(WD_R_SEQ_WAIT, seq);  // (freeze watchdog)
 #endif
     struct timespec until;
     clock_gettime(CLOCK_REALTIME, &until);
-    until.tv_sec += 10;
+    until.tv_nsec += (long)(timeout_ns % 1000000000ull);
+    until.tv_sec += (time_t)(timeout_ns / 1000000000ull) + until.tv_nsec / 1000000000l;
+    until.tv_nsec %= 1000000000l;
     pthread_mutex_lock(&sw_m);
     int r = 0;
     while (atomic_load(&done_cached) < seq && !seq_thread_broken && r != ETIMEDOUT) r = pthread_cond_timedwait(&done_cv, &sw_m, &until);
@@ -281,6 +285,7 @@ static bool seq_wait_done(uint64_t seq) {
 #endif
     return ok;
 }
+static bool seq_wait_done(uint64_t seq) { return seq_wait_done_for(seq, 10000000000ull); }
 // The fence for submission seq, unsignalled: its slot's last user (seq - SEQ_FENCES) finished first
 static VkFence seq_fence_for(uint64_t seq) {
     if (!seq_thread_on() || !seq_fences_on) return VK_NULL_HANDLE;
@@ -5662,6 +5667,9 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
 // memory. The import pins its pages, so it covers only the heap the game set up (SetHeapSize), made on first use.
 // LARECOMP_VK_NO_GMEM=1: no import, reads return zero.
 static VkBuffer gmem_buf;
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+static bool hud_heap_coherent;
+#endif
 static VkDeviceMemory gmem_mem;
 static uint64_t gmem_size;
 #ifdef __ANDROID__
@@ -5831,6 +5839,11 @@ static bool gmem_import(uint64_t size) {
     gmem_buf = buf;
     gmem_mem = mem;
     gmem_size = size;
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+    VkPhysicalDeviceMemoryProperties memory;
+    vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &memory);
+    hud_heap_coherent = (memory.memoryTypes[ai.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+#endif
     LOG("[vk] guest heap imported for shader global memory: %llu MB\n", (unsigned long long)(size >> 20));
     return true;
 }
@@ -6011,6 +6024,9 @@ bool vk_heap_place(uint64_t size) {
     gmem_buf = buf;
     gmem_mem = mem;
     gmem_size = size;
+#ifdef BOTW_LSFG
+    hud_heap_coherent = (mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+#endif
     gmem_placed = true;
     gcopy_mode = false;
     gwin_mode = size > g_vk.props.limits.maxStorageBufferRange && !getenv("LARECOMP_VK_NO_GWIN");
@@ -6056,10 +6072,20 @@ static VkDescriptorBufferInfo gmem_info(void) {
 static VkBuffer gfast_buf;
 static VmaAllocation gfast_mem;
 static uint32_t gmap_tab[(GMAP_MAX + 1) * 4];  // this dispatch's table (stage_set copies it into binding 20)
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+static void vc_mark_gpu(uint64_t lo, uint64_t hi);
+#endif
+
 // (a region of zero bytes: not allowed, and one reached vkCmdCopyBuffer about once in six validation runs on Mali-G925,
 // from where isn't known: dropped and named here)
 #define copy_buffer(cb, src, dst, n, regions) copy_buffer_(cb, src, dst, n, regions, __LINE__)
 static void copy_buffer_(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, uint32_t n, const VkBufferCopy *regions, int line) {
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+    if (dst && dst == gmem_buf)
+        for (uint32_t i = 0; i < n; i++)
+            if (regions[i].size && regions[i].dstOffset < HEAP_MAX && regions[i].size <= HEAP_MAX - regions[i].dstOffset)
+                vc_mark_gpu(regions[i].dstOffset, regions[i].dstOffset + regions[i].size);
+#endif
     for (uint32_t i = 0; i < n; i++)
         if (!regions[i].size) {
             VkBufferCopy kept[n];
@@ -7196,9 +7222,18 @@ static bool vc_drop(VcEnt *e) {  // (freed once the submissions that may read it
     return true;
 }
 
-// The page tables (vc_page_gen / vc_page_gpu) exist whenever the OS gives write tracking: the vertex cache and the
-// texture upload checks (vk_pages_changed) share them. Each write tracking query resets the OS bits, so every query
-// stamps the pages it saw written with a new generation, and each user compares against the generation it last saw.
+// GPU writes are recorded by the renderer. They do not depend on whether the OS can report CPU writes.
+static bool vc_gpu_pages_init(void) {
+    static bool failed;
+    if (!vc_page_gpu && !failed) {
+        vc_page_gpu = calloc(HEAP_MAX / VC_PAGE, 1);
+        failed = !vc_page_gpu;
+    }
+    return vc_page_gpu != NULL;
+}
+
+// The vertex cache and texture upload checks share the CPU write generations. Each write query resets the OS bits,
+// so every query stamps the pages it saw written and each user compares against the generation it last saw.
 static int pt_state = -1;  // 1: tracking, 0: none
 static bool pt_init(void) {
     if (pt_state >= 0) return pt_state;
@@ -7207,7 +7242,12 @@ static bool pt_init(void) {
     pt_state = n >= 0 && pg == VC_PAGE;
     if (!pt_state) { LOG("[vk] no page write tracking (%d, page %llu)\n", n, (unsigned long long)pg); return false; }
     vc_page_gen = calloc(HEAP_MAX / VC_PAGE, sizeof *vc_page_gen);
-    vc_page_gpu = calloc(HEAP_MAX / VC_PAGE, 1);
+    if (!vc_page_gen || !vc_gpu_pages_init()) {
+        free(vc_page_gen);
+        vc_page_gen = NULL;
+        pt_state = 0;
+        return false;
+    }
     vc_page_gen[0] = ++vc_gen;  // (the probe took page 0's tracking)
     return true;
 }
@@ -7236,7 +7276,11 @@ int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now
 
 // Heap pages [lo, hi) (offsets) written by the GPU: never cached from now on.
 static void vc_mark_gpu(uint64_t lo, uint64_t hi) {
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+    if (!vc_gpu_pages_init()) return;
+#else
     if (!pt_init()) return;
+#endif
     for (uint64_t p = lo / VC_PAGE; p < (hi + VC_PAGE - 1) / VC_PAGE && p < HEAP_MAX / VC_PAGE; p++) vc_page_gpu[p] = 1;
     vc_epoch++;
 }
@@ -7462,6 +7506,9 @@ void vk_exec_reset(void) {
         gmem_mem = VK_NULL_HANDLE;
     }
     gmem_size = gmem_tried = 0;
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+    hud_heap_coherent = false;
+#endif
     g_inplace_copy = -1;  // (the next boot reads the setting again: resolve_feedback)
     cbpatch_dedupe_reset(&g_cbpatch_dedupe);
 #ifdef __ANDROID__
@@ -7628,7 +7675,7 @@ static bool is_ubo(VkDescriptorType t) { return t == VK_DESCRIPTOR_TYPE_UNIFORM_
 // dyn / ndyn: the set's dynamic uniform buffer offsets, in binding order (its bindings of that type: compile_program)
 static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t set, int stage, ShaderInfo *si, const float *rscale_row0,
                                  const float tint[8], uint32_t gx, uint32_t gy, uint32_t gz, const VkDescriptorImageInfo *pre_ii,
-                                 uint32_t *dyn, uint32_t *ndyn) {
+                                 uint32_t *dyn, uint32_t *ndyn, VkDescriptorBufferInfo *vertex_cb3) {
 #ifdef __ANDROID__
     VkDescriptorSet ds = VK_NULL_HANDLE;  // (allocated at the end, unless this submission already wrote the same set)
 #else
@@ -7748,6 +7795,11 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
         }
         w[n].pBufferInfo = &bi[n];
         n++;
+    }
+    if (vertex_cb3) {
+        *vertex_cb3 = (VkDescriptorBufferInfo){0};
+        for (int i = 0; i < n; i++)
+            if (w[i].dstBinding == 3 && is_ubo(w[i].descriptorType)) *vertex_cb3 = bi[i];
     }
     {   // dynamic uniform buffers: their offsets out of the set (in binding order), the descriptors at offset 0
         uint32_t nd = 0, bind[MAX_BIND];
@@ -8037,7 +8089,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     }
 #endif
     if (cp->si->uses_gmem_map && !cs_snapped && !gcopied) gfast_prepare(cb);
-    VkDescriptorSet ds = stage_set(&cp->p, cp->p.set_layout[0], 0, 5, cp->si, NULL, NULL, gx, gy, gz, NULL, NULL, NULL);
+    VkDescriptorSet ds = stage_set(&cp->p, cp->p.set_layout[0], 0, 5, cp->si, NULL, NULL, gx, gy, gz, NULL, NULL, NULL, NULL);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->p.layout, 0, 1, &ds, 0, NULL);
     vkCmdDispatch(cb, gx, gy, gz);
@@ -8084,9 +8136,20 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
 // ================================================================== draws
 static void debug_draw(Prog *pr, CmdRec *r, bool indexed);
 #if defined(__ANDROID__) && defined(BOTW_LSFG)
+typedef struct {
+    const void *indices, *positions;
+    uint64_t position_bytes;
+    VkDescriptorBufferInfo vertex_cb3;
+    VkIndexType index_type;
+    uint32_t count, instances, first, base_instance;
+    int32_t base_vertex;
+    bool indexed;
+} HudGeometry;
+
+static bool hud_prepare_geometry(const Prog *pr, const CmdRec *r, bool indexed);
+static bool hud_cpu_range(uint64_t addr, uint64_t bytes);
 static void hud_after_draw(Prog *pr, Pipe *pp, const VkDynVi *vi, const VkDescriptorImageInfo *textures,
-                           uint32_t writes, bool indexed, uint32_t count, uint32_t instances, uint32_t first,
-                           int32_t base_vertex, uint32_t base_instance, const void *indices, VkIndexType index_type);
+                           uint32_t writes, const HudGeometry *geometry);
 #endif
 
 // Quads / fans / polygons as a 32-bit triangle index list.
@@ -8586,6 +8649,9 @@ static void draw_(CmdRec *r, bool indexed) {
                 }
         }
     }
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+    bool hud_snapshot = hud_frame_enabled && hud_prepare_geometry(pr, r, indexed);
+#endif
     if (ct_on()) ct_draw(pr, "draw");
     alias_draw_check();
     // (the attachments this draw writes: once a draw - the targets and masks don't change before it is recorded; three
@@ -8915,7 +8981,13 @@ static void draw_(CmdRec *r, bool indexed) {
     uint32_t dyn[64], ndv = 0, ndf = 0;  // (the sets' dynamic uniform buffer offsets: vertex, then fragment)
     memset(cbw_patch[0].m, 0, sizeof cbw_patch[0].m);  // (cbwin_bind fills them while the sets are written)
     memset(cbw_patch[1].m, 0, sizeof cbw_patch[1].m);
-    VkDescriptorSet vset = stage_set(pr, pr->set_layout[0], 0, 0, pr->vi, NULL, NULL, 0, 0, 0, NULL, dyn, &ndv);
+    VkDescriptorBufferInfo *vertex_cb3 = NULL;
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+    HudGeometry hud_geometry = {0};
+    if (hud_frame_enabled && (g_cur_fs_hash == hud_scene_shader || g_cur_fs_hash == hud_final_shader))
+        vertex_cb3 = &hud_geometry.vertex_cb3;
+#endif
+    VkDescriptorSet vset = stage_set(pr, pr->set_layout[0], 0, 0, pr->vi, NULL, NULL, 0, 0, 0, NULL, dyn, &ndv, vertex_cb3);
     PROF_ADD(prof_sets);
     VkDescriptorImageInfo fii[64];
     uint64_t prof_tx_ = prof ? SDL_GetTicksNS() : 0;
@@ -8940,7 +9012,7 @@ static void draw_(CmdRec *r, bool indexed) {
             ndv = 0;  // (the vertex set again, with its constants patched)
             memset(cbw_patch[0].m, 0, sizeof cbw_patch[0].m);
             memset(cbw_patch[1].m, 0, sizeof cbw_patch[1].m);
-            vset = stage_set(pr, pr->set_layout[0], 0, 0, pr->vi, NULL, NULL, 0, 0, 0, NULL, dyn, &ndv);
+            vset = stage_set(pr, pr->set_layout[0], 0, 0, pr->vi, NULL, NULL, 0, 0, 0, NULL, dyn, &ndv, vertex_cb3);
         }
     }
     if (prof) prof_tex += SDL_GetTicksNS() - prof_tx_;
@@ -8999,7 +9071,7 @@ static void draw_(CmdRec *r, bool indexed) {
     apply_scissor();
     float rs0[4] = {vp_sx, vp_sy, vp_ox, vp_oy};
     uint64_t prof_t1_ = prof ? SDL_GetTicksNS() : 0;
-    VkDescriptorSet fset = stage_set(pr, pr->set_layout[1], 1, 1, pr->fi, rs0, tint, 0, 0, 0, fii, dyn + ndv, &ndf);
+    VkDescriptorSet fset = stage_set(pr, pr->set_layout[1], 1, 1, pr->fi, rs0, tint, 0, 0, 0, fii, dyn + ndv, &ndf, NULL);
     up_fix.sx = 0;
     if (prof) prof_sets += SDL_GetTicksNS() - prof_t1_;
     VkDescriptorSet sets[2] = {vset, fset};
@@ -9047,7 +9119,12 @@ static void draw_(CmdRec *r, bool indexed) {
             itype_vk = itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
             icount = count;
             if (iaddr % isz == 0 && guest_direct(iaddr, (uint64_t)count * isz, &ib.buf, &ib.off)) {
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+                if (hud_snapshot && ib.buf == gmem_buf && hud_cpu_range(iaddr, (uint64_t)count * isz))
+                    ib = vk_transient_copy(src, (uint64_t)count * isz, 4);
+#endif
                 scan_src = src; scan_isz = isz; scan_restart = restart;  // max_index only if a stream gets copied
+                if (ib.ptr) scan_src = ib.ptr;
             } else {
                 ib = vk_transient_copy(src, (uint64_t)count * isz + 4, 4);
 #ifdef __ANDROID__
@@ -9142,7 +9219,21 @@ static void draw_(CmdRec *r, bool indexed) {
                 }
                 continue;
             }
-            if (v.addr && v.size && guest_direct(v.addr, v.size, &dbuf, &doff)) {
+            bool direct = v.addr && v.size && guest_direct(v.addr, v.size, &dbuf, &doff);
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+            unsigned bounded_indices[6];
+            unsigned index_size = itype_vk == VK_INDEX_TYPE_UINT16 ? 2 : 4;
+            if (direct && hud_snapshot && !s && dbuf == gmem_buf && hud_cpu_range(v.addr, v.size) &&
+                botw_hud_snapshot_indices(ib.ptr, index_size, icount, (unsigned)(v.size / 32), bounded_indices)) {
+                // Bind the same host snapshot that establishes coverage for the generated draw.
+                VkSpan snapshot = vk_transient_copy((const void *)(uintptr_t)v.addr, v.size, 16);
+                hud_geometry.positions = snapshot.ptr;
+                hud_geometry.position_bytes = v.size;
+                dbuf = snapshot.buf;
+                doff = snapshot.off;
+            }
+#endif
+            if (direct) {
                 if (ss_on && (ss.vb_known >> s & 1) && ss.vb[s] == dbuf && ss.vo[s] == doff) continue;
                 ss.vb[s] = dbuf; ss.vo[s] = doff; ss.vb_known |= 1u << s;
                 vkCmdBindVertexBuffers(cb, (uint32_t)s, 1, &dbuf, &doff);
@@ -9162,6 +9253,12 @@ static void draw_(CmdRec *r, bool indexed) {
             if (v.size && need > v.size) need = v.size;
             if (!v.addr) { static const uint8_t zero[256]; sp = vk_transient_copy(zero, 256, 16); }
             else sp = guest_copy(v.addr, need ? need : 16);
+#if defined(__ANDROID__) && defined(BOTW_LSFG)
+            if (vertex_cb3 && !s) {
+                hud_geometry.positions = sp.ptr;
+                hud_geometry.position_bytes = need ? need : 16;
+            }
+#endif
         }
         VkDeviceSize off = sp.off;
         if (ss_on && (ss.vb_known >> s & 1) && ss.vb[s] == sp.buf && ss.vo[s] == off) continue;
@@ -9192,9 +9289,15 @@ static void draw_(CmdRec *r, bool indexed) {
     }
 #if defined(__ANDROID__) && defined(BOTW_LSFG)
     if (hud_frame_enabled) {
-        const void *indices = ib.ptr ? ib.ptr : indexed ? (const void *)(uintptr_t)r->x[3] : NULL;
-        hud_after_draw(pr, pp, &cur_vi, fii, draw_w, use_index, use_index ? icount : count,
-                       inst, first, base_vertex, base_inst, indices, itype_vk);
+        hud_geometry.indices = ib.ptr;
+        hud_geometry.index_type = itype_vk;
+        hud_geometry.indexed = use_index;
+        hud_geometry.count = use_index ? icount : count;
+        hud_geometry.instances = inst;
+        hud_geometry.first = first;
+        hud_geometry.base_vertex = base_vertex;
+        hud_geometry.base_instance = base_inst;
+        hud_after_draw(pr, pp, &cur_vi, fii, draw_w, &hud_geometry);
     }
 #endif
     if (g_debug_frame) pick_after_draw();

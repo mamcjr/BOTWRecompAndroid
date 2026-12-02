@@ -18,6 +18,13 @@ int main(void) {
     assert(botw_hud_scene_triangle(scene, scene_indices));
     assert(!botw_hud_scene_triangle(scene, missing_corner));
     assert(!botw_hud_scene_triangle(scene, wrong_index));
+    const uint16_t small_indices[] = {0, 1, 2};
+    const uint32_t far_indices[] = {0, 1, 3};
+    unsigned copied[6];
+    assert(botw_hud_snapshot_indices(small_indices, 2, 3, 3, copied));
+    assert(copied[0] == 0 && copied[1] == 1 && copied[2] == 2);
+    assert(!botw_hud_snapshot_indices(far_indices, 4, 3, 3, copied));
+    assert(!botw_hud_snapshot_indices(small_indices, 1, 3, 3, copied));
 
     const float quad[4][3] = {{-0.5f, 0.5f, 0}, {0.5f, 0.5f, 0}, {-0.5f, -0.5f, 0}, {0.5f, -0.5f, 0}};
     const unsigned clockwise[] = {0, 1, 2, 2, 1, 3};
@@ -31,6 +38,15 @@ int main(void) {
     assert(!botw_hud_final_quad(quad, wrong_diagonal, false));
     const float partial[4][3] = {{-0.5f, 0.5f, 0}, {0.5f, 0.5f, 0}, {-0.5f, -0.5f, 0}, {0.25f, -0.5f, 0}};
     assert(!botw_hud_final_quad(partial, clockwise, false));
-    puts("PASS: BOTW HUD geometry and final target selection");
+    const uint8_t gpu_writes[] = {0, 1, 0};
+    assert(botw_hud_cpu_pages(gpu_writes, 3, 4096, 16, 6, true, 4, 4));
+    assert(!botw_hud_cpu_pages(gpu_writes, 3, 4096, 4096, 6, true, 4, 4));
+    assert(!botw_hud_cpu_pages(gpu_writes, 3, 4096, 4090, 12, true, 4, 4));
+    assert(!botw_hud_cpu_pages(NULL, 3, 4096, 16, 6, true, 4, 4));
+    assert(!botw_hud_cpu_pages(gpu_writes, 3, 4096, 12280, 16, true, 4, 4));
+    assert(!botw_hud_cpu_pages(gpu_writes, 3, 4096, UINT64_MAX - 4, 16, true, 4, 4));
+    assert(!botw_hud_cpu_pages(gpu_writes, 3, 4096, 16, 6, false, 4, 4));
+    assert(!botw_hud_cpu_pages(gpu_writes, 3, 4096, 16, 6, true, 5, 4));
+    puts("PASS: BOTW HUD geometry, target selection and GPU-write provenance");
     return 0;
 }
