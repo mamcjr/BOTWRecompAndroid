@@ -19,5 +19,5 @@ static const char hud_compose_glsl[] =
     "vec3 e=clamp(texelFetch(generated,p,0).rgb,vec3(0),vec3(254.0/255.0)); e*=e;"
     "vec3 scene=e/max(vec3(1)-e,vec3(1.0/65536.0));"
     "vec3 b=texelFetch(black,p,0).rgb;"
-    "vec3 t=max(texelFetch(white,p,0).rgb-b,vec3(0));"
+    "vec3 t=texelFetch(white,p,0).rgb-b;"
     "o=vec4(b+t*scene,1); }\n";
