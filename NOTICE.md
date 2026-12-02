@@ -30,5 +30,10 @@ commit 9950b9e (branch `mali-fixes`, StonedEdge). The touch controls' direct cam
 `_cam_*` patches in `tools/patches.py` and their counterparts in `runtime/native.c`) is its mouse camera (commit 58b0c1a,
 with Tempus3214).
 
+**From [SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop)** (MIT, Copyright (c) 2026 Revivedx and the Savage
+Wind Recomp contributors): the co-op (`runtime/coop*.c`, `runtime/coop_*.inc`, `runtime/coop_overlay.c`,
+`runtime/coop_save.c`, `runtime/coop_session.c`, `runtime/ui/coop_*.mm`, `tools/coop_bot.c`) is a port of its game side:
+its `runtime/coop.c`, the game addresses and structures found by its analysis, and its protocol's ideas.
+
 **From Swap2-Native's Banana Native** (MIT): the write-fault run in `runtime/platform/android.c` (`wt_frun`) follows its
 `fault_run` (6624426f).

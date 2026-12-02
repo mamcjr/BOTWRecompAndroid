@@ -89,14 +89,15 @@ void native_call(Cpu *c, uint64_t addr) {
 // ---- the gates' C side (on the host stack; c holds the guest's registers)
 void native_svc_c(Cpu *c, uint32_t imm) { rt_svc(c, imm, c->x[30]); }
 
-HostFn hle_slot_fn(uint64_t pc);  // dispatch.c
-void kernel_hle_enter(void), kernel_hle_leave(void);  // kernel.c (a core's turn owed by a wait in the call)
+// (hidden: called for every call into the runtime, and a call through the PLT cost ~1% of the game's threads)
+__attribute__((visibility("hidden"))) HostFn hle_slot_fn(uint64_t pc);  // dispatch.c
+__attribute__((visibility("hidden"))) void kernel_hle_enter(Cpu *c), kernel_hle_leave(Cpu *c);  // kernel.c (a core's turn owed by a wait in the call)
 void native_hle_c(Cpu *c, uint32_t i) {
-    rt_unwind_point();
+    if (__builtin_expect(g_rt_unwind, 0)) rt_unwind_point();
     HostFn f = hle_slot_fn(HLE_BASE + 16ull * i);
-    kernel_hle_enter();
+    kernel_hle_enter(c);
     f(c);
-    kernel_hle_leave();
+    kernel_hle_leave(c);
 }
 
 // ---- the rewriter
@@ -221,6 +222,7 @@ int rt_frame_wait(void);                    // hle/framepace.c
 void rt_vfr_update(uint64_t vfr);
 void rt_persp_update(uint64_t proj);        // hle/widescreen.c
 uint32_t rt_persp_aspect(uint64_t proj);
+uint32_t rt_persp_fovy(uint64_t proj, uint32_t orig_s0);
 static int fix_clustered_100(Cpu *c) {  // act::ClusteredRenderer's teardown with a null display-list heap
     if (c->x[0]) return 0;
     c->x[21] = c->x[20] + 0xc60;
@@ -234,9 +236,13 @@ static int fix_clustered_160(Cpu *c) {
 static int fix_ticks_100(Cpu *c) { c->x[9] = (uint64_t)rt_frame_ticks(*(const int64_t *)(uintptr_t)(c->x[19] + 0x240)); return 3; }
 static int fix_ticks_160(Cpu *c) { c->x[8] = (uint64_t)rt_frame_ticks(*(const int64_t *)(uintptr_t)(c->x[19] + 0x248)); return 3; }
 static int fix_frame_wait(Cpu *c) { (void)c; return rt_frame_wait() ? 2 : 0; }
-static int fix_vfr(Cpu *c) { rt_vfr_update(c->x[19]); return 0; }
+void rt_coop_frame(Cpu *c);  // (runtime/coop.c: co-op's game frame, on the game's main thread)
+static int fix_vfr(Cpu *c) { rt_vfr_update(c->x[19]); rt_coop_frame(c); return 0; }
 static int fix_persp_matrix(Cpu *c) { rt_persp_update(c->x[0]); return 0; }
+void rt_coop_lookat(uint64_t cam);  // (coop_looks.inc: the view camera's eye and look point, for names over heads)
+static int fix_lookat(Cpu *c) { rt_coop_lookat(c->x[0]); return 0; }
 static int fix_persp_aspect(Cpu *c) { c->v[0] = rt_persp_aspect(c->x[0]); return 3; }
+static int fix_persp_fovy(Cpu *c) { c->v[10] = rt_persp_fovy(c->x[0], (uint32_t)c->v[0]); return 3; }
 // An actor's tag check (`if (!a) return 0; return hasTag(a->[0x570]->[0x88], hash)`) reached with the actor's +0x570
 // still null - a rune's target (Magnesis, Stasis) being made or let go: the game read address 0x88 and Native mode
 // crashed (#235, #241, #248). The same answer as for no actor. Not only null: opening the Slate's camera it was -1
@@ -586,6 +592,7 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {182, 0x70014092f4, 0, 0xb9407a68, fix_vfr, "VFR ratio"},
     {182, 0x7000da13f4, 0, 0xbd409800, fix_persp_matrix, "projection matrix"},
     {182, 0x7000da13d8, 0, 0xbd40b000, fix_persp_aspect, "projection aspect"},
+    {182, 0x7000e7d0b4, 0, 0x1e20400a, fix_persp_fovy, "frustum fovy"},
     {182, 0x70010f7eb0, 0x70010f7ec0, 0xb4000080, fix_stale_cbz_clear, "stale actor: helper"},
     {182, 0x70010f89b0, 0x70010f89c8, 0xb40000c0, fix_stale_cbz_clear, "stale actor: helper2"},
     {182, 0x70010f8f4c, 0x70010f8ff4, 0xb4000540, fix_stale_cbz_keep, "stale actor: kind"},
@@ -607,7 +614,9 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {190, 0x7000e9487c, 0, 0xa9bd7bfd, fix_frame_wait, "frame wait"},
     {190, 0x700151d494, 0, 0xb9407a68, fix_vfr, "VFR ratio"},
     {190, 0x7000eb4a44, 0, 0xbd409800, fix_persp_matrix, "projection matrix"},
+    {190, 0x7000eb2d5c, 0, 0x2d470801, fix_lookat, "view camera (co-op names)"},
     {190, 0x7000eb4a28, 0, 0xbd40b000, fix_persp_aspect, "projection aspect"},
+    {190, 0x7000f90da4, 0, 0x1e20400a, fix_persp_fovy, "frustum fovy"},
     {190, 0x700120bc40, 0x700120bc50, 0xb4000080, fix_stale_cbz_clear, "stale actor: helper"},
     {190, 0x700120c740, 0x700120c758, 0xb40000c0, fix_stale_cbz_clear, "stale actor: helper2"},
     {190, 0x700120ccdc, 0x700120cd84, 0xb4000540, fix_stale_cbz_keep, "stale actor: kind"},

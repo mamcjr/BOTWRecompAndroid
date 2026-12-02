@@ -1,6 +1,6 @@
 {
-  "enabled": true,
-  "image": "thank-you-1k-stars.png",
+  "enabled": false,
+  "image": "coop-mode-coming-soon.png",
   "link": "https://github.com/mamcjr/BOTWRecompAndroid",
   "start": "2026-11-13",
   "end": "2026-12-31"

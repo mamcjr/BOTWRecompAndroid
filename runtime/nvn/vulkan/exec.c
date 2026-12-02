@@ -6889,6 +6889,73 @@ static void gwin_prepare(unsigned stage_mask) {
 // the GPU runs. BOTW's text draws its glyphs from a buffer the game fills each frame: with the sync lag the CPU was
 // already writing the next frame's into it, and the Game Over title showed only "ME" - other glyphs' places - until
 // the game left the screen (2026-10-28). false: too much, or nothing bound (gwin_prepare then).
+// (test, 2026-11-28: the rain in slow motion with the heap placed - its particles are simulated by compute dispatches
+// that read and write the heap in place when the GPU runs them, late after the translation; in the copy mode they read
+// a snapshot taken at translation, with the frame's constants, and the rain is right) LARECOMP_VK_CS_SNAP=1: with the
+// heap placed, a storing / loading dispatch's storage ranges (64 KB .. 4 MB in all) copied at translation like
+// gsnap_prepare; what it stores goes back to the heap by a GPU copy after it (cs_snap_finish).
+static GcRange cs_snap_r[GMAP_MAX];
+static uint64_t cs_snap_off[GMAP_MAX];
+static int cs_snap_n;
+static bool cs_snap_wanted(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("LARECOMP_VK_CS_SNAP") && atoi(getenv("LARECOMP_VK_CS_SNAP"));
+    return on && gwin_mode && gmem_buf;
+}
+static bool cs_snap_prepare(void) {
+    cs_snap_n = 0;
+    if (!cs_snap_wanted()) return false;
+    GcRange r[16];
+    int n = 0;
+    for (int i = 0; i < 16; i++) {
+        uint64_t a = st.sbuf[5][i].addr, sz = st.sbuf[5][i].size;
+        if (!a || !sz || a < HEAP_BASE || a - HEAP_BASE + sz > gmem_size) continue;
+        uint64_t lo = (a - HEAP_BASE) & ~255ull, hi = (a - HEAP_BASE + sz + 255) & ~255ull;
+        if (hi > gmem_size) hi = gmem_size;
+        int k = n++;
+        while (k > 0 && r[k - 1].lo > lo) { r[k] = r[k - 1]; k--; }
+        r[k].lo = lo; r[k].hi = hi;
+    }
+    int m = 0;
+    uint64_t total = 0;
+    for (int i = 0; i < n; i++) {
+        if (m && r[i].lo <= r[m - 1].hi) { if (r[i].hi > r[m - 1].hi) r[m - 1].hi = r[i].hi; }
+        else r[m++] = r[i];
+    }
+    for (int i = 0; i < m; i++) total += r[i].hi - r[i].lo;
+    if (!m || m > GMAP_MAX || total > (4u << 20)) return false;
+    memset(gmap_tab, 0, sizeof gmap_tab);
+    gfast_n = 0;
+    gfast_win = (VkDescriptorBufferInfo){0};
+    gc_span = vk_transient(total, 256);
+    uint64_t off = 0;
+    for (int i = 0; i < m; i++) {
+        uint64_t len = r[i].hi - r[i].lo;
+        memcpy((uint8_t *)gc_span.ptr + off, (const void *)(uintptr_t)(HEAP_BASE + r[i].lo), len);
+        gmap_tab[i * 4 + 0] = (uint32_t)r[i].lo;
+        gmap_tab[i * 4 + 1] = (uint32_t)len;
+        gmap_tab[i * 4 + 2] = (uint32_t)(off >> 2);
+        cs_snap_r[i] = r[i], cs_snap_off[i] = off;
+        off += len;
+    }
+    gc_size = total;
+    gmap_tab[GMAP_MAX * 4] = (uint32_t)m;
+    cs_snap_n = m;
+    return true;
+}
+static void cs_snap_finish(VkCommandBuffer cb, bool store) {
+    if (store && cs_snap_n) {
+        VkBufferCopy back[GMAP_MAX];
+        for (int i = 0; i < cs_snap_n; i++)
+            back[i] = (VkBufferCopy){gc_span.off + cs_snap_off[i], cs_snap_r[i].lo, cs_snap_r[i].hi - cs_snap_r[i].lo};
+        vk_full_barrier(cb);
+        copy_buffer(cb, gc_span.buf, gmem_buf, (uint32_t)cs_snap_n, back);
+        vk_full_barrier(cb);
+    }
+    cs_snap_n = 0;
+    gc_size = 0;
+}
+
 static bool gsnap_prepare(void) {
     memset(gmap_tab, 0, sizeof gmap_tab);
     gfast_n = 0;
@@ -7954,15 +8021,30 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
         }
         LOG("\n");
     }
+    bool cs_snapped = false, gcopied = false;
 #ifdef __ANDROID__
-    if (atomic_load_explicit(&gcopy_mode, memory_order_relaxed) && cp->si->uses_gmem_map) gcopy_prepare(1u << 5, cp->si->uses_gmem_store);
-    else
+    if (atomic_load_explicit(&gcopy_mode, memory_order_relaxed) && cp->si->uses_gmem_map)
+        gcopy_prepare(1u << 5, cp->si->uses_gmem_store), gcopied = true;
+    else if (cp->si->uses_gmem_map && cs_snap_wanted()) {
+        if (dchain_after) { vk_full_barrier(cb); dchain_after = false; }  // (the snapshot's copy-back follows earlier stores)
+        cs_snapped = cs_snap_prepare();
+    }
 #endif
-    if (cp->si->uses_gmem_map) gfast_prepare(cb);
+    if (cp->si->uses_gmem_map && !cs_snapped && !gcopied) gfast_prepare(cb);
     VkDescriptorSet ds = stage_set(&cp->p, cp->p.set_layout[0], 0, 5, cp->si, NULL, NULL, gx, gy, gz, NULL, NULL, NULL);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->p.layout, 0, 1, &ds, 0, NULL);
     vkCmdDispatch(cb, gx, gy, gz);
+#ifdef __ANDROID__
+    if (cs_snapped) {
+        cs_snap_finish(cb, cp->si->uses_gmem_store);
+        if (cp->si->uses_gmem_store) vc_mark_sbufs(5), note_gmem_store(5);
+        stat_dispatches++;
+        dchain = false;
+        dchain_cb = cb;
+        return;
+    }
+#endif
     if (cp->si->uses_gmem_map && cp->si->uses_gmem_store) {
 #ifdef __ANDROID__
         bool gfast_handled = gfast_n > 0 || gfast_win.buffer != VK_NULL_HANDLE;
@@ -8990,6 +9072,30 @@ static void draw_(CmdRec *r, bool indexed) {
         vkCmdBindIndexBuffer(cb, ib.buf, ib.off, itype_vk);
     }
 
+    {   // LARECOMP_LOG_DRAW_BUFS=<fs hash>:<frame> (diagnosis, 2026-11-28 slow rain with the heap placed): where that
+        // fragment shader's draws in that frame read - each vertex stream and constant buffer, beside LARECOMP_LOG_STORES
+        // (the same frame's storing draws and dispatches: does a GPU store land in what this draw reads?)
+        static uint64_t want = ~0ull;
+        static long wframe;
+        if (want == ~0ull) {
+            const char *e = getenv("LARECOMP_LOG_DRAW_BUFS");
+            unsigned long long h = 0;
+            want = e && sscanf(e, "%llx:%ld", &h, &wframe) == 2 ? h : 0;
+        }
+        if (want && g_cur_fs_hash == want && (long)renderer_present_count() == wframe) {
+            char line[900];
+            int o = snprintf(line, sizeof line, "[drawbufs] frame %ld seq %llu fs %016llx inst %u:", wframe,
+                             (unsigned long long)vk_pending_seq(), (unsigned long long)want, (unsigned)inst);
+            for (int s = 0; s < 16 && o < (int)sizeof line - 40; s++)
+                if (st.vbuf[s].addr) o += snprintf(line + o, sizeof line - o, " vb%d %llx+%llx", s, (unsigned long long)st.vbuf[s].addr,
+                                                   (unsigned long long)st.vbuf[s].size);
+            for (int g = 0; g < 2; g++)
+                for (int k = 0; k < 18 && o < (int)sizeof line - 40; k++)
+                    if (st.ubuf[g][k].addr) o += snprintf(line + o, sizeof line - o, " %ccb%d %llx+%llx", g ? 'f' : 'v', k + 3,
+                                                          (unsigned long long)st.ubuf[g][k].addr, (unsigned long long)st.ubuf[g][k].size);
+            LOG("%s\n", line);
+        }
+    }
     // ---- vertex streams: the range this draw can read, copied once per submission
     uint32_t used_streams = g_vk.dyn_vi ? cur_vi.used_streams : pp->k.used_streams;
     const uint32_t *vi_strides = g_vk.dyn_vi ? cur_vi.stride : pp->k.stride;

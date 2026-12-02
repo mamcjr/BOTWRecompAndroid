@@ -14,7 +14,7 @@ O projeto parte do motor do **[LAS Recomp](https://github.com/peiikai/LASRecomp)
 > [!WARNING]
 > **Beta.** Testado principalmente em um celular (POCO F7 Ultra, Adreno 830, driver Mesa Turnip). O desempenho e a
 > compatibilidade variam entre aparelhos; espere bugs, sobretudo em GPUs ainda não testadas fisicamente. Veja as
-> [notas da 0.5.4-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.5.4-beta) e as
+> [notas da 0.6.0-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.6.0-beta) e as
 > [notas de desenvolvimento](docs/BOTW-PORT.md).
 
 ## Plataforma suportada
@@ -116,6 +116,12 @@ Windows, Linux e macOS podem continuar sendo usados como ambientes de desenvolvi
   página de Mods - módulos feitos só para o Switch, como o do BOTW Optimizer, paravam o jogo depois de Jogar (#602); o
   crash do ator que já sumiu coberto em nove pontos, também no modo Nativo (#611, #401); os Huawei Maleoon não seguem
   mais os caminhos da Mali (#240); correção do ADPF (#544). O código do jogo precisa ser compilado de novo uma vez.
+- **0.6.0:** **co-op (experimental, só na versão 1.9.0 do jogo)**: até 4 celulares na mesma Hyrule, no mesmo Wi-Fi
+  ou pela internet (códigos de convite e de resposta, IPv6, Tailscale); quem entra pode jogar no mundo do anfitrião e
+  levar de volta o que o seu Link ganhou; inimigos, baús, hora e clima compartilhados, Feras Divinas, raios e mais (um
+  port do SavageWind-Coop). Menus e tela inicial novos; câmera direta e botão do mapa nos controles touch (#623,
+  #629); Mali: acertos do cache resolvidos na hora no r49+ (PR #529). O código do jogo precisa ser compilado de novo
+  uma vez.
 - **Problemas conhecidos:** a grama baixa só aparece de perto; reflexos da água podem acompanhar a câmera; o fundo
   do menu de pausa pode ficar preto no driver padrão da Qualcomm; Link pode piscar no primeiro golpe no modo nativo;
   a chuva cai mais devagar que no console.
@@ -171,7 +177,7 @@ Desde a **0.2.12-beta**, enquanto você joga no mundo, os controles de toque mos
    **Configurações > Arquivos > Driver Vulkan**. Se o app informar que o driver Vulkan é antigo ao abrir, toque e
    segure o ícone do app e escolha **Escolher driver** antes de iniciar o jogo.
 
-Atualizar para a 0.5.4-beta exige compilar o código do jogo de novo uma vez (a tela inicial pede). Os shaders são
+Atualizar para a 0.6.0-beta exige compilar o código do jogo de novo uma vez (a tela inicial pede). Os shaders são
 compilados novamente uma vez, então os primeiros minutos podem ter travadinhas. Para relatar um problema, abra uma
 [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) com celular, GPU, driver, versão do jogo e um log de
 **Configurações > Arquivos > Salvar um arquivo de log**.
@@ -211,6 +217,8 @@ A meta atual do projeto é adquirir um **POCO X7 Pro (US$ 455)**, um celular de 
   runtime de onde este projeto parte (MIT, ver [LICENSE](LICENSE)). O README original fica em [docs/las/](docs/las/).
 - [LASRecompAndroid](https://github.com/mamcjr/LASRecompAndroid), o porte dele para Android: o app, a compilação do
   código do jogo no celular, os controles de toque, os mods, a compatibilidade do driver e os menus em português.
+- [Jaumjvrs](https://github.com/Jaumjvrs), pelo [SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) (MIT),
+  o mod de co-op do PC do qual o co-op daqui é um port.
 - [Revivedx](https://github.com/Revivedx), pelo [SavageWindRecomp](https://github.com/Revivedx/SavageWindRecomp) (MIT),
   a referência para a 1.8.2: ritmo de quadros, resolução interna, as correções do kernel do SDK 20, setjmp.
 - [Nycolazs](https://github.com/Nycolazs), pelo LASRecomp-Android-Plus (MIT): compatibilidade de drivers Vulkan.

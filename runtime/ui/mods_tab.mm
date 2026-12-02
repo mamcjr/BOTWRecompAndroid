@@ -13,6 +13,7 @@
 #include "i18n.h"
 #include "imgui.h"
 #include "option_rows.h"
+#include "ui_theme.h"
 
 extern "C" {
 #include "../mods.h"
@@ -63,20 +64,35 @@ extern "C" const char *fs_aoc_image(void);  // (runtime/services/fs.c: the DLC i
 
 extern "C" void mods_tab_draw(float scale) {
     opt_begin("##mods", scale);
-    opt_section("Mods");
-    ImGui::PushTextWrapPos(0);
-    ImGui::TextDisabled("%s", tr("Mods replace the game's files: each is a folder with a romfs folder inside, laid out as for "
-                                 "Yuzu, Eden or Ryujinx (made for this game version). Turning one on or off applies when the "
-                                 "game starts again: Quit -> Return to start, then Play. Only files the game has are "
-                                 "replaced."));
-    ImGui::PopTextWrapPos();
-    ImGui::Spacing();
+    opt_page("Mods", "Your installed mods.");
+    // what mods are, as a help line under the title (the page's own text is only its subtitle)
+    {
+        float w = ImGui::GetContentRegionAvail().x;
+        float h = ui::text(ImGui::GetWindowDrawList(), ui::F_HELP, ImGui::GetCursorScreenPos(), ui::col::text_secondary,
+                           tr("Mods replace the game's files: each is a folder with a romfs folder inside, laid out as for "
+                              "Yuzu, Eden or Ryujinx (made for this game version). Turning one on or off applies when the "
+                              "game starts again: Quit -> Return to start, then Play. Only files the game has are "
+                              "replaced."), w, 1.5f);
+        ImGui::Dummy(ImVec2(w, h + 20 * ui::k));
+    }
     static ModInfo mods[MODS_MAX];
     static int n = -1;
     static double at;
     double now = SDL_GetTicks() / 1000.0;
     if (n < 0 || now - at > 1) n = mods_list(mods, MODS_MAX), at = now;  // (once a second: a copy can land meanwhile)
-    if (!n) ImGui::TextDisabled("%s", tr("No mods yet."));
+    opt_section("Installed mods");
+    if (!n) {   // the empty state: centred in the panel
+        ImDrawList *dl = ImGui::GetWindowDrawList();
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        float w = ImGui::GetContentRegionAvail().x, pad = 34 * ui::k;
+        const char *a = tr("No mods installed yet."), *b = tr("Import a mod folder below.");
+        ImVec2 sa = ui::text_size(ui::F_OPTION, a, w - 2 * pad, 1.35f), sb = ui::text_size(ui::F_HELP, b, w - 2 * pad, 1.5f);
+        float y = p.y + pad;
+        ui::text(dl, ui::F_OPTION, ImVec2(p.x + (w - sa.x) * 0.5f, y), ui::col::empty_text, a, w - 2 * pad, 1.35f);
+        y += sa.y + 6 * ui::k;
+        ui::text(dl, ui::F_HELP, ImVec2(p.x + (w - sb.x) * 0.5f, y), ui::col::text_secondary, b, w - 2 * pad, 1.5f);
+        ImGui::Dummy(ImVec2(w, 2 * pad + sa.y + 6 * ui::k + sb.y));
+    }
     for (int i = 0; i < n; i++) {
         static char notes[MODS_MAX][1600];
         static char note_of[MODS_MAX][96];
@@ -105,38 +121,41 @@ extern "C" void mods_tab_draw(float scale) {
             }
         }
     }
+    opt_group_end();
     {   // A mod made for the DLC (its folder for the DLC's title, as Relics of the Past ships) with no DLC set up: the
         // game closes at the title screen (#65 - reproduced on 1.6.0, fine with the DLC)
         bool dlc_mod = false;
         for (int i = 0; i < n; i++) dlc_mod |= mods[i].on && strcasestr(mods[i].name, "01007EF00011F001") != NULL;
         if (dlc_mod && !fs_aoc_image()) {
-            ImGui::Spacing();
-            ImGui::PushTextWrapPos(0);
-            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s",
-                               tr("A mod for the DLC is on, but the DLC isn't set up (Settings > Files > DLC). Mods made "
-                                  "with it, like Relics of the Past, close the game at the title screen without it."));
-            ImGui::PopTextWrapPos();
+            ImGui::Dummy(ImVec2(0, 18 * ui::k));
+            ui::notice("A mod for the DLC is on, but the DLC isn't set up (Settings > Files > DLC). Mods made "
+                       "with it, like Relics of the Past, close the game at the title screen without it.");
         }
     }
-    ImGui::Spacing();
     pthread_mutex_lock(&g_lock);
     bool busy = g_busy;
     std::string msg = g_msg;
     pthread_mutex_unlock(&g_lock);
-    ImGui::BeginDisabled(busy);
-    if (opt_button("Import a mod folder", "Pick the mod's folder (the one with romfs inside, already extracted from its "
-                                          "ZIP / RAR): it is copied into the app, for the game version running now."))
-        import_mod();
-    ImGui::EndDisabled();
-    if (busy) ImGui::TextDisabled("%s", tr("Copying the mod..."));
+    ui::actions_begin();
+    ui::actions_next("Import a mod folder", ui::B_PRIMARY);
+    if (ui::button("Import a mod folder", ui::B_PRIMARY, ui::I_NONE, false, busy)) import_mod();
+    ui::actions_end();
+    // its explanation, a short help line under the button
+    ImGui::Dummy(ImVec2(0, 12 * ui::k));
+    {
+        const char *help = tr("Pick the mod's folder (the one with romfs inside, already extracted from its "
+                              "ZIP / RAR): it is copied into the app, for the game version running now.");
+        float w = ImGui::GetContentRegionAvail().x;
+        float h = ui::text(ImGui::GetWindowDrawList(), ui::F_HELP, ImGui::GetCursorScreenPos(), ui::col::text_secondary, help, w, 1.5f);
+        ImGui::Dummy(ImVec2(w, h + 18 * ui::k));
+    }
+    if (busy) ui::notice("Copying the mod...");
     else if (msg.size() > 1) {  // (from the activity: "1|<name>" imported, "0|<reason>" failed, "2|" cancelled)
         char line[400];
         if (msg[0] == '1') snprintf(line, sizeof line, tr("Imported %s. It is on, from the next start of the game."), msg.c_str() + 2);
         else if (msg[0] == '2') snprintf(line, sizeof line, "%s", tr("Import cancelled."));
         else snprintf(line, sizeof line, tr("Import failed: %s"), tr(msg.c_str() + 2));
-        ImGui::PushTextWrapPos(0);
-        ImGui::TextUnformatted(line);
-        ImGui::PopTextWrapPos();
+        ui::notice(line, msg[0] == '0');
     }
     opt_end();
 }

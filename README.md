@@ -14,7 +14,7 @@ It is built on the engine of **[LAS Recomp](https://github.com/peiikai/LASRecomp
 > [!WARNING]
 > **Beta.** Tested primarily on one phone (POCO F7 Ultra, Adreno 830, Mesa Turnip driver). Performance and compatibility
 > vary by device; expect bugs, especially on GPUs that have not been tested on physical hardware. See the
-> [0.5.4-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.5.4-beta) and the
+> [0.6.0-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.6.0-beta) and the
 > [development notes](docs/BOTW-PORT.md) (in Portuguese).
 
 ## Supported platform
@@ -111,6 +111,11 @@ Windows, Linux or macOS may still be used as development hosts with the Android 
   Switch-only modules like BOTW Optimizer's stopped the game after Play (#602); the stale-actor crash guarded at nine
   places, in Native mode too (#611, #401); Huawei Maleoon no longer takes Mali's paths (#240); ADPF fix (#544). Game
   code must be built again once.
+- **0.6.0:** **co-op (experimental, game 1.9.0 only)**: up to 4 phones in one Hyrule, on the same Wi-Fi or over the
+  internet (invite and reply codes, IPv6, Tailscale); guests can enter the host's world and bring back what their Link
+  earned; shared enemies, chests, time and weather, Divine Beasts, lightning and more (a port of SavageWind-Coop). New
+  menus and start screen; touch controls' direct camera and a map button (#623, #629); Mali: warm cache hits resolved
+  inline on r49+ (PR #529). Game code must be built again once.
 - **Known issues:** short grass appears only up close; water reflections can move with the camera; the pause menu
   background can be black on Qualcomm's stock driver; Link may flicker on the first hit in Native Mode; rain falls
   slower than on the console.
@@ -165,7 +170,7 @@ icons read from your game files. The game's menus keep the classic buttons.
    Files > Vulkan driver**. If the app reports that the Vulkan driver is too old at startup, long-press the app icon
    and choose **Choose driver** before launching the game.
 
-Updating to 0.5.4-beta requires building the game code again once (the start screen asks for it). Shaders compile
+Updating to 0.6.0-beta requires building the game code again once (the start screen asks for it). Shaders compile
 again once, so the first minutes may stutter. To report a problem, open an [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) with
 your phone, GPU, driver, game version and a log from **Settings > Files > Save a log file**.
 
@@ -206,6 +211,8 @@ Current goal: buy a **POCO X7 Pro ($455)**, a test device equipped with a MediaT
   build, touch controls, mods, driver compatibility and the Portuguese menus.
 - [Revivedx](https://github.com/Revivedx) for [SavageWindRecomp](https://github.com/Revivedx/SavageWindRecomp) (MIT),
   the reference for 1.8.2: frame pacing, internal resolution, the SDK 20 kernel fixes, setjmp.
+- [Jaumjvrs](https://github.com/Jaumjvrs) for [SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) (MIT),
+  the PC co-op mod whose game side the co-op here is a port of.
 - [Nycolazs](https://github.com/Nycolazs) for LASRecomp-Android-Plus (MIT): Vulkan driver compatibility.
 - [ly05010419](https://github.com/ly05010419) for [MacNativeGames](https://github.com/ly05010419/MacNativeGames) (MIT),
   whose fixes and notes for BOTW and TOTK pointed the way for several here: the sync lag (its PR #680), GPU results

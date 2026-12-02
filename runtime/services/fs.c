@@ -14,6 +14,12 @@
 #include "../ipc.h"
 #include "../paths.h"
 #include "../romfs_build.h"
+#include "../coop_overlay.h"
+#include "../coop_session.h"
+#include "../platform.h"
+
+#define COOP_OVERLAY_DIR "coop/overlay"  // (relative to the version folder, the data root)
+bool rt_coop_wanted(void);          // (coop.c: co-op asked for in this run)
 
 #define FS_PATH_NOT_FOUND MAKE_RESULT(2, 1)
 #define FS_PATH_EXISTS MAKE_RESULT(2, 2)
@@ -143,12 +149,54 @@ static const char *mods_dir(void) {
     return e && *e ? e : NULL;
 }
 
-static bool mods_override(const char *path, char *out, size_t cap) {
-    const char *d = mods_dir();
+// Co-op (runtime/coop_overlay.c): the other player's Link is an actor built from the player's own files at boot into
+// coop/overlay/romfs (the version folder's), served like a mod and before every other one (it adds Dm_CoopLinkE and
+// edits ActorInfo and the ResourceSizeTable, which those mods' own copies would otherwise hide).
+static bool coop_on;
+static const char *coop_dir(void) { return coop_on ? COOP_OVERLAY_DIR : NULL; }
+
+static bool dir_override(const char *d, const char *path, char *out, size_t cap) {
     if (!d) return false;
     snprintf(out, cap, "%s/romfs/%s", d, path);
     struct stat sb;
     return stat(out, &sb) == 0 && S_ISREG(sb.st_mode);
+}
+
+static bool mods_override(const char *path, char *out, size_t cap) {
+    return dir_override(coop_dir(), path, out, cap) || dir_override(mods_dir(), path, out, cap);
+}
+
+// The game's files by path while the image is indexed (the builder reads them before any mod is applied)
+static int rom_index_fd = -1;
+static uint8_t *coop_rom_read(void *ud, const char *path, size_t *n) {
+    (void)ud;
+    for (int i = 0; i < rom_nfiles; i++) {
+        if (strcmp(rom_files[i].path, path)) continue;
+        uint8_t *d = malloc(rom_files[i].size ? rom_files[i].size : 1);
+        if (d && img_pread(rom_index_fd, d, rom_files[i].size, rom_files[i].off) == (ssize_t)rom_files[i].size) {
+            *n = rom_files[i].size;
+            return d;
+        }
+        free(d);
+        return NULL;
+    }
+    return NULL;
+}
+
+// Builds the overlay when co-op is on (1.9.0 only) and it is missing or from another builder version
+static void coop_overlay_prepare(int fd) {
+    if (!rt_coop_wanted() || rt_game_version() != 190) return;
+    if (!coop_overlay_ready(COOP_OVERLAY_DIR)) {
+        char why[256] = "";
+        uint64_t t0 = plat_now_ns();
+        rom_index_fd = fd;
+        bool ok = coop_overlay_build(coop_rom_read, NULL, COOP_OVERLAY_DIR, why, sizeof why);
+        rom_index_fd = -1;
+        LOG("[coop] overlay %s in %.1f s%s%s\n", ok ? "built" : "NOT built", (plat_now_ns() - t0) / 1e9, ok ? "" : ": ",
+            ok ? "" : why);
+        if (!ok) return;
+    }
+    coop_on = true;
 }
 
 static int rom_cmp(const void *a, const void *b) {
@@ -205,6 +253,13 @@ static void walk_new(const char *root, const char *rel, char **known, int nknown
         if (S_ISDIR(sb.st_mode)) { walk_new(root, r2, known, nknown, out, n, cap); continue; }
         const char *key = r2;
         if (bsearch(&key, known, nknown, sizeof *known, path_cmp)) continue;  // replaces an existing file
+        const char *dot = strrchr(r2, '.');
+        if (dot && !strchr(dot, '/')) {  // X.<ext> of the game's X.s<ext>: served wrapped in its place, not a new file
+            char sv[1100];
+            snprintf(sv, sizeof sv, "%.*s.s%s", (int)(dot - r2), r2, dot + 1);
+            const char *skey = sv;
+            if (bsearch(&skey, known, nknown, sizeof *known, path_cmp)) continue;
+        }
         if (*n == *cap) { *cap = *cap ? *cap * 2 : 64; *out = realloc(*out, sizeof **out * *cap); }
         strlcpy((*out)[*n].rel, r2, sizeof (*out)[*n].rel);
         strlcpy((*out)[*n].host, h2, sizeof (*out)[*n].host);
@@ -261,10 +316,11 @@ static void add_new_files(int fd, const uint64_t *h, const uint8_t *dmeta, uint6
     qsort(known, rom_nfiles, sizeof *known, path_cmp);
     NewFile *nf = NULL;
     int n = 0, cap = 0;
-    const char *mods = R->dlc ? NULL : mods_dir();  // (LARECOMP_MODS: the game's files)
-    if (mods) {
+    const char *dirs[2] = {R->dlc ? NULL : coop_dir(), R->dlc ? NULL : mods_dir()};  // (co-op's, LARECOMP_MODS)
+    for (int k = 0; k < 2; k++) {
+        if (!dirs[k]) continue;
         char root[1100];
-        snprintf(root, sizeof root, "%s/romfs", mods);
+        snprintf(root, sizeof root, "%s/romfs", dirs[k]);
         walk_new(root, "", known, rom_nfiles, &nf, &n, &cap);
     }
     int from_dir = n;
@@ -401,9 +457,13 @@ static void rom_index(int fd) {
         rom_files[rom_nfiles++] = (RomFile){rom_data_off + data, size, path, (uint32_t)o};
         o += 0x20 + ((namelen + 3) & ~3u);
     }
+    for (int i = 0; i < rom_nfiles && !R->dlc; i++)
+        if (romfs_path_is_dlc(rom_files[i].path))  // (#615 #617: 47749 files, a white screen after the intro)
+            LOG("[fs] the DLC's files are mixed into the game's (%d files, with %s)\n", rom_nfiles, rom_files[i].path);
     // Mods: replacement files are served from the mods folder (LARECOMP_MODS), then from the game mods turned on in
     // the menu's Mods page (runtime/mods.c: mods/<mod>/romfs, Android). The file-meta table is patched (in a copy) to
     // point them at data appended past the end of the image; reads there go to host files.
+    if (!R->dlc) coop_overlay_prepare(fd);
     mods_scan();
     mods_select_dlc(R->dlc);  // (the DLC's image: the mods of its title)
     for (int i = 0; i < rom_nfiles; i++) {
@@ -523,6 +583,37 @@ uint8_t *fs_romfs_read(const char *path, size_t *size) {
     }
     R = was;
     return out;
+}
+
+// A file of the game's own RomFS (no mods, no overlay), whole, malloc'd: from the player's files themselves, so from any
+// thread, with the game running or not (coop_session.c: the save's format, read once). NULL: not there.
+typedef struct { const char *path; uint64_t off, size; bool found; } RomFind;
+static void rom_find_one(void *ud, const char *path, uint64_t off, uint64_t size) {
+    RomFind *f = ud;
+    if (!strcmp(path, f->path)) f->off = off, f->size = size, f->found = true;
+}
+uint8_t *fs_romfs_original(const char *path, size_t *size) {
+    char p[1300], why[256];
+    struct stat sb;
+    bool link = g_romfs_link != NULL, link_dir = link && stat(g_romfs_link, &sb) == 0 && S_ISDIR(sb.st_mode);
+    RomFind f = {.path = path};
+    if (link_dir) snprintf(p, sizeof p, "%s/%s", g_romfs_link, path);  // (the player's own romfs/ folder, in place)
+    else if (link) snprintf(p, sizeof p, "%s", g_romfs_link);
+    else snprintf(p, sizeof p, "%s.bin", g_romfs_dir ? g_romfs_dir : "extracted/romfs");
+    int fd = open(p, O_RDONLY);
+    if (fd < 0) return NULL;
+    uint8_t *d = NULL;
+    if (link_dir) f.found = fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode), f.size = (uint64_t)sb.st_size;
+    else if (!romfs_image_files(fd, rom_find_one, &f, why, sizeof why)) f.found = false;
+    if (f.found && f.size < (1u << 30) && (d = malloc(f.size ? f.size : 1)))
+        for (uint64_t got = 0; got < f.size;) {
+            ssize_t k = pread(fd, d + got, f.size - got, (off_t)(f.off + got));
+            if (k <= 0) { free(d), d = NULL; break; }
+            got += (uint64_t)k;
+        }
+    close(fd);
+    if (d) *size = f.size;
+    return d;
 }
 
 // ------------------------------------------------------------------ IStorage (raw RomFS image)
@@ -687,6 +778,50 @@ typedef struct { int fd; char path[1100]; bool save; } HostFile;
 // the game at its next present only once that save is committed (nvn/objects.c nvn_background), so Android killing
 // the app in the background doesn't cut a save in half. A save not committed within 20 s doesn't hold it up longer.
 static uint64_t save_dirty_ns;  // (__atomic_*)
+// How many times the game has read a save's game_data.sav: a save load (the co-op's shared progress, coop_share.inc)
+static uint32_t save_loads;  // (__atomic_*)
+uint32_t fs_save_loads(void) { return __atomic_load_n(&save_loads, __ATOMIC_RELAXED); }
+// Co-op sessions (coop_session.c reads the save): every change of a save and its Commit happen under save_mutex; which
+// slot's game_data.sav the game read or wrote last, and the Commits that had one.
+static pthread_mutex_t save_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int save_slot = -1;         // (__atomic_*)
+static bool save_game_written;     // (save_mutex) since the last Commit
+static uint32_t save_commits;      // (save_mutex)
+static uint64_t save_commit_ns;    // (save_mutex)
+static bool save_game_path(const char *p) {  // <root>/<slot>/game_data.sav: the slot is noted
+    size_t n = strlen(p);
+    if (n < 16 || strcmp(p + n - 14, "/game_data.sav")) return false;
+    if (p[n - 16] == '/' && p[n - 15] >= '0' && p[n - 15] <= '9') __atomic_store_n(&save_slot, p[n - 15] - '0', __ATOMIC_RELAXED);
+    return true;
+}
+bool fs_save_pending(void);
+int fs_save_slot(void) { return __atomic_load_n(&save_slot, __ATOMIC_RELAXED); }
+bool fs_save_lock(void) {
+    pthread_mutex_lock(&save_mutex);
+    if (!fs_save_pending()) return true;
+    pthread_mutex_unlock(&save_mutex);
+    return false;
+}
+void fs_save_unlock(void) { pthread_mutex_unlock(&save_mutex); }
+static void fs_save_reset(void) {  // (a reboot: no game thread writes any more; what wasn't committed isn't waited for)
+    pthread_mutex_lock(&save_mutex);
+    __atomic_store_n(&save_slot, -1, __ATOMIC_RELAXED);
+    __atomic_store_n(&save_dirty_ns, 0, __ATOMIC_RELAXED);
+    save_game_written = false;
+    pthread_mutex_unlock(&save_mutex);
+}
+RT_ON_RESET(fs_save_on_reset) { fs_save_reset(); }
+uint32_t fs_save_commits(uint64_t *ns) {
+    pthread_mutex_lock(&save_mutex);
+    uint32_t n = save_commits;
+    if (ns) *ns = save_commit_ns;
+    pthread_mutex_unlock(&save_mutex);
+    return n;
+}
+static void save_read(const HostFile *f, int64_t off, int64_t size) {
+    if (!f->save || off || !save_game_path(f->path)) return;
+    LOG("[save] the game reads %s, %lld bytes (load %u)\n", f->path, (long long)size, __atomic_add_fetch(&save_loads, 1, __ATOMIC_RELAXED));
+}
 static void save_dirty(bool save) { if (save) __atomic_store_n(&save_dirty_ns, plat_now_ns() | 1, __ATOMIC_RELAXED); }
 bool fs_save_pending(void) {
     uint64_t t = __atomic_load_n(&save_dirty_ns, __ATOMIC_RELAXED);
@@ -722,6 +857,7 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         uint64_t bench_read_t = bench_clock();
         ssize_t n = pread(f->fd, (void *)(uintptr_t)b->addr, (size_t)size, off);
         bench_io_done(BP_FILE_NS, BP_FILE_BYTES, bench_read_t, n > 0 ? (uint64_t)n : 0);
+        save_read(f, off, size);
         if (strstr(f->path, "savedata")) {
             LOG("[save] read %s off %lld size %lld -> guest %llx\n", f->path, (long long)off, (long long)size, (unsigned long long)b->addr);
         }
@@ -734,12 +870,20 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         IpcBuf *a = in_buf(req, 0);
         if (strstr(f->path, "savedata"))
             LOG("[save] write %s off %lld size %lld <- guest %llx\n", f->path, (long long)off, (long long)size, (unsigned long long)a->addr);
+        if (f->save) pthread_mutex_lock(&save_mutex);
         save_dirty(f->save);
+        if (f->save && save_game_path(f->path)) save_game_written = true;
         if (pwrite(f->fd, (void *)(uintptr_t)a->addr, (size_t)size, off) < 0) resp->result = errno_result();
+        if (f->save) pthread_mutex_unlock(&save_mutex);
         break;
     }
     case 2: fsync(f->fd); break;
-    case 3: save_dirty(f->save); if (ftruncate(f->fd, IN(int64_t, 0))) resp->result = errno_result(); break;
+    case 3:
+        if (f->save) pthread_mutex_lock(&save_mutex);
+        save_dirty(f->save);
+        if (ftruncate(f->fd, IN(int64_t, 0))) resp->result = errno_result();
+        if (f->save) pthread_mutex_unlock(&save_mutex);
+        break;
     case 4: {
         struct stat sb;
         fstat(f->fd, &sb);
@@ -819,7 +963,10 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
     HostFs *fs = s->state;
     char p[2048], p2[2048];
     host_path(fs, in_path(req, 0), p, sizeof p);
-    if (req->cmd <= 6 || req->cmd == 13) save_dirty(fs->save);  // (create, delete, rename, clean: the save changes)
+    bool changes = fs->save && (req->cmd <= 6 || req->cmd == 13);  // (create, delete, rename, clean: the save changes)
+    bool locked = changes || (fs->save && req->cmd == 10);
+    if (locked) pthread_mutex_lock(&save_mutex);
+    save_dirty(changes);
     switch (req->cmd) {
     case 0: {  // CreateFile(option, size)
         int fd = open(p, O_CREAT | O_EXCL | O_RDWR, 0644);
@@ -864,12 +1011,17 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
         ipc_return_object(resp, service_new("IDirectory", directory, hd));
         break;
     }
-    case 10: if (fs->save) __atomic_store_n(&save_dirty_ns, 0, __ATOMIC_RELAXED); break;  // Commit
+    case 10:  // Commit
+        if (!fs->save) break;
+        __atomic_store_n(&save_dirty_ns, 0, __ATOMIC_RELAXED);
+        if (save_game_written) save_game_written = false, save_commits++, save_commit_ns = plat_now_ns();
+        break;
     case 11: case 12: OUT(int64_t, 0) = 0x40000000; resp_size(resp, 8); break;
     case 13: rm_rf(p, true); break;
     case 14: memset(resp->data, 0, 0x20); resp_size(resp, 0x20); break;
     default: LOG("[fs] IFileSystem cmd %u (ok)\n", req->cmd);
     }
+    if (locked) pthread_mutex_unlock(&save_mutex);
     // (failures logged: newer SDKs abort on a result they don't expect - v1.6.0's SDK 7.3.2 in its save thread)
     if (resp->result) LOG("[fs] IFileSystem cmd %u %s: result %#x\n", req->cmd, p, resp->result);
 }
@@ -949,7 +1101,13 @@ static Service *open_host_fs(const char *sub) {
     if (getenv("LARECOMP_SAVE_DIR")) g_save_dir = getenv("LARECOMP_SAVE_DIR");  // test runs use a scratch copy
     snprintf(fs->root, sizeof fs->root, "%s/%s", g_save_dir, sub);
     fs->save = strcmp(sub, "sdcard") != 0;
-    {   // LARECOMP_SAVE_SEED=<save folder>: a save that doesn't exist yet starts as a copy of that one's (another game
+    // Co-op: in another player's world the game plays the session's save, not the player's own (coop_session.c)
+    const char *session = !strcmp(sub, "save_0") ? coop_session_save_dir() : NULL;
+    if (session) {
+        snprintf(fs->root, sizeof fs->root, "%s/%s", session, sub);
+        LOG("[fs] co-op session: the game's save is %s\n", fs->root);
+    }
+    if (!session) {   // LARECOMP_SAVE_SEED=<save folder>: a save that doesn't exist yet starts as a copy of that one's (another game
         // version's data root starting from the player's saves - android/run_v160.sh)
         const char *seed = getenv("LARECOMP_SAVE_SEED");
         struct stat sb;
@@ -961,7 +1119,7 @@ static Service *open_host_fs(const char *sub) {
             LOG("[fs] save %s started as a copy of %s\n", fs->root, from);
         }
     }
-    {   // LARECOMP_SAVE_REPLACE=<save folder>: this save becomes a copy of that one's, the one it was kept beside it as
+    if (!session) {   // LARECOMP_SAVE_REPLACE=<save folder>: this save becomes a copy of that one's, the one it was kept beside it as
         // <save>.before-replace[-n] (a test save made the player's own: adb can't write the app's folders on Android)
         // (once a run: the game opens its save again and again)
         static bool replaced;

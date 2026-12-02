@@ -100,6 +100,21 @@ static bool in_event(void) {
 
 bool framepace_in_event(void) { return g_game_version >= 182 && in_event(); }  // (hle/benchmark.c)
 
+// The active event's name ("Demo011_0"; 1.9.0): a char pointer at +0x68 of the event (coop_world.inc; the layout is
+// SavageWind-Coop's). "" when there is none or it isn't readable text.
+const char *framepace_event_name(void) {
+    if (g_game_version != 190 || !in_event()) return "";
+    uint64_t evt = *(uint64_t *)(uintptr_t)GV(0x7001cd8db8ull, 0x7001e3a638ull);
+    uint64_t ev = *(uint64_t *)(uintptr_t)(evt + 0x1d2b8), s = 0;
+    if (ev < GUEST_LO || ev + 0x70 >= GUEST_HI) return "";
+    s = *(uint64_t *)(uintptr_t)(ev + 0x68);
+    if (s < GUEST_LO || s + 32 >= GUEST_HI) return "";
+    const char *p = (const char *)(uintptr_t)s;
+    size_t n = 0;
+    while (n < 32 && p[n] >= 0x20 && p[n] < 0x7f) n++;
+    return n && n < 32 && !p[n] ? p : "";
+}
+
 // ---- thermal cap (Video > "30 fps when the phone overheats", g_settings.thermal_cap; after totk-android's
 // thermal_step, MIT): at 60 fps a phone heats until Android lowers its clocks, and the frame rate then jumps between 60
 // and ~40; held at 30 it runs steady, cooler and on less power. Android's own reading, once a second (platform/android.c
@@ -252,6 +267,11 @@ void rt_vfr_update(uint64_t vfr) {
     extern bool g_benchmark;
     extern void benchmark_vfr(void);
     if (g_benchmark) benchmark_vfr();  // (its held time and weather)
+    {   // co-op's game frame (runtime/coop.c): Recompiled from here; Native calls it from its VFR fix with the registers
+        extern bool native_on(void);
+        extern void rt_coop_frame(Cpu *c);
+        if (!native_on()) rt_coop_frame(kernel_current_cpu());
+    }
     if (!framepace_on()) { touch_cam_frame(VF(float, vfr, VFR_RATIO)); return; }
     static uint64_t last_t;
     static double real, given;  // seconds of real time and of game time handed out (only their gap matters)
