@@ -25,6 +25,9 @@
 //                (same area): the phone sets the flag, opens the chest and gets the items. -w and -p can be used together.
 //     -a FILE    records every reliable event the phone sends (any type) with its time; -b FILE plays them back as the bot's own,
 //                at the same pace, 5 s after it connected (a fresh start of the same save sees what it did done by the other)
+//   coop_bot ... -P: speaks a PC's Savage Wind Co-op 0.3.0 (protocol 105) exactly as the PC would, as a stand-in PC peer for a phone in
+//     PC mode (tools/test_coop_pc_lan.sh): version 105, plain datagrams, held items with a rotation, the name packet's
+//     look bit / enemy life / death mode, event 39 = revive, 92-byte drops. Works as guest or with -H.
 //   coop_bot -D [-t SECONDS]: only listens for LAN room beacons (default 5 s) and prints the rooms it hears (one line a
 //     second); exit code 0 when at least one was heard, 1 otherwise.
 // A guest whose name another player in the room already uses is refused by the host: the bot prints the reason and
@@ -667,6 +670,70 @@ static void bot_internet(bool host, double t) {
     }
 }
 
+// ---- -P: the bot speaks to a PC's Savage Wind Co-op 0.3.0 (protocol 105) as the PC would: our net layer in PC mode with
+// SAVAGEWIND_COOP_PC_QUIRKS=1 (runtime/coop_net.c: version 105, held items with a rotation quaternion, the host's enemy life /
+// death mode, the look bit, an armor dye) plus what only a PC sends as events: COOP_EV_REVIVE (event 39, 16 B) and a 92-byte
+// CoopDrop (event 10, with a speed). It also holds an item and wears an armor piece, and sends one enemy. Every 5 s it prints
+// what a PC sent that had to be translated ("PC: ...").
+static bool pc_bot;
+static void pc_dress(CoopState *s) {
+    snprintf(s->held[0].name, sizeof s->held[0].name, "Item_Fruit_A");
+    s->held[0].pos[0] = 0.1f, s->held[0].pos[1] = 0.2f, s->held[0].pos[2] = 0.3f, s->held[0].scale = 1.0f;
+    if (!s->armor[0][0]) snprintf(s->armor[0], sizeof s->armor[0], "Armor_001_Head");
+}
+static void pc_events(double t) {
+    static double next, next_say;
+    if (!pc_bot && t >= next) {  // (a phone in PC mode: ours, which the net layer translates / swallows)
+        next = t + 2;
+        CoopDrop d;
+        memset(&d, 0, sizeof d);
+        d.id = COOP_DROP_ID | 0x4000000u | 78, d.area = 1, d.pos[0] = 4, d.pos[1] = 1, d.pos[2] = 5, d.life = -1, d.flags = COOP_DROP_F_MOVING;
+        snprintf(d.name, sizeof d.name, "Item_Fruit_A");
+        coop_net_send_event(COOP_EV_DROP, &d, (int)sizeof d);  // (80 B: the PC gets 92)
+        CoopThrowFly tf;
+        memset(&tf, 0, sizeof tf);
+        tf.id = COOP_DROP_ID | 5, tf.area = 1, tf.what = COOP_THROW_WEAPON, tf.op = COOP_THROW_SHOT, tf.gravity = -9.8f, tf.q[3] = 32767;
+        snprintf(tf.name, sizeof tf.name, "Weapon_Spear_001");
+        coop_net_send_event(COOP_EV_THROW_FLY, &tf, (int)sizeof tf);  // (event 39: swallowed, the PC's 39 is a revive)
+    }
+    if (pc_bot && t >= next) {
+        next = t + 2;
+        uint8_t rev[16] = {1 /* DOWNED */, 0, 20, 0};  // (COOP_REVIVE_EV_DOWNED, target 0, 20 s, pad 0, pos)
+        float pos[3] = {1, 2, 3};
+        memcpy(rev + 4, pos, sizeof pos);
+        coop_net_send_event(39, rev, (int)sizeof rev);
+        uint8_t drop[92];
+        memset(drop, 0, sizeof drop);
+        CoopDrop d;
+        memset(&d, 0, sizeof d);
+        d.id = COOP_DROP_ID | 0x4000000u | 77, d.area = 1, d.pos[0] = 4, d.pos[1] = 1, d.pos[2] = 5, d.life = -1, d.flags = COOP_DROP_F_MOVING;
+        snprintf(d.name, sizeof d.name, "Item_Fruit_A");
+        memcpy(drop, &d, sizeof d);
+        float vel[3] = {1.5f, -2, 0.5f};
+        memcpy(drop + sizeof d, vel, sizeof vel);
+        coop_net_send_event(COOP_EV_DROP, drop, (int)sizeof drop);
+        CoopEnemyDamage e;
+        memset(&e, 0, sizeof e);
+        e.hash = 0xBEEF01, e.damage = 5, e.flags = COOP_ENEMY_POS | COOP_ENEMY_LOADED, e.pos[1] = 1, e.rot[3] = 1;
+        snprintf(e.as, sizeof e.as, "Wait");
+        coop_net_set_enemies(&e, 1);
+    }
+    if (t >= next_say) {
+        next_say = t + 5;
+        char nm[COOP_NAME_LEN];
+        CoopPcSeen s;
+        coop_net_pc_seen(&s);
+        CoopEnemyDamage en[4];
+        double age[4];
+        int ne = coop_net_enemies_of(0, en, age, 4) + coop_net_enemies_of(1, en, age, 4);
+        printf("coop_bot: PC: pc mode %d, names:", coop_net_pc_mode());
+        for (int i = 0; i < 2; i++) printf(" %d=%s", i, coop_net_player_name(i, nm, sizeof nm) ? nm : "-");
+        printf("; seen: look bits %u, held rotations %u, armor dyes %u, host settings %u, revive events ignored %u, drops with speed %u; remote enemies %d\n",
+               s.looks, s.held_rot, s.dye, s.settings, s.revive_events, s.drops, ne);
+        fflush(stdout);
+    }
+}
+
 // ---- COOP_LOOK=SEED: a look of its own instead of the copied player's: random clothes (head, upper, lower), and a random
 // weapon (of the kind the copied player carries: it is where he has it), shield and bow. The names come from the overlay's
 // lists (COOP_LISTS=<folder with coop_armor.txt and coop_gear.txt>). COOP_SIDE=METRES: in line with the copied player, that
@@ -759,6 +826,7 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "-D")) { discover = true; continue; }
         if (!strcmp(a, "-U")) { inet_on = true; continue; }
         if (!strcmp(a, "-K")) { start_only = true; continue; }
+        if (!strcmp(a, "-P")) { pc_bot = true; continue; }
         if (!strcmp(a, "-v")) {
             if (i + 2 >= argc) { fprintf(stderr, "coop_bot: -v needs a save folder and an output folder\n"); return 2; }
             guest_root = argv[++i], guest_out = argv[++i];
@@ -847,6 +915,7 @@ int main(int argc, char **argv) {
         unsetenv("SAVAGEWIND_COOP_PORT");
     }
     setenv("SAVAGEWIND_COOP_CODE", code, 1);
+    if (pc_bot) setenv("SAVAGEWIND_COOP_PC", "1", 1), setenv("SAVAGEWIND_COOP_PC_QUIRKS", "1", 1);
     setenv("SAVAGEWIND_COOP_NAME", name, 1);
     if (room) setenv("SAVAGEWIND_COOP_ROOM", room, 1);
     else unsetenv("SAVAGEWIND_COOP_ROOM");
@@ -889,12 +958,14 @@ int main(int argc, char **argv) {
                 if (r.bloodmoon != said) said = r.bloodmoon, printf("coop_bot: blood moon %u\n", said), fflush(stdout);
             }
             if (host_weather >= 0 && host_weather < COOP_WEATHER_TYPES) r.weather = (uint8_t)(host_weather + 1);
+            if (coop_net_pc_mode()) pc_dress(&r);
             coop_net_set_local(&r);
             if (host_hour >= 0) coop_net_set_hour((float)host_hour);
             if (enemy_mode == 'r' || enemy_mode == 'f' || enemy_mode == 'c') bot_enemies(enemy_mode, enemy_hit, now_s() - start);
         }
         mirror_dx = dx + side_dx, mirror_dz = dz + side_dz, mirror_of = follow;
         bot_share();
+        if (coop_net_pc_mode()) pc_events(now_s() - start);
         if (mirror == 1 && !host_port && !horse_as) bot_mirror(follow);
         if (arrow_hit > 0 && !host_port) bot_arrow_hit(follow, arrow_hit);
         if (objects && !host_port) bot_objects();
@@ -933,6 +1004,7 @@ int main(int argc, char **argv) {
                 s.stasisfx.hash = (uint32_t)strtoul(sfoe, NULL, 0), s.stasisfx.serial = (uint16_t)(1 + (int)((sf - 4) / 12));
                 s.stasisfx.foe_ticks = (uint8_t)(150 - (int)(fmod(sf - 4, 12) * 30));
             }
+            if (coop_net_pc_mode()) pc_dress(&s);
             coop_net_set_local(&s);
             if (hist_tree[j]) coop_net_set_astree(&hist_t[j]);
             if (horse_as > 0) bot_horse(&s, horse_as);
