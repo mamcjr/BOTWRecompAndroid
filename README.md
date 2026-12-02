@@ -14,7 +14,7 @@ It is built on the engine of **[LAS Recomp](https://github.com/peiikai/LASRecomp
 > [!WARNING]
 > **Beta.** Tested primarily on one phone (POCO F7 Ultra, Adreno 830, Mesa Turnip driver). Performance and compatibility
 > vary by device; expect bugs, especially on GPUs that have not been tested on physical hardware. See the
-> [0.6.0-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.6.0-beta) and the
+> [0.6.1-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.6.1-beta) and the
 > [development notes](docs/BOTW-PORT.md) (in Portuguese).
 
 ## Supported platform
@@ -116,6 +116,8 @@ Windows, Linux or macOS may still be used as development hosts with the Android 
   earned; shared enemies, chests, time and weather, Divine Beasts, lightning and more (a port of SavageWind-Coop). New
   menus and start screen; touch controls' direct camera and a map button (#623, #629); Mali: warm cache hits resolved
   inline on r49+ (PR #529). Game code must be built again once.
+- **0.6.1:** co-op with a PC: **Play with PC (Savage Wind Co-op 0.3.0)** joins or hosts a room for Savage Wind
+  Co-op 0.3.0 on the same Wi-Fi (two players, each in their own world); the co-op step by step is in this README.
 - **Known issues:** short grass appears only up close; water reflections can move with the camera; the pause menu
   background can be black on Qualcomm's stock driver; Link may flicker on the first hit in Native Mode; rain falls
   slower than on the console.
@@ -170,7 +172,8 @@ icons read from your game files. The game's menus keep the classic buttons.
    Files > Vulkan driver**. If the app reports that the Vulkan driver is too old at startup, long-press the app icon
    and choose **Choose driver** before launching the game.
 
-Updating to 0.6.0-beta requires building the game code again once (the start screen asks for it). Shaders compile
+Updating from a version before 0.6.0-beta requires building the game code again once (the start screen asks for it); from
+0.6.0-beta to 0.6.1-beta it does not. Shaders compile
 again once, so the first minutes may stutter. To report a problem, open an [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) with
 your phone, GPU, driver, game version and a log from **Settings > Files > Save a log file**.
 
@@ -212,6 +215,19 @@ guest's save is never changed while they are in the host's world.
 **Shared:** the other Links with their gear and animations, enemies (exact damage), chests, items and progress, time
 and weather, blood moon, horses, runes, arrows, fire and grass, townspeople, the Divine Beasts and the castle, gyro
 mazes and lightning.
+
+**With a PC (0.6.1+):** one phone and one PC running [Savage Wind](https://github.com/Revivedx/SavageWindRecomp) 0.7.0-beta.1
+with [SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.3.0, two players, same game version 1.9.0.
+
+1. On the phone, turn on **Settings > Multiplayer > Play with PC (Savage Wind Co-op 0.3.0)**.
+2. PC hosts: under **Play with a PC**, type the **PC address** and the **Room code** its Co-op menu shows, and press
+   **Join PC room**.
+3. Phone hosts: load a save, set the **Port** (47000 by default) and a **Room code** (empty: a random one) under **Host
+   a room for a PC**, press **Create PC room**, and type this phone's address and the code on the PC.
+
+Each one plays in their own world (no **Enter the host's world**), seeing the other, with shared enemies, arrows and
+items. Use the same Wi-Fi: the PC side has no invite codes, Tailscale or IPv6, so over the internet the host has to
+forward the UDP port on their own router.
 
 If something goes wrong, open an [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) with the log of **every**
 phone (**Settings > Files > Save a log file**).
