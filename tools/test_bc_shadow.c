@@ -8,9 +8,11 @@
 #endif
 #include TEXTURES_C
 #include "../runtime/nvn/tegra.c"
+#include "../runtime/settings.h"
 
 // ---- the rest of the runtime, as far as the shadows reach it
 VkG g_vk;
+Settings g_settings;  // (depth16: the 16-bit depth setting)
 #ifdef __ANDROID__
 bool g_benchmark;
 _Atomic uint64_t g_bench_perf[BP_COUNT];
