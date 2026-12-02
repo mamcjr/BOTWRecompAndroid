@@ -62,6 +62,17 @@ set_source_files_properties(${R}/runtime/gamebuild.c PROPERTIES COMPILE_DEFINITI
 add_custom_target(benchmark_commit BYPRODUCTS ${CMAKE_BINARY_DIR}/benchmark/benchmark_commit.h
     COMMAND ${CMAKE_COMMAND} -DR=${R} -DOUT=${CMAKE_BINARY_DIR}/benchmark/benchmark_commit.h -P ${CMAKE_CURRENT_LIST_DIR}/benchmark_commit.cmake VERBATIM)
 add_dependencies(main benchmark_commit)
+
+set(BC_ASTC_SHADERS ${R}/third_party/bcn_layer_shader_v3)
+set(BC_ASTC_HEADER ${CMAKE_CURRENT_BINARY_DIR}/bc_astc_spirv.inc)
+add_custom_command(OUTPUT "${BC_ASTC_HEADER}"
+    COMMAND ${CMAKE_COMMAND} "-DSHADERS=${BC_ASTC_SHADERS}" "-DOUTPUT=${BC_ASTC_HEADER}"
+        -P "${CMAKE_CURRENT_LIST_DIR}/bc_astc_spirv.cmake"
+    DEPENDS "${CMAKE_CURRENT_LIST_DIR}/bc_astc_spirv.cmake" "${BC_ASTC_SHADERS}/s3tc.spv"
+        "${BC_ASTC_SHADERS}/bc7.spv" "${BC_ASTC_SHADERS}/astc_encoder.spv"
+    VERBATIM)
+target_sources(main PRIVATE "${BC_ASTC_HEADER}")
+target_include_directories(main PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_include_directories(main PRIVATE ${CMAKE_BINARY_DIR}/benchmark)
 
 target_include_directories(main PRIVATE ${R}/runtime ${R}/runtime/nvn ${IMGUI} ${IMGUI}/backends ${DEPS}/include
