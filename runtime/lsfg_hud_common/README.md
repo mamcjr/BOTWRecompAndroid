@@ -4,7 +4,7 @@ These MIT helpers are shared by TOTKDroid and BOTWRecompAndroid. LSFG itself
 retains its existing GPL-3.0-or-later license; these files do not change it.
 
 - `policy.h`: capture lifecycle, replay eligibility, strict input choice and frame-boundary mode latching.
-- `shaders.h`: bounded scene encoding and black/white HUD composition.
+- `shaders.h`: bounded scene encoding/decoding; HUD draws replay directly on generated scenes in the original target format. The legacy affine shader is not used by the new path.
 - `menu.h`: shared toggle label, help text, default and existing option-row call.
 - `test_policy.py`: host tests using the production C policy.
 
