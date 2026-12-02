@@ -15,6 +15,7 @@
 #include "i18n.h"
 #include "imgui.h"
 #include "option_rows.h"
+#include "../lsfg_hud_common/menu.h"
 #include "ui_theme.h"
 #include "imgui_internal.h"  // (NavCursorVisible)
 #include "osk.h"
@@ -700,6 +701,7 @@ static void tab_display(void) {
         opt_toggle("Frame generation (LSFG)", &g_settings.lsfg, false, d);
         if (g_settings.lsfg) {
             opt_indent(1);
+            if (lsfg_hud_menu(&g_settings.lsfg_hud)) settings_save();
             static const char *mults[] = {"2x", "3x", "4x"};
             int mi = g_settings.lsfg_mult - 2;
             if (mi < 0 || mi > 2) mi = 0;

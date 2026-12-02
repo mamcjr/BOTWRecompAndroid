@@ -8,6 +8,9 @@ plugins {
 val repo: File = rootDir.resolve("../..").canonicalFile
 val deps: File = repo.resolve("android/deps/out")  // android/deps/build_deps.sh
 val gen = layout.buildDirectory.dir("generated/botwrecompandroid")
+val lsfgHudTestSuffix = providers.gradleProperty("lsfgHudTestSuffix").orNull?.also {
+    require(it.matches(Regex("[a-z][a-z0-9]*"))) { "lsfgHudTestSuffix must match [a-z][a-z0-9]*" }
+}
 // The release key: outside the repository, in ~/.botwrecompandroid/keystore.properties (storeFile, storePassword, keyAlias,
 // keyPassword); without it, release builds are signed with the debug key
 val releaseKey: File = File(System.getProperty("user.home"), ".botwrecompandroid/keystore.properties")
@@ -73,6 +76,9 @@ android {
     }
 
     buildTypes {
+        getByName("debug") {
+            lsfgHudTestSuffix?.let { applicationIdSuffix = ".$it" }
+        }
         getByName("release") {
             isMinifyEnabled = false
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")

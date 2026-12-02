@@ -1328,6 +1328,33 @@ static void test_settings_migration_zero_and_reset(void) {
     remove(ini);
 }
 
+static void test_lsfg_hud_settings(void) {
+    char ini[256], buf[8192];
+    make_temp_ini_path(ini, sizeof ini);
+    assert(!g_settings.lsfg_hud);
+
+    FILE *f = fopen(ini, "w");
+    assert(f);
+    fputs("frame_generation = 0\nframe_generation_mult = 3\nframe_generation_flow = 50\nlsfg_hud = 1\n", f);
+    fclose(f);
+
+    setenv("LARECOMP_SETTINGS", ini, 1);
+    settings_load();
+    assert(!g_settings.lsfg && g_settings.lsfg_hud);
+    assert(g_settings.lsfg_mult == 3 && g_settings.lsfg_flow == 50);
+    settings_save();
+    read_file_str(ini, buf, sizeof buf);
+    assert(strstr(buf, "frame_generation = 0\n"));
+    assert(strstr(buf, "lsfg_hud = 1\n"));
+
+    settings_reset_defaults();
+    assert(!g_settings.lsfg && !g_settings.lsfg_hud);
+    settings_save();
+    read_file_str(ini, buf, sizeof buf);
+    assert(strstr(buf, "lsfg_hud = 0\n"));
+    remove(ini);
+}
+
 static void run_isolated(const char *name, void (*fn)(void)) {
 #ifndef _WIN32
     pid_t pid = fork();
@@ -1372,6 +1399,7 @@ int main(void) {
     run_isolated("nintendo_axes_composition_and_orphan_window", test_nintendo_axes_composition_and_orphan_window);
     run_isolated("legacy_axes_migration", test_legacy_axes_migration);
     run_isolated("settings_migration_zero_and_reset", test_settings_migration_zero_and_reset);
+    run_isolated("lsfg_hud_settings", test_lsfg_hud_settings);
     puts("PASS: all motion regression tests");
     return 0;
 }
