@@ -47,6 +47,9 @@ typedef VkSpan CbwinSpan;
 #include "object_cache.h"
 #include "dyn_vi.h"
 #include "warm_cache_fastpath.h"
+#ifdef __ANDROID__
+#include "device_compat.h"
+#endif
 #include "../renderer.h"
 #include "../../settings.h"
 #include "../../paths.h"
@@ -74,6 +77,11 @@ static VkQueryPool prof_qp;
 static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) never reset: hitch log
 #ifdef __ANDROID__
 uint64_t vk_cum_wait_ns(void) { return cum_wait; }  // (the performance overlay: time spent waiting on the GPU)
+static bool mali_tile_stats, mali_tile_split;
+static bool mali_mrt_pass, mali_pass_feedback;
+static struct {
+    _Atomic unsigned mrt_passes, mrt_color_loads, timed_splits, mrt_splits, deferrals;
+} mali_tiles;
 #endif
 static uint32_t prof_dirty[4];  // (LARECOMP_VK_PROF) passes restarted: in-place read, feedback copy, unbound slot, other targets
 static uint32_t prof_end_line[4096];  // passes ended, by the exec.c line that ended them (0: submit / present)
@@ -1899,6 +1907,17 @@ const char *renderer_stats(void) {
         for (int i = 0; i < CMD_COUNT; i++) if (op_counts[i]) LOG(" %d:%llu", i, (unsigned long long)op_counts[i]);
         LOG("\n");
     }
+#ifdef __ANDROID__
+    if (mali_tile_stats) {
+        LOG("[mali-tiles] frame=%llu mrt_passes=%u mrt_color_loads=%u timed_splits=%u mrt_splits=%u deferred_checks=%u\n",
+            (unsigned long long)vk_frame_counter(),
+            atomic_exchange_explicit(&mali_tiles.mrt_passes, 0, memory_order_relaxed),
+            atomic_exchange_explicit(&mali_tiles.mrt_color_loads, 0, memory_order_relaxed),
+            atomic_exchange_explicit(&mali_tiles.timed_splits, 0, memory_order_relaxed),
+            atomic_exchange_explicit(&mali_tiles.mrt_splits, 0, memory_order_relaxed),
+            atomic_exchange_explicit(&mali_tiles.deferrals, 0, memory_order_relaxed));
+    }
+#endif
     int compiles = atomic_exchange(&stat_compiles, 0);
     compiles_before += (uint64_t)compiles;
     skipped_before += stat_skipped;
@@ -2033,6 +2052,18 @@ static void st_defaults(void) {
 static bool structure_on(void);
 static bool qcom_no_switch(void);
 static bool cbwin_wanted(void);
+static void init_mali_tile_split(void) {
+    extern bool vk_async_on(void);
+    bool defer = false;
+    const char *split_us = getenv("LARECOMP_VK_SPLIT_US");
+    mali_tile_stats = vk_compat_parse_env_bool(getenv("LARECOMP_MALI_TILE_SPLIT"), &defer) && vk_driver_is_mali();
+    mali_tile_split = mali_tile_stats && defer && !split_us && vk_async_on();
+    if (mali_tile_stats) {
+        LOG("[mali-tiles] policy=%s explicit_split=%d rendering=%s\n",
+            mali_tile_split ? "defer" : "baseline", split_us != NULL, g_vk.dyn_render ? "dynamic" : "classic");
+    }
+}
+
 static bool gmem_miss_log_on(void) {
     static _Atomic int off = -1;
     int v = atomic_load_explicit(&off, memory_order_relaxed);
@@ -2049,6 +2080,7 @@ void vk_exec_init(void) {
 #ifdef __ANDROID__
     extern void vk_memfd_probe(void);
     vk_memfd_probe();  // (LARECOMP_MEMFD_PROBE=1: memfd_probe.c)
+    init_mali_tile_split();
     gcopy_mode = !g_vk.host_import && !getenv("LARECOMP_VK_NO_GCOPY");
     if (gcopy_mode) LOG("[vk] no heap import: shader global memory through CPU copies\n");
     // (for good, without placed memory: the vertex cache and the texture checks fed by write tracking - vc_flush)
@@ -2783,6 +2815,22 @@ static void begin_pass(void) {
     if (!vk_begin_rendering(cb, &ri, pass_color, pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
                             (VkSampleCountFlagBits)pass_samples))
         return;
+#ifdef __ANDROID__
+    if (mali_tile_stats) {
+        unsigned colors = 0, loads = 0;
+        for (uint32_t i = 0; i < pass_ncolor; i++) {
+            if (!ca[i].imageView) continue;
+            colors++;
+            loads += ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
+        }
+        mali_mrt_pass = colors >= 3 && has_d;
+        mali_pass_feedback = false;
+        if (mali_mrt_pass) {
+            atomic_fetch_add_explicit(&mali_tiles.mrt_passes, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&mali_tiles.mrt_color_loads, loads, memory_order_relaxed);
+        }
+    }
+#endif
     if (g_debug_frame) pass_dump_b = st.rt.ncolor && st.rt.color[0] ? st.rt.color[0]->backend : NULL;
     pass_dump_layer = ~0u;
     if (g_debug_frame && !pass_dump_b && st.rt.depth && st.rt.depth->backend) {  // depth only (shadow maps)
@@ -8588,6 +8636,9 @@ static void draw_(CmdRec *r, bool indexed) {
         gres_premerge((pr->vi->uses_gmem_map ? 1u : 0u) | (pr->fi->uses_gmem_map ? 2u : 0u));  // (before the pass opens)
 #endif
     begin_pass();
+#ifdef __ANDROID__
+    const bool draw_inplace_feedback = ninplace > 0;
+#endif
     ninplace = 0;
     if (!in_pass) { stat_skipped++; return; }
     VkCommandBuffer cb = vk_cmd();
@@ -9144,6 +9195,9 @@ static void draw_(CmdRec *r, bool indexed) {
     // ---- draw
     if (!use_index) vkCmdDraw(cb, count, inst, first, base_inst);
     else vkCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
+#ifdef __ANDROID__
+    if (mali_tile_split && draw_inplace_feedback) mali_pass_feedback = true;
+#endif
     if (g_debug_frame) pick_after_draw();
     pass_written |= draw_w;
     stat_draws++;
@@ -10070,7 +10124,7 @@ void renderer_save_texture_tex(TexBackend *b, const char *path) {
 }
 
 // ================================================================== executor (renderer.m exec_list)
-// LARECOMP_VK_SPLIT_US=<us> (Android, async; 3000 on Turnip): a pass translating that long without a submission is
+// LARECOMP_VK_SPLIT_US=<us> (Android, async; 3000 outside Qualcomm's driver): a pass translating that long without a submission is
 // ended and submitted after a draw, so the GPU starts on it while the rest is translated (the next draw reopens it,
 // loading its targets). BOTW's G-buffer is one pass of ~3250 draws, ~10 ms of translation the GPU waited for.
 // LARECOMP_AB=<frames>:<switch> (a measurement): the switch alternates every <frames> presented frames - on (1) in
@@ -10102,9 +10156,22 @@ static void split_long_pass(void) {
     }
     extern bool vk_async_on(void);
     static unsigned n;  // (the clock every 32 draws: a clock read per draw showed up in the profile)
-    if (split > 0 && in_pass && !(++n & 31) && AB("split") != 1 && vk_async_on() && last_submit_ns &&
-        SDL_GetTicksNS() - last_submit_ns > (uint64_t)split * 1000 && !no_chunks_now())
-        renderer_submit();
+    if (split <= 0 || !in_pass || (++n & 31) || AB("split") == 1 || !vk_async_on() || !last_submit_ns)
+        return;
+    const uint64_t elapsed = SDL_GetTicksNS() - last_submit_ns;
+    const uint64_t split_ns = (uint64_t)split * 1000;
+    if (elapsed <= split_ns || no_chunks_now()) return;
+    // A time-driven submit stores and reloads a tiler's attachments. Give a depth+MRT pass one more interval
+    // to reach its own boundary, retaining the normal deadline for same-attachment feedback.
+    if (mali_tile_split && mali_mrt_pass && !mali_pass_feedback && elapsed < 2 * split_ns) {
+        atomic_fetch_add_explicit(&mali_tiles.deferrals, 1, memory_order_relaxed);
+        return;
+    }
+    if (mali_tile_stats) {
+        atomic_fetch_add_explicit(&mali_tiles.timed_splits, 1, memory_order_relaxed);
+        if (mali_mrt_pass) atomic_fetch_add_explicit(&mali_tiles.mrt_splits, 1, memory_order_relaxed);
+    }
+    renderer_submit();
 #endif
 }
 
