@@ -182,6 +182,49 @@ compilados novamente uma vez, então os primeiros minutos podem ter travadinhas.
 [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) com celular, GPU, driver, versão do jogo e um log de
 **Configurações > Arquivos > Salvar um arquivo de log**.
 
+## Co-op (experimental)
+
+Até 4 celulares na mesma Hyrule, sem servidor nosso: os celulares conversam direto entre si. **Só na versão 1.9.0 do
+jogo**, e todos na sala precisam da mesma versão do app. É um port do lado do jogo do
+[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop). Pode haver dessincronias.
+
+**Em cada celular, uma vez:**
+
+1. Abra **Configurações > Multijogador**, ligue **Ativar co-op** e reinicie o jogo.
+2. Na mesma página, escolha um **Apelido** e a **Cor do marcador**.
+
+**Mesmo Wi-Fi:**
+
+1. O anfitrião carrega o save, abre **Configurações > Multijogador** e, em **Criar uma sala**, toca em **Criar sala**
+   (a **Senha da sala** é opcional no mesmo Wi-Fi). O botão só fica ativo depois que um save é carregado.
+2. Os outros também carregam um save, abrem a mesma página, acham a sala em **Salas nesta rede** e tocam em
+   **Entrar**. Se a lista ficar vazia, digite o endereço do anfitrião em **Entrar em uma sala > Endereço ou link** e
+   toque em **Entrar na sala**.
+
+**Pela internet:**
+
+1. O anfitrião cria a sala **com Senha da sala** (uma sala aberta não vai para a internet).
+2. Na sala, em **Jogar pela internet**, o anfitrião toca em **Gerar código de convite**, depois em **Copiar código de
+   convite**, e manda o código para os amigos. O código contém o IP do anfitrião: mande só para quem você conhece.
+3. Cada amigo copia o código, toca em **Colar convite** em **Entrar em uma sala** e depois em **Entrar na sala**.
+4. Se não conectar, o amigo toca em **Copiar código de resposta** e manda esse código de volta; o anfitrião toca em
+   **Colar código de resposta**. Se o app avisar que uma conexão direta provavelmente não funciona nessa rede, use o
+   [Tailscale](https://tailscale.com/) em todos os celulares (a sala mostra o **Endereço da VPN (Tailscale)** para
+   entrar) ou o mesmo Wi-Fi. Endereços IPv6 também funcionam.
+5. O uso de dados móveis é de cerca de 0,3 a 1 GB por hora em cada celular.
+
+**Mundo de quem:** depois de conectar, o convidado escolhe **Entrar no mundo do anfitrião** (jogar no mundo do
+anfitrião com o próprio Link: corações, vigor, itens e armaduras; o que o Link dele ganhar volta para o save dele ao
+sair, e o progresso do mundo fica com o anfitrião) ou **Só conectar** (cada um no próprio mundo, vendo os outros). O
+save do convidado nunca é alterado enquanto ele está no mundo do anfitrião.
+
+**Compartilhado:** os outros Links com equipamento e animações, inimigos (dano exato), baús, itens e progresso, hora e
+clima, lua de sangue, cavalos, runas, flechas, fogo e grama, NPCs, as Feras Divinas e o castelo, labirintos de
+giroscópio e raios.
+
+Se algo der errado, abra uma [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) com o log de **cada** celular
+(**Configurações > Arquivos > Salvar um arquivo de log**).
+
 ## Testando no Android (desenvolvedores)
 
 Com o Android SDK / NDK, um celular no adb e o seu dump em `Dump/`:

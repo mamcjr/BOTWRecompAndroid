@@ -174,6 +174,48 @@ Updating to 0.6.0-beta requires building the game code again once (the start scr
 again once, so the first minutes may stutter. To report a problem, open an [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) with
 your phone, GPU, driver, game version and a log from **Settings > Files > Save a log file**.
 
+## Co-op (experimental)
+
+Up to 4 phones in one Hyrule, with no server of ours: the phones talk to each other directly. **Game version 1.9.0
+only**, and everyone in a room needs the same app version. It's a port of the game side of
+[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop). Expect some desyncs.
+
+**On every phone, once:**
+
+1. Open **Settings > Multiplayer**, turn on **Enable co-op** and restart the game.
+2. In the same page, pick a **Nickname** and a **Marker colour**.
+
+**Same Wi-Fi:**
+
+1. The host loads their save, opens **Settings > Multiplayer** and, under **Create a room**, presses **Create room**
+   (a **Room password** is optional on the same Wi-Fi). The button stays off until a save is loaded.
+2. The others load a save too, open the same page, find the room under **Rooms on this network** and press **Join**.
+   If the list stays empty, type the host's address in **Join a room > Address or link** and press **Join room**.
+
+**Over the internet:**
+
+1. The host creates the room **with a Room password** (an open room can't go on the internet).
+2. In the room, under **Play over the internet**, the host presses **Get invite code**, then **Copy invite code**, and
+   sends the code to the friends. The code contains the host's IP address: send it only to people you know.
+3. Each friend copies the code, presses **Paste invite** in **Join a room**, and then **Join room**.
+4. If it doesn't connect, the friend presses **Copy reply code** and sends that code back; the host presses **Paste
+   reply code**. If the app says a direct connection probably won't work on the network, use
+   [Tailscale](https://tailscale.com/) on every phone (the room shows the **VPN address (Tailscale)** to join) or the
+   same Wi-Fi. IPv6 addresses work too.
+5. Mobile data use is roughly 0.3 to 1 GB per hour on each phone.
+
+**Whose world:** once connected, a guest chooses **Enter the host's world** (play in the host's world with their own
+Link: hearts, stamina, items and armor; what their Link earns goes back to their own save when they leave, and the
+world's progress stays with the host) or **Just connect** (everyone in their own world, seeing the others). The
+guest's save is never changed while they are in the host's world.
+
+**Shared:** the other Links with their gear and animations, enemies (exact damage), chests, items and progress, time
+and weather, blood moon, horses, runes, arrows, fire and grass, townspeople, the Divine Beasts and the castle, gyro
+mazes and lightning.
+
+If something goes wrong, open an [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) with the log of **every**
+phone (**Settings > Files > Save a log file**).
+
 ## Testing on Android (developers)
 
 With the Android SDK / NDK, a phone on adb and your dump in `Dump/`:
