@@ -234,11 +234,9 @@ phone (**Settings > Files > Save a log file**).
 
 ### Room voice on Android (experimental)
 
-In a connected room, open **Multiplayer > Voice chat > Room voice**. The Android host activates room voice and copies a separate private voice invite for each guest. Share that invite privately with its intended player. That guest opens **Room voice** and uses **Paste voice invite**. Headphones are recommended.
+Under **Audio → Voice chat**, choose whether to listen automatically when joining and set the volume of other players. The microphone starts off. In **Players**, use the microphone icon by your ping to enable push to talk, then hold **Talk** to transmit. The speaker icon changes what you hear. The host can mute a guest for the room or remove them with **X**.
 
-Guests start in listen-only mode. Select **Enable push to talk** and hold **Talk** to speak. Android asks for microphone access on the first press. The host relays Opus audio between individually authenticated DTLS connections. Each listener can mute another player locally. The host can mute a guest for everyone, turn off room voice, or remove a guest from the co-op room in **Players**. Removing a guest ends their current connection. They can join again with a new connection.
-
-Voice uses the existing co-op connection and is available between supported Android clients. A PC-hosted room does not offer voice through this app. Builds need the Opus dependency from `android/deps/build_deps.sh`.
+In Android rooms with a code, the encrypted channel is negotiated automatically using the code already used to join. The host can turn off room voice while the game continues. PCs can still play in mixed rooms, and voice stays between supported Android clients. Builds need Opus from `android/deps/build_deps.sh`.
 
 ## Testing on Android (developers)
 

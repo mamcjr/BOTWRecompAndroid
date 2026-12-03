@@ -4,7 +4,7 @@
 
 #define VOICE_MAGIC 0x44565753u  /* SWVD */
 #define VOICE_SLOTS 4
-#define VOICE_MTU 1024
+#define VOICE_MTU 1152
 #define VOICE_QUEUE 12
 #define VOICE_AGE 200000000ull
 
@@ -183,14 +183,4 @@ JNIEXPORT jint JNICALL Java_com_botwrecompandroid_CoopVoiceRoom_nativePacket(
     pthread_mutex_unlock(&lock);
     if (!send && len > 0) (*env)->SetByteArrayRegion(env, buffer, offset, len, (const jbyte *)p);
     return len;
-}
-
-JNIEXPORT jbyteArray JNICALL Java_com_botwrecompandroid_CoopVoiceRoom_nativePeerName(JNIEnv *env, jclass cls, jint id) {
-    (void)cls;
-    char name[COOP_NAME_LEN];
-    if (!coop_net_player_name(id, name, sizeof name)) return NULL;
-    jsize len = (jsize)strlen(name);
-    jbyteArray out = (*env)->NewByteArray(env, len);
-    if (out) (*env)->SetByteArrayRegion(env, out, 0, len, (const jbyte *)name);
-    return out;
 }

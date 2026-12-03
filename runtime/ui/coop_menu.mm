@@ -745,13 +745,52 @@ void open_voice_dialog(const char *method) {
     if (cls) env->DeleteLocalRef(cls);
     env->DeleteLocalRef(activity);
 }
-void voice_test_section() {
-    opt_section("Voice chat");
-    if (opt_button("Room voice", "Use a private voice invite to talk to players in this room.", "Open"))
-        open_voice_dialog("showCoopVoiceRoom");
-    if (opt_button("Microphone test", "Hold to record a short sample, then play it on this device.", "Open"))
-        open_voice_dialog("showCoopVoiceTest");
-    opt_group_end();
+enum VoiceAction { VOICE_STATE, VOICE_AUTO, VOICE_MIC, VOICE_LISTEN, VOICE_ROOM, VOICE_ROOM_MUTE, VOICE_VOLUME };
+int voice_command(VoiceAction action, int player = -1, int value = 0) {
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject activity = (jobject)SDL_GetAndroidActivity();
+    if (!env || !activity) return 0;
+    jclass cls = env->GetObjectClass(activity);
+    jmethodID command = cls ? env->GetMethodID(cls, "coopVoiceCommand", "(III)I") : nullptr;
+    int result = command ? env->CallIntMethod(activity, command, (jint)action, (jint)player, (jint)value) : 0;
+    if (cls) env->DeleteLocalRef(cls);
+    env->DeleteLocalRef(activity);
+    return result;
+}
+
+enum PlayerIcon { PLAYER_MIC, PLAYER_SOUND, PLAYER_REMOVE };
+bool player_button(PlayerIcon icon, const char *label, bool crossed, bool enabled, bool active = false) {
+    ImGui::PushID((int)icon);
+    float k = ui::k;
+    ImGui::BeginDisabled(!enabled);
+    bool clicked = ImGui::Button("##player_action", ImVec2(39 * k, 39 * k));
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("%s", tr(label));
+    ImVec2 lo = ImGui::GetItemRectMin(), hi = ImGui::GetItemRectMax();
+    ImVec2 c((lo.x + hi.x) / 2, (lo.y + hi.y) / 2);
+    auto point = [c, k](float x, float y) { return ImVec2(c.x + x * k, c.y + y * k); };
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    ImU32 color = !enabled ? IM_COL32(129, 143, 142, 210)
+        : active ? IM_COL32(125, 236, 195, 255) : IM_COL32(230, 214, 169, 255);
+    float w = 1.7f * k;
+    if (icon == PLAYER_REMOVE) {
+        ui::icon(dl, ui::I_CLOSE, c, 16);
+    } else if (icon == PLAYER_MIC) {
+        dl->AddRect(point(-3, -8), point(3, 2), color, 3 * k, 0, w);
+        dl->PathArcTo(point(0, 0), 6 * k, 0, 3.14159265f, 10);
+        dl->PathStroke(color, 0, w);
+        dl->AddLine(point(0, 6), point(0, 9), color, w);
+        dl->AddLine(point(-3, 9), point(3, 9), color, w);
+    } else {
+        const ImVec2 shape[] = {point(-8,-3), point(-5,-3), point(0,-7), point(0,7), point(-5,3), point(-8,3)};
+        dl->AddPolyline(shape, 6, color, ImDrawFlags_Closed, w);
+        dl->PathArcTo(point(1, 0), 5 * k, -0.9f, 0.9f, 8);
+        dl->PathStroke(color, 0, w);
+    }
+    if (crossed) dl->AddLine(point(-8, 8), point(8, -8), color, 2 * k);
+    ImGui::PopID();
+    return clicked;
 }
 #endif
 
@@ -807,21 +846,69 @@ void room_section(void) {
     static char remove_name[COOP_NAME_LEN];
     bool confirm_remove = false;
     opt_section("Players");
-    for (int i = 0; i < n; i++) {
-        const CoopLobbyEntry &p = lobby[i];
-        char role[96] = "", ping[24] = "";
-        if (p.ping_ms >= 0 && !p.me) snprintf(ping, sizeof ping, "%d ms", p.ping_ms);
-        snprintf(role, sizeof role, "%s%s%s", p.me ? tr("You") : "", p.me && p.host ? " - " : "",
-                 p.host ? tr("Host") : p.partner ? tr("Partner") : "");
-        ImGui::PushID(i);
-        opt_info(p.name[0] ? p.name : "?", ping, role);
-        if (host && !p.me && p.session && opt_button("Remove player", "Disconnect this player from the room.", "Remove")) {
-            remove_pid = p.pid;
-            remove_session = p.session;
-            snprintf(remove_name, sizeof remove_name, "%s", p.name[0] ? p.name : "?");
-            confirm_remove = true;
+#if defined(__ANDROID__)
+    int voice_config = voice_command(VOICE_STATE);
+    bool voice_keyed = (voice_config & 4) != 0;
+    if (host && voice_keyed) {
+        bool allow = (voice_config & 2) != 0;
+        if (opt_toggle("Room voice", &allow, true, "Allow players in this room to use voice chat."))
+            voice_command(VOICE_ROOM, -1, allow);
+    } else if (host && (!coop_net_room_code() || !*coop_net_room_code())) {
+        ui::notice("Voice requires a room code.", false);
+    }
+#endif
+    bool grid = ImGui::BeginTable("##coop_players", 5, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg);
+    if (grid) {
+        ImGui::TableSetupColumn("##player_name", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("##player_ping", ImGuiTableColumnFlags_WidthFixed, 78 * ui::k);
+        ImGui::TableSetupColumn("##player_mic", ImGuiTableColumnFlags_WidthFixed, 40 * ui::k);
+        ImGui::TableSetupColumn("##player_sound", ImGuiTableColumnFlags_WidthFixed, 40 * ui::k);
+        ImGui::TableSetupColumn("##player_remove", ImGuiTableColumnFlags_WidthFixed, 40 * ui::k);
+        for (int i = 0; i < n; i++) {
+            const CoopLobbyEntry &p = lobby[i];
+            ImGui::PushID(p.pid);
+            ImGui::TableNextRow(0, 47 * ui::k);
+            ImGui::TableSetColumnIndex(0);
+            const char *name = p.name[0] ? p.name : "?";
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(name);
+            ImGui::TableSetColumnIndex(1);
+            ImGui::AlignTextToFramePadding();
+            if (p.ping_ms >= 0 && !p.me) ImGui::Text("%d ms", p.ping_ms);
+            else ImGui::TextUnformatted("—");
+#if defined(__ANDROID__)
+            int voice = p.pid >= 0 ? voice_command(VOICE_STATE, p.pid) : 0;
+            bool mic = (voice & 2) != 0, muted = (voice & 4) != 0, blocked = (voice & 8) != 0;
+            bool ready = (voice & 1) != 0;
+            ImGui::TableSetColumnIndex(2);
+            const char *mic_label = p.me ? (mic ? "Disable microphone" : "Enable push to talk")
+                                         : (blocked ? "Allow player to speak" : "Mute player for the room");
+            if (player_button(PLAYER_MIC, mic_label, !mic || blocked, voice_keyed && (p.me || (host && ready)), (voice & 16) != 0))
+                voice_command(p.me ? VOICE_MIC : VOICE_ROOM_MUTE, p.pid);
+            ImGui::TableSetColumnIndex(3);
+            const char *sound_label = p.me ? (muted ? "Enable voice for me" : "Disable voice for me")
+                                           : (muted ? "Unmute for me" : "Mute for me");
+            if (player_button(PLAYER_SOUND, sound_label, muted, voice_keyed && (p.me || ready)))
+                voice_command(VOICE_LISTEN, p.pid);
+            ImGui::TableSetColumnIndex(4);
+            if (host && !p.me && p.session && player_button(PLAYER_REMOVE, "Remove player", false, true)) {
+                remove_pid = p.pid;
+                remove_session = p.session;
+                snprintf(remove_name, sizeof remove_name, "%s", name);
+                confirm_remove = true;
+            }
+#else
+            ImGui::TableSetColumnIndex(4);
+            if (host && !p.me && p.session && ImGui::Button("X")) {
+                remove_pid = p.pid;
+                remove_session = p.session;
+                snprintf(remove_name, sizeof remove_name, "%s", name);
+                confirm_remove = true;
+            }
+#endif
+            ImGui::PopID();
         }
-        ImGui::PopID();
+        ImGui::EndTable();
     }
     opt_group_end();
     if (confirm_remove) ImGui::OpenPopup("##remove_player");
@@ -867,6 +954,24 @@ void room_section(void) {
 }
 
 }  // namespace
+
+void coop_voice_audio_options(void) {
+#if defined(__ANDROID__)
+    int state = voice_command(VOICE_STATE);
+    opt_section("Voice chat");
+    bool enabled = (state & 1) != 0;
+    if (opt_toggle("Voice on when joining", &enabled, false,
+                   "Start listening automatically in co-op rooms. The microphone starts off."))
+        voice_command(VOICE_AUTO, -1, enabled);
+    float volume = (float)(state >> 8);
+    if (opt_slider("Voice volume", &volume, 0, 100, 5, 80, "%g%%",
+                   "The volume of other players in co-op."))
+        voice_command(VOICE_VOLUME, -1, (int)volume);
+    if (opt_button("Microphone test", "Hold to record a short sample, then play it on this device.", "Open"))
+        open_voice_dialog("showCoopVoiceTest");
+#endif
+}
+
 
 void coop_menu_draw(float scale, bool in_game) {
     init_once();
@@ -931,9 +1036,6 @@ void coop_menu_draw(float scale, bool in_game) {
     if (on) {
         coop_menu_leave();
         room_section();
-#if defined(__ANDROID__)
-        voice_test_section();
-#endif
     } else if (coop_session_active()) {  // (in the host's world, the network not up yet)
         coop_menu_leave();
         CoopSessionStatus ses;

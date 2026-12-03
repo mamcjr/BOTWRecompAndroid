@@ -3886,6 +3886,21 @@ bool coop_net_env_config(CoopNetConfig *c) {
 static bool env_driven;
 static CoopNetConfig last_config;  // (coop_net_config)
 static char room_code[sizeof ((CoopNetConfig *)0)->code];
+#ifdef __ANDROID__
+JNIEXPORT jbyteArray JNICALL Java_com_botwrecompandroid_CoopVoiceRoom_nativeRoomCode(JNIEnv *env, jclass cls, jlong session) {
+    (void)cls;
+    char code[sizeof room_code] = {0};
+    pthread_mutex_lock(&lock);
+    if (running && !pc_mode && (uint64_t)session == local_session) memcpy(code, room_code, sizeof code);
+    pthread_mutex_unlock(&lock);
+    jsize len = (jsize)strlen(code);
+    jbyteArray out = len ? (*env)->NewByteArray(env, len) : NULL;
+    if (out) (*env)->SetByteArrayRegion(env, out, 0, len, (const jbyte *)code);
+    for (volatile char *p = code; p < code + sizeof code; p++) *p = 0;
+    return out;
+}
+#endif
+
 static int local_join_port;
 static bool beacon_ok;  // (host) announce the room on the LAN: not a loopback / split-screen room
 static char room_name[COOP_NAME_LEN];  // (host) the room's name in the beacon ("" the host's name)

@@ -180,10 +180,8 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         super.onPause();
     }
 
-    public void showCoopVoiceRoom() {
-        runOnUiThread(() -> {
-            if (coopVoiceRoom != null && hasWindowFocus()) coopVoiceRoom.show();
-        });
+    public int coopVoiceCommand(int action, int player, int value) {
+        return coopVoiceRoom == null ? 0 : coopVoiceRoom.command(action, player, value);
     }
 
     @Override

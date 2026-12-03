@@ -35,7 +35,7 @@ final class CoopVoiceDtls {
             return new DTLSServerProtocol().accept(new PSKTlsServer(crypto, identity) {
                 @Override protected ProtocolVersion[] getSupportedVersions() { return ProtocolVersion.DTLSv12.only(); }
                 @Override protected int[] getSupportedCipherSuites() { return new int[]{SUITE}; }
-                @Override public int getHandshakeTimeoutMillis() { return 45000; }
+                @Override public int getHandshakeTimeoutMillis() { return 180000; }
             }, wire);
         }
         TlsPSKIdentity identity = new TlsPSKIdentity() {
@@ -47,7 +47,7 @@ final class CoopVoiceDtls {
         return new DTLSClientProtocol().connect(new PSKTlsClient(crypto, identity) {
             @Override protected ProtocolVersion[] getSupportedVersions() { return ProtocolVersion.DTLSv12.only(); }
             @Override protected int[] getSupportedCipherSuites() { return new int[]{SUITE}; }
-            @Override public int getHandshakeTimeoutMillis() { return 12000; }
+            @Override public int getHandshakeTimeoutMillis() { return 25000; }
         }, wire);
     }
 }

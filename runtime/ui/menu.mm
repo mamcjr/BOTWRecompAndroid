@@ -881,6 +881,7 @@ static void tab_audio(void) {
                "The game's reverb effect (echo in caves and big rooms).");
     opt_toggle("Movie audio", &g_settings.movie_audio, true,
                "Sound in the game's movies (cutscenes played as video). Applies the next time a movie starts.");
+    coop_voice_audio_options();
     opt_end();
 }
 

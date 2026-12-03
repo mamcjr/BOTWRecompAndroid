@@ -63,4 +63,6 @@
     <string name="coop_voice_room_mute">Silenciar jogador na sala</string>
     <string name="coop_voice_room_unmute">Permitir que o jogador fale</string>
     <string name="coop_voice_muted_by_host">O anfitrião silenciou seu microfone</string>
+    <string name="coop_voice_share_invite">Compartilhar convite privado de voz</string>
+    <string name="coop_voice_no_response">Sem resposta no chat. Peça um novo convite e mantenha os dois jogos abertos.</string>
 </resources>

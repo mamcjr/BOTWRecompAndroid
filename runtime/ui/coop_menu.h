@@ -14,6 +14,7 @@ bool coop_menu_available(void);
 void coop_menu_draw(float scale, bool in_game);
 // The menu closed (or left the page for good): stops listening for rooms on the Wi-Fi
 void coop_menu_leave(void);
+void coop_voice_audio_options(void);
 // The tab's icon (menu.mm settings_icon): c the centre, r half the size, col, t the line width
 void coop_menu_icon(ImDrawList *dl, ImVec2 c, float r, ImU32 col, float t);
 

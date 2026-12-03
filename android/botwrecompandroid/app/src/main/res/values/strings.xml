@@ -63,4 +63,6 @@
     <string name="coop_voice_room_mute">Mute player for the room</string>
     <string name="coop_voice_room_unmute">Allow player to speak</string>
     <string name="coop_voice_muted_by_host">The host muted your microphone</string>
+    <string name="coop_voice_share_invite">Share private voice invite</string>
+    <string name="coop_voice_no_response">No voice response. Ask for a new invite and keep both games open.</string>
 </resources>
