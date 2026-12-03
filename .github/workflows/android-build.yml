@@ -22,10 +22,11 @@ jobs:
           java-version: "17"
           distribution: "temurin"
 
-      - name: Set up Android SDK & NDK
+      - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
-          ndk-version: "26.1.10909125"
+          accept-android-sdk-licenses: true
+          packages: platform-tools
 
       - name: Build Debug APK
         run: |
