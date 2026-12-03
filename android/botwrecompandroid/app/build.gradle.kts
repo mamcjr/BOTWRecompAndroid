@@ -55,6 +55,10 @@ android {
     }
 
     packaging {
+        resources {
+            merges += setOf("META-INF/LICENSE", "META-INF/LICENSE.txt", "META-INF/LICENSE.md", "META-INF/NOTICE", "META-INF/NOTICE.txt", "META-INF/NOTICE.md")
+            excludes += "META-INF/versions/**"
+        }
         jniLibs {
             useLegacyPackaging = true  // adrenotools loads its hooks from nativeLibraryDir
             pickFirsts += listOf("**/libSDL3.so", "**/libshaderc_shared.so", "**/libavcodec.so", "**/libavformat.so",
@@ -174,4 +178,8 @@ val prepareBotwRecompAndroid by tasks.registering {
 tasks.named("preBuild") { dependsOn(prepareBotwRecompAndroid) }
 tasks.matching { it.name.startsWith("configureCMake") || it.name.startsWith("buildCMake") }.configureEach {
     dependsOn(prepareBotwRecompAndroid)
+}
+
+dependencies {
+    implementation("org.bouncycastle:bctls-jdk18on:1.87")
 }

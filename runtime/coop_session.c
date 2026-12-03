@@ -496,6 +496,7 @@ static uint64_t in_since, heard_ns, next_try_ns, started_ns;
 static int tries;
 static bool told_lost, by_addr;
 static void rejoin_tick(uint64_t now) {
+    if (coop_net_was_removed()) return;
     bool on = coop_net_on(), up = on && (coop_net_players(5.0) & 1);
     if (up) {
         if (told_lost) LOG("[coop] session: the host is back\n");

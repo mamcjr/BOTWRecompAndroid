@@ -933,6 +933,8 @@ int main(int argc, char **argv) {
     double start = now_s(), next = start, said = start;
     long frames = 0, filled = 0;
     int id_said = -2;
+    const char *remove_at = getenv("COOP_BOT_REMOVE_FIRST");
+    bool remove_sent = false;
     while (!stop && (seconds <= 0 || now_s() - start < seconds)) {
         CoopState r;
         CoopAsTree t;
@@ -1011,6 +1013,20 @@ int main(int argc, char **argv) {
             if (horse_as > 0) bot_horse(&s, horse_as);
             held = s, held_ok = true, held_tree = hist_tree[j];
             if (held_tree) held_t = hist_t[j];
+        }
+        if (remove_at && host_port && !remove_sent && now_s() - start >= atof(remove_at)) {
+            CoopLobbyEntry lobby[COOP_MAX_PLAYERS];
+            int count = coop_net_lobby(lobby, COOP_MAX_PLAYERS);
+            if (count >= 3) for (int i = 0; i < count; i++) {
+                if (lobby[i].pid != 1) continue;
+                remove_sent = coop_net_remove_player(1, lobby[i].session);
+                if (remove_sent) printf("coop_bot: removal scheduled\n"), fflush(stdout);
+                break;
+            }
+        }
+        if (coop_net_was_removed()) {
+            puts("coop_bot: removed by host");
+            return 5;
         }
         if (coop_net_name_taken()) {  // (the host refused our name; the network is stopped already)
             printf("coop_bot: refused: %s\n", coop_net_error());

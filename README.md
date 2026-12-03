@@ -232,6 +232,14 @@ including enemy damage. PC connections use a manually entered IPv4 address and r
 If something goes wrong, open an [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) with the log of **every**
 phone (**Settings > Files > Save a log file**).
 
+### Room voice on Android (experimental)
+
+In a connected room, open **Multiplayer > Voice chat > Room voice**. The Android host activates room voice and copies a separate private voice invite for each guest. Share that invite privately with its intended player. That guest opens **Room voice** and uses **Paste voice invite**. Headphones are recommended.
+
+Guests start in listen-only mode. Select **Enable push to talk** and hold **Talk** to speak. Android asks for microphone access on the first press. The host relays Opus audio between individually authenticated DTLS connections. Each listener can mute another player locally. The host can mute a guest for everyone, turn off room voice, or remove a guest from the co-op room in **Players**. Removing a guest ends their current connection. They can join again with a new connection.
+
+Voice uses the existing co-op connection and is available between supported Android clients. A PC-hosted room does not offer voice through this app. Builds need the Opus dependency from `android/deps/build_deps.sh`.
+
 ## Testing on Android (developers)
 
 With the Android SDK / NDK, a phone on adb and your dump in `Dump/`:

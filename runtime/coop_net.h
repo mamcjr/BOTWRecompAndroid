@@ -315,6 +315,7 @@ typedef struct { float x, y, angle, size, alpha; int tint; } CoopMapArrow;
 int coop_map_arrows(CoopMapArrow *out, int max);  // the arrows to draw now (0: none)
 typedef struct {
     int pid;                    // player id (host 0)
+    uint64_t session;            // host only: validate a requested removal against the same connection
     char name[COOP_NAME_LEN];   // "" while unknown
     int ping_ms;                // round trip to the host (the host: to that guest); -1 unknown
     double age_s;               // since its last state packet (-1: none yet); us: 0
@@ -344,6 +345,8 @@ int coop_net_rooms(CoopRoom *out, int max);     // the rooms heard within the la
 // (2026-11-28) A guest whose name another player in the room already uses is refused by the host; the guest's
 // network stops and coop_net_error() says so. This is true after such a refusal (the menu asks for another name).
 bool coop_net_name_taken(void);
+bool coop_net_was_removed(void);
+bool coop_net_remove_player(int pid, uint64_t session);
 void coop_net_set_local(const CoopState *s);
 bool coop_net_get_remote(CoopState *out, double *age_s);  // false until a packet arrived
 bool coop_net_get_host(CoopState *out, double *age_s, uint64_t *session);

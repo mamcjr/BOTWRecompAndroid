@@ -735,19 +735,22 @@ void session_leave_button(const CoopSessionStatus &st) {
 }
 
 #if defined(__ANDROID__)
+void open_voice_dialog(const char *method) {
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject activity = (jobject)SDL_GetAndroidActivity();
+    if (!env || !activity) return;
+    jclass cls = env->GetObjectClass(activity);
+    jmethodID show = cls ? env->GetMethodID(cls, method, "()V") : nullptr;
+    if (show) env->CallVoidMethod(activity, show);
+    if (cls) env->DeleteLocalRef(cls);
+    env->DeleteLocalRef(activity);
+}
 void voice_test_section() {
     opt_section("Voice chat");
-    if (opt_button("Microphone test", "Hold to record a short sample, then play it on this device.", "Open")) {
-        JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
-        jobject activity = (jobject)SDL_GetAndroidActivity();
-        if (env && activity) {
-            jclass cls = env->GetObjectClass(activity);
-            jmethodID show = cls ? env->GetMethodID(cls, "showCoopVoiceTest", "()V") : nullptr;
-            if (show) env->CallVoidMethod(activity, show);
-            if (cls) env->DeleteLocalRef(cls);
-            env->DeleteLocalRef(activity);
-        }
-    }
+    if (opt_button("Room voice", "Use a private voice invite to talk to players in this room.", "Open"))
+        open_voice_dialog("showCoopVoiceRoom");
+    if (opt_button("Microphone test", "Hold to record a short sample, then play it on this device.", "Open"))
+        open_voice_dialog("showCoopVoiceTest");
     opt_group_end();
 }
 #endif
@@ -799,6 +802,10 @@ void room_section(void) {
         opt_info("Connection", n > 1 ? "Connected" : "Connecting...");
     }
     if (!pc && (host || g_peer_invite || g_peer_internet)) internet_section(host);
+    static int remove_pid;
+    static uint64_t remove_session;
+    static char remove_name[COOP_NAME_LEN];
+    bool confirm_remove = false;
     opt_section("Players");
     for (int i = 0; i < n; i++) {
         const CoopLobbyEntry &p = lobby[i];
@@ -808,9 +815,22 @@ void room_section(void) {
                  p.host ? tr("Host") : p.partner ? tr("Partner") : "");
         ImGui::PushID(i);
         opt_info(p.name[0] ? p.name : "?", ping, role);
+        if (host && !p.me && p.session && opt_button("Remove player", "Disconnect this player from the room.", "Remove")) {
+            remove_pid = p.pid;
+            remove_session = p.session;
+            snprintf(remove_name, sizeof remove_name, "%s", p.name[0] ? p.name : "?");
+            confirm_remove = true;
+        }
         ImGui::PopID();
     }
     opt_group_end();
+    if (confirm_remove) ImGui::OpenPopup("##remove_player");
+    char question[160];
+    snprintf(question, sizeof question, tr("Remove %s from the room and disconnect their voice?"), remove_name);
+    if (ui::confirm("##remove_player", "Remove player?", question, "Remove", true) == 1) {
+        if (coop_net_remove_player(remove_pid, remove_session)) ui::toast("Player removed.");
+        else ui::toast("That player has already left.");
+    }
     if (in_world) return session_leave_button(ses);
     if (mixed) ui::notice("A PC is in the room. Each player stays in their own world.", false);
     if (pc && !host) {
@@ -892,6 +912,7 @@ void coop_menu_draw(float scale, bool in_game) {
     opt_group_end();
 
     bool on = coop_net_on();
+    if (!on && coop_net_was_removed()) { g_joining = false; say("The host removed you from the room."); }
     if (g_joining && !on && !coop_session_active()) {  // a guest's network stopped: refused (the nickname) or the start failed
         g_joining = false;
         if (coop_net_name_taken()) g_name_taken = true;

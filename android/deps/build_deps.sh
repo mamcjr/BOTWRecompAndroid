@@ -45,6 +45,17 @@ fetch https://github.com/zeux/volk/archive/refs/tags/vulkan-sdk-1.4.350.1.tar.gz
 fetch https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.tar.bz2 \
       fa9ca4d13871dd122f61258a80d01751d603b4d3ee14095d65453b4e846e17d7 dejavu-fonts-ttf-2.37.tar.bz2
 
+# Opus: voice codec, linked statically into the Android runtime.
+if [ ! -f "$P/lib/libopus.a" ]; then
+    fetch https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz \
+          6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1 opus-1.6.1.tar.gz
+    unpack opus-1.6.1.tar.gz opus
+    "$CMAKE" -S "$W/opus" -B "$W/opus-android" "${ANDROID_CMAKE[@]}" -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DBUILD_SHARED_LIBS=OFF -DOPUS_BUILD_TESTING=OFF -DOPUS_BUILD_PROGRAMS=OFF \
+        -DCMAKE_INSTALL_PREFIX="$P" -DCMAKE_INSTALL_LIBDIR=lib
+    "$CMAKE" --build "$W/opus-android" --target install -j"$JOBS"
+fi
+
 # DejaVu Sans: the system font substitute when the player hasn't imported the Switch's (runtime/hle/pl.c; the one
 # Linux uses - Android's Roboto lacks glyphs the game asks for)
 if [ ! -f "$P/fonts/DejaVuSans.ttf" ]; then

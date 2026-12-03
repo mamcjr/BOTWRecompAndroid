@@ -19,6 +19,7 @@
 // newest valid packet from the peer (coop_net_get_remote). Packets carry a sequence number; older ones are dropped.
 // Nothing here touches guest memory.
 #ifdef _WIN32
+#include <stdatomic.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 typedef SOCKET CoopSocket;
@@ -422,7 +423,7 @@ _Static_assert(sizeof(CoopChallenge) == 24 && sizeof(CoopChallenge) < sizeof(Coo
 // build that does not know it ignores it (its size matches no other kind), so a PC Savage Wind Co-op peer still
 // interoperates; such a guest is simply not told why (and a PC host does not check names at all).
 #define COOP_REFUSE_MAGIC 0x58435753u  // "SWCX"
-enum { COOP_REFUSE_NAME_TAKEN = 1 };
+enum { COOP_REFUSE_NAME_TAKEN = 1, COOP_REFUSE_REMOVED = 2 };
 typedef struct {
     uint32_t magic;
     uint8_t version, reason, pad[2];  // reason: COOP_REFUSE_*
@@ -773,7 +774,7 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static CoopState local;
 static uint32_t sent, received;
 static uint8_t sent_weather, sent_moon_day;
-static volatile bool refuse_pending;  // (guest) the host refused our name: the thread ends; coop_net_name_taken stops us
+static _Atomic int refuse_pending;  // guest refusal reason, consumed when the network is reaped
 static bool running, have_peer, host_mode;  // host_mode: no SAVAGEWIND_COOP_PEER, the peer is whoever calls
 static struct sockaddr_in peer;
 static CoopSocket sock = COOP_BAD_SOCKET;
@@ -2719,6 +2720,11 @@ static bool sock_wait(CoopSocket s, long ms) {  // (poll: an app with over 1024 
     return poll(&f, 1, (int)ms) > 0;
 #endif
 }
+#ifdef __ANDROID__
+static void voice_tick(uint64_t now);
+static bool voice_ticking(void);
+#endif
+static void tick_player_removals(void);
 static void *net_thread(void *arg) {
     (void)arg;
     net_wifi_lock(true);
@@ -2728,6 +2734,9 @@ static void *net_thread(void *arg) {
         // wait for a packet, at most until the next send (or the next held packet's release)
         uint64_t now = plat_now_ns(), until = next_send, held = sim_next();
         if (held && held < until) until = held;
+#ifdef __ANDROID__
+        if (voice_ticking() && until > now + 8000000ull) until = now + 8000000ull;
+#endif
         long wait_ms = until > now ? (long)((until - now + 999999) / 1000000) : 0;
         if (sock_wait(sock, wait_ms)) {
             // An extra byte distinguishes an oversized UDP datagram on POSIX too.
@@ -2767,8 +2776,12 @@ static void *net_thread(void *arg) {
             }
         }
         sim_release();
+        tick_player_removals();
         now = plat_now_ns();
         xfer_tick(now);
+#ifdef __ANDROID__
+        voice_tick(now);
+#endif
         if (now < next_send) continue;
         next_send = now + SEND_INTERVAL_MS * 1000000ull;
         inet_tick(now);
@@ -2917,6 +2930,10 @@ static int sender_of(const struct sockaddr_in *from, uint64_t session, uint64_t 
 }
 // (58) The link a world datagram (enemies, events) belongs to (-1: not taken). Host: the guest it came from, if that
 // guest shares the world. Guest: the host, its session, echoing ours.
+#ifdef __ANDROID__
+#include "coop_voice_wire.inc"
+static bool voice_ticking(void) { return atomic_load(&voice_active); }
+#endif
 static int world_link_from(const struct sockaddr_in *from, uint64_t session, uint64_t echo) {
     if (echo != local_session) return -1;
     if (host_mode) {
@@ -3136,32 +3153,72 @@ static bool name_in_use(const char *name, int pid, uint64_t now) {
     return false;
 }
 #define REFUSED_KEEP 8
-static uint64_t refused_session[REFUSED_KEEP];  // (host) guests told "name taken": told again if they keep sending
+static struct { uint64_t session; uint8_t reason; } refused[REFUSED_KEEP];
 static unsigned refused_next;
-static bool refused_has(uint64_t session) {
-    for (int i = 0; i < REFUSED_KEEP; i++) if (refused_session[i] == session) return true;
-    return false;
+static uint64_t remove_requested[COOP_MAX_PLAYERS];
+static int refused_reason(uint64_t session) {
+    for (int i = 0; i < REFUSED_KEEP; i++) if (refused[i].session == session) return refused[i].reason;
+    return 0;
 }
 static void send_refuse(const struct sockaddr_in *to, uint64_t guest_session, int reason) {
     CoopRefuse r = {.magic = COOP_REFUSE_MAGIC, .version = COOP_VERSION_OWN, .reason = (uint8_t)reason,
                     .session = local_session, .echo = guest_session};
     coop_sendto(sock, &r, (int)sizeof r, to);
 }
-// (host, lock held) Guest g's name is taken: tell it, forget it, and never admit that session again.
-static void host_refuse_name(int g) {
-    LOG("[coop] player %d (%s) refused: the name \"%s\" is already in use\n", g, addr_str(&conn[g].addr), names[g]);
+// Host on the network thread, with the lock held: tell the guest and retire that session.
+static void host_remove_guest(int g, int reason) {
     uint64_t session = conn[g].session;
-    send_refuse(&conn[g].addr, session, COOP_REFUSE_NAME_TAKEN);
-    refused_session[refused_next++ % REFUSED_KEEP] = session;
+    send_refuse(&conn[g].addr, session, reason);
+    unsigned slot = refused_next++ % REFUSED_KEEP;
+    refused[slot].session = session, refused[slot].reason = (uint8_t)reason;
+#ifdef __ANDROID__
+    if (g < VOICE_SLOTS) memset(&voice[g], 0, sizeof voice[g]);
+#endif
     retire(session);
     conn[g].used = false;
     view_reset(g);
     link_reset(g), names_forget(g);
     names[g][0] = 0, tints[g] = 0, pings[g] = -1;
-    if (g == partner_pid) {  // (back to a host nobody has joined yet: the next guest becomes the world partner)
-        partner_pid = -1, have_peer = false;
-        world_reset();
+    if (g == partner_pid) {
+        partner_pid = -1;
+        have_peer = false;
+        peer_session = 0;
+        // Keep the reliable sequences the remaining guests have already acknowledged.
+        uint64_t now = plat_now_ns();
+        if (multiworld_on()) for (int i = 1; i < COOP_MAX_PLAYERS; i++) {
+            if (!conn_recent(i, now)) continue;
+            partner_pid = i;
+            peer = conn[i].addr;
+            peer_session = conn[i].session;
+            have_peer = true;
+            break;
+        }
+        if (!have_peer) world_reset();
     }
+}
+
+bool coop_net_remove_player(int pid, uint64_t session) {
+    if (!session || pid <= 0 || pid >= COOP_MAX_PLAYERS) return false;
+    pthread_mutex_lock(&lock);
+    bool ok = running && host_mode && conn[pid].used && conn[pid].session == session;
+    if (ok) remove_requested[pid] = session;
+    pthread_mutex_unlock(&lock);
+    return ok;
+}
+
+static void tick_player_removals(void) {
+    if (!host_mode) return;
+    pthread_mutex_lock(&lock);
+    for (int pid = 1; pid < COOP_MAX_PLAYERS; pid++) {
+        uint64_t session = remove_requested[pid];
+        if (!session) continue;
+        remove_requested[pid] = 0;
+        if (conn[pid].used && conn[pid].session == session) {
+            LOG("[coop] the host removed player %d\n", pid);
+            host_remove_guest(pid, COOP_REFUSE_REMOVED);
+        }
+    }
+    pthread_mutex_unlock(&lock);
 }
 
 static void take_names(const CoopNamePacket *p, const struct sockaddr_in *from) {
@@ -3173,8 +3230,8 @@ static void take_names(const CoopNamePacket *p, const struct sockaddr_in *from) 
             if (conn_recent(i, now) && conn[i].session == p->session && same_addr(&conn[i].addr, from)) g = i;
         if (g < 0) return;
         if (p->count >= 1 && name_in_use(p->e[0].name, g, now)) {
-            memcpy(names[g], p->e[0].name, COOP_NAME_LEN);  // (for the log line)
-            host_refuse_name(g);
+            LOG("[coop] player %d refused: name already in use\n", g);
+            host_remove_guest(g, COOP_REFUSE_NAME_TAKEN);
             return;
         }
         if (p->count >= 1) update_peer_name(g, p->e[0].name, now), update_peer_tint(g, p->e[0].tint);
@@ -3299,6 +3356,7 @@ int coop_net_lobby(CoopLobbyEntry *out, int max) {
         e->ping_ms = pings[g];
         e->age_s = views[g].at_ns ? (now - views[g].at_ns) / 1e9 : -1;
         e->host = g == 0, e->partner = g == partner_pid;
+        if (host_mode) e->session = conn[g].session;
         if (views[g].at_ns) e->in_world = (views[g].st.flags & COOP_FLAG_IN_WORLD) != 0, memcpy(e->pos, views[g].st.pos, sizeof e->pos);
     }
     pthread_mutex_unlock(&lock);
@@ -3322,6 +3380,12 @@ static void handle_datagram(const unsigned char *wire, int n, struct sockaddr_in
     if (n < 5 || n > (int)MAX_DATAGRAM) return;
     uint32_t magic;
     memcpy(&magic, wire, sizeof magic);
+#ifdef __ANDROID__
+    if (magic == VOICE_MAGIC) {
+        voice_rx(wire, n, &from);
+        return;
+    }
+#endif
     bool pc = wire[4] == COOP_VERSION_PC;
     int known = host_mode ? connection_at(&from) : -1;
     bool accepted = dialect_allowed(wire[4], magic, n, &from, known);
@@ -3382,9 +3446,10 @@ static void handle_datagram(const unsigned char *wire, int n, struct sockaddr_in
         pthread_mutex_lock(&lock);
         if (!host_mode && have_peer && same_addr(&from, &peer) && rf.magic == COOP_REFUSE_MAGIC &&
             rf.version == COOP_VERSION_OWN && !rf.pad[0] && !rf.pad[1] && !rf.pad2 && rf.echo == local_session &&
-            rf.reason == COOP_REFUSE_NAME_TAKEN && !refuse_pending) {
-            LOG("[coop] the host refused our name: already in use in this room\n");
-            refuse_pending = true;
+            ((rf.reason == COOP_REFUSE_NAME_TAKEN) ||
+             (rf.reason == COOP_REFUSE_REMOVED && peer_session && rf.session == peer_session)) && !refuse_pending) {
+            LOG("[coop] the host refused our connection (reason %u)\n", rf.reason);
+            refuse_pending = rf.reason;
         }
         pthread_mutex_unlock(&lock);
         return;
@@ -3513,7 +3578,8 @@ static void handle_datagram(const unsigned char *wire, int n, struct sockaddr_in
         uint64_t now = plat_now_ns();
         int pid = -1;
         if (host_mode) {
-            if (refused_has(p.session)) send_refuse(&from, p.session, COOP_REFUSE_NAME_TAKEN);  // (lost the first one)
+            int reason = refused_reason(p.session);
+            if (reason) send_refuse(&from, p.session, reason);  // repeat a lost refusal
             else if (!session_retired(p.session) && (!pc || pc_mode || !xf_blocks_pc(now)) &&
                      host_confirm(&from, &p, now, pc))
                 pid = host_admit(&from, &p, now, pc);
@@ -3825,7 +3891,7 @@ static bool beacon_ok;  // (host) announce the room on the LAN: not a loopback /
 static char room_name[COOP_NAME_LEN];  // (host) the room's name in the beacon ("" the host's name)
 const char *coop_net_room_name(void) { return room_name; }
 static int bound_port;  // the UDP port the room listens on
-static bool name_taken;  // the host refused our name (until the next coop_net_start)
+static bool name_taken, removed_by_host;  // refusal kept until the next explicit start
 static bool split_room;
 const char *coop_net_room_code(void) { return running && host_mode ? room_code : ""; }
 int coop_net_local_join_port(void) { return running && host_mode ? local_join_port : 0; }
@@ -3873,7 +3939,7 @@ static void reap_refused(void);
 bool coop_net_start(const CoopNetConfig *cfg) {
     reap_refused();  // (a refused guest's stopped network is cleaned up first)
     start_error[0] = 0;
-    name_taken = false, refuse_pending = false;
+    name_taken = removed_by_host = false, refuse_pending = 0;
     if (running) { snprintf(start_error, sizeof start_error, "already started"); return false; }
     {   // (PC compatibility mode: fixed for this network from here)
         const char *pc = getenv("SAVAGEWIND_COOP_PC"), *q = getenv("SAVAGEWIND_COOP_PC_QUIRKS");
@@ -4082,10 +4148,16 @@ void coop_net_stop(void) {
     sock = COOP_BAD_SOCKET, sock_v6 = false;
     inet_stop();
     xfer_stop();
+#ifdef __ANDROID__
+    memset(voice, 0, sizeof voice);
+    atomic_store(&voice_active, false);
+#endif
     // (2026-11-30: nothing stays retired. The next start has a session of its own, which every datagram must echo, and a
     // host asks a new guest for its challenge: delayed packets are refused anyway - while the same host, or the same guest,
     // is met again after a reboot in this process, and was refused for good.)
     memset(retired, 0, sizeof retired);
+    memset(refused, 0, sizeof refused);
+    memset(remove_requested, 0, sizeof remove_requested);
     for (int g = 0; g < COOP_MAX_PLAYERS; g++) view_reset(g);
     memset(conn, 0, sizeof conn);
     world_reset();
@@ -4121,9 +4193,12 @@ static void reap_refused(void) {
     if (!refuse_pending) return;
     pthread_mutex_lock(&reap_lock);
     if (refuse_pending && running) {
-        coop_net_stop();  // (the thread already ended itself; this joins it and forgets the session)
-        name_taken = true;
-        snprintf(start_error, sizeof start_error, "That name is already in use in this room");
+        int why = refuse_pending;
+        coop_net_stop();  // join the network thread and forget the session
+        name_taken = why == COOP_REFUSE_NAME_TAKEN;
+        removed_by_host = why == COOP_REFUSE_REMOVED;
+        snprintf(start_error, sizeof start_error, "%s",
+                 removed_by_host ? "The host removed you from the room." : "That name is already in use in this room");
     }
     refuse_pending = false;
     pthread_mutex_unlock(&reap_lock);
@@ -4131,6 +4206,10 @@ static void reap_refused(void) {
 bool coop_net_name_taken(void) {
     reap_refused();
     return name_taken;
+}
+bool coop_net_was_removed(void) {
+    reap_refused();
+    return removed_by_host;
 }
 
 // ---- (BOTWRecompAndroid, 2026-11-28) LAN room discovery

@@ -95,6 +95,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     private static BOTWRecompAndroidActivity self;
     private WatchMapServer watchMap;
     private CoopVoiceTest coopVoiceTest;
+    private CoopVoiceRoom coopVoiceRoom;
 
     @Override
     protected String[] getLibraries() {
@@ -157,6 +158,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         setWindowStyle(true);
         watchMap = new WatchMapServer(this);
         coopVoiceTest = new CoopVoiceTest(this);
+        coopVoiceRoom = new CoopVoiceRoom(this);
         if (getIntent() != null && WatchMapServer.ACTION.equals(getIntent().getAction()))
             stats.post(() -> watchMap.showSettings());
     }
@@ -166,14 +168,29 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         super.onResume();
         stats.post(report);
         if (watchMap != null) watchMap.resume();
+        if (coopVoiceRoom != null) coopVoiceRoom.foreground(true);
     }
 
     @Override
     protected void onPause() {
         stats.removeCallbacks(report);
         if (coopVoiceTest != null) coopVoiceTest.close();
+        if (coopVoiceRoom != null) coopVoiceRoom.foreground(false);
         if (watchMap != null) watchMap.pause();
         super.onPause();
+    }
+
+    public void showCoopVoiceRoom() {
+        runOnUiThread(() -> {
+            if (coopVoiceRoom != null && hasWindowFocus()) coopVoiceRoom.show();
+        });
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (coopVoiceRoom != null) coopVoiceRoom.close();
+        if (coopVoiceTest != null) coopVoiceTest.close();
+        super.onDestroy();
     }
 
     public void showCoopVoiceTest() {
@@ -186,12 +203,17 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (!hasFocus && coopVoiceTest != null) coopVoiceTest.interrupt();
+        if (!hasFocus && coopVoiceRoom != null) coopVoiceRoom.cancelTalking();
     }
 
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
         if (requestCode == CoopVoiceTest.MICROPHONE_REQUEST) {
             if (coopVoiceTest != null) coopVoiceTest.permissionResult();
+            return;
+        }
+        if (requestCode == CoopVoiceRoom.MICROPHONE_REQUEST) {
+            if (coopVoiceRoom != null) coopVoiceRoom.permissionResult();
             return;
         }
         super.onRequestPermissionsResult(requestCode, permissions, results);
