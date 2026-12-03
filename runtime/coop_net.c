@@ -3325,6 +3325,9 @@ static void handle_datagram(const unsigned char *wire, int n, struct sockaddr_in
     bool pc = wire[4] == COOP_VERSION_PC;
     int known = host_mode ? connection_at(&from) : -1;
     bool accepted = dialect_allowed(wire[4], magic, n, &from, known);
+    // Auxiliary traffic can arrive before admission. It has a supported dialect but no session to receive it.
+    if (!accepted && pc && host_mode && accept_pc && known < 0 && !addr_synth(&from) && magic != COOP_MAGIC)
+        return;
     _Alignas(uint64_t) unsigned char pcin[MAX_DATAGRAM];
     if (accepted && pc) {
         if (!host_mode && (!have_peer || !same_addr(&from, &peer))) return;

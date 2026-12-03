@@ -33,7 +33,7 @@ expect() {
     if ! grep -Fq "$2" "$tmp/$1.log"; then echo "FAIL $1: expected $2"; exit 1; fi
 }
 clean_logs() {
-    if grep -lE 'runs co-op protocol|runtime error:|ERROR: AddressSanitizer' "$tmp"/*.log; then exit 1; fi
+    if grep -HE 'runs co-op protocol|runtime error:|ERROR: AddressSanitizer' "$tmp"/*.log; then exit 1; fi
 }
 join() {
     guest=$1
