@@ -15,4 +15,21 @@
     <string name="build_channel">Compilação do código do jogo</string>
     <string name="build_title">Compilando o código do jogo</string>
     <string name="build_text">O BOTWRecompAndroid continua compilando com a tela apagada. Deixe o celular carregando.</string>
+    <string name="coop_voice_test_title">Teste de microfone</string>
+    <string name="coop_voice_test_description">Segure o botão para gravar até três segundos. Ouça a amostra aqui. Use fones para conferir o som.</string>
+    <string name="coop_voice_hold">Segure para gravar</string>
+    <string name="coop_voice_hold_hint">Segure o botão para iniciar o teste.</string>
+    <string name="coop_voice_play">Ouvir amostra</string>
+    <string name="coop_voice_permission_reason">Permita o acesso ao microfone para gravar uma amostra local.</string>
+    <string name="coop_voice_permission_denied">Acesso ao microfone negado. Você pode concedê-lo nas configurações do Android.</string>
+    <string name="coop_voice_route_changed">A saída ou a entrada de áudio mudou. Segure novamente para testar o microfone atual.</string>
+    <string name="coop_voice_interrupted">Teste interrompido. Segure novamente para gravar.</string>
+    <string name="coop_voice_opening_mic">Abrindo o microfone…</string>
+    <string name="coop_voice_recording">Gravando… solte para parar.</string>
+    <string name="coop_voice_empty">Nenhuma amostra capturada. Tente segurar o botão por mais tempo.</string>
+    <string name="coop_voice_ready">Amostra pronta para ouvir neste aparelho.</string>
+    <string name="coop_voice_capture_failed">Não foi possível usar o microfone. Confira o acesso nas configurações do Android.</string>
+    <string name="coop_voice_mic_silenced">O Android silenciou o microfone. Confira o controle de privacidade e os outros apps.</string>
+    <string name="coop_voice_playing">Reproduzindo a amostra…</string>
+    <string name="coop_voice_playback_failed">Não foi possível reproduzir a amostra. Confira a saída de áudio e tente de novo.</string>
 </resources>

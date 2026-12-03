@@ -15,4 +15,21 @@
     <string name="build_channel">Game code build</string>
     <string name="build_title">Building the game code</string>
     <string name="build_text">BOTWRecompAndroid keeps building with the screen off. Keep the phone charging.</string>
+    <string name="coop_voice_test_title">Microphone test</string>
+    <string name="coop_voice_test_description">Hold the button to record up to three seconds. Play the sample here. Use headphones to check the sound.</string>
+    <string name="coop_voice_hold">Hold to record</string>
+    <string name="coop_voice_hold_hint">Hold the button to start the test.</string>
+    <string name="coop_voice_play">Play sample</string>
+    <string name="coop_voice_permission_reason">Allow microphone access to record a local test sample.</string>
+    <string name="coop_voice_permission_denied">Microphone permission denied. You can allow it in Android Settings.</string>
+    <string name="coop_voice_route_changed">Audio route changed. Hold again to test the current microphone.</string>
+    <string name="coop_voice_interrupted">Test interrupted. Hold again to record.</string>
+    <string name="coop_voice_opening_mic">Opening microphone…</string>
+    <string name="coop_voice_recording">Recording… release to stop.</string>
+    <string name="coop_voice_empty">No sample captured. Try holding the button a little longer.</string>
+    <string name="coop_voice_ready">Sample ready to play on this device.</string>
+    <string name="coop_voice_capture_failed">Could not start microphone capture. Check Android microphone access.</string>
+    <string name="coop_voice_mic_silenced">Android silenced the microphone. Check the microphone privacy switch and other apps.</string>
+    <string name="coop_voice_playing">Playing sample…</string>
+    <string name="coop_voice_playback_failed">Could not play the sample. Check the audio output and try again.</string>
 </resources>

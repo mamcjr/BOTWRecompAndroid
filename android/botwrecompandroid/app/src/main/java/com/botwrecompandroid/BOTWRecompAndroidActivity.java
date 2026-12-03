@@ -94,6 +94,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     private static native void nativeDlcDone(int result, String detail);
     private static BOTWRecompAndroidActivity self;
     private WatchMapServer watchMap;
+    private CoopVoiceTest coopVoiceTest;
 
     @Override
     protected String[] getLibraries() {
@@ -155,6 +156,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         // for the windowed style, and keeps the bars hidden once its full screen mode is on
         setWindowStyle(true);
         watchMap = new WatchMapServer(this);
+        coopVoiceTest = new CoopVoiceTest(this);
         if (getIntent() != null && WatchMapServer.ACTION.equals(getIntent().getAction()))
             stats.post(() -> watchMap.showSettings());
     }
@@ -169,8 +171,30 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     @Override
     protected void onPause() {
         stats.removeCallbacks(report);
+        if (coopVoiceTest != null) coopVoiceTest.close();
         if (watchMap != null) watchMap.pause();
         super.onPause();
+    }
+
+    public void showCoopVoiceTest() {
+        runOnUiThread(() -> {
+            if (coopVoiceTest != null && hasWindowFocus()) coopVoiceTest.show();
+        });
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus && coopVoiceTest != null) coopVoiceTest.interrupt();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        if (requestCode == CoopVoiceTest.MICROPHONE_REQUEST) {
+            if (coopVoiceTest != null) coopVoiceTest.permissionResult();
+            return;
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, results);
     }
 
     // Battery temperature, charge and power draw, and Android's thermal state (runtime/platform/android.c).

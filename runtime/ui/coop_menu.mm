@@ -19,6 +19,9 @@
 #include <string.h>
 
 #include <SDL3/SDL.h>
+#if defined(__ANDROID__)
+#include <jni.h>
+#endif
 
 #include <algorithm>
 #include <string>
@@ -731,6 +734,24 @@ void session_leave_button(const CoopSessionStatus &st) {
     }
 }
 
+#if defined(__ANDROID__)
+void voice_test_section() {
+    opt_section("Voice chat");
+    if (opt_button("Microphone test", "Hold to record a short sample, then play it on this device.", "Open")) {
+        JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+        jobject activity = (jobject)SDL_GetAndroidActivity();
+        if (env && activity) {
+            jclass cls = env->GetObjectClass(activity);
+            jmethodID show = cls ? env->GetMethodID(cls, "showCoopVoiceTest", "()V") : nullptr;
+            if (show) env->CallVoidMethod(activity, show);
+            if (cls) env->DeleteLocalRef(cls);
+            env->DeleteLocalRef(activity);
+        }
+    }
+    opt_group_end();
+}
+#endif
+
 void room_section(void) {
     CoopSessionStatus ses;
     coop_session_status(&ses);
@@ -889,6 +910,9 @@ void coop_menu_draw(float scale, bool in_game) {
     if (on) {
         coop_menu_leave();
         room_section();
+#if defined(__ANDROID__)
+        voice_test_section();
+#endif
     } else if (coop_session_active()) {  // (in the host's world, the network not up yet)
         coop_menu_leave();
         CoopSessionStatus ses;

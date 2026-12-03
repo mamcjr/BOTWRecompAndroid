@@ -9,6 +9,8 @@
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <!-- Loopback HTTP bridge to the Zepp app on this phone (enabled by the player); co-op rooms (UDP, only while the
          player hosts or joins one; a public STUN server is asked only when an invite code is made). -->
