@@ -647,6 +647,30 @@ int main(void) {
     prof = saved_prof;
     renderer_flush();
 
+    // Sample an attachment without writing it in the draw immediately after a clear.
+    CmdRec *clear_end = (CmdRec *)(cbuf + clr->size);
+    clear_end->op = CMD_END;
+    const int clear_widths[] = {64, 32, 0};
+    for (int i = 0; i < 3; i++) {
+        reset_pass(&tr, NULL, 0xF, NULL);
+        st.tpool = &dpool;
+        st.tex[1][0] = 0x100001ull;
+        st.scissor[0][2] = clear_widths[i];
+        exec_list((uintptr_t)clr, 0);
+        uint64_t before = stat_feedback_copies;
+        resolve_feedback(&pr, 0);
+        bool copied = nfeedback == 1 && !in_pass && stat_feedback_copies == before + 1;
+        if (i == 0)
+            check("loadOp clear followed by read-only sampling takes feedback path",
+                  last_lop[0] == VK_ATTACHMENT_LOAD_OP_CLEAR && copied);
+        else if (i == 1)
+            check("scissored explicit clear followed by read-only sampling takes feedback path",
+                  last_lop[0] == VK_ATTACHMENT_LOAD_OP_LOAD && copied);
+        else
+            check("empty clear leaves read-only sampling in pass", in_pass && !nfeedback && stat_feedback_copies == before);
+        renderer_flush();
+    }
+
     backend_texture_destroyed(&tr); tr = make_tex(0x2a, 64, 64, 0x40, 0x1111); vk_tex(&tr, false); renderer_flush();
     mock_turnip = true; g_inplace_copy = -1; stat_inplace_breaks = 0; write_texel(&tr, 10, 40, 0x4444);
     reset_pass(&tr, NULL, 0xF, NULL); st.tpool = &dpool; st.tex[1][0] = 0x100001ull;
