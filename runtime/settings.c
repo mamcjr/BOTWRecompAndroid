@@ -34,6 +34,8 @@ Settings g_settings = {
     .center_world_map = false,
     .fullscreen = false,
     .volume = 1.0f,
+    .music_volume = 100,
+    .effects_volume = 100,
     .reverb = true,
     .movie_audio = true,
     .motion = true,
@@ -238,6 +240,8 @@ void settings_reset_defaults(void) {
     g_settings.antialias = d->antialias;
     g_settings.shadows = d->shadows;
     g_settings.volume = d->volume;
+    g_settings.music_volume = d->music_volume;
+    g_settings.effects_volume = d->effects_volume;
     g_settings.reverb = d->reverb;
     g_settings.movie_audio = d->movie_audio;
     g_settings.show_fps = d->show_fps;
@@ -295,6 +299,8 @@ void settings_load(void) {
         else if (!strcmp(key, "center_world_map")) g_settings.center_world_map = atoi(val) != 0;
         else if (!strcmp(key, "fullscreen")) g_settings.fullscreen = atoi(val) != 0;
         else if (!strcmp(key, "volume")) g_settings.volume = (float)atof(val);
+        else if (!strcmp(key, "music_volume")) g_settings.music_volume = atoi(val);
+        else if (!strcmp(key, "effects_volume")) g_settings.effects_volume = atoi(val);
         else if (!strcmp(key, "reverb")) g_settings.reverb = atoi(val) != 0;
         else if (!strcmp(key, "movie_audio")) g_settings.movie_audio = atoi(val) != 0;
         else if (!strcmp(key, "show_fps")) g_settings.show_fps = atoi(val) != 0;
@@ -427,6 +433,8 @@ void settings_load(void) {
     if (!aspect_key) g_settings.aspect_asked = true;  // (likewise: the aspect ratio was chosen already)
     if (g_settings.volume < 0) g_settings.volume = 0;
     if (g_settings.volume > 2) g_settings.volume = 2;
+    g_settings.music_volume = g_settings.music_volume < 0 ? 0 : g_settings.music_volume > 100 ? 100 : g_settings.music_volume;
+    g_settings.effects_volume = g_settings.effects_volume < 0 ? 0 : g_settings.effects_volume > 100 ? 100 : g_settings.effects_volume;
     LOG("[settings] loaded %s\n", SETTINGS_FILE);
 }
 
@@ -438,6 +446,7 @@ static void settings_save_locked(void) {
     fprintf(f, "center_world_map = %d\n", g_settings.center_world_map);
     fprintf(f, "fullscreen = %d\n", g_settings.fullscreen);
     fprintf(f, "volume = %.2f\n", g_settings.volume);
+    fprintf(f, "music_volume = %d\neffects_volume = %d\n", g_settings.music_volume, g_settings.effects_volume);
     fprintf(f, "reverb = %d\n", g_settings.reverb);
     fprintf(f, "movie_audio = %d\n", g_settings.movie_audio);
     fprintf(f, "show_fps = %d\n", g_settings.show_fps);

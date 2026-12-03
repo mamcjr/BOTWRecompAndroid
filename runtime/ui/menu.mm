@@ -877,6 +877,14 @@ static void tab_audio(void) {
     if (opt_slider("Volume", &pct, 0, 200, 5, 100, "%g%%",
                    "The game's volume. 100% is the game's own level; above it, louder."))
         g_settings.volume = pct / 100.0f;
+    float music = (float)g_settings.music_volume;
+    if (opt_slider("Music", &music, 0, 100, 5, 100, "%g%%",
+                   "Background music. Applies when the game restarts."))
+        g_settings.music_volume = (int)music;
+    float effects = (float)g_settings.effects_volume;
+    if (opt_slider("Sound effects", &effects, 0, 100, 5, 100, "%g%%",
+                   "Interface, footsteps, combat and ambient sounds. Applies when the game restarts."))
+        g_settings.effects_volume = (int)effects;
     opt_toggle("Reverb", &g_settings.reverb, true,
                "The game's reverb effect (echo in caves and big rooms).");
     opt_toggle("Movie audio", &g_settings.movie_audio, true,

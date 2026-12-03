@@ -2,6 +2,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -17,6 +18,7 @@
 #include "../coop_overlay.h"
 #include "../coop_session.h"
 #include "../platform.h"
+#include "../settings.h"
 
 #define COOP_OVERLAY_DIR "coop/overlay"  // (relative to the version folder, the data root)
 bool rt_coop_wanted(void);          // (coop.c: co-op asked for in this run)
@@ -87,6 +89,7 @@ typedef struct { uint64_t off, size; char *path; uint32_t meta; } RomFile;
 // image this thread works on (rom_index and the reads set it); the names below are its fields.
 typedef struct {
     Patch patches_[8];
+    Patch audio_groups;
     int npatches_;
     Overlay *ov_;
     int ov_n_, ov_cap_;
@@ -115,6 +118,8 @@ static __thread RomImage *R = &img_game;
 static void image_reset(RomImage *img) {
     RomImage *was = R;
     R = img;
+    free(R->audio_groups.data);
+    R->audio_groups = (Patch){0};
     for (int i = 0; i < ov_n; i++) {
         if (ov[i].fd >= 0) close(ov[i].fd);
         free(ov[i].path);
@@ -428,6 +433,9 @@ static void add_new_files(int fd, const uint64_t *h, const uint8_t *dmeta, uint6
     LOG("[fs] mods: %d new romfs files%s\n", added, new_dirs ? " (and new directories)" : "");
 }
 
+static ssize_t romfs_read(int fd, uint8_t *dst, uint64_t size, uint64_t off);
+#include "audio_groups.inc"
+
 static void rom_index(int fd) {
     uint64_t h[10];
     if (img_pread(fd, h, sizeof h, 0) != (ssize_t)sizeof h) return;
@@ -512,10 +520,11 @@ static void rom_index(int fd) {
     free(fmeta);
     LOG("[fs] %s index: %d files\n", R->dlc ? "the DLC's romfs" : "romfs", rom_nfiles);
     mods_select_dlc(false);
+    if (!R->dlc) audio_group_prepare(fd);
 }
 
 // Virtual RomFS image read: original bytes, with the patched file table and appended replacement files.
-static ssize_t romfs_read(int fd, uint8_t *dst, uint64_t size, uint64_t off) {
+static ssize_t romfs_read_base(int fd, uint8_t *dst, uint64_t size, uint64_t off) {
     if (!ov_n) return img_pread(fd, dst, size, (off_t)off);
     uint64_t done = 0;
     while (done < size) {
@@ -552,6 +561,17 @@ static ssize_t romfs_read(int fd, uint8_t *dst, uint64_t size, uint64_t off) {
         done += n;
     }
     return (ssize_t)done;
+}
+
+static ssize_t romfs_read(int fd, uint8_t *dst, uint64_t size, uint64_t off) {
+    ssize_t n = romfs_read_base(fd, dst, size, off);
+    const Patch *patch = &R->audio_groups;
+    if (n > 0 && patch->data) {
+        uint64_t start = off > patch->off ? off : patch->off;
+        uint64_t end = off + (uint64_t)n < patch->off + patch->size ? off + (uint64_t)n : patch->off + patch->size;
+        if (start < end) memcpy(dst + (start - off), patch->data + (start - patch->off), end - start);
+    }
+    return n;
 }
 
 // Path of the RomFS file containing image offset `off` (NULL if none).

@@ -1460,3 +1460,12 @@
  "O volume da voz dos outros jogadores do co-op."},
 {"Voice requires a room code.",
  "A voz precisa de um código de sala."},
+
+{"Music",
+ "Música"},
+{"Sound effects",
+ "Efeitos sonoros"},
+{"Background music. Applies when the game restarts.",
+ "Trilha sonora. Entra em vigor ao reiniciar o jogo."},
+{"Interface, footsteps, combat and ambient sounds. Applies when the game restarts.",
+ "Interface, passos, combate e sons do ambiente. Entra em vigor ao reiniciar o jogo."},

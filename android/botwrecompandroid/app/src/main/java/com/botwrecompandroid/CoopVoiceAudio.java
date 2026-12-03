@@ -7,6 +7,8 @@ import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.AudioTrack;
 import android.media.MediaRecorder;
+import android.media.audiofx.NoiseSuppressor;
+import android.util.Log;
 import android.os.SystemClock;
 
 import java.nio.ByteBuffer;
@@ -81,8 +83,34 @@ final class CoopVoiceAudio {
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build();
     }
 
+    static NoiseSuppressor enableNoiseSuppression(AudioRecord input) {
+        NoiseSuppressor suppressor = null;
+        try {
+            if (NoiseSuppressor.isAvailable()) suppressor = NoiseSuppressor.create(input.getAudioSessionId());
+            boolean enabled = suppressor != null && suppressor.getEnabled();
+            if (!enabled && suppressor != null && suppressor.hasControl()) {
+                suppressor.setEnabled(true);
+                enabled = suppressor.getEnabled();
+            }
+            Log.i("BOTWCoopVoice", enabled ? "Android microphone noise suppression enabled"
+                    : "Android microphone noise suppression unavailable");
+            return suppressor;
+        } catch (RuntimeException failure) {
+            releaseNoiseSuppression(suppressor);
+            Log.w("BOTWCoopVoice", "Android microphone noise suppression unavailable", failure);
+            return null;
+        }
+    }
+
+    static void releaseNoiseSuppression(NoiseSuppressor suppressor) {
+        if (suppressor != null) {
+            try { suppressor.release(); } catch (RuntimeException ignored) {}
+        }
+    }
+
     private void record(int epoch, boolean continuous) {
         AudioRecord input = null;
+        NoiseSuppressor suppressor = null;
         long codec = 0;
         short[] pcm = new short[FRAME];
         byte[] encoded = new byte[MAX_ENCODED];
@@ -105,6 +133,7 @@ final class CoopVoiceAudio {
                     .setAudioFormat(format(AudioFormat.CHANNEL_IN_MONO))
                     .setBufferSizeInBytes(Math.max(minimum, FRAME * 4)).build();
             if (captureEpoch.get() != epoch || !room.canTalk()) return;
+            suppressor = enableNoiseSuppression(input);
             input.registerAudioRecordingCallback(Runnable::run, callback);
             input.startRecording();
             if (input.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) throw new IllegalStateException();
@@ -134,6 +163,7 @@ final class CoopVoiceAudio {
             if (captureEpoch.get() == epoch) room.audioError(true);
         } finally {
             talking = false;
+            releaseNoiseSuppression(suppressor);
             if (input != null) {
                 try { input.unregisterAudioRecordingCallback(callback); } catch (RuntimeException ignored) {}
                 try { input.stop(); } catch (RuntimeException ignored) {}

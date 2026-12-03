@@ -12,6 +12,7 @@ import android.media.AudioRecord;
 import android.media.AudioRecordingConfiguration;
 import android.media.AudioTrack;
 import android.media.MediaRecorder;
+import android.media.audiofx.NoiseSuppressor;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -198,6 +199,7 @@ final class CoopVoiceTest {
         int length = 0;
         int result = R.string.coop_voice_empty;
         AudioRecord input = null;
+        NoiseSuppressor suppressor = null;
         AudioManager.AudioRecordingCallback callback = new AudioManager.AudioRecordingCallback() {
             @Override public void onRecordingConfigChanged(List<AudioRecordingConfiguration> configs) {
                 for (AudioRecordingConfiguration config : configs)
@@ -217,6 +219,7 @@ final class CoopVoiceTest {
                             .setChannelMask(AudioFormat.CHANNEL_IN_MONO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
                     .setBufferSizeInBytes(Math.max(minimum, FRAME * 4)).build();
             if (generation != token || !held) return;
+            suppressor = CoopVoiceAudio.enableNoiseSuppression(input);
             input.registerAudioRecordingCallback(ui::post, callback);
             input.startRecording();
             if (input.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) throw new IllegalStateException();
@@ -248,6 +251,7 @@ final class CoopVoiceTest {
         } catch (RuntimeException failure) {
             result = R.string.coop_voice_capture_failed;
         } finally {
+            CoopVoiceAudio.releaseNoiseSuppression(suppressor);
             if (input != null) {
                 try { input.unregisterAudioRecordingCallback(callback); } catch (RuntimeException ignored) {}
                 try {

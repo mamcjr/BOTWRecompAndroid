@@ -39,6 +39,8 @@ typedef struct {
     bool shadows;        // the game's shadows drawn (off: their draws skipped - a flatter picture, a little less GPU
                          // work; vulkan/exec.c)
     float volume;        // master volume, 1 = 100%
+    int music_volume;    // percent of the game's music group volume at boot
+    int effects_volume;  // percent of the game's effects group volume at boot
     bool reverb;         // room reverb effect
     bool movie_audio;
     bool show_fps;
