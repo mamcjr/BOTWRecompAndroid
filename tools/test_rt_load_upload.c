@@ -52,7 +52,8 @@ static uint32_t mock_mali_calls = 0;
 bool vk_driver_is_mali(void) { mock_mali_calls++; return g_vk.props.vendorID == 0x13B5; }
 bool vk_turnip_path_on(int s) { (void)s; return mock_turnip; }
 bool vk_turnip_heap_on(int s) { (void)s; return false; }
-bool vk_async_on(void) { return false; }
+static bool mock_async;
+bool vk_async_on(void) { return mock_async; }
 void vk_async_drain(void) {}
 uint64_t vk_async_frame_work_ns(void) { return 0; }
 uint64_t vk_async_frame_cpu_ns(void) { return 0; }
@@ -130,7 +131,8 @@ int g_game_version = 0x190;
 volatile int g_debug_frame_request = 0;
 VkShaderModule vk_builtin_shader(const char *name) { (void)name; return VK_NULL_HANDLE; }
 uint64_t plat_now_ns(void) { return 0; }
-uint64_t SDL_GetTicksNS(void) { return 0; }
+static uint64_t mock_ticks_ns;
+uint64_t SDL_GetTicksNS(void) { return mock_ticks_ns; }
 void SDL_DelayPrecise(uint64_t ns) { (void)ns; }
 int SDL_GetNumLogicalCPUCores(void) { return 4; }
 bool SDL_GetWindowSizeInPixels(SDL_Window *w, int *pw, int *ph) { (void)w; if (pw) *pw = 1280; if (ph) *ph = 720; return true; }
@@ -540,7 +542,7 @@ int main(void) {
 
     // 1. Core #296: 64x64 linear R16G16B16A16_UNORM write-back RT drawn along 3 rows with LOAD_OP_LOAD.
     stat_b2i = 0; NvnTexture t1 = make_tex(0x2a, 64, 64, 0x40, 0x24cb);
-    reset_pass(&t1, NULL, 0xF, NULL); begin_pass(); sim_draw_rows(0, 3, 0x24cd); vk_end_pass(); renderer_flush();
+    reset_pass(&t1, NULL, 0xF, NULL); begin_pass(); sim_draw_rows(0, 3, 0x24cd); vk_end_pass(VK_PASS_END_SUBMIT); renderer_flush();
     int nz = 0; for (uint32_t y = 0; y < 64; y++) for (uint32_t x = 0; x < 64; x++) if (read_texel0(&t1, x, y)) nz++;
     check("#296 partial LOAD_OP_LOAD writeback preserves untouched CPU texels",
           last_lop[0] == VK_ATTACHMENT_LOAD_OP_LOAD && stat_b2i == 1 && read_texel0(&t1, 10, 1) == 0x24cd && read_texel0(&t1, 10, 40) == 0x24cb && nz == 4096);
@@ -549,19 +551,19 @@ int main(void) {
     _Alignas(CmdRec) uint8_t cbuf[sizeof(CmdRec) + 16 + sizeof(CmdRec)] = {0};
     CmdRec *clr = (CmdRec *)cbuf; clr->op = CMD_CLEAR_COLOR; clr->size = (uint32_t)(sizeof(CmdRec) + 16); clr->x[2] = 0xF;
     stat_b2i = 0; NvnTexture t2 = make_tex(0x2a, 64, 64, 0x40, 0x24cb);
-    reset_pass(&t2, NULL, 0xF, clr); begin_pass(); sim_draw_rows(0, 3, 0x24cd); vk_end_pass(); renderer_flush();
+    reset_pass(&t2, NULL, 0xF, clr); begin_pass(); sim_draw_rows(0, 3, 0x24cd); vk_end_pass(VK_PASS_END_SUBMIT); renderer_flush();
     check("whole-target LOAD_OP_CLEAR skips upload", last_lop[0] == VK_ATTACHMENT_LOAD_OP_CLEAR && !stat_b2i && read_texel0(&t2, 10, 40) == 0);
     NvnTexture t3a = make_tex(0x2a, 128, 128, 0x40, 0x24cb), t3b = make_tex(0x2a, 64, 64, 0x40, 0x24cb); renderer_mark_gpu_owned(&t3b);
-    stat_b2i = 0; reset_pass(&t3a, &t3b, 0xFF, clr); begin_pass(); vk_end_pass(); renderer_flush();
+    stat_b2i = 0; reset_pass(&t3a, &t3b, 0xFF, clr); begin_pass(); vk_end_pass(VK_PASS_END_SUBMIT); renderer_flush();
     check("partial-area MRT clear still uploads larger write-back attachment", last_lop[0] == VK_ATTACHMENT_LOAD_OP_CLEAR && stat_b2i == 1 && read_texel0(&t3a, 100, 100) == 0x24cb);
 
     // 3. Already gpu_owned target adds 0 uploads and 0 extra pass barriers; duplicate slot + tex_discard skip on RT.
     stat_b2i = stat_bar = stat_up_bar = 0; write_texel(&t1, 10, 40, 0x1111);
-    reset_pass(&t1, NULL, 0xF, NULL); begin_pass(); vk_end_pass(); int pb = stat_bar, ub = stat_up_bar; renderer_flush();
+    reset_pass(&t1, NULL, 0xF, NULL); begin_pass(); vk_end_pass(VK_PASS_END_SUBMIT); int pb = stat_bar, ub = stat_up_bar; renderer_flush();
     check("gpu_owned target skips re-upload and extra barriers", !stat_b2i && !ub && pb == 3 && read_texel0(&t1, 10, 40) == 0x24cb);
     stat_b2i = 0; NvnTexture t5d = make_tex(0x2a, 64, 64, 0x40, 0x24cb), t5b = make_tex(0x2a, 128, 128, 0x0, 0x24cb);
-    reset_pass(&t5d, &t5d, 0xF0, NULL); begin_pass(); sim_draw_rows(0, 2, 0x24cd); vk_end_pass(); renderer_flush();
-    reset_pass(&t5b, NULL, 0xF, NULL); begin_pass(); sim_draw_rows(0, 2, 0x24cd); vk_end_pass(); renderer_flush();
+    reset_pass(&t5d, &t5d, 0xF0, NULL); begin_pass(); sim_draw_rows(0, 2, 0x24cd); vk_end_pass(VK_PASS_END_SUBMIT); renderer_flush();
+    reset_pass(&t5b, NULL, 0xF, NULL); begin_pass(); sim_draw_rows(0, 2, 0x24cd); vk_end_pass(VK_PASS_END_SUBMIT); renderer_flush();
     check("duplicate slot uploads once and tex_discard skips RT guest pages",
           stat_b2i == 2 && !((TexBackend *)t5b.backend)->discarded && read_texel0(&t5d, 5, 40) == 0x24cb && read_texel0(&t5b, 64, 64) == 0x24cb);
 
@@ -571,7 +573,7 @@ int main(void) {
         NvnTexture t = make_tex(0x2a, 64, 64, 0x40, 0x1111); uint16_t v1_seen = 0;
         stat_b2i = stat_in_up = stat_in_main = stat_sc_bar = 0;
         vk_tex(&t, false); sim_sample(&t, 10, 40, &v1_seen); write_texel(&t, 10, 40, 0x2222);
-        reset_pass(&t, NULL, 0xF, NULL); begin_pass(); sim_draw_rows(0, 2, 0x3333); vk_end_pass(); renderer_flush();
+        reset_pass(&t, NULL, 0xF, NULL); begin_pass(); sim_draw_rows(0, 2, 0x3333); vk_end_pass(VK_PASS_END_SUBMIT); renderer_flush();
         check(pt ? "intra-submission s->main upload (page tracking on)" : "intra-submission s->main upload (page tracking off)",
               v1_seen == 0x1111 && stat_in_up == 1 && stat_in_main == 1 && stat_sc_bar == 2 && read_texel0(&t, 10, 40) == 0x2222);
     }
@@ -581,10 +583,10 @@ int main(void) {
     s_frame_counter = 400;
     NvnTexture ts = make_tex(0x06, 64, 64, 0x0, 0x1111); vk_tex(&ts, false); renderer_flush();
     while (((++s_frame_counter + ((uintptr_t)ts.backend >> 6)) & 7) == 0) {}
-    write_texel(&ts, 1, 0, 0x5555); reset_pass(&ts, NULL, 0xF, NULL); begin_pass(); sim_draw_rows(63, 1, 0x6666); vk_end_pass(); renderer_flush();
+    write_texel(&ts, 1, 0, 0x5555); reset_pass(&ts, NULL, 0xF, NULL); begin_pass(); sim_draw_rows(63, 1, 0x6666); vk_end_pass(VK_PASS_END_SUBMIT); renderer_flush();
     check("stagger-skipped CPU mutation syncs before gpu_owned", read_texel0(&ts, 1, 0) == 0x5555 && read_texel0(&ts, 0, 0) == 0x1111 && read_texel0(&ts, 0, 63) == 0x6666);
     NvnTexture tu = make_tex(0x2a, 64, 64, 0x40, 0x24cb); vk_tex(&tu, false); renderer_flush();
-    stat_b2i = stat_up_bar = stat_sc_bar = 0; reset_pass(&tu, NULL, 0xF, NULL); begin_pass(); vk_end_pass(); renderer_flush();
+    stat_b2i = stat_up_bar = stat_sc_bar = 0; reset_pass(&tu, NULL, 0xF, NULL); begin_pass(); vk_end_pass(VK_PASS_END_SUBMIT); renderer_flush();
     check("unchanged uploaded=1 -> gpu_owned adds 0 uploads and 0 barriers", !stat_b2i && !stat_up_bar && !stat_sc_bar && ((TexBackend *)tu.backend)->gpu_owned);
 
     // 6. Open-pass resolve_feedback + Turnip in-place feedback + destroy pointer cleanup.
@@ -597,21 +599,64 @@ int main(void) {
     ShaderInfo vs = {.stage = STAGE_VERTEX}, fs = {.stage = STAGE_FRAGMENT, .ntex = 1, .tex = {[0] = {.handle_offset = 0x20, .type = TEXTYPE_2D}}};
     Prog pr = {.vi = &vs, .fi = &fs, .fs_out_mask = 0xF};
     reset_pass(&tr, NULL, 0xF, NULL); st.tpool = &dpool; st.tex[1][0] = 0x100001ull; nfeedback = stat_in_main = stat_sc_bar = 0;
-    resolve_feedback(&pr, 1); begin_pass(); sim_draw_rows(0, 2, 0x3333); vk_end_pass(); renderer_flush();
+    resolve_feedback(&pr, 1); begin_pass(); sim_draw_rows(0, 2, 0x3333); vk_end_pass(VK_PASS_END_SUBMIT); renderer_flush();
     MockImg *sn0 = nfeedback == 1 && feedback_snap[0] ? find_img(feedback_snap[0]->image) : NULL; uint16_t s_texel = 0;
     if (sn0) memcpy(&s_texel, sn0->px + ((size_t)40 * sn0->w + 10) * sn0->bpb, 2);
     check("open-pass resolve_feedback ends P0 before s->main copy and snapshots V2", stat_in_main == 1 && stat_sc_bar == 2 && s_texel == 0x2222);
+
+    // Use an already-owned target to isolate snapshot diagnostics from upload-induced pass endings.
+    reset_pass(&tr, NULL, 0xF, NULL); st.tpool = &dpool; st.tex[1][0] = 0x100001ull;
+    begin_pass();
+    snapshots_invalidate(&tr);
+    int saved_prof = prof;
+    prof = 1;
+    memset(prof_pass_ends, 0, sizeof prof_pass_ends);
+    prof_feedback_closed = prof_feedback_copy_commands = 0;
+    uint64_t copies_before = stat_feedback_copies;
+    resolve_feedback(&pr, 1);
+    check("refresh with an open pass counts one feedback end and one copy command",
+          !in_pass && prof_pass_ends[VK_PASS_END_FEEDBACK] == 1 && prof_feedback_closed == 0 &&
+          stat_feedback_copies == copies_before + 1 && prof_feedback_copy_commands == 1);
+
+    resolve_feedback(&pr, 1);
+    check("reused snapshot records no additional end or copy",
+          nfeedback == 1 && prof_pass_ends[VK_PASS_END_FEEDBACK] == 1 && prof_feedback_closed == 0 &&
+          stat_feedback_copies == copies_before + 1 && prof_feedback_copy_commands == 1);
+
+    snapshots_invalidate(&tr);
+    resolve_feedback(&pr, 1);
+    check("refresh outside a pass counts only the copy",
+          prof_pass_ends[VK_PASS_END_FEEDBACK] == 1 && prof_feedback_closed == 1 &&
+          stat_feedback_copies == copies_before + 2 && prof_feedback_copy_commands == 2);
+
+    begin_pass();
+    mock_async = true;
+    long saved_split_us = pass_split_us;
+    pass_split_us = 1;
+    last_submit_ns = 1;
+    mock_ticks_ns = 2000;
+    for (int i = 0; i < 32; i++) split_long_pass();
+    uint64_t total_ends = 0;
+    for (int i = 0; i < VK_PASS_END_COUNT; i++) total_ends += prof_pass_ends[i];
+    check("timed submission records one timed end and no ordinary submit end",
+          !in_pass && prof_pass_ends[VK_PASS_END_TIMED_SPLIT] == 1 &&
+          prof_pass_ends[VK_PASS_END_SUBMIT] == 0 && total_ends == 2);
+    mock_async = false;
+    mock_ticks_ns = last_submit_ns = 0;
+    pass_split_us = saved_split_us;
+    prof = saved_prof;
+    renderer_flush();
 
     backend_texture_destroyed(&tr); tr = make_tex(0x2a, 64, 64, 0x40, 0x1111); vk_tex(&tr, false); renderer_flush();
     mock_turnip = true; g_inplace_copy = -1; stat_inplace_breaks = 0; write_texel(&tr, 10, 40, 0x4444);
     reset_pass(&tr, NULL, 0xF, NULL); st.tpool = &dpool; st.tex[1][0] = 0x100001ull;
     resolve_feedback(&pr, 1); snapshots_mark_fb_dirty(&tr); begin_pass(); ninplace = 0; sim_draw_rows(0, 2, 0x3333);
-    pass_written |= 1; st.rt_dirty = false; resolve_feedback(&pr, 1); vk_end_pass(); renderer_flush();
+    pass_written |= 1; st.rt_dirty = false; resolve_feedback(&pr, 1); vk_end_pass(VK_PASS_END_SUBMIT); renderer_flush();
     bool ok_ip = !stat_inplace_breaks && !st.rt_dirty && read_texel0(&tr, 10, 40) == 0x4444;
     mock_turnip = false; g_inplace_copy = -1; backend_texture_destroyed(&tr); tr = make_tex(0x2a, 64, 64, 0x40, 0x5555);
     vk_tex(&tr, false); renderer_flush(); uint64_t fb0 = stat_feedback_copies;
     reset_pass(&tr, NULL, 0xF, NULL); st.tpool = &dpool; st.tex[1][0] = 0x100001ull;
-    resolve_feedback(&pr, 1); begin_pass(); vk_end_pass(); renderer_flush();
+    resolve_feedback(&pr, 1); begin_pass(); vk_end_pass(VK_PASS_END_SUBMIT); renderer_flush();
     check("Turnip in-place feedback keeps snap_ok & destroy clears dead snapshot pointers", ok_ip && stat_feedback_copies == fb0 + 1);
 
     // 6b. Mali (vendorID 0x13B5) in-place feedback on Automatic (-1, #549 / 9f46f29) and on "On",
@@ -623,7 +668,7 @@ int main(void) {
 
     // Mali Automatic (-1) reads in place since #549 (exec.c: vk_driver_is_mali && setting != 0).
     reset_pass(&tr, NULL, 0xF, NULL); st.tpool = &dpool; st.tex[1][0] = 0x100001ull;
-    resolve_feedback(&pr, 1); vk_end_pass(); renderer_flush();
+    resolve_feedback(&pr, 1); vk_end_pass(VK_PASS_END_SUBMIT); renderer_flush();
     bool ok_mali_auto_copy = g_inplace_copy == 0 && stat_feedback_copies == fb_mali0;
 
     // Explicit Settings "On" (inplace_reads = 1) enables in-place reads on Mali + mid-pass break on barrier.
@@ -636,23 +681,23 @@ int main(void) {
     snapshots_flush_fb_dirty("barrier");
     resolve_feedback(&pr, 1);
     bool ok_mali_break = stat_inplace_breaks == 1 && st.rt_dirty && stat_feedback_copies == fb_mali0;
-    vk_end_pass(); renderer_flush();
+    vk_end_pass(VK_PASS_END_SUBMIT); renderer_flush();
 
     snapshots_invalidate(&tr);
     g_settings.inplace_reads = 0; g_inplace_copy = -1;  // explicit setting=0 forces copies on Mali
     reset_pass(&tr, NULL, 0xF, NULL); st.tpool = &dpool; st.tex[1][0] = 0x100001ull;
-    resolve_feedback(&pr, 1); vk_end_pass(); renderer_flush();
+    resolve_feedback(&pr, 1); vk_end_pass(VK_PASS_END_SUBMIT); renderer_flush();
     bool ok_set_off = g_inplace_copy == 1 && stat_feedback_copies == fb_mali0 + 1;
 
     setenv("LARECOMP_FEEDBACK_INPLACE", "1", 1); g_inplace_copy = -1;  // LARECOMP_FEEDBACK_INPLACE=1 overrides setting=0
     reset_pass(&tr, NULL, 0xF, NULL); st.tpool = &dpool; st.tex[1][0] = 0x100001ull;
-    resolve_feedback(&pr, 1); vk_end_pass(); renderer_flush();
+    resolve_feedback(&pr, 1); vk_end_pass(VK_PASS_END_SUBMIT); renderer_flush();
     bool ok_fi_on = g_inplace_copy == 0 && stat_feedback_copies == fb_mali0 + 1;
 
     snapshots_invalidate(&tr);
     setenv("LARECOMP_FEEDBACK_INPLACE", "0", 1); g_settings.inplace_reads = 1; g_inplace_copy = -1;
     reset_pass(&tr, NULL, 0xF, NULL); st.tpool = &dpool; st.tex[1][0] = 0x100001ull;
-    resolve_feedback(&pr, 1); vk_end_pass(); renderer_flush();
+    resolve_feedback(&pr, 1); vk_end_pass(VK_PASS_END_SUBMIT); renderer_flush();
     bool ok_fi_off = g_inplace_copy == 1 && stat_feedback_copies == fb_mali0 + 2;
 
     // LARECOMP_FEEDBACK_COPY=1 takes precedence over LARECOMP_FEEDBACK_INPLACE=1 and settings=1.
@@ -660,7 +705,7 @@ int main(void) {
     setenv("LARECOMP_FEEDBACK_COPY", "1", 1); setenv("LARECOMP_FEEDBACK_INPLACE", "1", 1);
     g_settings.inplace_reads = 1; g_inplace_copy = -1;
     reset_pass(&tr, NULL, 0xF, NULL); st.tpool = &dpool; st.tex[1][0] = 0x100001ull;
-    resolve_feedback(&pr, 1); vk_end_pass(); renderer_flush();
+    resolve_feedback(&pr, 1); vk_end_pass(VK_PASS_END_SUBMIT); renderer_flush();
     bool ok_fb_copy_prec = g_inplace_copy == 1 && stat_feedback_copies == fb_mali0 + 3;
     unsetenv("LARECOMP_FEEDBACK_COPY"); unsetenv("LARECOMP_FEEDBACK_INPLACE");
 
@@ -668,7 +713,7 @@ int main(void) {
     snapshots_invalidate(&tr);
     g_vk.props.vendorID = 0x5143; g_settings.inplace_reads = 1; g_inplace_copy = -1;
     reset_pass(&tr, NULL, 0xF, NULL); st.tpool = &dpool; st.tex[1][0] = 0x100001ull;
-    resolve_feedback(&pr, 1); vk_end_pass(); renderer_flush();
+    resolve_feedback(&pr, 1); vk_end_pass(VK_PASS_END_SUBMIT); renderer_flush();
     bool ok_non_mali_off = g_inplace_copy == 1 && stat_feedback_copies == fb_mali0 + 4;
 
     // Empty LARECOMP_FEEDBACK_INPLACE="" does not block settings (-1 and 1 both in place on Mali).
@@ -676,11 +721,11 @@ int main(void) {
     g_vk.props.vendorID = 0x13B5; setenv("LARECOMP_FEEDBACK_INPLACE", "", 1);
     g_settings.inplace_reads = -1; g_inplace_copy = -1;
     reset_pass(&tr, NULL, 0xF, NULL); st.tpool = &dpool; st.tex[1][0] = 0x100001ull;
-    resolve_feedback(&pr, 1); vk_end_pass(); renderer_flush();
+    resolve_feedback(&pr, 1); vk_end_pass(VK_PASS_END_SUBMIT); renderer_flush();
     bool ok_empty_auto = g_inplace_copy == 0 && stat_feedback_copies == fb_mali0 + 4;
     g_settings.inplace_reads = 1; g_inplace_copy = -1;
     reset_pass(&tr, NULL, 0xF, NULL); st.tpool = &dpool; st.tex[1][0] = 0x100001ull;
-    resolve_feedback(&pr, 1); vk_end_pass(); renderer_flush();
+    resolve_feedback(&pr, 1); vk_end_pass(VK_PASS_END_SUBMIT); renderer_flush();
     bool ok_empty_on = g_inplace_copy == 0 && stat_feedback_copies == fb_mali0 + 4;
     unsetenv("LARECOMP_FEEDBACK_INPLACE");
 
@@ -689,7 +734,7 @@ int main(void) {
     g_vk.props.vendorID = 0x13B5; g_settings.inplace_reads = 1; g_inplace_copy = -1;
     setenv("LARECOMP_AB", "1:copy", 1); ab_n = -1; s_frame_counter = 1;
     reset_pass(&tr, NULL, 0xF, NULL); st.tpool = &dpool; st.tex[1][0] = 0x100001ull;
-    resolve_feedback(&pr, 1); vk_end_pass(); renderer_flush();
+    resolve_feedback(&pr, 1); vk_end_pass(VK_PASS_END_SUBMIT); renderer_flush();
     bool ok_ab_copy = g_inplace_copy == 0 && stat_feedback_copies == fb_mali0 + 5;
     unsetenv("LARECOMP_AB"); ab_n = -1; s_frame_counter = 500;
 

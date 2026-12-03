@@ -96,7 +96,24 @@ uint64_t vk_pending_seq(void);        // number the pending submission will get
 uint64_t vk_completed_seq(void);
 void vk_wait_seq(uint64_t seq);
 void vk_full_barrier(VkCommandBuffer cb);
-void vk_end_pass(void);
+typedef enum {
+    VK_PASS_END_SUBMIT,
+    VK_PASS_END_TIMED_SPLIT,
+    VK_PASS_END_PRESENT,
+    VK_PASS_END_RECONFIGURE,
+    VK_PASS_END_FEEDBACK,
+    VK_PASS_END_ALIAS,
+    VK_PASS_END_BUFFER,
+    VK_PASS_END_DISPATCH,
+    VK_PASS_END_UPLOAD,
+    VK_PASS_END_READBACK,
+    VK_PASS_END_COPY,
+    VK_PASS_END_CLEAR,
+    VK_PASS_END_UPSCALE,
+    VK_PASS_END_DEBUG,
+    VK_PASS_END_COUNT
+} VkPassEndReason;
+void vk_end_pass(VkPassEndReason reason);
 void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra);  // submit + one more cb (present)
 
 // Transient GPU-visible memory that lives until the submission it was allocated for completes.

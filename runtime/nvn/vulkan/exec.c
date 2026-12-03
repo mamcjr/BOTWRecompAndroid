@@ -77,8 +77,26 @@ static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) neve
 #ifdef __ANDROID__
 uint64_t vk_cum_wait_ns(void) { return cum_wait; }  // (the performance overlay: time spent waiting on the GPU)
 #endif
-static uint32_t prof_dirty[4];  // (LARECOMP_VK_PROF) passes restarted: in-place read, feedback copy, unbound slot, other targets
-static uint32_t prof_end_line[4096];  // passes ended, by the exec.c line that ended them (0: submit / present)
+// Pass invalidations can precede the actual end of a pass.
+static uint32_t prof_dirty[3];  // in-place read, unbound slot, other targets
+static uint32_t prof_pass_ends[VK_PASS_END_COUNT];
+static uint64_t prof_feedback_closed, prof_feedback_copy_commands;
+static const char *const pass_end_names[VK_PASS_END_COUNT] = {
+    [VK_PASS_END_SUBMIT] = "submit",
+    [VK_PASS_END_TIMED_SPLIT] = "timed-split",
+    [VK_PASS_END_PRESENT] = "present",
+    [VK_PASS_END_RECONFIGURE] = "reconfigure",
+    [VK_PASS_END_FEEDBACK] = "feedback",
+    [VK_PASS_END_ALIAS] = "alias",
+    [VK_PASS_END_BUFFER] = "buffer",
+    [VK_PASS_END_DISPATCH] = "dispatch",
+    [VK_PASS_END_UPLOAD] = "upload",
+    [VK_PASS_END_READBACK] = "readback",
+    [VK_PASS_END_COPY] = "copy",
+    [VK_PASS_END_CLEAR] = "clear",
+    [VK_PASS_END_UPSCALE] = "upscale",
+    [VK_PASS_END_DEBUG] = "debug",
+};
 uint64_t prof_views_created;  // textures.c vk_image_view cache misses
 uint64_t prof_up_ns = ~0ull;  // textures.c upload checks (~0: profiling off)
 uint64_t prof_up_cum;  // (the same, never reset)
@@ -1068,9 +1086,8 @@ static bool dchain;              // the last GPU work recorded was a dispatch; s
 static VkCommandBuffer dchain_cb;
 static bool dchain_after;        // that dispatch's barrier after it is still owed
 
-void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra) {
-    (void)extra;
-    vk_end_pass();
+static void submit_pending(VkSemaphore wait, VkSemaphore signal, VkPassEndReason reason) {
+    vk_end_pass(reason);
     Sub *s = sub();
     if (!s->main_begun && !s->upload_begun && !wait && !signal) return;
     VkCommandBufferSubmitInfo cbs[2];
@@ -1161,6 +1178,11 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     vk_collect_dead();
     pipe_evict();
     prog_evict();
+}
+
+void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra) {
+    (void)extra;
+    submit_pending(wait, signal, VK_PASS_END_SUBMIT);
 }
 
 void renderer_submit(void) { vk_submit_extra(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE); }
@@ -2004,8 +2026,8 @@ const char *renderer_stats(void) {
                  (unsigned long long)prof_tex_checks, (unsigned long long)prof_tex_samples, (unsigned long long)prof_tex_full,
                  prof_tex_full_bytes / 1048576.0, (unsigned long long)prof_tex_dyn);
         n = strlen(stats_text);
-        snprintf(stats_text + n, sizeof stats_text - n, " | restarts: in-place %u feedback %u unbound %u targets %u",
-                 prof_dirty[0], prof_dirty[1], prof_dirty[2], prof_dirty[3]);
+        snprintf(stats_text + n, sizeof stats_text - n, " | pass invalidations: in-place %u unbound %u targets %u",
+                 prof_dirty[0], prof_dirty[1], prof_dirty[2]);
         {
             extern uint64_t g_tex_drain_ns, g_tex_drains;  // (objects.c register_texture, LARECOMP_SLOT_DRAIN=1)
             n = strlen(stats_text);
@@ -2015,10 +2037,18 @@ const char *renderer_stats(void) {
         }
         memset(prof_dirty, 0, sizeof prof_dirty);
         n = strlen(stats_text);
-        snprintf(stats_text + n, sizeof stats_text - n, " | pass ends:");
-        for (int l = 0; l < 4096; l++)
-            if (prof_end_line[l] > 20) { n = strlen(stats_text); snprintf(stats_text + n, sizeof stats_text - n, " %d:%u", l, prof_end_line[l]); }
-        memset(prof_end_line, 0, sizeof prof_end_line);
+        uint64_t pass_end_total = 0;
+        for (int i = 0; i < VK_PASS_END_COUNT; i++) pass_end_total += prof_pass_ends[i];
+        snprintf(stats_text + n, sizeof stats_text - n, " | pass ends total=%llu", (unsigned long long)pass_end_total);
+        for (int i = 0; i < VK_PASS_END_COUNT; i++) {
+            n = strlen(stats_text);
+            snprintf(stats_text + n, sizeof stats_text - n, " %s=%u", pass_end_names[i], prof_pass_ends[i]);
+        }
+        memset(prof_pass_ends, 0, sizeof prof_pass_ends);
+        n = strlen(stats_text);
+        snprintf(stats_text + n, sizeof stats_text - n, " | feedback closed=%llu copy-commands=%llu",
+                 (unsigned long long)prof_feedback_closed, (unsigned long long)prof_feedback_copy_commands);
+        prof_feedback_closed = prof_feedback_copy_commands = 0;
         n = strlen(stats_text);
         snprintf(stats_text + n, sizeof stats_text - n, " | views created %llu | counters gpu %llu | pace %s, %llu frames over", (unsigned long long)prof_views_created,
                  (unsigned long long)stat_counters_gpu, pace_slow ? "30" : "60", (unsigned long long)stat_pace_over);
@@ -2490,7 +2520,7 @@ void vk_dump_watch_frame(void) {
         uint32_t w = b->width >> lv ? b->width >> lv : 1, h = b->height >> lv ? b->height >> lv : 1;
         uint64_t one = (uint64_t)w * h * bpp;
         VkCommandBuffer cb = vk_cmd();
-        vk_end_pass();
+        vk_end_pass(VK_PASS_END_DEBUG);
         vk_full_barrier(cb);
         VkSpan out = vk_readback(one * nl);
         for (uint32_t l = 0; l < nl; l++) {
@@ -2510,15 +2540,12 @@ void vk_dump_watch_frame(void) {
     LOG("[vk] dump_watch frame %llu: %ux%u, %u layers, %u levels, vkformat %d (%u bytes a texel)\n",
         (unsigned long long)renderer_present_count(), b->width, b->height, nl, b->levels, (int)b->format, bpp);
 }
-static void vk_end_pass_at(int line);
 static void save_texture_raw(TexBackend *b, const char *path);
 static TexBackend *pass_dump_b;  // (debug frame) the color target the open pass draws into
 static uint32_t pass_dump_layer = ~0u;  // (a depth-only pass: its depth target's layer, dumped as red)
-void vk_end_pass(void) { vk_end_pass_at(0); }
-#define vk_end_pass() vk_end_pass_at(__LINE__)
-static void vk_end_pass_at(int line) {
+void vk_end_pass(VkPassEndReason reason) {
     if (!in_pass) return;
-    if (prof && line < 4096) prof_end_line[line]++;
+    if (prof) prof_pass_ends[reason]++;
     vk_end_rendering(vk_cmd());
     in_pass = false;
     {   extern TexBackend *g_dump_sampled;
@@ -2603,7 +2630,7 @@ static bool no_chunks_now(void) {
 static void begin_pass(void) {
     if (in_pass && !st.rt_dirty) return;
     pipeline_dirty = true;
-    vk_end_pass();
+    vk_end_pass(VK_PASS_END_RECONFIGURE);
     if (st.rt.depth && st.rt.ncolor >= 3 && st.rt.color[0] && vk_texture_scale_group(st.rt.color[0]) == RS_SCENE) {
         g_scene_frame = renderer_present_count();
         static float last_w, last_h;  // (LARECOMP_LOG_SCENE=1: the game's dynamic resolution, the G-buffer's size)
@@ -4674,7 +4701,7 @@ static void alias_copy(CopyAlias *a, VkImageAspectFlags aspects, const char *why
     TexBackend *s = a->src->backend, *d = a->dst->backend;
     aspects &= d->aspect;
     if (!aspects) return;
-    vk_end_pass();
+    vk_end_pass(VK_PASS_END_ALIAS);
     st.rt_dirty = true;
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);
@@ -4710,7 +4737,7 @@ static void alias_before_write(NvnTexture *t, VkImageAspectFlags full, const cha
     if (rename >= 0) {
         CopyAlias *a = &aliases[rename];
         TexBackend *s = a->src->backend, *d = a->dst->backend;
-        vk_end_pass();
+        vk_end_pass(VK_PASS_END_ALIAS);
         st.rt_dirty = true;
         VkImage im = s->image; s->image = d->image; d->image = im;
         VmaAllocation m = s->mem; s->mem = d->mem; d->mem = m;
@@ -4831,7 +4858,7 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written) {
                         static int nd;
                         char path[128];
                         snprintf(path, sizeof path, "build/fbdepth_%03d_inplace.pgm", nd++);
-                        vk_end_pass();
+                        vk_end_pass(VK_PASS_END_DEBUG);
                         debug_save_depth(vk_tex(t, true), path);
                     }
                     continue;
@@ -4926,11 +4953,13 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written) {
             }
             stat_feedback_copies++;
             if (ct_on()) LOG("[ct] snapshot %p %ux%u (was %s, si %d)\n", (void *)t, src->width, src->height, si >= 0 ? snap_why[si] : "new", si);
-            vk_end_pass();
+            if (prof && !in_pass) prof_feedback_closed++;
+            vk_end_pass(VK_PASS_END_FEEDBACK);
             TexBackend *dst = snapshot_image(t, src);
             VkCommandBuffer cb = vk_cmd();
             vk_full_barrier(cb);
             gp_mark(cb, "feedback snapshot %ux%u fmt %d", src->width, src->height, src->format);
+            if (prof) prof_feedback_copy_commands += dst->levels;
             for (uint32_t lv = 0; lv < dst->levels; lv++) {
                 uint32_t w = src->width >> lv, h = src->height >> lv;
                 VkImageCopy rg = {.srcSubresource = {src->aspect, lv, 0, dst->layers}, .dstSubresource = {src->aspect, lv, 0, dst->layers},
@@ -4952,7 +4981,6 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written) {
             if (si < 0) { static int rr; si = rr++ & 7; snap_tex[si] = t; }
             snap_ok[si] = true;
             snap_fb_dirty[si] = false;
-            if (in_pass && !st.rt_dirty) prof_dirty[1]++;
             st.rt_dirty = true;
         }
 }
@@ -6533,7 +6561,7 @@ static GaRes *gres_get(uint64_t lo, uint64_t hi, bool create) {
             if (e->hi > uhi) { uhi = e->hi; grew = true; }
         }
     }
-    if (no && in_pass) vk_end_pass();  // (merging copies slot to slot: outside any render pass)
+    if (no && in_pass) vk_end_pass(VK_PASS_END_BUFFER);  // (merging copies slot to slot: outside any render pass)
     uint64_t len = uhi - ulo;
     int slot = -1;
     for (int pass = 0; pass < 2 && slot < 0; pass++) {
@@ -6919,7 +6947,7 @@ static void gres_premerge(unsigned stage_mask) {
         for (int k = 0; k < ga_nres && !overlaps; k++)
             overlaps = ga_res[k].live && ga_res[k].lo < r[i].hi && r[i].lo < ga_res[k].hi;
         if (!overlaps) continue;  // (a new slot needs no copies: gres_get makes it inside the pass too)
-        if (in_pass) vk_end_pass();
+        if (in_pass) vk_end_pass(VK_PASS_END_BUFFER);
         gres_get(r[i].lo, r[i].hi, true);
     }
 }
@@ -7899,7 +7927,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
             LOG("\n");
         }
     }
-    vk_end_pass();
+    vk_end_pass(VK_PASS_END_DISPATCH);
 #ifdef __ANDROID__
     vk_bc_shadows_resolve(NULL, NULL, NULL, 0);  // (BC textures drawn into: decoded before anything outside a pass reads them)
 #endif
@@ -8050,7 +8078,7 @@ static void pick_after_draw(void) {
     uint32_t layer = st.rt.has_cview[t] && (st.rt.cview[t].setmask & 2) ? st.rt.cview[t].min_layer : 0;
     uint32_t level = st.rt.has_cview[t] && (st.rt.cview[t].setmask & 1) ? st.rt.cview[t].base_level : 0;
     if (level >= b->levels || layer >= b->layers) return;
-    vk_end_pass();
+    vk_end_pass(VK_PASS_END_DEBUG);
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);
     for (int k = 0; k < pick.npt; k++) {
@@ -8494,7 +8522,7 @@ static void draw_(CmdRec *r, bool indexed) {
         if (fb) snapshots_mark_fb_dirty(st.rt.depth);
         else snapshots_invalidate(st.rt.depth);
     }
-    if (in_pass && (draw_w & pass_dup_null)) st.rt_dirty = true, prof_dirty[2]++;  // (writes a slot begin_pass left unbound)
+    if (in_pass && (draw_w & pass_dup_null)) st.rt_dirty = true, prof_dirty[1]++;  // (writes a slot begin_pass left unbound)
     snap_reason = "draw-colorwrite";
     for (int i = 0; i < st.rt.ncolor; i++) {
         if ((draw_w >> i) & 1) {
@@ -9268,7 +9296,7 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
     }
     if (!t || !src) return;
     alias_before_write(t, 0, "upload");
-    vk_end_pass();
+    vk_end_pass(VK_PASS_END_UPLOAD);
     const FormatInfo *fi;
     int32_t rg[6];
     int level;
@@ -9322,7 +9350,7 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst) {
     }
     if (!t || !dst || dst < HEAP_BASE) return;
     t = alias_read(t);
-    vk_end_pass();
+    vk_end_pass(VK_PASS_END_READBACK);
 #ifdef __ANDROID__
     vk_bc_shadows_resolve(NULL, NULL, NULL, 0);
 #endif
@@ -9405,7 +9433,7 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
     snap_reason = "tex2tex"; snapshots_invalidate(NULL);
     NvnTexture *st_ = (NvnTexture *)(uintptr_t)src->tex, *dt = (NvnTexture *)(uintptr_t)dst->tex;
     if (!st_ || !dt) return;
-    vk_end_pass();
+    vk_end_pass(VK_PASS_END_COPY);
 #ifdef __ANDROID__
     vk_bc_shadows_resolve(NULL, NULL, NULL, 0);
 #endif
@@ -9826,7 +9854,7 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(g_vk.phys, b->format, &fp);
         if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) continue;
-        vk_end_pass();
+        vk_end_pass(VK_PASS_END_UPSCALE);
         VkCommandBuffer cb = vk_cmd();
         float iw = (float)b->width, ih = (float)b->height;
         static const VkComponentMapping id = {0};
@@ -9897,7 +9925,7 @@ static void save_texture_raw(TexBackend *b, const char *path) {
     default: return;
     }
     if (!(b->aspect & VK_IMAGE_ASPECT_COLOR_BIT) || b->samples > 1) return;
-    vk_end_pass();
+    vk_end_pass(VK_PASS_END_DEBUG);
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);
     uint64_t size = (uint64_t)b->width * b->height * bpp;
@@ -9922,7 +9950,7 @@ void renderer_save_texture_tex(TexBackend *b, const char *path) {
     if (strstr(path, "frame_")) memcpy(crop, vk_shot_crop(), sizeof crop);
     uint32_t w = (uint32_t)(b->width * crop[2]), h = (uint32_t)(b->height * crop[3]);
     if (!w || !h) return;
-    vk_end_pass();
+    vk_end_pass(VK_PASS_END_DEBUG);
     VkImage img;
     VmaAllocation mem;
     VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
@@ -10014,7 +10042,7 @@ static void split_long_pass(void) {
         mali_tiles.timed_splits++;
         mali_tiles.mrt_splits += mali_mrt_pass;
     }
-    renderer_submit();
+    submit_pending(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_PASS_END_TIMED_SPLIT);
 #endif
 }
 
@@ -10107,7 +10135,7 @@ static void exec_list(uint64_t handle, int depth) {
             static int always = -1;
             if (always < 0) always = getenv("LARECOMP_VK_PASS_RESTART") != NULL;
             if (always || memcmp(&prev, &st.rt, sizeof prev)) {
-                if (in_pass && !st.rt_dirty) prof_dirty[3]++;
+                if (in_pass && !st.rt_dirty) prof_dirty[2]++;
                 st.rt_dirty = true;
                 snapshots_flush_fb_dirty("rt-change");
             }
@@ -10165,7 +10193,7 @@ static void exec_list(uint64_t handle, int depth) {
             RtState saved = st.rt;
             int32_t sc[4];
             memcpy(sc, st.scissor[0], sizeof sc);
-            vk_end_pass();
+            vk_end_pass(VK_PASS_END_CLEAR);
             memset(&st.rt, 0, sizeof st.rt);
             st.rt.ncolor = 1;
             st.rt.color[0] = t;
@@ -10175,7 +10203,7 @@ static void exec_list(uint64_t handle, int depth) {
             if (rg[3] > 0 && rg[4] > 0) { st.scissor[0][0] = rg[0]; st.scissor[0][1] = rg[1]; st.scissor[0][2] = rg[3]; st.scissor[0][3] = rg[4]; }
             else { st.scissor[0][0] = st.scissor[0][1] = 0; st.scissor[0][2] = st.scissor[0][3] = 16384; }
             clear(0, (int)r->x[6], ct->color, (uint32_t)r->x[4] ? (uint32_t)r->x[4] : 0xF, false, 0, false, 0, 0);
-            vk_end_pass();
+            vk_end_pass(VK_PASS_END_CLEAR);
             st.rt = saved;
             memcpy(st.scissor[0], sc, sizeof sc);
             st.rt_dirty = true;

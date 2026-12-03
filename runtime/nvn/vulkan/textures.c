@@ -1384,7 +1384,7 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
         // End any previous open pass, record the replacement in program order on s->main, wait for all prior reads/
         // writes on b->image (WAR/WAW) before TRANSFER_WRITE, and publish to subsequent attachment/shader/transfer
         // consumers (RAW/WAW) below.
-        vk_end_pass();
+        vk_end_pass(VK_PASS_END_UPLOAD);
         cb = vk_cmd();
         tex_emit_image_barrier(cb, b, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
                                VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
