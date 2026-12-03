@@ -180,7 +180,7 @@ your phone, GPU, driver, game version and a log from **Settings > Files > Save a
 ## Co-op (experimental)
 
 Up to 4 phones in one Hyrule, with no server of ours: the phones talk to each other directly. **Game version 1.9.0
-only**, and everyone in a room needs the same app version. It's a port of the game side of
+only**, and phones can use app version 0.6.0-beta or newer. It's a port of the game side of
 [SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop). Expect some desyncs.
 
 **On every phone, once:**
@@ -191,13 +191,13 @@ only**, and everyone in a room needs the same app version. It's a port of the ga
 **Same Wi-Fi:**
 
 1. The host loads their save, opens **Settings > Multiplayer** and, under **Create a room**, presses **Create room**
-   (a **Room password** is optional on the same Wi-Fi). The button stays off until a save is loaded.
+   (leave **Room code** blank to generate a code). The button stays off until a save is loaded.
 2. The others load a save too, open the same page, find the room under **Rooms on this network** and press **Join**.
    If the list stays empty, type the host's address in **Join a room > Address or link** and press **Join room**.
 
 **Over the internet:**
 
-1. The host creates the room **with a Room password** (an open room can't go on the internet).
+1. The host creates the room **with a Room code**.
 2. In the room, under **Play over the internet**, the host presses **Get invite code**, then **Copy invite code**, and
    sends the code to the friends. The code contains the host's IP address: send it only to people you know.
 3. Each friend copies the code, presses **Paste invite** in **Join a room**, and then **Join room**.
@@ -216,18 +216,18 @@ guest's save is never changed while they are in the host's world.
 and weather, blood moon, horses, runes, arrows, fire and grass, townspeople, the Divine Beasts and the castle, gyro
 mazes and lightning.
 
-**With a PC (0.6.1+):** one phone and one PC running [Savage Wind](https://github.com/Revivedx/SavageWindRecomp) 0.7.0-beta.1
-with [SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.3.0, two players, same game version 1.9.0.
+**With a PC:** up to four players on the same Wi-Fi, using game version 1.9.0 on every device. On PC, use
+[Savage Wind](https://github.com/Revivedx/SavageWindRecomp) 0.7.0-beta.1 with
+[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.3.0.
 
-1. On the phone, turn on **Settings > Multiplayer > Play with PC (Savage Wind Co-op 0.3.0)**.
-2. PC hosts: under **Play with a PC**, type the **PC address** and the **Room code** its Co-op menu shows, and press
-   **Join PC room**.
-3. Phone hosts: load a save, set the **Port** (47000 by default) and a **Room code** (empty: a random one) under **Host
-   a room for a PC**, press **Create PC room**, and type this phone's address and the code on the PC.
+1. **Phone hosts:** load a save, go to **Settings > Multiplayer > Create room**, then enter the displayed address and
+   room code in the PC's Co-op menu. Leave the field blank to generate a code. Phones can join from the room list or
+   by address. An Android host needs this update to accept PCs and phones in the same room.
+2. **PC hosts:** on each phone, go to **Play with a PC**, enter the IPv4 address and room code shown on the PC and
+   press **Join PC room**.
 
-Each one plays in their own world (no **Enter the host's world**), seeing the other, with shared enemies, arrows and
-items. Use the same Wi-Fi: the PC side has no invite codes, Tailscale or IPv6, so over the internet the host has to
-forward the UDP port on their own router.
+When the room has a PC, everyone stays in their own world. Co-op synchronizes players and supported events,
+including enemy damage. PC connections use a manually entered IPv4 address and room code.
 
 If something goes wrong, open an [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) with the log of **every**
 phone (**Settings > Files > Save a log file**).

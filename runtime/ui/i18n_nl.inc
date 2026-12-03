@@ -1149,3 +1149,7 @@
  "Typ eerst de kamercode van de pc."},
 {"The PC host changed enemy life or what happens when a player dies. This phone does not support that, so shared enemies may die sooner and nobody can be revived.",
  "De pc-host heeft het leven van vijanden of wat er gebeurt als een speler sterft aangepast. Deze telefoon ondersteunt dat niet, dus gedeelde vijanden kunnen eerder sterven en niemand kan worden herleefd."},
+{"PCs can join a room hosted on Android with this update. Older Android hosts accept phones only.",
+ "Met deze update kunnen pc’s deelnemen aan een kamer op Android. Oudere Android-hosts accepteren alleen telefoons."},
+{"A PC is in the room. Each player stays in their own world.",
+ "Er zit een pc in de kamer. Elke speler blijft in zijn eigen wereld."},

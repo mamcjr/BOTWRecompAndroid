@@ -188,7 +188,7 @@ compilados novamente uma vez, então os primeiros minutos podem ter travadinhas.
 ## Co-op (experimental)
 
 Até 4 celulares na mesma Hyrule, sem servidor nosso: os celulares conversam direto entre si. **Só na versão 1.9.0 do
-jogo**, e todos na sala precisam da mesma versão do app. É um port do lado do jogo do
+jogo**, e os celulares podem usar a versão 0.6.0-beta ou mais recente. É um port do lado do jogo do
 [SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop). Pode haver dessincronias.
 
 **Em cada celular, uma vez:**
@@ -199,14 +199,14 @@ jogo**, e todos na sala precisam da mesma versão do app. É um port do lado do 
 **Mesmo Wi-Fi:**
 
 1. O anfitrião carrega o save, abre **Configurações > Multijogador** e, em **Criar uma sala**, toca em **Criar sala**
-   (a **Senha da sala** é opcional no mesmo Wi-Fi). O botão só fica ativo depois que um save é carregado.
+   (deixe o **Código da sala** vazio para gerar um código). O botão só fica ativo depois que um save é carregado.
 2. Os outros também carregam um save, abrem a mesma página, acham a sala em **Salas nesta rede** e tocam em
    **Entrar**. Se a lista ficar vazia, digite o endereço do anfitrião em **Entrar em uma sala > Endereço ou link** e
    toque em **Entrar na sala**.
 
 **Pela internet:**
 
-1. O anfitrião cria a sala **com Senha da sala** (uma sala aberta não vai para a internet).
+1. O anfitrião cria a sala **com um Código da sala**.
 2. Na sala, em **Jogar pela internet**, o anfitrião toca em **Gerar código de convite**, depois em **Copiar código de
    convite**, e manda o código para os amigos. O código contém o IP do anfitrião: mande só para quem você conhece.
 3. Cada amigo copia o código, toca em **Colar convite** em **Entrar em uma sala** e depois em **Entrar na sala**.
@@ -225,19 +225,18 @@ save do convidado nunca é alterado enquanto ele está no mundo do anfitrião.
 clima, lua de sangue, cavalos, runas, flechas, fogo e grama, NPCs, as Feras Divinas e o castelo, labirintos de
 giroscópio e raios.
 
-**Com um PC (0.6.1+):** um celular e um PC com o [Savage Wind](https://github.com/Revivedx/SavageWindRecomp) 0.7.0-beta.1 e
-o [SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.3.0, dois jogadores, mesma versão 1.9.0 do jogo.
+**Com um PC:** até quatro jogadores no mesmo Wi-Fi com a versão 1.9.0 do jogo em todos os aparelhos.
+No PC, use [Savage Wind](https://github.com/Revivedx/SavageWindRecomp) 0.7.0-beta.1 com
+[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.3.0.
 
-1. No celular, ligue **Configurações > Multijogador > Jogar com PC (Savage Wind Co-op 0.3.0)**.
-2. O PC cria a sala: em **Jogar com um PC**, digite o **Endereço do PC** e o **Código da sala** que o menu Co-op dele
-   mostra, e toque em **Entrar na sala do PC**.
-3. O celular cria a sala: carregue um save, escolha a **Porta** (47000 por padrão) e um **Código da sala** (vazio: um
-   aleatório) em **Criar uma sala para um PC**, toque em **Criar sala para PC** e digite no PC o endereço deste celular
-   e o código.
+1. **Celular hospeda:** carregue um save, abra **Configurações > Multijogador > Criar sala** e use o endereço e o código
+   exibidos para entrar pelo menu Co-op do PC. Se deixar o campo vazio, o app gera um código. Celulares entram pela
+   lista de salas ou pelo endereço. Só um anfitrião Android com esta atualização aceita PCs na mesma sala que celulares.
+2. **PC hospeda:** no celular, abra **Jogar com um PC**, preencha o endereço IPv4 e o código exibidos no PC e use
+   **Entrar na sala do PC**. Repita em cada celular que quiser entrar.
 
-Cada um joga no próprio mundo (sem **Entrar no mundo do anfitrião**), vendo o outro, com inimigos, flechas e itens
-compartilhados. Use o mesmo Wi-Fi: o lado do PC não tem códigos de convite, Tailscale nem IPv6, então pela internet
-quem cria a sala precisa liberar a porta UDP no próprio roteador.
+Enquanto houver PC na sala, cada jogador permanece no próprio mundo. O co-op sincroniza jogadores e eventos
+compatíveis, como dano e inimigos. Para PCs, use endereço IPv4 e código manualmente.
 
 Se algo der errado, abra uma [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) com o log de **cada** celular
 (**Configurações > Arquivos > Salvar um arquivo de log**).

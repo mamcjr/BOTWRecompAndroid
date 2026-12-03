@@ -1149,3 +1149,7 @@
  "먼저 PC 방 코드를 입력하세요."},
 {"The PC host changed enemy life or what happens when a player dies. This phone does not support that, so shared enemies may die sooner and nobody can be revived.",
  "PC 호스트가 적 체력 또는 플레이어 사망 시 동작을 변경했습니다. 이 휴대폰은 이를 지원하지 않아 공유 적이 더 빨리 죽을 수 있고 부활도 할 수 없습니다."},
+{"PCs can join a room hosted on Android with this update. Older Android hosts accept phones only.",
+ "이번 업데이트로 Android가 호스트인 방에 PC도 참가할 수 있습니다. 이전 버전에서는 휴대폰만 참가할 수 있습니다."},
+{"A PC is in the room. Each player stays in their own world.",
+ "방에 PC가 있습니다. 각 플레이어는 자신의 월드에서 플레이합니다."},

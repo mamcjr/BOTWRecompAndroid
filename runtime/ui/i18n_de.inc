@@ -1149,3 +1149,7 @@
  "Gib zuerst den Raumcode des PCs ein."},
 {"The PC host changed enemy life or what happens when a player dies. This phone does not support that, so shared enemies may die sooner and nobody can be revived.",
  "Der PC-Host hat die Gegnerlebenspunkte oder das Verhalten beim Tod eines Spielers geändert. Dieses Handy unterstützt das nicht, daher können geteilte Gegner früher sterben und niemand kann wiederbelebt werden."},
+{"PCs can join a room hosted on Android with this update. Older Android hosts accept phones only.",
+ "Mit diesem Update können PCs einem auf Android erstellten Raum beitreten. Ältere Android-Hosts erlauben nur Handys."},
+{"A PC is in the room. Each player stays in their own world.",
+ "Ein PC ist im Raum. Alle bleiben in ihrer eigenen Welt."},

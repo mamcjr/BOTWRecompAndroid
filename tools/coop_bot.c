@@ -675,7 +675,7 @@ static void bot_internet(bool host, double t) {
 // death mode, the look bit, an armor dye) plus what only a PC sends as events: COOP_EV_REVIVE (event 39, 16 B) and a 92-byte
 // CoopDrop (event 10, with a speed). It also holds an item and wears an armor piece, and sends one enemy. Every 5 s it prints
 // what a PC sent that had to be translated ("PC: ...").
-static bool pc_bot;
+static bool pc_bot, mixed_fixture;
 static void pc_dress(CoopState *s) {
     snprintf(s->held[0].name, sizeof s->held[0].name, "Item_Fruit_A");
     s->held[0].pos[0] = 0.1f, s->held[0].pos[1] = 0.2f, s->held[0].pos[2] = 0.3f, s->held[0].scale = 1.0f;
@@ -915,6 +915,7 @@ int main(int argc, char **argv) {
         unsetenv("SAVAGEWIND_COOP_PORT");
     }
     setenv("SAVAGEWIND_COOP_CODE", code, 1);
+    mixed_fixture = getenv("COOP_BOT_MIXED_FIXTURE") != NULL;
     if (pc_bot) setenv("SAVAGEWIND_COOP_PC", "1", 1), setenv("SAVAGEWIND_COOP_PC_QUIRKS", "1", 1);
     setenv("SAVAGEWIND_COOP_NAME", name, 1);
     if (room) setenv("SAVAGEWIND_COOP_ROOM", room, 1);
@@ -958,14 +959,14 @@ int main(int argc, char **argv) {
                 if (r.bloodmoon != said) said = r.bloodmoon, printf("coop_bot: blood moon %u\n", said), fflush(stdout);
             }
             if (host_weather >= 0 && host_weather < COOP_WEATHER_TYPES) r.weather = (uint8_t)(host_weather + 1);
-            if (coop_net_pc_mode()) pc_dress(&r);
+            if (coop_net_pc_mode() || mixed_fixture) pc_dress(&r);
             coop_net_set_local(&r);
             if (host_hour >= 0) coop_net_set_hour((float)host_hour);
             if (enemy_mode == 'r' || enemy_mode == 'f' || enemy_mode == 'c') bot_enemies(enemy_mode, enemy_hit, now_s() - start);
         }
         mirror_dx = dx + side_dx, mirror_dz = dz + side_dz, mirror_of = follow;
         bot_share();
-        if (coop_net_pc_mode()) pc_events(now_s() - start);
+        if (coop_net_pc_mode() || mixed_fixture) pc_events(now_s() - start);
         if (mirror == 1 && !host_port && !horse_as) bot_mirror(follow);
         if (arrow_hit > 0 && !host_port) bot_arrow_hit(follow, arrow_hit);
         if (objects && !host_port) bot_objects();
@@ -1004,7 +1005,7 @@ int main(int argc, char **argv) {
                 s.stasisfx.hash = (uint32_t)strtoul(sfoe, NULL, 0), s.stasisfx.serial = (uint16_t)(1 + (int)((sf - 4) / 12));
                 s.stasisfx.foe_ticks = (uint8_t)(150 - (int)(fmod(sf - 4, 12) * 30));
             }
-            if (coop_net_pc_mode()) pc_dress(&s);
+            if (coop_net_pc_mode() || mixed_fixture) pc_dress(&s);
             coop_net_set_local(&s);
             if (hist_tree[j]) coop_net_set_astree(&hist_t[j]);
             if (horse_as > 0) bot_horse(&s, horse_as);
@@ -1019,6 +1020,21 @@ int main(int argc, char **argv) {
         int id = coop_net_my_id();
         if (id != id_said) printf("coop_bot: we are player %d\n", id), id_said = id;
         if (now_s() - said >= 5) {
+            if (mixed_fixture) {
+                unsigned visible = 0, held = 0;
+                for (int pid = 0; pid < COOP_MAX_PLAYERS; pid++) {
+                    CoopState other;
+                    double other_age;
+                    if (pid == id) continue;
+                    coop_net_view(pid);
+                    if (coop_net_get_remote(&other, &other_age) && other_age < 3.0) {
+                        visible |= 1u << pid;
+                        if (!strcmp(other.held[0].name, "Item_Fruit_A")) held |= 1u << pid;
+                    }
+                }
+                coop_net_view(-1);
+                printf("coop_bot: fixture: visible %#x, held %#x, mixed %d\n", visible, held, coop_net_world_locked_by_pc());
+            }
             uint32_t sent = 0, received = 0;
             bool known = false;
             coop_net_stats(&sent, &received, &known);

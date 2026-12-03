@@ -277,6 +277,7 @@ const char *coop_net_error(void);  // the last start failure ("" none)
 // SAVAGEWIND_COOP_PC_QUIRKS=1 (with PC mode; tools/coop_bot -P, tests): also send what only a PC sends (a held item's rotation,
 // the look bit, the host's enemy life / death mode, an armor dye).
 void coop_net_set_pc_mode(bool on);
+bool coop_net_world_locked_by_pc(void);
 bool coop_net_pc_mode(void);  // the running (or last) network is in PC mode
 typedef struct { uint32_t looks, held_rot, dye, settings, revive_events, drops; } CoopPcSeen;  // (tests, tools/coop_bot) PC-only fields received
 void coop_net_pc_seen(CoopPcSeen *out);

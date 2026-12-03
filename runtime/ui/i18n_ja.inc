@@ -1149,3 +1149,7 @@
  "先にPCのルームコードを入力してください。"},
 {"The PC host changed enemy life or what happens when a player dies. This phone does not support that, so shared enemies may die sooner and nobody can be revived.",
  "PCのホストが敵の体力やプレイヤー死亡時の動作を変更しました。このスマホは非対応のため、共有の敵が早く倒れることがあり、蘇生もできません。"},
+{"PCs can join a room hosted on Android with this update. Older Android hosts accept phones only.",
+ "このアップデートでは、Android がホストする部屋に PC が参加できます。以前のバージョンではスマートフォンのみ参加できます。"},
+{"A PC is in the room. Each player stays in their own world.",
+ "部屋に PC が参加しています。各プレイヤーは自分の世界でプレイします。"},

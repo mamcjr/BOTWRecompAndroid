@@ -1149,3 +1149,7 @@
  "Сначала введите код комнаты на ПК."},
 {"The PC host changed enemy life or what happens when a player dies. This phone does not support that, so shared enemies may die sooner and nobody can be revived.",
  "Хост на ПК изменил здоровье врагов или то, что происходит при смерти игрока. Этот телефон этого не поддерживает, поэтому общие враги могут умирать раньше, а воскрешение невозможно."},
+{"PCs can join a room hosted on Android with this update. Older Android hosts accept phones only.",
+ "С этим обновлением ПК могут входить в комнаты, созданные на Android. Старые версии принимают только телефоны."},
+{"A PC is in the room. Each player stays in their own world.",
+ "В комнате есть ПК. Каждый игрок остаётся в своём мире."},

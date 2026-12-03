@@ -1149,3 +1149,7 @@
  "Saisissez d'abord le code de la salle du PC."},
 {"The PC host changed enemy life or what happens when a player dies. This phone does not support that, so shared enemies may die sooner and nobody can be revived.",
  "L'hôte sur PC a modifié la vie des ennemis ou ce qui se passe quand un joueur meurt. Ce téléphone ne le gère pas : les ennemis partagés peuvent mourir plus tôt et personne ne peut être réanimé."},
+{"PCs can join a room hosted on Android with this update. Older Android hosts accept phones only.",
+ "Avec cette mise à jour, les PC peuvent rejoindre un salon hébergé sur Android. Les anciennes versions n’acceptent que les téléphones."},
+{"A PC is in the room. Each player stays in their own world.",
+ "Un PC est dans le salon. Chaque joueur reste dans son propre monde."},

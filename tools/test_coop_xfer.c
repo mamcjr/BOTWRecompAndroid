@@ -124,7 +124,7 @@ static void as_guest(struct sockaddr_in *from) {
     *from = peer = addr_of(0x7f000001, 9);
 }
 static CoopXferHead head(int kind, uint64_t s, uint64_t e, uint64_t id) {
-    return (CoopXferHead){.magic = COOP_XFER_MAGIC, .version = COOP_VERSION, .kind = (uint8_t)kind, .session = s, .echo = e, .id = id};
+    return (CoopXferHead){.magic = COOP_XFER_MAGIC, .version = COOP_VERSION_OWN, .kind = (uint8_t)kind, .session = s, .echo = e, .id = id};
 }
 static void test_sides(void) {
     struct sockaddr_in from, other = addr_of(0x7f000001, 10);

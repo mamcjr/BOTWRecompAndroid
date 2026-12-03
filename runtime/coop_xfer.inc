@@ -108,6 +108,7 @@ static struct {
     uint64_t refuse_ns;
     double tokens[COOP_MAX_PLAYERS];  // bytes each guest may be sent now
     uint64_t token_ns[COOP_MAX_PLAYERS];
+    uint64_t ready_ns[COOP_MAX_PLAYERS], ready_session[COOP_MAX_PLAYERS];
     struct { uint64_t session, id, at_ns; uint32_t epoch; } hello[COOP_MAX_PLAYERS];
     // guest: what it is fetching
     int state, error;  // COOP_FETCH_*, COOP_WORLD_*
@@ -122,7 +123,7 @@ static uint32_t xf_hello_epoch;
 
 static uint64_t xf_hash(const uint8_t *d, size_t n) { return siphash24(0x426f7457436f6f70ull, 0x576f726c64536176ull, d, n); }
 static CoopXferHead xf_head(int kind, uint64_t echo, uint64_t id) {
-    return (CoopXferHead){.magic = COOP_XFER_MAGIC, .version = COOP_VERSION, .kind = (uint8_t)kind, .session = local_session, .echo = echo, .id = id};
+    return (CoopXferHead){.magic = COOP_XFER_MAGIC, .version = COOP_VERSION_OWN, .kind = (uint8_t)kind, .session = local_session, .echo = echo, .id = id};
 }
 
 // ---- host
@@ -192,12 +193,27 @@ static double xf_rate(void) {  // bytes a second
     }
     return r;
 }
+// Keep a transfer already handed to a guest exclusive until it finishes or times out.
+static bool xf_blocks_pc(uint64_t now) {
+    for (int g = 1; g < COOP_MAX_PLAYERS; g++) {
+        if (!conn_recent(g, now)) continue;
+        if (xf.ready_session[g] == conn[g].session && now - xf.ready_ns[g] <= CONN_FORGET_NS) return true;
+        if (xf.hello[g].id && xf.hello[g].session == conn[g].session &&
+            now - xf.hello[g].at_ns <= CONN_FORGET_NS) return true;
+    }
+    return false;
+}
+
 static void xf_info(int g, const struct sockaddr_in *to, uint64_t now) {  // (lock held) what there is, to guest g
     CoopXferInfo q = {.h = xf_head(XF_INFO, conn[g].session, 0)};
     const struct XferOffer *o = &xf.off[0];
-    if (xf.refuse && now - xf.refuse_ns < XFER_FRESH_NS) q.h.status = XF_REFUSED, q.h.reason = (uint8_t)xf.refuse;
-    else if (o->id && now - o->ok_ns < XFER_FRESH_NS && !xf.wanted)
+    if (world_locked_by_pc(now))
+        q.h.status = XF_REFUSED, q.h.reason = COOP_WORLD_HOST_IN_SESSION;
+    else if (xf.refuse && now - xf.refuse_ns < XFER_FRESH_NS) q.h.status = XF_REFUSED, q.h.reason = (uint8_t)xf.refuse;
+    else if (o->id && now - o->ok_ns < XFER_FRESH_NS && !xf.wanted) {
         q.h.status = XF_READY, q.h.id = o->id, q.wire = o->wn, q.a = o->an, q.b = o->bn, q.hash = o->hash;
+        xf.ready_session[g] = conn[g].session, xf.ready_ns[g] = now;
+    }
     else q.h.status = XF_PREPARING, xf.wanted = true;  // (coop_session.c reads the save and offers it)
     coop_sendto(sock, &q, (int)sizeof q, to);
 }
@@ -205,6 +221,7 @@ static void xf_host_rx(int g, const CoopXferHead *h, const unsigned char *wire, 
     if (h->status || h->reason) return;
     const struct sockaddr_in *to = &conn[g].addr;
     if (h->kind == XF_ASK && n == (int)sizeof *h) xf_info(g, to, now);
+    else if (world_locked_by_pc(now)) return;
     else if (h->kind == XF_HELLO && n == (int)sizeof(CoopXferHello)) {
         CoopXferHello q;
         memcpy(&q, wire, sizeof q);
@@ -214,6 +231,7 @@ static void xf_host_rx(int g, const CoopXferHead *h, const unsigned char *wire, 
     } else if (h->kind == XF_WANT && n == (int)sizeof(CoopXferWant)) {
         CoopXferWant q;
         memcpy(&q, wire, sizeof q);
+        xf.ready_session[g] = conn[g].session, xf.ready_ns[g] = now;
         const struct XferOffer *o = &xf.off[h->id && h->id == xf.off[1].id];
         if (!h->id || o->id != h->id) {
             CoopXferInfo gone = {.h = xf_head(XF_INFO, conn[g].session, h->id)};
@@ -258,7 +276,7 @@ static void xf_ask(uint64_t now) {  // (lock held) start asking (again)
 }
 bool coop_net_fetch_world(void) {
     pthread_mutex_lock(&lock);
-    bool ok = running && !host_mode && !pc_mode && have_peer && xf.state != COOP_FETCH_ASKING && xf.state != COOP_FETCH_LOADING;
+    bool ok = running && !host_mode && !pc_mode && !guest_mixed && have_peer && xf.state != COOP_FETCH_ASKING && xf.state != COOP_FETCH_LOADING;
     if (ok) xf.again = xf.requests = 0, xf_ask(plat_now_ns());
     pthread_mutex_unlock(&lock);
     return ok;
@@ -382,7 +400,7 @@ static void xfer_rx(const unsigned char *wire, int n, const struct sockaddr_in *
     CoopXferHead h;
     if (n < (int)sizeof h) return;
     memcpy(&h, wire, sizeof h);
-    if (h.version != COOP_VERSION) return;
+    if (h.version != COOP_VERSION_OWN) return;
     pthread_mutex_lock(&lock);
     uint64_t now = plat_now_ns();
     int pid = sender_of(from, h.session, h.echo, 0);  // (host: the admitted guest at that address; guest: 0, its host)

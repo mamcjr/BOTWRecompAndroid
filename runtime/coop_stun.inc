@@ -690,7 +690,7 @@ static void probe_send(const struct sockaddr_in *to, int kind, uint64_t nonce, u
     if (sock == COOP_BAD_SOCKET) return;
     CoopProbe p;
     memset(&p, 0, sizeof p);
-    p.magic = PROBE_MAGIC, p.version = COOP_VERSION, p.kind = (uint8_t)kind, p.nonce = nonce, p.t_ns = t_ns;  // (session: 0; nobody needs ours)
+    p.magic = PROBE_MAGIC, p.version = COOP_VERSION_OWN, p.kind = (uint8_t)kind, p.nonce = nonce, p.t_ns = t_ns;  // (session: 0; nobody needs ours)
     unsigned char w[sizeof p + COOP_TAG];
     memcpy(w, &p, sizeof p);
     tag_put(w + sizeof p, siphash24(code_k0, code_k1, w, sizeof p));

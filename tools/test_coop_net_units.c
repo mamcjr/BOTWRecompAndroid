@@ -260,7 +260,7 @@ static void test_addr_text(void) {
 // ---- the wire form on a real socket: coop_sendto -> frames -> tag -> reassembly, and what a state packet costs
 static void fill_state(CoopPacket *p, bool busy) {
     memset(p, 0, sizeof *p);
-    p->magic = COOP_MAGIC, p->version = COOP_VERSION, p->seq = 1234567, p->session = 0x1122334455667788ull, p->echo = 0x8877665544332211ull;
+    p->magic = COOP_MAGIC, p->version = COOP_VERSION_OWN, p->seq = 1234567, p->session = 0x1122334455667788ull, p->echo = 0x8877665544332211ull;
     p->pos[0] = frnd(-2000, 2000), p->pos[1] = frnd(0, 300), p->pos[2] = frnd(-2000, 2000), p->yaw = frnd(-180, 180), p->speed = 3.1f;
     p->anim = COOP_ANIM_RUN, p->anim_seq = 12, p->area = 0xcafe1234u, p->flags = COOP_FLAG_IN_WORLD;
     snprintf(p->weapon, sizeof p->weapon, "Weapon_Sword_070");
@@ -349,7 +349,7 @@ static void test_wire_socket(void) {
     // the smallest state packet that is valid, packed, is bigger than the 46-byte reply it can draw
     CoopPacket z;
     memset(&z, 0, sizeof z);
-    z.magic = COOP_MAGIC, z.version = COOP_VERSION, z.session = 1;
+    z.magic = COOP_MAGIC, z.version = COOP_VERSION_OWN, z.session = 1;
     WireOut o;
     CHECK(wire_encode((const uint8_t *)&z, (int)sizeof z, 1, &o) && o.n == 1);
     printf("a state packet of zeros packed: %d B + tag; the challenge reply: %d B (packed form) / %d B (plain)\n", o.len[0], wire_size_one(24, false), wire_size_one(24, true));
@@ -444,11 +444,11 @@ static void test_sizes(void) {
     table_row("state (on foot)", &p, sizeof p);
     fill_state(&p, true);
     table_row("state (rider, bombs, shots, held)", &p, sizeof p);
-    memset(&p, 0, sizeof p), p.magic = COOP_MAGIC, p.version = COOP_VERSION, p.session = 1, p.pos[0] = 3, p.pos[2] = 1, p.area = 1;
+    memset(&p, 0, sizeof p), p.magic = COOP_MAGIC, p.version = COOP_VERSION_OWN, p.session = 1, p.pos[0] = 3, p.pos[2] = 1, p.area = 1;
     table_row("state (coop_bot -H: bare)", &p, sizeof p);
     static CoopEnemyPacket e;
     memset(&e, 0, sizeof e);
-    e.magic = COOP_ENEMY_MAGIC, e.version = COOP_VERSION, e.count = 8, e.session = 5, e.echo = 6, e.hour = 13.5f;
+    e.magic = COOP_ENEMY_MAGIC, e.version = COOP_VERSION_OWN, e.count = 8, e.session = 5, e.echo = 6, e.hour = 13.5f;
     for (int i = 0; i < 8; i++) {
         e.e[i].hash = rnd(), e.e[i].damage = rnd() % 200, e.e[i].flags = COOP_ENEMY_LOADED | COOP_ENEMY_POS;
         for (int k = 0; k < 3; k++) e.e[i].pos[k] = frnd(-500, 500);
@@ -459,11 +459,11 @@ static void test_sizes(void) {
     e.count = 16;
     for (int i = 8; i < 16; i++) e.e[i] = e.e[i - 8], e.e[i].hash = rnd();
     table_row("enemies (16 running)", &e, sizeof e);
-    memset(&e, 0, sizeof e), e.magic = COOP_ENEMY_MAGIC, e.version = COOP_VERSION, e.session = 5, e.echo = 6, e.hour = 13.5f;
+    memset(&e, 0, sizeof e), e.magic = COOP_ENEMY_MAGIC, e.version = COOP_VERSION_OWN, e.session = 5, e.echo = 6, e.hour = 13.5f;
     table_row("enemies (none, just the hour)", &e, sizeof e);
     static CoopAsTreePacket t;
     memset(&t, 0, sizeof t);
-    t.magic = COOP_ASTREE_MAGIC, t.version = COOP_VERSION, t.seq = 99, t.session = 5, t.echo = 6;
+    t.magic = COOP_ASTREE_MAGIC, t.version = COOP_VERSION_OWN, t.seq = 99, t.session = 5, t.echo = 6;
     for (int i = 0; i < COOP_ASIN_FLOATS; i++) t.t.f[i] = i < 12 ? frnd(-3, 3) : 0;
     for (int i = 0; i < 3; i++) t.t.normal[i] = i == 1 ? 1.0f : 0, t.t.vel[i] = frnd(-0.1f, 0.1f);
     t.t.bools = 0x1001000023ull, t.t.flags = COOP_ASTREE_VALID | COOP_ASTREE_FX;
@@ -474,7 +474,7 @@ static void test_sizes(void) {
     t.t.flags = COOP_ASTREE_VALID, t.t.fx_mask = 0, memset(t.t.fx, 0, sizeof t.t.fx);
     table_row("AS tree (no effects)", &t, sizeof t);
     static CoopObjPacket o4;
-    memset(&o4, 0, sizeof o4), o4.magic = COOP_OBJ_MAGIC, o4.version = COOP_VERSION, o4.count = 6, o4.session = 5, o4.echo = 6;
+    memset(&o4, 0, sizeof o4), o4.magic = COOP_OBJ_MAGIC, o4.version = COOP_VERSION_OWN, o4.count = 6, o4.session = 5, o4.echo = 6;
     for (int i = 0; i < 6; i++) {
         o4.o[i].hash = rnd(), o4.o[i].gen = (uint16_t)i, o4.o[i].flags = 1;
         for (int k = 0; k < 3; k++) o4.o[i].pos[k] = frnd(-500, 500), o4.o[i].vel[k] = frnd(-2, 2);
@@ -482,28 +482,28 @@ static void test_sizes(void) {
     }
     table_row("objects (6)", &o4, sizeof o4);
     static CoopEventPacket ev;
-    memset(&ev, 0, sizeof ev), ev.magic = COOP_EVENT_MAGIC, ev.version = COOP_VERSION, ev.count = 2, ev.ack = 17, ev.session = 5, ev.echo = 6;
+    memset(&ev, 0, sizeof ev), ev.magic = COOP_EVENT_MAGIC, ev.version = COOP_VERSION_OWN, ev.count = 2, ev.ack = 17, ev.session = 5, ev.echo = 6;
     for (int i = 0; i < 2; i++) {
         ev.e[i].id = (uint32_t)i + 18, ev.e[i].type = 5, ev.e[i].len = 48;
         for (int k = 0; k < 48; k++) ev.e[i].data[k] = (uint8_t)(k % 7 ? 0 : rnd());
     }
     table_row("events (2)", &ev, sizeof ev);
-    memset(&ev, 0, sizeof ev), ev.magic = COOP_EVENT_MAGIC, ev.version = COOP_VERSION, ev.ack = 17, ev.session = 5, ev.echo = 6;
+    memset(&ev, 0, sizeof ev), ev.magic = COOP_EVENT_MAGIC, ev.version = COOP_VERSION_OWN, ev.ack = 17, ev.session = 5, ev.echo = 6;
     table_row("events (acknowledgement only)", &ev, sizeof ev);
     static CoopNamePacket nm;
-    memset(&nm, 0, sizeof nm), nm.magic = COOP_NAME_MAGIC, nm.version = COOP_VERSION, nm.count = 3, nm.session = 5, nm.t_ns = 123456789012ull;
+    memset(&nm, 0, sizeof nm), nm.magic = COOP_NAME_MAGIC, nm.version = COOP_VERSION_OWN, nm.count = 3, nm.session = 5, nm.t_ns = 123456789012ull;
     snprintf(nm.e[0].name, COOP_NAME_LEN, "Host"), snprintf(nm.e[1].name, COOP_NAME_LEN, "Ana"), snprintf(nm.e[2].name, COOP_NAME_LEN, "Bob"), nm.e[1].pid = 1, nm.e[2].pid = 2;
     table_row("names (3 players)", &nm, sizeof nm);
     static CoopPosePacket rp;
-    memset(&rp, 0, sizeof rp), rp.magic = COOP_POSE_MAGIC, rp.version = COOP_VERSION, rp.seq = 4;
+    memset(&rp, 0, sizeof rp), rp.magic = COOP_POSE_MAGIC, rp.version = COOP_VERSION_OWN, rp.seq = 4;
     rp.pose.count = COOP_POSE_BONES, rp.pose.mask = (1u << COOP_POSE_BONES) - 1;
     for (int i = 0; i < COOP_POSE_BONES; i++) for (int k = 0; k < 4; k++) rp.pose.q[i][k] = (int16_t)(rnd() % 20000 - 10000);
     table_row("ragdoll pose", &rp, sizeof rp);
     static CoopFaunaPacket fp;
-    memset(&fp, 0, sizeof fp), fp.magic = COOP_FAUNA_MAGIC, fp.version = COOP_VERSION, fp.f.area = 9, fp.f.count = 12;
+    memset(&fp, 0, sizeof fp), fp.magic = COOP_FAUNA_MAGIC, fp.version = COOP_VERSION_OWN, fp.f.area = 9, fp.f.count = 12;
     for (int i = 0; i < 12; i++) { fp.f.a[i].id = rnd() | 1, fp.f.a[i].species = 1; for (int k = 0; k < 3; k++) fp.f.a[i].pos[k] = frnd(-40, 40); }
     table_row("fauna (12 animals)", &fp, sizeof fp);
-    CoopChallenge ch = {.magic = COOP_CHALLENGE_MAGIC, .version = COOP_VERSION, .session = 3, .cookie = 4};
+    CoopChallenge ch = {.magic = COOP_CHALLENGE_MAGIC, .version = COOP_VERSION_OWN, .session = 3, .cookie = 4};
     table_row("challenge", &ch, sizeof ch);
     // one worst-case second at 20 Hz for a host with one guest: everything busy, in bytes per second
     long before = 0, after = 0;

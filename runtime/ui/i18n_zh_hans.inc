@@ -1149,3 +1149,7 @@
  "请先输入电脑房间的代码。"},
 {"The PC host changed enemy life or what happens when a player dies. This phone does not support that, so shared enemies may die sooner and nobody can be revived.",
  "电脑主机更改了敌人生命值或玩家死亡时的处理方式。此手机不支持，因此共享的敌人可能更早死亡，且无法复活。"},
+{"PCs can join a room hosted on Android with this update. Older Android hosts accept phones only.",
+ "更新后，PC 可以加入 Android 主持的房间。旧版本的 Android 房主仅支持手机加入。"},
+{"A PC is in the room. Each player stays in their own world.",
+ "房间内有 PC 玩家。每位玩家都留在自己的世界中。"},

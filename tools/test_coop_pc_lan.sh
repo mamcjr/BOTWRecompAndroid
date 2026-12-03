@@ -41,14 +41,14 @@ has /tmp/pc_host.log "PC: pc mode 1, names: 0=PcHost 1=Phone" && check "PC host 
 
 # ---- 2. the phone hosts in PC mode, the PC joins (-P)
 PORT=47612
-SAVAGEWIND_COOP_PC=1 "$BOT" -H $PORT -c $CODE -n Phone -t 16 >/tmp/pc2_phone.log 2>&1 &
+COOP_BOT_MIXED_FIXTURE=1 "$BOT" -H $PORT -c $CODE -n Phone -t 16 >/tmp/pc2_phone.log 2>&1 &
 HP=$!
 sleep 2
 "$BOT" 127.0.0.1:$PORT -P -c $CODE -n PcGuest -a /tmp/pc2_pc.rec -t 12 >/tmp/pc2_pc.log 2>&1
 kill $HP 2>/dev/null; wait 2>/dev/null
 has /tmp/pc2_pc.log "we are player 1" && check "PC guest joined the phone's room as player 1" ok || check "PC guest joined the phone's room as player 1" no
 has /tmp/pc2_pc.log "PC: pc mode 1, names: 0=Phone" && check "PC guest has the phone's name (pad2 = 1, 1)" ok || check "PC guest has the phone's name" no
-has /tmp/pc2_phone.log "PC: pc mode 1, names: 0=Phone 1=PcGuest" && check "phone has the PC guest's name (look bit stripped)" ok || check "phone has the PC guest's name" no
+has /tmp/pc2_phone.log "PC: pc mode 0, names: 0=Phone 1=PcGuest" && check "phone has the PC guest's name (look bit stripped)" ok || check "phone has the PC guest's name" no
 atleast1 "$(num /tmp/pc2_phone.log 'held rotations')" && check "phone host: held rotation of the PC guest converted" ok || check "phone host: held rotation of the PC guest converted" no
 atleast1 "$(num /tmp/pc2_phone.log 'drops with speed')" && check "phone host: 92-byte drop of the PC guest accepted" ok || check "phone host: 92-byte drop of the PC guest accepted" no
 atleast1 "$(num /tmp/pc2_phone.log 'remote enemies')" && check "phone host: the PC guest's enemy packet arrives" ok || check "phone host: the PC guest's enemy packet arrives" no
