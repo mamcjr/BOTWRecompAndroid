@@ -154,7 +154,7 @@ static uint64_t last_submit_ns;  // (begin_pass: LARECOMP_VK_CHUNK_US)
 #endif
 static pthread_mutex_t seq_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool in_pass;
-static uint32_t pass_written;  // (the attachments this pass's draws wrote so far: draw_writes)
+static uint32_t pass_written;  // Attachments written by clears or draws in this pass (depth and stencil share bit 8).
 static uint32_t pass_dup_null;  // (color slots left unbound: their image is bound in another slot - begin_pass)
 static const void *g_cur_rec;   // (exec_list: the record being run)
 static struct { const void *rec; uint32_t aspects; } lclear[16];  // (clears the pass's load operations did: begin_pass)
@@ -2819,6 +2819,7 @@ static void begin_pass(void) {
     // at each clear). From TOTKRecompAndroid (GPU 18.4 -> 18.1 ms there). LARECOMP_NO_CLEAR_LOAD=1: off;
     // LARECOMP_AB=<n>:clrload, side 0: as before.
     nlclear = 0;
+    uint32_t cleared_at_load = 0;
     {
         static int off = -1;
         if (off < 0) off = getenv("LARECOMP_NO_CLEAR_LOAD") != NULL;
@@ -2852,6 +2853,8 @@ static void begin_pass(void) {
                 lclear[nlclear].rec = q, lclear[nlclear].aspects = asp, nlclear++;
                 q = (const CmdRec *)((const uint8_t *)q + q->size);
             }
+            // The clear scanner distinguishes depth and stencil; feedback tracks their shared image.
+            cleared_at_load = (done & 0xffu) | ((done >> 8) ? 1u << 8 : 0);
         }
     }
     if (unowned_wb) {
@@ -2922,7 +2925,7 @@ static void begin_pass(void) {
     }
     ss_forget();  // (whatever ran between the passes may have set its own state)
     in_pass = true;
-    pass_written = 0;
+    pass_written = cleared_at_load;
     vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
     stat_passes++;
 }
@@ -3170,6 +3173,8 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
     VkRect2D rect = scissor_rect();
     if (!rect.extent.width || !rect.extent.height) return;
     if (index >= 0 && (index >= (int)pass_ncolor || pass_color[index] == VK_FORMAT_UNDEFINED)) return;
+    uint32_t written = index >= 0 && (mask & 0xF) ? 1u << index : 0;
+    if ((depth && pass_depth) || (stencil && pass_stencil && (smask & 0xFF))) written |= 1u << 8;
     bool simple = (index < 0 || (mask & 0xF) == 0xF) && (!stencil || (smask & 0xFF) == 0xFF);
     if (simple) {
         VkClearAttachment a[2];
@@ -3182,7 +3187,10 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
         VkImageAspectFlags dsa = (depth && pass_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (stencil && pass_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
         if (dsa) a[n++] = (VkClearAttachment){.aspectMask = dsa, .clearValue.depthStencil = {dval, sval}};
         VkClearRect cr = {rect, 0, 1};
-        if (n) vkCmdClearAttachments(cb, n, a, 1, &cr);
+        if (n) {
+            vkCmdClearAttachments(cb, n, a, 1, &cr);
+            pass_written |= written;
+        }
         return;
     }
     VkPipeline p = clear_pipeline(index, kind, mask, depth, stencil);
@@ -3209,6 +3217,7 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
     vkCmdPushConstants(cb, pc_layout(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pc);
     ss.known &= ~SS_SETS;  // (another layout: the draws' sets are bound again)
     vkCmdDraw(cb, 3, 1, 0, 0);
+    pass_written |= written;
 }
 
 // ================================================================== programs
