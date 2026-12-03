@@ -10,6 +10,7 @@
 #ifdef __ANDROID__
 #include <android/native_window.h>
 #include <dlfcn.h>
+#include <sys/system_properties.h>
 #endif
 
 #include "../../benchmark_perf.h"
@@ -2268,6 +2269,15 @@ void ui_window_init(void) {
                 model[strcspn(model, "\r\n")] = 0;
             }
             if (!model[0]) snprintf(model, sizeof model, "%s", g_settings.gpu_model);
+        }
+        // The Adreno 740 on One UI 9 uses the newer Qualcomm UBWC flag layout when Android composites
+        // the game with another layer. Match that layout in Turnip before creating the Vulkan device.
+        const char *custom_driver = getenv("LARECOMP_VK_DRIVER");
+        char one_ui[PROP_VALUE_MAX];
+        if (custom_driver && *custom_driver && !getenv("FD_DEV_FEATURES") && adreno_number(model) == 740 &&
+            __system_property_get("ro.build.version.oneui", one_ui) > 0 && atoi(one_ui) >= 90000) {
+            if (!setenv("FD_DEV_FEATURES", "enable_tp_ubwc_flag_hint=1", 0))
+                LOG("[vk] Adreno 740 on One UI %s: enabling the Turnip UBWC flag hint for Android overlays\n", one_ui);
         }
         if (lrz < 0) lrz = !model[0] || vk_adreno_8xx(model);
         {   // #32: on the Adreno 840 and up (Mesa's a8xx, the Turnip Gen8 drivers from V30), shadowed ground turns red -
