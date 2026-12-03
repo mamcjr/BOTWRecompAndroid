@@ -14,7 +14,7 @@ O projeto parte do motor do **[LAS Recomp](https://github.com/peiikai/LASRecomp)
 > [!WARNING]
 > **Beta.** Testado principalmente em um celular (POCO F7 Ultra, Adreno 830, driver Mesa Turnip). O desempenho e a
 > compatibilidade variam entre aparelhos; espere bugs, sobretudo em GPUs ainda não testadas fisicamente. Veja as
-> [notas da 0.6.1-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.6.1-beta) e as
+> [notas da 0.6.2-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.6.2-beta) e as
 > [notas de desenvolvimento](docs/BOTW-PORT.md).
 
 ## Plataforma suportada
@@ -124,6 +124,9 @@ Windows, Linux e macOS podem continuar sendo usados como ambientes de desenvolvi
   uma vez.
 - **0.6.1:** co-op com PC: **Jogar com PC (Savage Wind Co-op 0.3.0)** entra ou cria uma sala para o Savage Wind
   Co-op 0.3.0 no mesmo Wi-Fi (dois jogadores, cada um no próprio mundo); o passo a passo do co-op está neste README.
+- **0.6.2:** salas mistas de Android e PC para até quatro jogadores na versão 1.9.0 do jogo. Voz cifrada entre
+  Androids, com microfone aberto ou segurar para falar, moderação do anfitrião e volumes separados de música e efeitos.
+  Correção das listras ao abrir overlays no Turnip com Adreno 740 e One UI 9.
 - **Problemas conhecidos:** a grama baixa só aparece de perto; reflexos da água podem acompanhar a câmera; o fundo
   do menu de pausa pode ficar preto no driver padrão da Qualcomm; Link pode piscar no primeiro golpe no modo nativo;
   a chuva cai mais devagar que no console.
@@ -179,9 +182,9 @@ Desde a **0.2.12-beta**, enquanto você joga no mundo, os controles de toque mos
    **Configurações > Arquivos > Driver Vulkan**. Se o app informar que o driver Vulkan é antigo ao abrir, toque e
    segure o ícone do app e escolha **Escolher driver** antes de iniciar o jogo.
 
-Atualizar de uma versão anterior à 0.6.0-beta exige compilar o código do jogo de novo uma vez (a tela inicial pede); da
-0.6.0-beta para a 0.6.1-beta, não. Os shaders são
-compilados novamente uma vez, então os primeiros minutos podem ter travadinhas. Para relatar um problema, abra uma
+Ao atualizar de uma versão anterior à 0.6.0-beta, a tela inicial pede para compilar o código do jogo de novo uma vez.
+A atualização da 0.6.0-beta ou da 0.6.1-beta para a 0.6.2-beta reutiliza o código existente. Os shaders são compilados
+novamente uma vez, então os primeiros minutos podem ter travadinhas. Para relatar um problema, abra uma
 [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) com celular, GPU, driver, versão do jogo e um log de
 **Configurações > Arquivos > Salvar um arquivo de log**.
 
@@ -246,6 +249,9 @@ Se algo der errado, abra uma [issue](https://github.com/mamcjr/BOTWRecompAndroid
 Em **Áudio → Chat por voz**, escolha se você quer ouvir automaticamente ao entrar e ajuste o volume dos outros jogadores. O microfone começa desligado. Na lista de **Jogadores**, ao lado do ping, toque no microfone da sua linha para ativá-lo. Em **Áudio → Modo do microfone**, escolha **Segurar para falar** ou **Microfone aberto**. O botão touch fica ao lado do analógico de movimento. Segure-o no primeiro modo ou toque para silenciar e reativar no modo aberto. O alto-falante controla a voz só para você. O anfitrião pode silenciar o microfone de um convidado para a sala e usar o **X** para removê-lo.
 
 Em salas Android com código, o canal cifrado é negociado automaticamente usando o código que o jogo já usa para entrar. O anfitrião pode desligar a voz sem encerrar a partida. O PC pode continuar na partida mista, com voz entre os Androids. A compilação usa o Opus instalado por `android/deps/build_deps.sh`.
+
+O app ativa a supressão de ruído do Android quando o aparelho oferece esse efeito. Em **Áudio**, os controles
+**Música** e **Efeitos sonoros** entram em vigor ao reiniciar o jogo.
 
 ## Testando no Android (desenvolvedores)
 

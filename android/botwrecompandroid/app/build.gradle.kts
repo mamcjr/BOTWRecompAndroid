@@ -21,8 +21,8 @@ android {
         applicationId = "com.botwrecomp.android"
         minSdk = 30
         targetSdk = 36
-        versionCode = 59
-        versionName = "0.6.1-beta"
+        versionCode = 60
+        versionName = "0.6.2-beta"
         ndk {
             abiFilters += "arm64-v8a"
         }
