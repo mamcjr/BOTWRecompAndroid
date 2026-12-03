@@ -28,6 +28,19 @@ jobs:
           accept-android-sdk-licenses: true
           packages: platform-tools
 
+      - name: Install NDK, CMake & Ninja
+        run: |
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager "ndk;30.0.16248370" "cmake;3.30.4"
+          if ! command -v ninja >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y ninja-build
+          fi
+
+      - name: Build Android Dependencies
+        run: |
+          chmod +x ./android/deps/build_deps.sh
+          ./android/deps/build_deps.sh
+
       - name: Build Debug APK
         run: |
           cd android/botwrecompandroid
