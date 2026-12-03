@@ -33,7 +33,12 @@ static bool vk_driver_is_mali(void) { return mali; }
 static bool vk_driver_is_qualcomm(void) { return qualcomm; }
 static bool no_chunks_now(void) { return chunks_off; }
 static uint64_t SDL_GetTicksNS(void) { return now_ns; }
-static void renderer_submit(void) { submits++; }
+#define VK_NULL_HANDLE 0
+enum { VK_PASS_END_TIMED_SPLIT = 1 };
+static void submit_pending(int wait, int signal, int reason) {
+    assert(!wait && !signal && reason == VK_PASS_END_TIMED_SPLIT);
+    submits++;
+}
 '''
 
 TEST = r'''
