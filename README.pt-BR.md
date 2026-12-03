@@ -243,7 +243,7 @@ Se algo der errado, abra uma [issue](https://github.com/mamcjr/BOTWRecompAndroid
 
 ### Voz da sala no Android (experimental)
 
-Em **Áudio → Chat por voz**, escolha se você quer ouvir automaticamente ao entrar e ajuste o volume dos outros jogadores. O microfone começa desligado. Na lista de **Jogadores**, ao lado do ping, toque no microfone da sua linha para habilitar **Apertar para falar**. Segure **Falar** para transmitir. O alto-falante controla a voz só para você. O anfitrião pode silenciar o microfone de um convidado para a sala e usar o **X** para removê-lo.
+Em **Áudio → Chat por voz**, escolha se você quer ouvir automaticamente ao entrar e ajuste o volume dos outros jogadores. O microfone começa desligado. Na lista de **Jogadores**, ao lado do ping, toque no microfone da sua linha para ativá-lo. Em **Áudio → Modo do microfone**, escolha **Segurar para falar** ou **Microfone aberto**. O botão touch fica ao lado do analógico de movimento. Segure-o no primeiro modo ou toque para silenciar e reativar no modo aberto. O alto-falante controla a voz só para você. O anfitrião pode silenciar o microfone de um convidado para a sala e usar o **X** para removê-lo.
 
 Em salas Android com código, o canal cifrado é negociado automaticamente usando o código que o jogo já usa para entrar. O anfitrião pode desligar a voz sem encerrar a partida. O PC pode continuar na partida mista, com voz entre os Androids. A compilação usa o Opus instalado por `android/deps/build_deps.sh`.
 

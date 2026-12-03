@@ -27,6 +27,7 @@
 #include <string.h>
 #include <vector>
 
+#include "coop_menu.h"
 #include "i18n.h"
 #include "imgui.h"
 
@@ -53,7 +54,7 @@ uint8_t *fs_romfs_read(const char *path, size_t *size);  // services/fs.c
 // the Switch button bits (runtime/hle/input.c)
 enum { TB_A = 0, TB_B, TB_X, TB_Y, TB_LSTICK, TB_RSTICK, TB_L, TB_R, TB_ZL, TB_ZR, TB_PLUS, TB_MINUS,
        TB_LEFT, TB_UP, TB_RIGHT, TB_DOWN };
-enum { C_NONE = -1, C_STICK = 100, C_MENU = 101, C_DONE = 102, C_RESET = 103, C_CANCEL = 104, C_RSTICK = 105 };
+enum { C_NONE = -1, C_STICK = 100, C_MENU = 101, C_DONE = 102, C_RESET = 103, C_CANCEL = 104, C_RSTICK = 105, C_VOICE = 108 };
 // the controls, in g_settings.touch_pos order (TOUCH_NCTL entries; LAS's first twelve keep their places in saved layouts)
 enum { K_A, K_B, K_X, K_Y, K_L, K_ZL, K_R, K_ZR, K_MINUS, K_PLUS, K_MENU, K_STICK,
        K_RSTICK, K_LS, K_RS, K_UP, K_DOWN, K_LEFT, K_RIGHT, K_N };
@@ -126,6 +127,14 @@ static float edit_pos2[I_N][2];
 static float edit_size[K_N], edit_size2[I_N];  // (editing) each control's own size (g_settings.touch_size / _size2)
 static int edit_sel = -1;  // (editing) the control the bar's - / + resize: its entry in the layout edited
 static _Atomic uint64_t last_draw_ms;
+
+static ImVec2 voice_button_center() { return ImVec2(disp_w * 0.24f, disp_h * 0.72f); }
+static float voice_button_radius() { return disp_h * 0.048f; }
+static bool voice_button_hit(float x, float y) {
+    ImVec2 center = voice_button_center();
+    float dx = x - center.x, dy = y - center.y;
+    return dx * dx + dy * dy <= voice_button_radius() * voice_button_radius();
+}
 
 // The icon layout is in use: its setting on, playing in the world (or editing it)
 static bool icons_wanted(void) {
@@ -560,6 +569,8 @@ static bool icon_release(int f, bool cancelled) {  // (t_lock held)
 
 static void release_all(void) {
     pthread_mutex_lock(&t_lock);
+    bool voice_held = false;
+    for (int i = 0; i < nfingers; i++) voice_held |= fingers[i].ctl == C_VOICE;
     nfingers = 0;
     stick_release(0);
     stick_release(1);
@@ -568,6 +579,7 @@ static void release_all(void) {
     touch_cam_reset();
     g_touch_buttons = 0;
     pthread_mutex_unlock(&t_lock);
+    if (voice_held) coop_voice_touch_input(-1);
 }
 
 // The layout in use changes (into the world, into a menu): nothing held over from the other one. But the game's
@@ -696,6 +708,7 @@ static bool overlay_drag(const SDL_Event *e, float x, float y) {  // true: the f
 // SDL events (the UI thread): true when the event was for the on-screen controls.
 extern "C" bool touch_controls_event(const SDL_Event *e) {
     switch (e->type) {
+    case SDL_EVENT_WINDOW_FOCUS_LOST: release_all(); return false;
     case SDL_EVENT_GAMEPAD_ADDED:
         if (input_pad_usable(e->gdevice.which)) hide_auto = true, release_all();
         return false;
@@ -726,8 +739,16 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
     int f = -1;
     for (int i = 0; i < nfingers; i++) if (fingers[i].id == e->tfinger.fingerID) f = i;
     int act = C_NONE;  // (after the lock: menu / the edit bar)
+    int voice_action = 2;
     if (e->type == SDL_EVENT_FINGER_DOWN && f < 0 && nfingers < 10) {
-        int k, ctl = hit(x, y, &k);
+        int k = -1, ctl;
+        if (!editing && voice_button_hit(x, y) && (coop_voice_touch_state() & VOICE_TOUCH_VISIBLE)) {
+            ctl = C_VOICE;
+            for (int i = 0; i < nfingers; i++) if (fingers[i].ctl == C_VOICE) ctl = C_NONE;
+            if (ctl == C_VOICE) voice_action = 1;
+        } else {
+            ctl = hit(x, y, &k);
+        }
         int s = ctl == C_STICK ? 0 : ctl == C_RSTICK ? 1 : -1;
         if (s >= 0 && stick[s].on && !editing) ctl = C_NONE, s = -1;  // (one finger per stick)
         float cx, cy;
@@ -758,6 +779,10 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
     } else if (e->type == SDL_EVENT_FINGER_MOTION && f >= 0) {
         float px = fingers[f].x, py = fingers[f].y;
         fingers[f].x = x, fingers[f].y = y;
+        if (fingers[f].ctl == C_VOICE && !voice_button_hit(x, y)) {
+            fingers[f].ctl = C_NONE;
+            voice_action = -1;
+        }
         if (fingers[f].ctl == C_ICON + I_BLOCK && !editing) {
             // Parry (the game's: A with the shield up): the finger slid some way, any way - the shield stays up; again
             // from where it got to, as it slides again - not sooner than PARRY_MS after the last: a parry each slide would
@@ -792,11 +817,14 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
         }
     } else if ((e->type == SDL_EVENT_FINGER_UP || e->type == SDL_EVENT_FINGER_CANCELED) && f >= 0) {
         if ((fingers[f].ctl == C_STICK || fingers[f].ctl == C_RSTICK) && !editing) stick_release(fingers[f].ctl == C_RSTICK);
+        if (fingers[f].ctl == C_VOICE)
+            voice_action = e->type == SDL_EVENT_FINGER_UP && voice_button_hit(x, y) ? 0 : -1;
         if (icon_release(f, e->type == SDL_EVENT_FINGER_CANCELED)) act = C_MENU;
         fingers[f] = fingers[--nfingers];
     }
     recompute();
     pthread_mutex_unlock(&t_lock);
+    if (voice_action != 2) coop_voice_touch_input(voice_action);
     if (act == C_MENU) { release_all(); menu_test_open(); }
     else if (act >= C_DONE) edit_end(act);
     return true;
@@ -1190,6 +1218,18 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
         ImU32 knob = IM_COL32(255, 255, 255, (int)(on ? 120 * op : 70 * alpha));
         if (!skin_image(dl, SKIN_KNOB, ImVec2(kx - kr, ky - kr), ImVec2(kx + kr, ky + kr), knob))
             dl->AddCircleFilled(ImVec2(kx, ky), kr, on ? fill_on : IM_COL32(20, 30, 33, (int)(70 * alpha)), 32);
+    }
+    int voice = editing ? 0 : coop_voice_touch_state();
+    if (voice & VOICE_TOUCH_VISIBLE) {
+        bool live = (voice & VOICE_TOUCH_LIVE) != 0;
+        bool crossed = (voice & VOICE_TOUCH_OPEN) && !(voice & VOICE_TOUCH_ARMED);
+        ImVec2 c = voice_button_center();
+        float r = voice_button_radius();
+        dl->AddCircleFilled(c, r, live ? fill_on : fill, 32);
+        if (!skin_image(dl, SKIN_BUTTON, ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), line))
+            dl->AddCircle(c, r, line, 32, 0.3f * u);
+        ImU32 mic_color = live ? IM_COL32(140, 242, 255, (int)(255 * op)) : text;
+        coop_voice_mic_icon(dl, c, r / 17, mic_color, crossed);
     }
     if (editing && edit_sel >= 0) {  // the control the bar's - / + resize: a gold ring
         ImU32 gold = IM_COL32(236, 194, 84, 255);

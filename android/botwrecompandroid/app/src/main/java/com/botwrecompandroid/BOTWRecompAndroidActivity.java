@@ -201,7 +201,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (!hasFocus && coopVoiceTest != null) coopVoiceTest.interrupt();
-        if (!hasFocus && coopVoiceRoom != null) coopVoiceRoom.cancelTalking();
+        if (coopVoiceRoom != null) coopVoiceRoom.windowFocus(hasFocus);
     }
 
     @Override

@@ -15,6 +15,12 @@ void coop_menu_draw(float scale, bool in_game);
 // The menu closed (or left the page for good): stops listening for rooms on the Wi-Fi
 void coop_menu_leave(void);
 void coop_voice_audio_options(void);
+#ifdef __ANDROID__
+enum CoopVoiceTouchState { VOICE_TOUCH_VISIBLE = 1, VOICE_TOUCH_OPEN = 2, VOICE_TOUCH_ARMED = 4, VOICE_TOUCH_LIVE = 8 };
+int coop_voice_touch_state();
+void coop_voice_touch_input(int value);  // 1 press, 0 release, -1 cancel
+void coop_voice_mic_icon(ImDrawList *dl, ImVec2 center, float scale, ImU32 color, bool crossed);
+#endif
 // The tab's icon (menu.mm settings_icon): c the centre, r half the size, col, t the line width
 void coop_menu_icon(ImDrawList *dl, ImVec2 c, float r, ImU32 col, float t);
 

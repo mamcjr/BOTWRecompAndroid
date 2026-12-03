@@ -10,11 +10,6 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
-import android.view.Gravity;
-import android.view.MotionEvent;
-import android.view.View;
-import android.widget.Button;
-import android.widget.FrameLayout;
 import android.widget.Toast;
 
 import java.io.IOException;
@@ -33,6 +28,7 @@ import org.bouncycastle.tls.TlsFatalAlertReceived;
 final class CoopVoiceRoom {
     static final int MICROPHONE_REQUEST = 0x5652;
     static final int STATE = 0, AUTO = 1, MICROPHONE = 2, LISTEN = 3, ROOM = 4, ROOM_MUTE = 5, VOLUME = 6;
+    static final int MODE = 7, TOUCH_STATE = 8, TOUCH_INPUT = 9;
     private static final String TAG = "BOTWCoopVoice";
     private static final int SLOTS = 4, MTU = CoopVoicePairing.MTU;
     private static final byte[] GOODBYE = {1, 2};
@@ -51,9 +47,10 @@ final class CoopVoiceRoom {
     private volatile int voiceVolume;
     // The guest receives this roster over its authenticated connection to the host.
     private volatile int voiceRoster;
+    private boolean microphonePermissionPending;
     private long localSession;
     private int lastMembers;
-    private Button overlay;
+    private volatile boolean focused, openMic, openMicControl;
 
     static native long[] nativeLobby();
     static native byte[] nativeRoomCode(long session);
@@ -72,6 +69,8 @@ final class CoopVoiceRoom {
     CoopVoiceRoom(BOTWRecompAndroidActivity activity) {
         this.activity = activity;
         manager = activity.getSystemService(AudioManager.class);
+        focused = activity.hasWindowFocus();
+        openMic = activity.getPreferences(Context.MODE_PRIVATE).getBoolean("coopVoiceOpenMic", false);
         autoVoice = activity.getPreferences(Context.MODE_PRIVATE).getBoolean("coopVoiceAuto", false);
         voiceVolume = activity.getPreferences(Context.MODE_PRIVATE).getInt("coopVoiceVolume", 80);
         audio.volume(voiceVolume);
@@ -81,8 +80,7 @@ final class CoopVoiceRoom {
     int myId() { return playerId; }
     boolean canListen() { return foreground && localVoice && !audioFailed && anyReady(); }
     boolean canTalk() {
-        return micEnabled && localVoice && !mutedByHost && foreground && anyReady()
-                && activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+        return micEnabled && localVoice && !mutedByHost && foreground && focused && roomVoice && anyReady() && microphoneGranted();
     }
 
     private int hostedVoiceRoster() {
@@ -110,10 +108,16 @@ final class CoopVoiceRoom {
         ui.removeCallbacks(poll);
         if (enabled) ui.post(poll);
         else {
+            if (openMic && !microphonePermissionPending) micEnabled = false;
             cancelTalking();
             audio.stopPlayback();
         }
-        updateOverlay();
+    }
+
+    void windowFocus(boolean hasFocus) {
+        focused = hasFocus;
+        if (!hasFocus) cancelTalking();
+        else syncOpenMic();
     }
 
     void cancelTalking() {
@@ -125,14 +129,16 @@ final class CoopVoiceRoom {
     }
 
     void permissionResult() {
-        if (activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        microphonePermissionPending = false;
+        if (!microphoneGranted()) {
             micEnabled = false;
             Toast.makeText(activity, R.string.coop_voice_permission_denied, Toast.LENGTH_SHORT).show();
         }
-        updateOverlay();
+        syncOpenMic();
     }
 
     void audioError(boolean capture) {
+        if (capture && openMic) micEnabled = false;
         if (!capture) audioFailed = true;
         ui.post(() -> Toast.makeText(activity, capture ? R.string.coop_voice_capture_failed
                 : R.string.coop_voice_playback_failed, Toast.LENGTH_SHORT).show());
@@ -153,6 +159,7 @@ final class CoopVoiceRoom {
         audio.stopPlayback();
         audio.resetMute();
         roomMutes.set(0);
+        openMicControl = false;
         mutedByHost = false;
         voiceRoster = 0;
         for (int i = 0; i < SLOTS; i++) closePeer(i, graceful);
@@ -165,45 +172,48 @@ final class CoopVoiceRoom {
         if (manager != null) manager.unregisterAudioDeviceCallback(routes);
     }
 
-    private int dp(int n) { return Math.round(n * activity.getResources().getDisplayMetrics().density); }
+    private boolean microphoneGranted() {
+        return activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+    }
 
-    private void updateOverlay() {
-        boolean visible = foreground && micEnabled && localVoice && !mutedByHost && anyReady();
-        if (visible && overlay == null) {
-            View root = activity.findViewById(android.R.id.content);
-            if (root instanceof FrameLayout) {
-                FrameLayout container = (FrameLayout)root;
-                overlay = new Button(activity);
-                overlay.setContentDescription(activity.getString(R.string.coop_voice_room_ptt));
-                overlay.setAlpha(.83f);
-                FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(dp(66), dp(52), Gravity.START | Gravity.CENTER_VERTICAL);
-                params.setMarginStart(dp(12));
-                container.addView(overlay, params);
-                overlay.setOnTouchListener((view, event) -> {
-                    switch (event.getActionMasked()) {
-                        case MotionEvent.ACTION_DOWN:
-                            if (canTalk()) audio.startCapture();
-                            else if (activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
-                                activity.requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, MICROPHONE_REQUEST);
-                            break;
-                        case MotionEvent.ACTION_MOVE:
-                            if (event.getX() < 0 || event.getX() >= view.getWidth()
-                                    || event.getY() < 0 || event.getY() >= view.getHeight()) cancelTalking();
-                            break;
-                        case MotionEvent.ACTION_UP:
-                        case MotionEvent.ACTION_POINTER_UP:
-                        case MotionEvent.ACTION_CANCEL:
-                            cancelTalking();
-                            break;
-                        default: break;
-                    }
-                    return true;
-                });
-            }
+    private void requestMicrophone() {
+        if (microphonePermissionPending) return;
+        microphonePermissionPending = true;
+        activity.requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, MICROPHONE_REQUEST);
+    }
+
+    private void syncOpenMic() {
+        if (openMic && canTalk()) audio.startCapture(true);
+    }
+
+    private void toggleMicrophone() {
+        if (mutedByHost || !keyed || !roomVoice || (openMic && !anyReady())) return;
+        micEnabled = !micEnabled;
+        if (!micEnabled) {
+            cancelTalking();
+            return;
         }
-        if (overlay != null) {
-            overlay.setText(audio.talking() ? R.string.coop_voice_overlay_live : R.string.coop_voice_overlay_ptt);
-            overlay.setVisibility(visible ? View.VISIBLE : View.GONE);
+        localVoice = true;
+        if (openMic) {
+            openMicControl = true;
+            if (!microphoneGranted()) requestMicrophone();
+        }
+    }
+
+    private int touchState() {
+        if (!foreground || !roomVoice || mutedByHost || !anyReady()
+                || !(openMic ? openMicControl : micEnabled && localVoice)) return 0;
+        return 1 | (openMic ? 2 : 0) | (micEnabled ? 4 : 0) | (audio.talking() ? 8 : 0);
+    }
+
+    private void touchInput(int value) {
+        if (openMic) {
+            if (value == 0 && touchState() != 0) change(MICROPHONE, playerId, 0);
+        } else if (value <= 0) {
+            cancelTalking();
+        } else if (touchState() != 0 && focused) {
+            if (!microphoneGranted()) requestMicrophone();
+            else audio.startCapture(false);
         }
     }
 
@@ -255,7 +265,11 @@ final class CoopVoiceRoom {
             }
         }
         if (canListen()) audio.listen();
-        updateOverlay();
+        if (openMic && micEnabled && !anyReady()) {
+            micEnabled = false;
+            cancelTalking();
+        }
+        syncOpenMic();
     }
 
     private boolean open(int id, long[] lobby, byte[] code) {
@@ -269,9 +283,10 @@ final class CoopVoiceRoom {
     }
 
     int command(int action, int id, int value) {
+        if (action == TOUCH_STATE) return touchState();
         if (action == STATE) {
             if (id < 0) return (autoVoice ? 1 : 0) | (roomVoice ? 2 : 0)
-                    | (keyed ? 4 : 0) | (playerId == 0 ? 8 : 0) | (voiceVolume << 8);
+                    | (keyed ? 4 : 0) | (playerId == 0 ? 8 : 0) | (openMic ? 16 : 0) | (voiceVolume << 8);
             if (id >= SLOTS) return 0;
             Link link = links.get(id);
             boolean self = id == playerId;
@@ -299,12 +314,22 @@ final class CoopVoiceRoom {
                 audio.volume(value);
                 activity.getPreferences(Context.MODE_PRIVATE).edit().putInt("coopVoiceVolume", value).apply();
                 return;
-            case MICROPHONE:
-                if (id != playerId || mutedByHost || !keyed) return;
-                micEnabled = !micEnabled;
-                if (micEnabled) localVoice = true;
-                else cancelTalking();
+            case MODE:
+                boolean wantOpenMic = value != 0;
+                if (wantOpenMic == openMic) return;
+                micEnabled = false;
+                openMicControl = false;
+                cancelTalking();
+                openMic = wantOpenMic;
+                activity.getPreferences(Context.MODE_PRIVATE).edit().putBoolean("coopVoiceOpenMic", openMic).apply();
                 break;
+            case MICROPHONE:
+                if (id != playerId) return;
+                toggleMicrophone();
+                break;
+            case TOUCH_INPUT:
+                touchInput(value);
+                return;
             case LISTEN:
                 if (id == playerId) {
                     localVoice = !localVoice;
@@ -464,7 +489,10 @@ final class CoopVoiceRoom {
                             boolean blocked = !host && (buffer[2] & 1) != 0;
                             if (!host && blocked != mutedByHost) {
                                 mutedByHost = blocked;
-                                if (blocked) cancelTalking();
+                                if (blocked) {
+                                    if (openMic) micEnabled = false;
+                                    cancelTalking();
+                                }
                             }
                         } else received(this, buffer, n);
                     }

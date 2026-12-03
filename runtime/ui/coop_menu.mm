@@ -745,7 +745,8 @@ void open_voice_dialog(const char *method) {
     if (cls) env->DeleteLocalRef(cls);
     env->DeleteLocalRef(activity);
 }
-enum VoiceAction { VOICE_STATE, VOICE_AUTO, VOICE_MIC, VOICE_LISTEN, VOICE_ROOM, VOICE_ROOM_MUTE, VOICE_VOLUME };
+enum VoiceAction { VOICE_STATE, VOICE_AUTO, VOICE_MIC, VOICE_LISTEN, VOICE_ROOM, VOICE_ROOM_MUTE, VOICE_VOLUME,
+                   VOICE_MODE, VOICE_TOUCH_STATE, VOICE_TOUCH_INPUT };
 int voice_command(VoiceAction action, int player = -1, int value = 0) {
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
     jobject activity = (jobject)SDL_GetAndroidActivity();
@@ -777,18 +778,14 @@ bool player_button(PlayerIcon icon, const char *label, bool crossed, bool enable
     if (icon == PLAYER_REMOVE) {
         ui::icon(dl, ui::I_CLOSE, c, 16);
     } else if (icon == PLAYER_MIC) {
-        dl->AddRect(point(-3, -8), point(3, 2), color, 3 * k, 0, w);
-        dl->PathArcTo(point(0, 0), 6 * k, 0, 3.14159265f, 10);
-        dl->PathStroke(color, 0, w);
-        dl->AddLine(point(0, 6), point(0, 9), color, w);
-        dl->AddLine(point(-3, 9), point(3, 9), color, w);
+        coop_voice_mic_icon(dl, c, k, color, crossed);
     } else {
         const ImVec2 shape[] = {point(-8,-3), point(-5,-3), point(0,-7), point(0,7), point(-5,3), point(-8,3)};
         dl->AddPolyline(shape, 6, color, ImDrawFlags_Closed, w);
         dl->PathArcTo(point(1, 0), 5 * k, -0.9f, 0.9f, 8);
         dl->PathStroke(color, 0, w);
     }
-    if (crossed) dl->AddLine(point(-8, 8), point(8, -8), color, 2 * k);
+    if (crossed && icon != PLAYER_MIC) dl->AddLine(point(-8, 8), point(8, -8), color, 2 * k);
     ImGui::PopID();
     return clicked;
 }
@@ -881,9 +878,12 @@ void room_section(void) {
             bool mic = (voice & 2) != 0, muted = (voice & 4) != 0, blocked = (voice & 8) != 0;
             bool ready = (voice & 1) != 0;
             ImGui::TableSetColumnIndex(2);
-            const char *mic_label = p.me ? (mic ? "Disable microphone" : "Enable push to talk")
+            bool open_mic = (voice_config & 16) != 0;
+            const char *enable_mic = open_mic ? "Open microphone" : "Enable push to talk";
+            const char *mic_label = p.me ? (mic ? "Disable microphone" : enable_mic)
                                          : (blocked ? "Allow player to speak" : "Mute player for the room");
-            if (player_button(PLAYER_MIC, mic_label, !mic || blocked, voice_keyed && (p.me || (host && ready)), (voice & 16) != 0))
+            bool mic_control = p.me ? !blocked && (!open_mic || ready || mic) : host && ready;
+            if (player_button(PLAYER_MIC, mic_label, !mic || blocked, voice_keyed && mic_control, (voice & 16) != 0))
                 voice_command(p.me ? VOICE_MIC : VOICE_ROOM_MUTE, p.pid);
             ImGui::TableSetColumnIndex(3);
             const char *sound_label = p.me ? (muted ? "Enable voice for me" : "Disable voice for me")
@@ -955,6 +955,24 @@ void room_section(void) {
 
 }  // namespace
 
+#ifdef __ANDROID__
+int coop_voice_touch_state() { return voice_command(VOICE_TOUCH_STATE); }
+void coop_voice_touch_input(int value) { voice_command(VOICE_TOUCH_INPUT, -1, value); }
+
+void coop_voice_mic_icon(ImDrawList *dl, ImVec2 center, float scale, ImU32 color, bool crossed) {
+    auto point = [center, scale](float x, float y) {
+        return ImVec2(center.x + x * scale, center.y + y * scale);
+    };
+    float stroke = 1.7f * scale;
+    dl->AddRect(point(-3, -8), point(3, 2), color, 3 * scale, 0, stroke);
+    dl->PathArcTo(center, 6 * scale, 0, 3.14159265f, 10);
+    dl->PathStroke(color, 0, stroke);
+    dl->AddLine(point(0, 6), point(0, 9), color, stroke);
+    dl->AddLine(point(-3, 9), point(3, 9), color, stroke);
+    if (crossed) dl->AddLine(point(-8, 8), point(8, -8), color, 2 * scale);
+}
+#endif
+
 void coop_voice_audio_options(void) {
 #if defined(__ANDROID__)
     int state = voice_command(VOICE_STATE);
@@ -963,6 +981,11 @@ void coop_voice_audio_options(void) {
     if (opt_toggle("Voice on when joining", &enabled, false,
                    "Start listening automatically in co-op rooms. The microphone starts off."))
         voice_command(VOICE_AUTO, -1, enabled);
+    const char *modes[] = {"Hold to talk", "Open microphone"};
+    int mode = (state & 16) ? 1 : 0;
+    if (opt_choice("Microphone mode", &mode, modes, 2, 0,
+                   "Hold the touch button to speak, or enable the open mic from the player list. The mic starts off in every room."))
+        voice_command(VOICE_MODE, -1, mode);
     float volume = (float)(state >> 8);
     if (opt_slider("Voice volume", &volume, 0, 100, 5, 80, "%g%%",
                    "The volume of other players in co-op."))

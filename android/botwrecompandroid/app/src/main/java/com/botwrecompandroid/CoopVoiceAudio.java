@@ -52,10 +52,10 @@ final class CoopVoiceAudio {
         }
     }
 
-    synchronized void startCapture() {
+    synchronized void startCapture(boolean continuous) {
         if (recorder != null || !room.canTalk()) return;
         int epoch = captureEpoch.incrementAndGet();
-        recorder = new Thread(() -> record(epoch), "CoopVoiceOpusCapture");
+        recorder = new Thread(() -> record(epoch, continuous), "CoopVoiceOpusCapture");
         recorder.start();
     }
 
@@ -81,7 +81,7 @@ final class CoopVoiceAudio {
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build();
     }
 
-    private void record(int epoch) {
+    private void record(int epoch, boolean continuous) {
         AudioRecord input = null;
         long codec = 0;
         short[] pcm = new short[FRAME];
@@ -111,7 +111,7 @@ final class CoopVoiceAudio {
             talking = captureEpoch.get() == epoch;
             int generation = stream.incrementAndGet();
             int seq = 0, used = 0;
-            long until = SystemClock.elapsedRealtime() + 60000;
+            long until = continuous ? Long.MAX_VALUE : SystemClock.elapsedRealtime() + 60000;
             while (captureEpoch.get() == epoch && room.canTalk() && SystemClock.elapsedRealtime() < until) {
                 int n = input.read(pcm, used, FRAME - used, AudioRecord.READ_NON_BLOCKING);
                 if (n < 0) throw new IllegalStateException();

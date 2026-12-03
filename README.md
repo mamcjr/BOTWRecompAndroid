@@ -234,7 +234,7 @@ phone (**Settings > Files > Save a log file**).
 
 ### Room voice on Android (experimental)
 
-Under **Audio → Voice chat**, choose whether to listen automatically when joining and set the volume of other players. The microphone starts off. In **Players**, use the microphone icon by your ping to enable push to talk, then hold **Talk** to transmit. The speaker icon changes what you hear. The host can mute a guest for the room or remove them with **X**.
+Under **Audio → Voice chat**, choose whether to listen automatically when joining and set the volume of other players. The microphone starts off. In **Players**, use the microphone icon by your ping to enable your mic. In **Audio → Microphone mode**, choose **Hold to talk** or **Open microphone**. The touch mic sits beside the movement stick. Hold it in the first mode or tap it to mute and unmute in open mode. The speaker icon changes what you hear. The host can mute a guest for the room or remove them with **X**.
 
 In Android rooms with a code, the encrypted channel is negotiated automatically using the code already used to join. The host can turn off room voice while the game continues. PCs can still play in mixed rooms, and voice stays between supported Android clients. Builds need Opus from `android/deps/build_deps.sh`.
 
