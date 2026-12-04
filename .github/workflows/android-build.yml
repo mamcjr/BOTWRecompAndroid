@@ -51,14 +51,14 @@ jobs:
           chmod +x ./android/deps/build_gen_deps.sh ./android/deps/build_unicorn.sh
           ./android/deps/build_gen_deps.sh
 
-      - name: Build Debug APK
+      - name: Build Release APK
         run: |
           cd android/botwrecompandroid
           chmod +x ./gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleRelease
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: botw-recomp-android-apk
-          path: android/botwrecompandroid/**/build/outputs/apk/**/*.apk
+          name: botw-recomp-android-release-apk
+          path: android/botwrecompandroid/**/build/outputs/apk/release
