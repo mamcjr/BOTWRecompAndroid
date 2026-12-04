@@ -2943,6 +2943,7 @@ static bool g_wide_backdrop;  // (this draw is a layout pane showing a target wi
 static bool g_off_layout;  // (this draw is a menu layout's pane placed past the 16:9 screen's sides: scissor_rect)
 extern void widescreen_map_seen(void);
 extern bool widescreen_map_open(float wide);
+extern bool widescreen_map_centred(float wide);
 
 static VkRect2D scissor_rect(void) {
     int w, h;
@@ -2978,8 +2979,11 @@ static VkRect2D scissor_rect(void) {
                                                    (t0->height * 0.5f - (y + sh * 0.5f)) / (t0->height / 720.0f)) * k);
             if (widescreen_map_open(g)) {  // (the map's clips spread out with its stretched terrain: width for wide, height for tall)
                 if (g > 1.001f) {
+                    if (widescreen_map_centred(g)) {}  // (centred at 16:9: nothing spread)
+                    else {
                     float c = (x + sw * 0.5f - t0->width * 0.5f) * g;
                     sw = (int)lroundf(sw * g), x = (int)lroundf(t0->width * 0.5f + c - sw * 0.5f);
+                    }
                 } else if (g < 0.999f && !g_settings.center_world_map) {
                     float c = (y + sh * 0.5f - t0->height * 0.5f) / g;
                     sh = (int)lroundf(sh / g), y = (int)lroundf(t0->height * 0.5f + c - sh * 0.5f);
@@ -5684,10 +5688,12 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 // loading screen's band) covers the widened screen, not only its middle 16:9 part (the world showed at
                 // the sides, 2026-10-28), at any scale (the Game Over fade animates it)
                 VkSpan c = vk_transient_copy(f, size, 256);
-                for (int i = 16; i < 20; i++) ((float *)c.ptr)[i] *= g;
                 if (g_cur_fs_hash == 0xe91b1fb6e1eb920bull) widescreen_map_seen();  // (the map's terrain)
+                // (Center world map at 16:9 on a wide screen: the map stays in the middle 16:9 part, shown with bars by the
+                // present's crop - nothing of it stretched across the screen)
+                if (!widescreen_map_centred(g)) for (int i = 16; i < 20; i++) ((float *)c.ptr)[i] *= g;
                 return ubo_span(c, size);
-            } else if (widescreen_map_open(g) && size >= 0x230 && f[15] == 0 && f[0] > 0 &&
+            } else if (widescreen_map_open(g) && !widescreen_map_centred(g) && size >= 0x230 && f[15] == 0 && f[0] > 0 &&
                        (fabsf(fabsf(f[5] / f[0]) - 16.0f / 9.0f * g) < 0.01f || fabsf(fabsf(f[5] / f[0]) - 16.0f / 9.0f) < 0.01f)) {
                 // The map (map_open): its terrain is stretched g times across the wide screen (full-width above), so
                 // everything placed on it - markers, names, the frame's pieces - goes g times farther from the middle,
@@ -5705,7 +5711,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 if (full_width_window(f) || past) for (int i = 16; i < 20; i++) m[i] *= g;
                 else m[19] = fabsf(f[19]) <= 640.0f ? f[19] * g : f[19] + copysignf(640.0f * (g - 1), f[19]);
                 return ubo_span(c, size);
-            } else if (widescreen_map_open(g) && f[15] > 1.0f && f[0] > 0) {  // (the map's texts: their origin, the same)
+            } else if (widescreen_map_open(g) && !widescreen_map_centred(g) && f[15] > 1.0f && f[0] > 0) {  // (the map's texts: their origin, the same)
                 VkSpan c = vk_transient_copy(f, size, 256);
                 float *m = (float *)c.ptr;
                 if (fabsf(fabsf(f[5] / f[0]) - 16.0f / 9.0f) < 0.01f) for (int i = 0; i < 3; i++) m[i] /= g;  // (narrowed, its

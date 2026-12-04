@@ -76,6 +76,10 @@ static bool in_menu(void) {
 // (widescreen.c: the HUD stays in place in the menus)
 bool framepace_in_menu(void) { return g_game_version >= 182 && in_menu(); }
 
+// The menu flag is only the UI screen stack (not the pause state): the title's menu, or a screen the game puts over the
+// world (an item pickup's popup, #620) - widescreen_in_menu tells them apart by the world being drawn.
+bool framepace_menu_screens_only(void) { return g_game_version >= 182 && !*(uint32_t *)(uintptr_t)PAUSE_STATE && in_menu(); }
+
 // (widescreen.c) the title screen's menu is up - screen 1 in the UI screen manager, as in_menu - and the game isn't paused
 bool framepace_on_title(void) {
     if (g_game_version < 182) return false;
