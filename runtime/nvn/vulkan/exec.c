@@ -27,6 +27,9 @@
 #include "shaders.h"
 #include "shader_meta_cache.h"
 #include "vk.h"
+#ifdef __ANDROID__
+#include "bc_astc_policy.h"
+#endif
 #define CBWIN_SPAN_TYPE
 typedef VkSpan CbwinSpan;
 #include "cbwin_snap.h"
@@ -2717,16 +2720,24 @@ static void begin_pass(void) {
             if (st.rt.color[j] == t && ((unowned_slots >> j) & 1)) was_unowned = true;
         if (was_unowned && i < 8) unowned_slots |= 1u << i;
         if (lv) vk_tex_upload_for_mips(t);
-        renderer_mark_gpu_owned(t);
         VkFormat vf = VK_FORMAT_UNDEFINED;  // the attachment's format and extent
         uint32_t ew = 0, eh = 0;
         VkImageView v = VK_NULL_HANDLE;
 #ifdef __ANDROID__
-        if (st.rt.has_cview[i]) {  // (a decoded BC texture drawn into as blocks: its shadow image)
-            vk_tex(t, true);
+        TexBackend *ba = t->backend;
+        if (!ba) { (void)renderer_is_gpu_owned(t); ba = t->backend; }
+        if (st.rt.has_cview[i])  // (a decoded BC texture drawn into as blocks: its shadow image)
             v = vk_bc_shadow_view(t, &st.rt.cview[i], &vf, &ew, &eh);
+        if (!v && ba && ba->bc_astc_mode != VK_BC_ASTC_NONE) {
+            // ASTC images lack COLOR_ATTACHMENT_BIT; non-shadow draws/clears cannot target them directly.
+            static int nlog;
+            if (nlog++ < 4) LOG("[vk] target %ux%u (nvn %#x) drawn into without BC shadow: skipped (ASTC mode %u)\n",
+                                t->width, t->height, t->format, ba->bc_astc_mode);
+            continue;
         }
+        if (v) vk_tex(t, true);
 #endif
+        renderer_mark_gpu_owned(t);
         bool bc_shadow = v != VK_NULL_HANDLE;
         if (!v) v = vk_view(t, &st.rt.cview[i], st.rt.has_cview[i], true, TEXTYPE_2D);
         TexBackend *b = t->backend;
@@ -4680,8 +4691,15 @@ static TexBackend *snapshot_image(NvnTexture *t, TexBackend *src) {
     // reads got an empty dummy, layers 3-7 and the mips stayed zero, and that ground was drawn flat and low
     // (forests floating below the plateau, Link sunk into the grass).
     uint32_t nl = src->depth > 1 ? 1 : (src->layers ? src->layers : 1), nm = src->levels ? src->levels : 1;
+#ifdef __ANDROID__
+    uint8_t src_bc_astc = src->bc_astc_mode;
+#endif
     if (d->image && (d->width != src->width || d->height != src->height || d->format != src->format || d->layers != nl ||
-                     d->levels != nm)) {
+                     d->levels != nm ||
+#ifdef __ANDROID__
+                     d->bc_astc_mode != src_bc_astc ||
+#endif
+                     false)) {
         vk_views_forget(d);  // (resolution change)
         vk_defer_image(d->image, d->mem);
         d->image = VK_NULL_HANDLE;
@@ -4696,6 +4714,9 @@ static TexBackend *snapshot_image(NvnTexture *t, TexBackend *src) {
         VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL));
         d->format = src->format; d->width = src->width; d->height = src->height; d->depth = 1; d->layers = nl; d->levels = nm;
         d->samples = src->samples; d->aspect = src->aspect; d->base_type = nl > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+#ifdef __ANDROID__
+        d->bc_astc_mode = src_bc_astc;
+#endif
         vk_image_init_layout(vk_cmd(), d->image, d->aspect);
     }
     return d;
@@ -9488,13 +9509,21 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
     copy_region_dims(t, dst, &fi, rg, &level, &row, &img);
     if (!fi || !fi->bpb) return;
     TexBackend *b = vk_tex(t, false);  // prior CPU contents uploaded first
-    renderer_mark_gpu_owned(t);
     if (b->aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) return;
     if (b->astc_bw) {  // (blocks would need the CPU decode: not seen in the game yet)
         static int nlog;
         if (nlog++ < 5) LOG("[vk] buffer -> ASTC texture copy skipped (%ux%u)\n", t->width, t->height);
         return;
     }
+#ifdef __ANDROID__
+    if (b->bc_astc_mode != VK_BC_ASTC_NONE) {
+        static int nlog;
+        if (nlog++ < 5) LOG("[vk] buffer -> BC-transcoded ASTC texture copy skipped (%ux%u nvn %#x)\n",
+                            t->width, t->height, t->format);
+        return;
+    }
+#endif
+    renderer_mark_gpu_owned(t);
     bool array = b->layers > 1 && b->depth == 1;
     uint32_t hb = ((uint32_t)rg[4] + fi->bh - 1) / fi->bh, wb = ((uint32_t)rg[3] + fi->bw - 1) / fi->bw;
     bool depth16_expand = vk_depth16_wide(t->format, b->format);
@@ -9625,11 +9654,9 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
     gp_mark(vk_cmd(), "copy texture %ux%u -> %ux%u", st_->width, st_->height, dt->width, dt->height);
     dl_note("copy texture %ux%u f%#x -> %ux%u f%#x (%p -> %p)", st_->width, st_->height, st_->format, dt->width, dt->height,
             dt->format, (void *)st_, (void *)dt);
-    TexBackend *s = vk_tex(st_, false), *d = vk_tex(dt, true);
-    renderer_mark_gpu_owned(dt);
-    if (renderer_texture_presented(dt) && st_->width == dt->width && st_->height == dt->height) renderer_texture_mark_presented(st_);
-    renderer_texture_first_write(dt);
-    renderer_texture_level_fresh(dt);
+    TexBackend *s = vk_tex(st_, false);
+    (void)renderer_is_gpu_owned(dt);
+    TexBackend *d = dt->backend;
     const int32_t *sr = src->region, *dr = dst->region;
     float ssx, ssy, dsx, dsy;
     renderer_texture_scale(st_, &ssx, &ssy);
@@ -9658,6 +9685,24 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
         if (dy0 + dh > dlh) dh = dlh - dy0;
         if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
     }
+#ifdef __ANDROID__
+    // ASTC images lack BLIT_DST_BIT (and may lack BLIT_SRC_BIT; BC5 LA remaps G->A): only exact same-format copies allowed.
+    bool same_copy = s->samples == d->samples && sw == dw && sh == dh && s->format == d->format &&
+                     s->bc_astc_mode == d->bc_astc_mode;
+    if (!same_copy &&
+        (s->bc_astc_mode != VK_BC_ASTC_NONE || d->bc_astc_mode != VK_BC_ASTC_NONE ||
+         vk_format_is_astc_ldr(d->format))) {
+        static int nlog;
+        if (nlog++ < 5) LOG("[vk] ASTC/BC-transcoded copy skipped (%d/%u -> %d/%u %dx%d -> %dx%d)\n",
+                            s->format, s->bc_astc_mode, d->format, d->bc_astc_mode, sw, sh, dw, dh);
+        return;
+    }
+#endif
+    d = vk_tex(dt, true);
+    renderer_mark_gpu_owned(dt);
+    if (renderer_texture_presented(dt) && st_->width == dt->width && st_->height == dt->height) renderer_texture_mark_presented(st_);
+    renderer_texture_first_write(dt);
+    renderer_texture_level_fresh(dt);
     if (g_debug_frame || ct_on())
         LOG("[copytex] %p %ux%u f%#x lv%u (%d,%d %dx%d) [%ux%u] -> %p %ux%u f%#x lv%u (%d,%d %dx%d) [%ux%u] phys (%d,%d %dx%d) -> (%d,%d %dx%d) flags %llx\n",
             (void *)st_, st_->width, st_->height, st_->format, slv, sr[0], sr[1], sr[3], sr[4], s->width, s->height, (void *)dt, dt->width,
@@ -9680,7 +9725,11 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
         return;
     }
     if (s->samples != d->samples) return;
-    if (sw == dw && sh == dh && s->format == d->format) {
+    if (sw == dw && sh == dh && s->format == d->format
+#ifdef __ANDROID__
+        && s->bc_astc_mode == d->bc_astc_mode
+#endif
+    ) {
         VkImageCopy c = {.srcSubresource = {sa, slv, sly, 1}, .srcOffset = {sx0, sy0, 0}, .dstSubresource = {da, dlv, dly, 1},
                          .dstOffset = {dx0, dy0, 0}, .extent = {(uint32_t)sw, (uint32_t)sh, 1}};
         vkCmdCopyImage(cb, s->image, VK_IMAGE_LAYOUT_GENERAL, d->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
