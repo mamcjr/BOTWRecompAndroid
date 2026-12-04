@@ -14,7 +14,7 @@
 #include "hle.h"
 #include "kernel.h"
 #include "benchmark_perf.h"
-#include "system_cheat.h"
+#include "cheat_system.h"
 
 const char *g_romfs_dir;
 const char *g_romfs_link;
