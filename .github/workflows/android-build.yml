@@ -41,6 +41,16 @@ jobs:
           chmod +x ./android/deps/build_deps.sh
           ./android/deps/build_deps.sh
 
+      - name: Build FFmpeg Dependencies
+        run: |
+          chmod +x ./android/deps/build_ffmpeg.sh
+          ./android/deps/build_ffmpeg.sh
+
+      - name: Build Gen & Unicorn Dependencies
+        run: |
+          chmod +x ./android/deps/build_gen_deps.sh ./android/deps/build_unicorn.sh
+          ./android/deps/build_gen_deps.sh
+
       - name: Build Debug APK
         run: |
           cd android/botwrecompandroid
