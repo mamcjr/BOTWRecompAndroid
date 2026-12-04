@@ -1,4 +1,4 @@
-#include "system_cheat.h"
+#include "cheat_system.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -58,7 +58,6 @@ static bool write_u32_safe(uintptr_t addr, uint32_t val, uint32_t *out_prev) {
     uintptr_t page_end = ((addr + sizeof(uint32_t) - 1) & ~(page_size - 1)) + page_size;
     size_t prot_len = (size_t)(page_end - page_start);
 
-    /* Ubah proteksi halaman menjadi RWX/RW agar aman ditulis */
     int prot_changed = mprotect((void *)page_start, prot_len, PROT_READ | PROT_WRITE | PROT_EXEC);
     if (prot_changed != 0) {
         prot_changed = mprotect((void *)page_start, prot_len, PROT_READ | PROT_WRITE);
@@ -75,7 +74,6 @@ static bool write_u32_safe(uintptr_t addr, uint32_t val, uint32_t *out_prev) {
 #endif
 
     if (prot_changed == 0) {
-        /* Kembalikan ke RX secara umum untuk area kode */
         (void)mprotect((void *)page_start, prot_len, PROT_READ | PROT_EXEC);
     }
 
