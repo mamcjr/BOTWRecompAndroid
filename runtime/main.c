@@ -59,16 +59,25 @@ static void init_cheats_for_boot(const char *root) {
     snprintf(path_root, sizeof path_root, "%s/CD57B23FA4BBAD65.txt", root ? root : ".");
     snprintf(path_local, sizeof path_local, "CD57B23FA4BBAD65.txt");
 
+    LOG("[cheat] probing root='%s', path_root='%s', path_local='%s'\n",
+        root ? root : "(null)", path_root, path_local);
+
     if (file_exists_simple(path_root)) {
         if (cheat_system_load_txt(&g_cheat_sys, path_root)) {
             LOG("[cheat] loaded %zu entries from %s\n", cheat_system_count(&g_cheat_sys), path_root);
             auto_enable_stamina_if_present();
+        } else {
+            LOG("[cheat] failed to parse/load %s\n", path_root);
         }
     } else if (file_exists_simple(path_local)) {
         if (cheat_system_load_txt(&g_cheat_sys, path_local)) {
             LOG("[cheat] loaded %zu entries from %s\n", cheat_system_count(&g_cheat_sys), path_local);
             auto_enable_stamina_if_present();
+        } else {
+            LOG("[cheat] failed to parse/load %s\n", path_local);
         }
+    } else {
+        LOG("[cheat] file not found at root or local path\n");
     }
 }
 
