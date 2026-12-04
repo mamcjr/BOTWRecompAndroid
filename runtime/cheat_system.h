@@ -1,5 +1,5 @@
-#ifndef BOTWRECOMP_CHEAT_SYSTEM_H
-#define BOTWRECOMP_CHEAT_SYSTEM_H
+#ifndef SYSTEM_CHEAT_H
+#define SYSTEM_CHEAT_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -9,55 +9,44 @@
 extern "C" {
 #endif
 
-#define CHEAT_MAX_NAME_LEN 128
-#define CHEAT_MAX_ENTRIES  64
-#define CHEAT_MAX_OPS      256
+#define CHEAT_MAX_ITEMS 64
+#define CHEAT_MAX_NAME 128
+#define CHEAT_MAX_LINES 32
 
 typedef enum {
-    CHEAT_OP_WRITE_U8 = 1,
-    CHEAT_OP_WRITE_U32 = 4
+    CHEAT_OP_WRITE32 = 0, /* Contoh: 04000000 <offset> <value> */
+    CHEAT_OP_UNKNOWN
 } CheatOpType;
 
 typedef struct {
     CheatOpType type;
-    uint64_t offset;     /* Offset relatif terhadap base memori target */
-    uint32_t value_u32;  /* Nilai yang akan ditulis (dipakai sesuai type) */
-    bool applied_once;   /* Penanda jika nanti dipakai untuk mode sekali jalan */
-} CheatOp;
+    uint64_t offset;
+    uint32_t value;
+} CheatInstruction;
 
 typedef struct {
-    char name[CHEAT_MAX_NAME_LEN];
+    char name[CHEAT_MAX_NAME];
     bool enabled;
+    CheatInstruction ops[CHEAT_MAX_LINES];
     size_t op_count;
-    CheatOp ops[CHEAT_MAX_OPS];
 } CheatEntry;
 
 typedef struct {
+    CheatEntry items[CHEAT_MAX_ITEMS];
     size_t count;
-    CheatEntry entries[CHEAT_MAX_ENTRIES];
-    uintptr_t mem_base;  /* Alamat dasar ruang memori target */
-    size_t mem_size;     /* Ukuran valid ruang memori target (untuk bounds check) */
+    uintptr_t code_base; /* Alamat dasar target memori/kode */
     bool ready;
-} CheatManager;
+} CheatSystem;
 
-/* Inisialisasi & pembersihan */
-void cheat_manager_init(CheatManager *mgr);
-void cheat_manager_reset_state(CheatManager *mgr);
-
-/* Atur ruang memori target yang valid (wajib dicek sebelum menulis) */
-void cheat_manager_set_memory_region(CheatManager *mgr, uintptr_t base, size_t size);
-
-/* Baca dan parse file .txt; mengembalikan true jika file terbaca tanpa fatal error */
-bool cheat_manager_load_txt(CheatManager *mgr, const char *filepath);
-
-/* Aktifkan / nonaktifkan cheat berdasarkan index */
-bool cheat_manager_set_enabled(CheatManager *mgr, size_t index, bool enabled);
-
-/* Jalankan cheat aktif pada titik tick/frame yang aman */
-void cheat_manager_tick(CheatManager *mgr);
+void cheat_system_init(CheatSystem *sys, uintptr_t code_base);
+bool cheat_system_load_txt(CheatSystem *sys, const char *file_path);
+void cheat_system_set_enabled(CheatSystem *sys, size_t index, bool enabled);
+bool cheat_system_toggle(CheatSystem *sys, size_t index);
+bool cheat_system_is_enabled(const CheatSystem *sys, size_t index);
+void cheat_system_tick(CheatSystem *sys); /* Dipanggil tiap frame/loop saat game jalan */
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* BOTWRECOMP_CHEAT_SYSTEM_H */
+#endif /* SYSTEM_CHEAT_H */
