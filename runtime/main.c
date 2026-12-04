@@ -3,6 +3,7 @@
 #ifdef __ANDROID__
 #include <SDL3/SDL_main.h>  // (main() becomes SDL_main, which SDLActivity runs)
 #endif
+#include <ctype.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +29,28 @@ static bool file_exists_simple(const char *p) {
     return f != NULL;
 }
 
+static bool name_has_stamina(const char *name) {
+    if (!name) return false;
+    char lower[128];
+    size_t i = 0;
+    for (; name[i] && i + 1 < sizeof(lower); i++) {
+        lower[i] = (char)tolower((unsigned char)name[i]);
+    }
+    lower[i] = '\0';
+    return strstr(lower, "stamina") != NULL;
+}
+
+static void auto_enable_stamina_if_present(void) {
+    size_t n = cheat_system_count(&g_cheat_sys);
+    for (size_t i = 0; i < n; i++) {
+        const char *nm = cheat_system_get_name(&g_cheat_sys, i);
+        if (name_has_stamina(nm)) {
+            cheat_system_set_enabled(&g_cheat_sys, i, true);
+            LOG("[cheat] enabled stamina entry [%zu]: %s\n", i, nm);
+        }
+    }
+}
+
 static void init_cheats_for_boot(const char *root) {
     cheat_system_init(&g_cheat_sys, (uintptr_t)GUEST_LO);
 
@@ -39,10 +62,12 @@ static void init_cheats_for_boot(const char *root) {
     if (file_exists_simple(path_root)) {
         if (cheat_system_load_txt(&g_cheat_sys, path_root)) {
             LOG("[cheat] loaded %zu entries from %s\n", cheat_system_count(&g_cheat_sys), path_root);
+            auto_enable_stamina_if_present();
         }
     } else if (file_exists_simple(path_local)) {
         if (cheat_system_load_txt(&g_cheat_sys, path_local)) {
             LOG("[cheat] loaded %zu entries from %s\n", cheat_system_count(&g_cheat_sys), path_local);
+            auto_enable_stamina_if_present();
         }
     }
 }
