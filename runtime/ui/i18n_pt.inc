@@ -579,7 +579,7 @@
 {"Saves imported.",
  "Saves importados."},
 {"Saves imported. A copy of the ones before was kept as %s: Restore previous saves brings it back.",
- "Saves importados. Uma cópia dos anteriores foi guardada como %s: Restaurar saves anteriores os traz de volta."},
+ "Saves importados. Uma cópia dos anteriores foi guardada como %s. Restaurar saves anteriores a traz de volta."},
 {"That didn't work: %s",
  "Não deu certo: %s"},
 {"Stick dead zone",
