@@ -15,6 +15,7 @@
 #include "../nvn/renderer.h"
 #include "../settings.h"
 #include "../input_bind.h"
+#include "../ui/menu.h"
 
 enum {
     BTN_A = 0, BTN_B, BTN_X, BTN_Y, BTN_LSTICK, BTN_RSTICK, BTN_L, BTN_R, BTN_ZL, BTN_ZR, BTN_PLUS, BTN_MINUS,
@@ -370,6 +371,7 @@ static _Atomic int32_t script_lx, script_ly, script_rx, script_ry;
 //   "frame:lstick:<x>/<y>:frames" holds the controller's left stick there (raw SDL units, y up: a drifting stick).
 // "frame:type:<text>" types <text> as real key events (down, text, up per character), through the overlay menu / name
 //   entry first like a player's typing; "{Escape}" (any SDL key name) presses that key. No ',' or ':' in <text>.
+// "frame:paste:<text>" sends <text> as one text event, the way SDL hands over a paste from the keyboard.
 // "frame:sdlpad:<button>:frames" / "frame:sdlkey:<key>:frames" hold a controller button / key as real events (down
 //   at frame, up `frames` later): they reach menus and the on-screen keyboard first, as a player's would.
 // "frame:shot:<name>" saves the window (game + menus) to build/<name>.png.
@@ -402,6 +404,21 @@ static void test_push(uint64_t frame, unsigned long start, unsigned long len, co
         if (b < 0 || b >= SDL_GAMEPAD_BUTTON_COUNT || (frame != start && frame != start + len)) return;
         e.type = frame == start ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
         e.gbutton.which = TEST_DEVICE, e.gbutton.button = (Uint8)b, e.gbutton.down = frame == start;
+        SDL_PushEvent(&e);
+        return;
+    }
+    if (!strcmp(dev, "paste")) {  // (at the first frame from start where a menu text field has the keys: tap it any time)
+        static unsigned long done[8];
+        static int next;
+        if (frame < start || !menu_text_field_active()) return;
+        for (int i = 0; i < next && i < 8; i++)
+            if (done[i] == start + 1) return;
+        done[next % 8] = start + 1;
+        static char pasted[8][400];  // (a text event keeps a pointer to its text: these live on)
+        char *t = pasted[next++ % 8];
+        snprintf(t, sizeof pasted[0], "%s", arg);
+        LOG("[input] test: pasting %zu letters\n", strlen(t));
+        e.type = SDL_EVENT_TEXT_INPUT, e.text.windowID = TEST_DEVICE, e.text.text = t;
         SDL_PushEvent(&e);
         return;
     }
@@ -446,7 +463,7 @@ static void host_test_frame(uint64_t frame) {
             unsigned long start = 0, len = 10;
             char dev[8] = "", name[400] = "";
             if (sscanf(tok, "%lu:%7[a-z]:%399[^:]:%lu", &start, dev, name, &len) < 3) continue;
-            if (!strcmp(dev, "type") || !strcmp(dev, "sdlpad") || !strcmp(dev, "sdlkey") || !strcmp(dev, "shot")) {
+            if (!strcmp(dev, "type") || !strcmp(dev, "paste") || !strcmp(dev, "sdlpad") || !strcmp(dev, "sdlkey") || !strcmp(dev, "shot")) {
                 test_push(frame, start, len, dev, name);
                 continue;
             }
