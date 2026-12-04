@@ -8745,6 +8745,14 @@ static void draw_(CmdRec *r, bool indexed) {
     VkPrimitiveTopology topo;
     uint8_t cls;
     bool native = topology(mode, &topo, &cls);
+    {   // LARECOMP_LOG_LINES=1 (#609, the Hero's Path missing at 50% / 25% map zoom): each line / point draw - mode, vertex count,
+        // target size, whether a menu is up; a few hundred lines at most per run
+        static int lg = -1, n;
+        if (lg < 0) lg = getenv("LARECOMP_LOG_LINES") != NULL;
+        if (lg && mode <= 3 && mode != 2 && n++ < 400)
+            LOG("[lines] draw mode %u count %u target %ux%u\n", mode, (uint32_t)r->x[2], st.rt.ncolor && st.rt.color[0] ? st.rt.color[0]->width : 0,
+                st.rt.ncolor && st.rt.color[0] ? st.rt.color[0]->height : 0);
+    }
     if (!native && mode != 6 && mode != 7 && mode != 9) { stat_skipped++; return; }
     VkBool32 pre = st.prim_restart && native && (mode == 3 || mode == 5);
     uint8_t pre_key = !g_vk.eds2 && pre;  // (no extended dynamic state 2: in the pipeline, PipeKey.prim_restart)
@@ -10414,6 +10422,13 @@ static void exec_list(uint64_t handle, int depth) {
                 else if (r->x[6] == 1) st.stencil_mask[f] = (uint32_t)r->x[1];
                 else st.stencil_vmask[f] = (uint32_t)r->x[1];
             }
+            break;
+        }
+        case CMD_SET_LINE_WIDTH:  // (not applied: lines are drawn 1 px wide. LARECOMP_LOG_LINES=1: the game's widths, #609)
+        case CMD_SET_POINT_SIZE: {
+            static int lg = -1;
+            if (lg < 0) lg = getenv("LARECOMP_LOG_LINES") != NULL;
+            if (lg) LOG("[lines] %s %.3f\n", r->op == CMD_SET_LINE_WIDTH ? "line width" : "point size", r->f[0]);
             break;
         }
         case CMD_SET_POLYGON_OFFSET: memcpy(st.poly_offset, r->f, sizeof st.poly_offset); break;
