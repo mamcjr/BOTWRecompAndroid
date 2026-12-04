@@ -15,4 +15,7 @@
     <string name="build_channel">ゲームコードのビルド</string>
     <string name="build_title">ゲームコードをビルド中</string>
     <string name="build_text">画面を消してもビルドは続きます。スマートフォンは充電したままにしてください。</string>
+    <string name="keepalive_channel">ゲームを保持</string>
+    <string name="keepalive_title">BOTWRecompAndroid を実行中</string>
+    <string name="keepalive_text">離れている間もメモリに保持します</string>
 </resources>

@@ -15,6 +15,9 @@
     <string name="build_channel">Game code build</string>
     <string name="build_title">Building the game code</string>
     <string name="build_text">BOTWRecompAndroid keeps building with the screen off. Keep the phone charging.</string>
+    <string name="keepalive_channel">Game kept running</string>
+    <string name="keepalive_title">BOTWRecompAndroid is running</string>
+    <string name="keepalive_text">Kept in memory while you are away</string>
     <string name="coop_voice_test_title">Microphone test</string>
     <string name="coop_voice_test_description">Hold the button to record up to three seconds. Play the sample here. Use headphones to check the sound.</string>
     <string name="coop_voice_hold">Hold to record</string>

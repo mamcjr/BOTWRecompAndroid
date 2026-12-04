@@ -270,9 +270,15 @@ int main(int argc, char **argv) {
             extern void launcher_run(const char *root);
             launcher_run(root);
         }
+#ifdef __ANDROID__
+        { extern void plat_game_running(bool on); plat_game_running(true); }  // (GameKeepAlive: not the start screen)
+#endif
         boot(root);
         int kind = ui_run();  // window and input on the main thread; returns when a reboot is requested
         teardown();
+#ifdef __ANDROID__
+        { extern void plat_game_running(bool on); plat_game_running(false); }
+#endif
         title = kind == RT_REBOOT_TITLE;
     }
 }

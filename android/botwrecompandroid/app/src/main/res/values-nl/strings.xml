@@ -15,4 +15,7 @@
     <string name="build_channel">Bouwen van de spelcode</string>
     <string name="build_title">De spelcode wordt gebouwd</string>
     <string name="build_text">BOTWRecompAndroid gaat door met het scherm uit. Laat de telefoon opladen.</string>
+    <string name="keepalive_channel">Spel blijft actief</string>
+    <string name="keepalive_title">BOTWRecompAndroid draait</string>
+    <string name="keepalive_text">Blijft in het geheugen terwijl je weg bent</string>
 </resources>
