@@ -2943,6 +2943,8 @@ static bool g_wide_backdrop;  // (this draw is a layout pane showing a target wi
 static bool g_off_layout;  // (this draw is a menu layout's pane placed past the 16:9 screen's sides: scissor_rect)
 extern void widescreen_map_seen(void);
 extern bool widescreen_map_open(float wide);
+extern bool widescreen_map_centred(float wide);
+extern bool widescreen_center_map(void);
 
 static VkRect2D scissor_rect(void) {
     int w, h;
@@ -2978,9 +2980,12 @@ static VkRect2D scissor_rect(void) {
                                                    (t0->height * 0.5f - (y + sh * 0.5f)) / (t0->height / 720.0f)) * k);
             if (widescreen_map_open(g)) {  // (the map's clips spread out with its stretched terrain: width for wide, height for tall)
                 if (g > 1.001f) {
+                    if (widescreen_map_centred(g)) {}  // (centred at 16:9: nothing spread)
+                    else {
                     float c = (x + sw * 0.5f - t0->width * 0.5f) * g;
                     sw = (int)lroundf(sw * g), x = (int)lroundf(t0->width * 0.5f + c - sw * 0.5f);
-                } else if (g < 0.999f && !g_settings.center_world_map) {
+                    }
+                } else if (g < 0.999f && !widescreen_center_map()) {
                     float c = (y + sh * 0.5f - t0->height * 0.5f) / g;
                     sh = (int)lroundf(sh / g), y = (int)lroundf(t0->height * 0.5f + c - sh * 0.5f);
                 }
@@ -5662,6 +5667,17 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
             if (g_debug_frame && size >= 0x230 && f[15] == 0)
                 LOG("[pane] fs %016llx x %.1f y %.1f m %.3f %.3f proj %.3f %.3f wide %d\n", (unsigned long long)g_cur_fs_hash, f[19],
                     f[23], f[16], f[21], f[0], f[5], g_wide_backdrop);
+            {   // LARECOMP_LOG_MAP=1 (#620): the full-width panes drawn in a menu, every 30th frame - is the map's terrain
+                // (fs e91b1fb6) among them, with the aspect this branch expects (adapted: proj y/x = 16/9 * g)?
+                extern bool widescreen_in_menu(void);
+                static int lm = -1;
+                if (lm < 0) lm = getenv("LARECOMP_LOG_MAP") != NULL;
+                if (lm && size >= 0x230 && f[15] == 0 && f[0] > 0 && renderer_present_count() % 30 == 0 && widescreen_in_menu() &&
+                    full_width_pane(f))
+                    LOG("[widescreen] full-width pane fs %016llx proj %.4f %.4f (want %.4f) x %.1f y %.1f%s\n",
+                        (unsigned long long)g_cur_fs_hash, f[0], f[5], 16.0f / 9.0f * g, f[19], f[23],
+                        g_cur_fs_hash == 0xe91b1fb6e1eb920bull ? " MAP TERRAIN" : "");
+            }
             if (size >= 0x230 && f[15] == 0 && g_cur_fs_hash == 0x3911f651724ed296ull && fabsf(f[19]) < 1.0f &&
                 fabsf(fabsf(f[23]) - 304.0f) < 1.0f) {
                 extern void widescreen_scope_seen(void);  // (the scope's frame bars: the view keeps 16:9 with bars)
@@ -5684,10 +5700,12 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 // loading screen's band) covers the widened screen, not only its middle 16:9 part (the world showed at
                 // the sides, 2026-10-28), at any scale (the Game Over fade animates it)
                 VkSpan c = vk_transient_copy(f, size, 256);
-                for (int i = 16; i < 20; i++) ((float *)c.ptr)[i] *= g;
                 if (g_cur_fs_hash == 0xe91b1fb6e1eb920bull) widescreen_map_seen();  // (the map's terrain)
+                // (Center world map at 16:9 on a wide screen: the map stays in the middle 16:9 part, shown with bars by the
+                // present's crop - nothing of it stretched across the screen)
+                if (!widescreen_map_centred(g)) for (int i = 16; i < 20; i++) ((float *)c.ptr)[i] *= g;
                 return ubo_span(c, size);
-            } else if (widescreen_map_open(g) && size >= 0x230 && f[15] == 0 && f[0] > 0 &&
+            } else if (widescreen_map_open(g) && !widescreen_map_centred(g) && size >= 0x230 && f[15] == 0 && f[0] > 0 &&
                        (fabsf(fabsf(f[5] / f[0]) - 16.0f / 9.0f * g) < 0.01f || fabsf(fabsf(f[5] / f[0]) - 16.0f / 9.0f) < 0.01f)) {
                 // The map (map_open): its terrain is stretched g times across the wide screen (full-width above), so
                 // everything placed on it - markers, names, the frame's pieces - goes g times farther from the middle,
@@ -5705,7 +5723,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 if (full_width_window(f) || past) for (int i = 16; i < 20; i++) m[i] *= g;
                 else m[19] = fabsf(f[19]) <= 640.0f ? f[19] * g : f[19] + copysignf(640.0f * (g - 1), f[19]);
                 return ubo_span(c, size);
-            } else if (widescreen_map_open(g) && f[15] > 1.0f && f[0] > 0) {  // (the map's texts: their origin, the same)
+            } else if (widescreen_map_open(g) && !widescreen_map_centred(g) && f[15] > 1.0f && f[0] > 0) {  // (the map's texts: their origin, the same)
                 VkSpan c = vk_transient_copy(f, size, 256);
                 float *m = (float *)c.ptr;
                 if (fabsf(fabsf(f[5] / f[0]) - 16.0f / 9.0f) < 0.01f) for (int i = 0; i < 3; i++) m[i] /= g;  // (narrowed, its
@@ -8739,6 +8757,14 @@ static void draw_(CmdRec *r, bool indexed) {
     VkPrimitiveTopology topo;
     uint8_t cls;
     bool native = topology(mode, &topo, &cls);
+    {   // LARECOMP_LOG_LINES=1 (#609, the Hero's Path missing at 50% / 25% map zoom): each line / point draw - mode, vertex count,
+        // target size, whether a menu is up; a few hundred lines at most per run
+        static int lg = -1, n;
+        if (lg < 0) lg = getenv("LARECOMP_LOG_LINES") != NULL;
+        if (lg && mode <= 3 && mode != 2 && n++ < 400)
+            LOG("[lines] draw mode %u count %u target %ux%u\n", mode, (uint32_t)r->x[2], st.rt.ncolor && st.rt.color[0] ? st.rt.color[0]->width : 0,
+                st.rt.ncolor && st.rt.color[0] ? st.rt.color[0]->height : 0);
+    }
     if (!native && mode != 6 && mode != 7 && mode != 9) { stat_skipped++; return; }
     VkBool32 pre = st.prim_restart && native && (mode == 3 || mode == 5);
     uint8_t pre_key = !g_vk.eds2 && pre;  // (no extended dynamic state 2: in the pipeline, PipeKey.prim_restart)
@@ -10408,6 +10434,13 @@ static void exec_list(uint64_t handle, int depth) {
                 else if (r->x[6] == 1) st.stencil_mask[f] = (uint32_t)r->x[1];
                 else st.stencil_vmask[f] = (uint32_t)r->x[1];
             }
+            break;
+        }
+        case CMD_SET_LINE_WIDTH:  // (not applied: lines are drawn 1 px wide. LARECOMP_LOG_LINES=1: the game's widths, #609)
+        case CMD_SET_POINT_SIZE: {
+            static int lg = -1;
+            if (lg < 0) lg = getenv("LARECOMP_LOG_LINES") != NULL;
+            if (lg) LOG("[lines] %s %.3f\n", r->op == CMD_SET_LINE_WIDTH ? "line width" : "point size", r->f[0]);
             break;
         }
         case CMD_SET_POLYGON_OFFSET: memcpy(st.poly_offset, r->f, sizeof st.poly_offset); break;

@@ -1,8 +1,8 @@
 // The menus' text in Simplified Chinese (ui/i18n.mm): {English as in the code, Simplified Chinese}.
 {"Center world map at 16:9",
  "以 16:9 居中显示世界地图"},
-{"On narrow landscape screens, show the map with its original proportions and bars above and below.",
- "在较窄的横屏上，地图按原始比例显示，上下留黑边。"},
+{"Show the map with its original 16:9 proportions: bars at the sides on wide screens, above and below on narrow ones.",
+ "地图按原始 16:9 比例显示：宽屏两侧留黑边，窄屏上下留黑边。"},
 {"\n\nChosen: ",
  "\n\n已选择："},
 {"\n\nProgress since your last save is lost.",
