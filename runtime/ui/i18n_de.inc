@@ -1,8 +1,8 @@
 // The menus' text in German (ui/i18n.mm): {English as in the code, German}.
 {"Center world map at 16:9",
  "Weltkarte in 16:9 zentrieren"},
-{"On narrow landscape screens, show the map with its original proportions and bars above and below.",
- "Zeigt die Karte auf schmalen Bildschirmen im Querformat in ihren ursprünglichen Proportionen mit Balken oben und unten."},
+{"Show the map with its original 16:9 proportions: bars at the sides on wide screens, above and below on narrow ones.",
+ "Zeigt die Karte in ihren ursprünglichen 16:9-Proportionen: auf breiten Bildschirmen mit Balken an den Seiten, auf schmalen oben und unten."},
 {"\n\nChosen: ",
  "\n\nAusgewählt: "},
 {"\n\nProgress since your last save is lost.",

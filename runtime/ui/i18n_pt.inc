@@ -2,8 +2,8 @@
 // translations for the strings both apps share, BOTW's own for the rest.
 {"Center world map at 16:9",
  "Centralizar o mapa em 16:9"},
-{"On narrow landscape screens, show the map with its original proportions and bars above and below.",
- "Em telas estreitas no modo paisagem, mostra o mapa nas proporções originais com barras em cima e embaixo."},
+{"Show the map with its original 16:9 proportions: bars at the sides on wide screens, above and below on narrow ones.",
+ "Mostra o mapa nas proporções originais 16:9: barras nas laterais em telas largas, em cima e embaixo nas estreitas."},
 {"\n\nChosen: ",
  "\n\nEscolhida: "},
 {"\n\nProgress since your last save is lost.",
