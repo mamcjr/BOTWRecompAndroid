@@ -213,6 +213,13 @@ static void pad_open(SDL_JoystickID id) {
     pads[npads++] = g;
     pad = pads[0];
     LOG("[input] gamepad %u: %s (type %d, %d open)\n", (unsigned)id, SDL_GetGamepadName(g), (int)SDL_GetGamepadType(g), npads);
+    {   // what a report needs for a pad that misbehaves (#370): the ids and the mapping SDL took, button by button
+        SDL_Joystick *j = SDL_GetGamepadJoystick(g);
+        char *map = SDL_GetGamepadMapping(g);
+        LOG("[input] gamepad %u: %04x:%04x, %d buttons, %d axes, %d hats; mapping %s\n", (unsigned)id, SDL_GetGamepadVendor(g),
+            SDL_GetGamepadProduct(g), SDL_GetNumJoystickButtons(j), SDL_GetNumJoystickAxes(j), SDL_GetNumJoystickHats(j), map ? map : "(none)");
+        SDL_free(map);
+    }
     note_family();
     extern void motion_pad_opened(SDL_Gamepad *g);  // (runtime/hle/motion.c: its gyroscope, if it has one)
     motion_pad_opened(g);
@@ -335,6 +342,11 @@ void input_handle_event(const SDL_Event *e) {
         break;
     case SDL_EVENT_GAMEPAD_ADDED:
         pad_open(e->gdevice.which);
+        break;
+    case SDL_EVENT_JOYSTICK_ADDED:   // listed as a joystick but with no gamepad mapping: never a controller to the game
+        if (!SDL_IsGamepad(e->jdevice.which))
+            LOG("[input] joystick %u: %s (%04x:%04x) has no gamepad mapping - not used\n", (unsigned)e->jdevice.which,
+                SDL_GetJoystickNameForID(e->jdevice.which), SDL_GetJoystickVendorForID(e->jdevice.which), SDL_GetJoystickProductForID(e->jdevice.which));
         break;
     case SDL_EVENT_GAMEPAD_REMOVED:
         pad_close(e->gdevice.which);
