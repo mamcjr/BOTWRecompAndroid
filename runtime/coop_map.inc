@@ -18,8 +18,16 @@
 // centre origin, y up) = N_MapStampBtn_00's global matrix (pane +0x70, 3x4 row-major) times (x, y). Minimap: that pane
 // is translated (510,-240) and scaled 0.9; full map: at the origin, scale 1. Rotation: minimap = Link's own arrow pane
 // "N_PlayerRotate_00": the other's = theta_L + (yaw_P - yaw_L); full map (north up): yaw - 180.
-// Off unless LARECOMP_COOP_MAPMARK=1 (2026-11-28): the stars are kept in the save file - on only once tested on a
-// copy of a save (cleaned up on first contact and every 5 s, but they write into the player's save).
+// On by default (2026-12-04; it was off from 2026-11-28 until tested): Options > Co-op "Players on the map", or
+// LARECOMP_COOP_MAPMARK=0 (any value but 0 forces it on). The caveat is real: a star is a stamp, so a save made while
+// a partner is on our map has that star in it. What makes it safe: (1) nothing is placed until another player is heard
+// of and standing in our area, so a solo game never gets one; (2) the star has a tag height no real stamp has, so it is
+// never mistaken for the player's own stamps; (3) the tagged stars of earlier sessions are deleted at the first
+// contact and every 5 s, and the star of a player who left or went to another area is deleted at once; (4) turning the
+// option off deletes ours at once. Left behind: only a star saved by a game that closed or crashed while a partner was
+// on the map; it shows as a plain star stamp until the next co-op session cleans it.
+// SavageWind-Coop 0.3.0 / 0.3.5 changes to the arrows' placing are in maparrow_frame (see there); mapicon.inc itself
+// did not change from 0.2.0 to 0.3.5 (the star's save handling is as ported).
 #define A_MAPICON_MGR 0x7001e17ef8ull
 #define A_MAPICON_PLACE 0x7000d8aaa0ull         // (x0 mgr, w1 No, x2 &Vec3f, w3 0)
 #define A_MAPICON_DIRTY 0x7000d7b8e4ull         // (x0 obj, w1 1)
@@ -28,13 +36,19 @@
 #define MAPICON_STAR 31
 #define MAPICON_TAG_Y (-7777.25f)
 #define MAPICON_SLOTS COOP_MAX_PLAYERS
+#define MAP_K_MIN 0.3f  // minimap scale (local units per metre) kept in this range (seen 0.56)
+#define MAP_K_MAX 1.0f
 
 static float LDF32(uint64_t a) { float f; memcpy(&f, (const void *)(uintptr_t)a, 4); return f; }
 
-static bool map_on(void) {
-    static int on = -1;
-    if (on < 0) on = getenv("LARECOMP_COOP_MAPMARK") && atoi(getenv("LARECOMP_COOP_MAPMARK")) != 0;
-    return on;
+static bool map_on(void) {  // (read every call: the menu's switch takes effect at once)
+    static int env = -1;
+    if (env < 0) {
+        const char *e = getenv("LARECOMP_COOP_MAPMARK");
+        env = !e || !*e ? -2 : atoi(e) != 0;  // -2: not set
+    }
+    if (env >= 0) return env;
+    return !g_settings.coop_map_off;
 }
 
 static uint64_t mapicon_mem;
@@ -206,6 +220,16 @@ static void mapicon_frame(Cpu *c, uint32_t here) {
     }
     if (!map_cleaned) return;
     if (map_clean_wait > 0) { --map_clean_wait; return; }
+    if (!map_on()) {  // (switched off in the menu: ours go, none is placed; the first contact's cleanup above still ran)
+        bool gone = false;
+        for (int s = 0; s < MAPICON_SLOTS; s++) {
+            if (star_still_ours(&stars[s])) star_delete(c, stars[s].obj), gone = true;
+            star_drop(&stars[s]);
+        }
+        if (gone) star_refresh_free(c, LD64(G(A_MAPICON_MGR)));
+        star_shown = 0;
+        return;
+    }
     float want_pos[MAPICON_SLOTS][3];
     uint32_t shown = 0;
     for (int p = 0; p < COOP_MAX_PLAYERS; p++) {
@@ -388,7 +412,8 @@ static void maparrow_frame(uint64_t pinfo) {
         coop_net_view(-1);
         float yaw_p = have ? rs.yaw : 180;
         float theta_deg, map_rot = 0;  // map_rot: the minimap's turn (degrees, CCW) from north-up
-        bool rim = false;
+        bool rim = false, near_c = false;
+        float dist_m = -1, lab_x = 0, lab_y = 0;  // (rim pin label) metres to the partner (-1 unknown), its spot
         if (!mini) theta_deg = yaw_p - 180;
         else {
             uint64_t lp = maparrow_link_pane(layout);
@@ -420,32 +445,99 @@ static void maparrow_frame(uint64_t pinfo) {
                     pvx = ux * cs - uy * sn, pvy = ux * sn + uy * cs;
                 }
             }
-            static float k_cal;
+            if (pred) dist_m = d;
+            // (SavageWind-Coop 0.3.0, 2026-12-01) The scale (local units per metre) is learnt PER SLOT, only from an
+            // attached star at a sane distance, and kept in 0.3..1: one value fed by every star went far off with three
+            // players and pinned a partner 2 m away on the rim.
+            static float k_cal[MAPICON_SLOTS];
             float lr = sqrtf(lx * lx + ly * ly);
-            if (pred && d > 5 && d < 100 && lr > 2 && lr < 80 && (lx * pvx + ly * pvy) > 0.95f * lr) {
+            if (pred && !detached && d > 10 && d < 60 && lr > 5 && lr < 80 && (lx * pvx + ly * pvy) > 0.95f * lr) {
                 float kn = lr / d;
-                if (kn > 0.05f && kn < 20) k_cal = k_cal > 0 ? 0.9f * k_cal + 0.1f * kn : kn;
+                if (kn >= MAP_K_MIN && kn <= MAP_K_MAX) k_cal[s] = k_cal[s] > 0 ? 0.9f * k_cal[s] + 0.1f * kn : kn;
             }
-            float k = k_cal > 0 ? k_cal : 0.56f;
-            if (pred && d * k > 86.0f) {  // (outside the minimap's circle: pinned on the rim, toward them)
-                x = m[3] + (m[0] * pvx + m[1] * pvy) * 80, y = m[7] + (m[4] * pvx + m[5] * pvy) * 80;
+            float k = k_cal[s] > 0 ? k_cal[s] : 0.56f;
+            k = k < MAP_K_MIN ? MAP_K_MIN : k > MAP_K_MAX ? MAP_K_MAX : k;
+            // (0.3.0, "far partners stay inside the circle without flickering") The star's own spot first: it is the
+            // game's own mapping (rotation, zoom, centre). The world prediction only for a detached star or a partner
+            // so far (even at the smallest scale) that an attached star can only be stale. A partner ~150 m away had
+            // the star's spot at 80-86 units, flipping between the circle and the rim pin every few frames: hysteresis,
+            // once pinned on the rim the star's spot must come back inside 70 units (76 to leave the circle). The rim
+            // pin sits at 72 (at 80 it was half outside the circle).
+            static bool was_rim[MAPICON_SLOTS];
+            float in_r = was_rim[s] ? 70.0f : 76.0f, rim_r = 72.0f;
+            if (!detached && lr <= in_r && !(pred && d * MAP_K_MIN > 86.0f)) {
+                // (the star's own spot: x, y already)
+            } else if (!detached && lr > in_r) {  // (attached, off the circle: the rim, toward the star's spot)
+                float ux = lx / lr, uy = ly / lr;
+                x = m[3] + (m[0] * ux + m[1] * uy) * rim_r, y = m[7] + (m[4] * ux + m[5] * uy) * rim_r;
                 rim = true;
-            } else if (pred && fabsf(lr - d * k) > 12.0f) {  // (the star's local spot is stale: use ours)
+                lab_x = x + (m[3] - x) * 0.36f, lab_y = y + (m[7] - y) * 0.36f;  // (the distance label, inward from the pin)
+            } else if (pred && d * k > 86.0f) {  // (outside the minimap's circle: pinned on the rim, toward them)
+                x = m[3] + (m[0] * pvx + m[1] * pvy) * rim_r, y = m[7] + (m[4] * pvx + m[5] * pvy) * rim_r;
+                rim = true;
+                lab_x = x + (m[3] - x) * 0.36f, lab_y = y + (m[7] - y) * 0.36f;
+            } else if (pred) {  // (a detached star: our own prediction)
                 x = m[3] + (m[0] * pvx + m[1] * pvy) * d * k, y = m[7] + (m[4] * pvx + m[5] * pvy) * d * k;
-            } else if (lr > 86.0f || detached) {
+            } else {
                 continue;  // (no world position: hide rather than draw it outside the circle)
+            }
+            was_rim[s] = rim;
+            // (0.3.4, "the partner's arrow sits next to yours instead of on top") Within ~20 m the partner's arrow
+            // (0.56 units per metre) lay on top of Link's own and hid it: it is pushed out from the centre, along the
+            // true direction, to just clear Link's arrow, and drawn a bit smaller. Close to the partner the direction
+            // from the star's spot jumps (it moves only every half metre; at 1-2 m that is a big turn), so it is the
+            // direction from both positions now, eased, and held while closer than 2.5 m.
+            if (!rim) {
+                float vx = x - m[3], vy = y - m[7], L = sqrtf(vx * vx + vy * vy), minl = 17.0f * sc;
+                if (L < minl) {
+                    float ux = 0, uy = 0;
+                    static float near_ang[MAPICON_SLOTS];
+                    static uint64_t near_ns[MAPICON_SLOTS];
+                    if (pred) {
+                        float wx = m[0] * pvx + m[1] * pvy, wy = m[4] * pvx + m[5] * pvy;
+                        float want = atan2f(wy, wx);
+                        uint64_t tn = plat_now_ns();
+                        bool fresh_n = near_ns[s] && tn - near_ns[s] < 500000000ull;
+                        if (!fresh_n) near_ang[s] = want;
+                        else if (d > 2.5f) {
+                            float da = want - near_ang[s];
+                            while (da > 3.14159265f) da -= 6.2831853f;
+                            while (da < -3.14159265f) da += 6.2831853f;
+                            near_ang[s] += da * (d > 6.0f ? 0.35f : 0.15f);
+                        }
+                        near_ns[s] = tn;
+                        ux = cosf(near_ang[s]), uy = sinf(near_ang[s]);
+                    } else if (L > 0.3f * sc) ux = vx / L, uy = vy / L;
+                    else ux = 0, uy = 1;
+                    x = m[3] + ux * minl, y = m[7] + uy * minl;
+                    near_c = true;
+                }
             }
         }
         CoopMapArrow *g = &out[n++];
-        g->x = x, g->y = y, g->angle = theta_deg * 3.14159265f / 180, g->size = 26 * sc * (rim ? 0.8f : 1),
+        // (0.3.0: the minimap's arrows 14 layout pixels, the full map's 26)
+        g->x = x, g->y = y, g->angle = theta_deg * 3.14159265f / 180, g->size = (mini ? 14 : 26) * sc * (near_c ? 0.8f : 1),
         g->alpha = alpha * (rim ? 0.7f : 1);
         g->tint = marker_tint(pid);
+        g->pid = pid, g->rim = rim, g->dist = rim ? dist_m : -1, g->lx = lab_x, g->ly = lab_y;
+        if (mini) {
+            // The minimap group is moved where the game's panes are drawn (hle/widescreen.c, done in nvn/vulkan/exec.c):
+            // out to the screen's edge on a screen wider than 16:9 (+151 layout units on a 20:9 phone), up to the top
+            // right with the on-screen controls (+490), to the edge of a narrow screen. Our arrows are drawn apart, in
+            // the plain 1280x720 layout: without the same move they sat down in the minimap's usual place, beside the
+            // touch buttons, with the minimap itself up top (POCO + Savage Wind Co-op 0.3.5, 2026-12-04).
+            extern float widescreen_hud_shift(float x, float y), widescreen_hud_top(float x, float y),
+                widescreen_hud_anchor(float x, float y);
+            float dx = widescreen_hud_shift(m[3], m[7]), dy = widescreen_hud_top(m[3], m[7]) + widescreen_hud_anchor(m[3], m[7]);
+            g->x += dx, g->y += dy;
+            if (rim) g->lx += dx, g->ly += dy;
+        }
         static int last_mode[MAPICON_SLOTS];
         int mode = rim ? 3 : mini ? 2 : 1;
         if (mode != last_mode[s] || maparrow_logs % 120 == 0) {
             last_mode[s] = mode;
             LOG("[coop] maparrow: player %d (%s) at layout %.1f %.1f, angle %.1f, size %.1f, tint %d\n", pid,
-                rim ? "minimap rim" : mini ? "minimap" : "map", x, y, theta_deg, g->size, g->tint);
+                rim ? "minimap rim" : mini ? "minimap" : "map", g->x, g->y, theta_deg, g->size, g->tint);
         }
         maparrow_logs++;
     }
@@ -453,8 +545,7 @@ static void maparrow_frame(uint64_t pinfo) {
 }
 
 static void map_frame(Cpu *c, uint64_t pinfo, uint32_t here) {
-    if (!map_on()) return;
-    mapicon_frame(c, here);
+    mapicon_frame(c, here);  // (nothing happens before another player is heard of; off: only cleans up)
     maparrow_frame(pinfo);
 }
 static void map_reset(void) {

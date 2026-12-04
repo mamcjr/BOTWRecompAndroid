@@ -1,7 +1,7 @@
 #!/bin/sh
 # PC compatibility mode, end to end on loopback (Linux / WSL with clang): our net layer in PC mode (SAVAGEWIND_COOP_PC=1, a
-# "phone") against `coop_bot -P` (a stand-in for a PC running Savage Wind Co-op 0.3.0: version 105, held-item rotations, the look
-# bit, the host's enemy life / death mode in the name packet, event 39 = revive, 92-byte drops, one enemy). Both ways: the PC hosts
+# "phone") against `coop_bot -P` (a stand-in for a PC running Savage Wind Co-op 0.3.5: version 111, held-item rotations, the look
+# nibble, the host's settings in the name packet, event 39 = revive, events 40..43, 112-byte drops, one enemy). Both ways: the PC hosts
 # and the phone joins, then the phone hosts and the PC joins. A PC-mode phone ignores the revive events and keeps the drops.
 #   wsl -e bash -lc 'sh /mnt/d/Projetos/Jogos/Android/BOTWRecomp/tools/test_coop_pc_lan.sh'
 set -u
@@ -25,16 +25,17 @@ sleep 2
 SAVAGEWIND_COOP_PC=1 "$BOT" 127.0.0.1:$PORT -c $CODE -n Phone -a /tmp/pc_phone.rec -t 12 >/tmp/pc_phone.log 2>&1
 kill $HP 2>/dev/null; wait 2>/dev/null
 has /tmp/pc_phone.log "we are player 1" && check "phone joined a PC host as player 1" ok || check "phone joined a PC host as player 1" no
-has /tmp/pc_phone.log "copying player 0: state" && check "phone hears the PC host's state packets (held rotation, version 105)" ok || check "phone hears the PC host's state packets" no
-has /tmp/pc_phone.log "PC: pc mode 1, names: 0=PcHost" && check "phone has the PC host's name (name packet with look bit and pad2)" ok || check "phone has the PC host's name" no
-atleast1 "$(num /tmp/pc_phone.log 'look bits')" && check "look bit seen and stripped" ok || check "look bit seen and stripped" no
+has /tmp/pc_phone.log "copying player 0: state" && check "phone hears the PC host's state packets (held rotation, version 111)" ok || check "phone hears the PC host's state packets" no
+has /tmp/pc_phone.log "PC: pc mode 1, names: 0=PcHost" && check "phone has the PC host's name (name packet with look index, respawn, share options and pad2)" ok || check "phone has the PC host's name" no
+atleast1 "$(num /tmp/pc_phone.log 'look bits')" && check "look index seen and stripped" ok || check "look bit seen and stripped" no
 atleast1 "$(num /tmp/pc_phone.log 'held rotations')" && check "held-item rotation seen and converted" ok || check "held-item rotation seen and converted" no
 atleast1 "$(num /tmp/pc_phone.log 'armor dyes')" && check "armor dye byte seen and cleared" ok || check "armor dye byte seen and cleared" no
 atleast1 "$(num /tmp/pc_phone.log 'host settings')" && check "host's enemy life / death mode seen" ok || check "host's enemy life / death mode seen" no
 atleast1 "$(num /tmp/pc_phone.log 'revive events ignored')" && check "PC revive events (39) ignored" ok || check "PC revive events (39) ignored" no
-atleast1 "$(num /tmp/pc_phone.log 'drops with speed')" && check "92-byte drops accepted" ok || check "92-byte drops accepted" no
+atleast1 "$(num /tmp/pc_phone.log 'drops with speed')" && check "112-byte drops accepted" ok || check "112-byte drops accepted" no
+atleast1 "$(num /tmp/pc_phone.log 'new events ignored')" && check "PC events 40..43 acknowledged and ignored" ok || check "PC events 40..43 acknowledged and ignored" no
 atleast1 "$(num /tmp/pc_phone.log 'remote enemies')" && check "enemy packet from the PC host arrives" ok || check "enemy packet from the PC host arrives" no
-has /tmp/pc_phone.log "event 10 (80 bytes) from player 0" && check "the PC's 92-byte drop reaches the game as 80 bytes" ok || check "the PC's 92-byte drop reaches the game as 80 bytes" no
+has /tmp/pc_phone.log "event 10 (80 bytes) from player 0" && check "the PC's 112-byte drop reaches the game as 80 bytes" ok || check "the PC's 112-byte drop reaches the game as 80 bytes" no
 has /tmp/pc_phone.log "event 39" && check "no event 39 reaches the game" no || check "no event 39 reaches the game" ok
 has /tmp/pc_host.log "PC: pc mode 1, names: 0=PcHost 1=Phone" && check "PC host has the phone's name" ok || check "PC host has the phone's name" no
 [ "$(num /tmp/pc_host.log 'revive events ignored')" = 0 ] && check "the phone sends no event 39 (thrown weapons swallowed)" ok || check "the phone sends no event 39 (thrown weapons swallowed)" no
@@ -48,19 +49,20 @@ sleep 2
 kill $HP 2>/dev/null; wait 2>/dev/null
 has /tmp/pc2_pc.log "we are player 1" && check "PC guest joined the phone's room as player 1" ok || check "PC guest joined the phone's room as player 1" no
 has /tmp/pc2_pc.log "PC: pc mode 1, names: 0=Phone" && check "PC guest has the phone's name (pad2 = 1, 1)" ok || check "PC guest has the phone's name" no
-has /tmp/pc2_phone.log "PC: pc mode 0, names: 0=Phone 1=PcGuest" && check "phone has the PC guest's name (look bit stripped)" ok || check "phone has the PC guest's name" no
+has /tmp/pc2_phone.log "PC: pc mode 0, names: 0=Phone 1=PcGuest" && check "phone has the PC guest's name (look index stripped)" ok || check "phone has the PC guest's name" no
 atleast1 "$(num /tmp/pc2_phone.log 'held rotations')" && check "phone host: held rotation of the PC guest converted" ok || check "phone host: held rotation of the PC guest converted" no
-atleast1 "$(num /tmp/pc2_phone.log 'drops with speed')" && check "phone host: 92-byte drop of the PC guest accepted" ok || check "phone host: 92-byte drop of the PC guest accepted" no
+atleast1 "$(num /tmp/pc2_phone.log 'drops with speed')" && check "phone host: 112-byte drop of the PC guest accepted" ok || check "phone host: 112-byte drop of the PC guest accepted" no
+atleast1 "$(num /tmp/pc2_phone.log 'new events ignored')" && check "phone host: PC events 40..43 acknowledged and ignored" ok || check "phone host: PC events 40..43 acknowledged and ignored" no
 atleast1 "$(num /tmp/pc2_phone.log 'remote enemies')" && check "phone host: the PC guest's enemy packet arrives" ok || check "phone host: the PC guest's enemy packet arrives" no
 [ "$(num /tmp/pc2_pc.log 'revive events ignored')" = 0 ] && check "the phone host sends no event 39" ok || check "the phone host sends no event 39" no
-has /tmp/pc2_pc.log "event 10 (80 bytes)" && check "the phone's 80-byte drop arrives at the PC side (padded to 92 on the wire)" ok || check "the phone's 80-byte drop arrives" no
+has /tmp/pc2_pc.log "event 10 (80 bytes)" && check "the phone's 80-byte drop arrives at the PC side (112 bytes on the wire)" ok || check "the phone's 80-byte drop arrives" no
 
-# ---- 3. a room without the PC mode on the phone's side: the PC's protocol 105 is not understood (the old behaviour, unchanged)
+# ---- 3. a room without the PC mode on the phone's side: the PC's protocol 111 is not understood (the old behaviour, unchanged)
 PORT=47613
 "$BOT" -H $PORT -P -c $CODE -n PcHost -t 8 >/tmp/pc3_host.log 2>&1 &
 HP=$!
 sleep 2
 "$BOT" 127.0.0.1:$PORT -c $CODE -n Phone -t 6 >/tmp/pc3_phone.log 2>&1
 kill $HP 2>/dev/null; wait 2>/dev/null
-has /tmp/pc3_phone.log "we are player -1" && ! has /tmp/pc3_phone.log "we are player 1" && check "without PC mode the phone does not hear a PC (protocol 105 != 103)" ok || check "without PC mode the phone does not hear a PC" no
+has /tmp/pc3_phone.log "we are player -1" && ! has /tmp/pc3_phone.log "we are player 1" && check "without PC mode the phone does not hear a PC (protocol 111 != 103)" ok || check "without PC mode the phone does not hear a PC" no
 exit $fail

@@ -417,6 +417,7 @@ void settings_load(void) {
         else if (!strcmp(key, "mods_off")) snprintf(g_settings.mods_off, sizeof g_settings.mods_off, "%s", val);
         else if (!strcmp(key, "coop_enabled")) g_settings.coop_enabled = atoi(val) != 0;
         else if (!strcmp(key, "coop_pc")) g_settings.coop_pc = atoi(val) != 0;
+        else if (!strcmp(key, "coop_map_off")) g_settings.coop_map_off = atoi(val) != 0;
         else if (!strcmp(key, "coop_tint")) g_settings.coop_tint = atoi(val) >= 0 && atoi(val) < 8 ? atoi(val) : 0;
         else if (!strcmp(key, "coop_port")) g_settings.coop_port = atoi(val) >= 1 && atoi(val) <= 65535 ? atoi(val) : 47000;
         else if (!strcmp(key, "coop_name")) snprintf(g_settings.coop_name, sizeof g_settings.coop_name, "%s", val);
@@ -529,6 +530,7 @@ static void settings_save_locked(void) {
     fprintf(f, "coop_enabled = %d\ncoop_pc = %d\ncoop_tint = %d\ncoop_port = %d\ncoop_name = %s\ncoop_room = %s\ncoop_addr = %s\n",
             g_settings.coop_enabled, g_settings.coop_pc, g_settings.coop_tint, g_settings.coop_port, g_settings.coop_name, g_settings.coop_room,
             g_settings.coop_addr);
+    fprintf(f, "coop_map_off = %d\n", g_settings.coop_map_off);
     fprintf(f, "mods_code = %s\n", g_settings.mods_code);
     bind_settings_save(f);
     fclose(f);

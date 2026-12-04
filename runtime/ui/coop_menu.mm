@@ -593,7 +593,7 @@ void internet_section(bool host) {
 }
 
 // ------------------------------------------------------------------------------------------------------ PC compatibility mode
-// Join a Savage Wind Co-op 0.3.0 host by IPv4 address and room code.
+// Join a Savage Wind Co-op 0.3.5 host by IPv4 address and room code.
 void do_join_pc(void) {
     char name[COOP_NAME_LEN];
     if (!clean_name(name)) return say("Type a nickname first.");
@@ -621,7 +621,7 @@ void do_join_pc(void) {
 }
 
 void pc_section(void) {
-    opt_section("Play with a PC");
+    opt_section("Play with a PC (Savage Wind Co-op 0.3.5)");  // (protocol 111: a 0.3.0 or 0.3.4 PC does not connect)
     opt_text("PC address", g_pc_join, sizeof g_pc_join, "192.168.1.20:47000",
              "The IP address and port of the PC that hosts, as its Co-op menu shows them.");
     opt_text("Room code", g_pc_join_code, sizeof g_pc_join_code, "ABCDEFGH",
@@ -798,7 +798,7 @@ void room_section(void) {
     int n = coop_net_lobby(lobby, COOP_MAX_PLAYERS);
     if (n < 0) n = 0;
     bool host = coop_net_is_host();
-    bool pc = coop_net_pc_mode();  // the host uses protocol 105
+    bool pc = coop_net_pc_mode();  // the host uses protocol 111
     bool mixed = coop_net_world_locked_by_pc();
     bool in_world = ses.state == COOP_SES_IN || ses.state == COOP_SES_LEAVING;
     if (in_world) session_banner(ses);
@@ -1035,6 +1035,13 @@ void coop_menu_draw(float scale, bool in_game) {
     if (opt_choice("Marker colour", &g_settings.coop_tint, tints, COOP_TINT_COUNT, COOP_TINT_NONE,
                    "The colour of your marker for the other players. Automatic lets the game pick.")) {
         coop_net_set_tint(g_settings.coop_tint);
+        settings_save();
+    }
+    bool map_players = !g_settings.coop_map_off;
+    if (opt_toggle("Players on the map", &map_players, true,
+                   "Shows the other players as arrows on the minimap and the map. While one is on your map, a hidden star is "
+                   "kept in the game's map data, so a save made then holds it; it is removed at the next co-op session.")) {
+        g_settings.coop_map_off = !map_players;
         settings_save();
     }
     opt_group_end();

@@ -87,6 +87,19 @@ static void arrows_draw(ImDrawList *dl, float W, float H) {
         dl->AddTriangleFilled(tip, notch, rb, fill);
         ImVec2 poly[4] = {tip, rb, notch, lb};
         dl->AddPolyline(poly, 4, edge, ImDrawFlags_Closed, fmaxf(1.5f, r * 0.14f));
+        ImFont *font = ImGui::GetFont();
+        if (g.rim && g.dist >= 0 && font) {  // (minimap rim pin: how far, just inside the pin, like "300m"; SavageWind-Coop 0.3.x)
+            char lab[24];
+            int m = (int)(g.dist + 0.5f);
+            if (m >= 1000) snprintf(lab, sizeof lab, "%.1fkm", m / 1000.f); else snprintf(lab, sizeof lab, "%dm", m);
+            float fs = fmaxf(11.f, 15.f * s);
+            ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0, lab);
+            ImVec2 p(W * 0.5f + g.lx * s - ts.x * 0.5f, H * 0.5f - g.ly * s - ts.y * 0.5f);
+            static const float d8[8][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}, {-1, -1}, {1, -1}, {-1, 1}, {1, 1}};
+            for (int k = 0; k < 8; k++)
+                dl->AddText(font, fs, ImVec2(p.x + d8[k][0] * 1.2f, p.y + d8[k][1] * 1.2f), IM_COL32(0, 0, 0, a * 3 / 4), lab);
+            dl->AddText(font, fs, p, IM_COL32(255, 255, 255, a), lab);
+        }
     }
 }
 

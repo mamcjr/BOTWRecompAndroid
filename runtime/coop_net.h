@@ -270,16 +270,16 @@ const char *coop_net_room_code(void);  // current host code for display, empty f
 int coop_net_local_join_port(void);  // host port reachable at 127.0.0.1, or 0
 bool coop_net_split_room(void);  // room created on demand for split screen
 const char *coop_net_error(void);  // the last start failure ("" none)
-// (BOTWRecompAndroid, 2026-12-02) PC compatibility mode: play with a PC running Savage Wind Co-op 0.3.0 (protocol 105). On when
+// (BOTWRecompAndroid, 2026-12-04) PC compatibility mode: play with a PC running Savage Wind Co-op 0.3.5 (protocol 111; 0.3.0 and 0.3.4 are not spoken). On when
 // the next coop_net_start is after coop_net_set_pc_mode(true) (the menu's "Play with PC") or with SAVAGEWIND_COOP_PC=1. Then:
-// protocol 105, plain datagrams, IPv4, two players, no LAN beacon / name refusal / invite codes / STUN / host's world, and
-// held items, name packets, armor names and events 10 / 30 / 39 are translated at the edges (coop_net.c, pc_out / pc_in).
+// protocol 111, plain datagrams, IPv4, two players, no LAN beacon / name refusal / invite codes / STUN / host's world, and
+// held items, name packets, armor names and events 10 / 30 / 39 / 40..43 are translated at the edges (coop_net.c, pc_out / pc_in).
 // SAVAGEWIND_COOP_PC_QUIRKS=1 (with PC mode; tools/coop_bot -P, tests): also send what only a PC sends (a held item's rotation,
-// the look bit, the host's enemy life / death mode, an armor dye).
+// a look index, the host options, an armor dye).
 void coop_net_set_pc_mode(bool on);
 bool coop_net_world_locked_by_pc(void);
 bool coop_net_pc_mode(void);  // the running (or last) network is in PC mode
-typedef struct { uint32_t looks, held_rot, dye, settings, revive_events, drops; } CoopPcSeen;  // (tests, tools/coop_bot) PC-only fields received
+typedef struct { uint32_t looks, held_rot, dye, settings, revive_events, drops, ignored_events; } CoopPcSeen;  // (tests, tools/coop_bot) PC-only fields received
 void coop_net_pc_seen(CoopPcSeen *out);
 void coop_net_pc_host_settings(int *enemy_hp, int *revive);  // a PC host's enemy life percent per extra player and death mode (COOP_REVIVE_*): -1 not heard. Not applied here
 // The co-op menu (title button, Options > Co-op): on unless SAVAGEWIND_COOP_MENU=0
@@ -310,8 +310,10 @@ typedef struct { float x, y, alpha, size, aspect; int tint; char name[COOP_NAME_
 int coop_name_tags(CoopNameTag *out, int max);  // the tags to draw now (0: none)
 // (coop-mapmark) The other players as arrows on our map (coop/mapmark.inc places them, ui/menu.mm draws them). x, y:
 // the game's UI layout (1280x720, origin at the centre, y up); angle: radians, counter-clockwise from "up"; size:
-// layout pixels; alpha 0..1; tint: COOP_TINT_*.
-typedef struct { float x, y, angle, size, alpha; int tint; } CoopMapArrow;
+// layout pixels; alpha 0..1; tint: COOP_TINT_*. pid: that player's id; rim: pinned on the minimap's rim (the player is off
+// the circle), dist: metres to them (rim pins, -1 none) written at lx, ly (layout, just inside the pin). (SavageWind-
+// Coop 0.3.5's struct without its `hover`, which is the map teleport.)
+typedef struct { float x, y, angle, size, alpha, dist, lx, ly; int tint, pid, rim; } CoopMapArrow;
 int coop_map_arrows(CoopMapArrow *out, int max);  // the arrows to draw now (0: none)
 typedef struct {
     int pid;                    // player id (host 0)

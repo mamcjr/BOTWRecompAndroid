@@ -173,10 +173,11 @@ typedef int CoopSocket;
                         // 100: (public 0.1.0, security review 3) the room-code key is stretched (2^20 SipHash rounds): a
                         //      captured datagram no longer lets someone guess the 8-letter code offline in hours;
                         //      same datagram sizes (a 99 peer just looks like a wrong code)
-// (BOTWRecompAndroid, 2026-12-02) PC compatibility mode: this build talks to a PC running Savage Wind Co-op 0.3.0, whose
-// protocol 105 is not ours (101..103 mean other things there). The version on the wire is then 105 and the datagrams are
+// (BOTWRecompAndroid, 2026-12-04) PC compatibility mode: this build talks to a PC running Savage Wind Co-op 0.3.5, whose
+// protocol 111 is not ours (101..103 mean other things there). The version on the wire is then 111 and the datagrams are
 // translated at the edges (pc_out / pc_in / pc_event_*, below): everything above them stays in our own format.
-#define COOP_VERSION_PC 105
+// Co-op 0.3.0 (protocol 105) is no longer spoken: a 0.3.5 PC does not connect to it either.
+#define COOP_VERSION_PC 111
 static bool pc_mode;    // Joining a PC, or emulating the PC in the test bot.
 static bool pc_wanted;  // coop_net_set_pc_mode
 static bool pc_quirks;  // SAVAGEWIND_COOP_PC_QUIRKS=1 (tools/coop_bot -P, tests): send what a PC sends that we never would
@@ -779,25 +780,53 @@ static bool running, have_peer, host_mode;  // host_mode: no SAVAGEWIND_COOP_PEE
 static struct sockaddr_in peer;
 static CoopSocket sock = COOP_BAD_SOCKET;
 
-// ---- (BOTWRecompAndroid, 2026-12-02) PC compatibility mode: the differences from Savage Wind Co-op 0.3.0 (protocol 105)
-// A PC's 0.3.0 wire differs from ours in:
-//  - the version byte (105);
+// ---- (BOTWRecompAndroid, 2026-12-04) PC compatibility mode: the differences from Savage Wind Co-op 0.3.5 (protocol 111)
+// A PC's 0.3.5 wire differs from ours in:
+//  - the version byte (111);
 //  - a held item: name[24] + pos[3] + int16 rot[4] (a quaternion; all 0 or unit length, else the PC drops the WHOLE state
 //    packet), where ours is name[28] + pos[3] + float scale;
-//  - the name packet: pad2 is the host's enemy life percent + 1 (u16) and its "when a player dies" mode + 1 (u16); an entry's
-//    tint carries the player's look in bit 4 (0x10);
+//  - the name packet: our pad[2] are the PC's `respawn` (host: its "after Game Over" mode + 1, <= 3) and `share_opts` (host:
+//    KNOWN / shared progression / inventory / rupees, voice range, rest mode; mask 0x7f); pad2 is the host's enemy life
+//    percent + 1 (u16) and `revive` (u16: low byte the host's "when a player dies" mode + 1, <= 4; high byte the host options
+//    COOP_HOST_OPT2_*: KNOWN 1, story off 2, PvP off 4, Coliseum Lynel level << 3 (0..4); mask 0x3f). An entry's tint carries
+//    the player's tunic colour in its low nibble and their look index (0 Link, 1..15 an overlay look) in its high one;
 //  - an armor name's byte 30: that piece's dye (1..16) after a shorter name;
-//  - event 39 is COOP_EV_REVIVE (ours: COOP_EV_THROW_FLY); COOP_EV_LIGHTNING only from the host;
-//  - CoopDrop (event 10) is 92 bytes: ours 80 + vel[3] (m/s, finite, |x| <= 60).
-// Sent: held items as name[24] with no rotation, pad2 = (1, 1) as a host ("off": what we do not have), event 39 (ours) and a
-// guest's lightning swallowed, drops padded with a zero speed. Received: everything above accepted and turned into ours.
+//  - event 39 is COOP_EV_REVIVE (ours: COOP_EV_THROW_FLY); COOP_EV_LIGHTNING only from the host; events 40 SHAREDINV, 41 REST,
+//    42 SHAREDINV_DISH and 43 KOROK are features we do not have (shared progression / inventory, rest vote, Koroks);
+//  - CoopDrop (event 10) is 112 bytes: no yaw but an orientation quaternion rot[4] (x, y, z, w; all 0 = unknown), then the
+//    speed vel[3] (m/s, finite, |x| <= 60), the spin angvel[3] (int16, rad/s * 256, |x| <= 32512) and pad2 (0).
+// Sent: held items as name[24] with no rotation, respawn / share_opts 0 and revive = off as a host (what we do not have),
+// event 39 (ours) and a guest's lightning swallowed, drops with an unknown orientation (rot all 0: the receiver keeps the
+// item's own), no speed and no spin. Received: everything above accepted and turned into ours; events 40..43 acknowledged
+// and ignored.
 typedef struct { char name[24]; float pos[3]; int16_t rot[4]; } PcHeldItem;
 _Static_assert(sizeof(PcHeldItem) == sizeof(CoopHeldItem) && sizeof(PcHeldItem) == 44, "PC held item layout");
+typedef struct {
+    uint32_t id, area;
+    float pos[3], rot[4];
+    int32_t life;
+    uint8_t flags, pad[3];
+    char name[COOP_DROP_NAME];
+    float vel[3];
+    int16_t angvel[3];
+    uint16_t pad2;
+} PcDrop;
+_Static_assert(sizeof(PcDrop) == 112 && sizeof(PcDrop) <= COOP_EVENT_DATA, "PC drop layout");
 _Static_assert(sizeof(CoopDrop) == 80 && sizeof(CoopThrowFly) == 92, "event sizes the PC mode relies on");
-#define PC_LOOK_BIT 0x10
-#define PC_DROP_BYTES 92
+#define PC_LOOK_SHIFT 4  // (a name entry's tint: tunic colour in the low nibble, look index in the high one)
+#define PC_DROP_BYTES 112
 #define PC_ARMOR_STAIN 30
 #define PC_ENEMY_HP_MAX 400
+#define PC_RESPAWN_MODES 3
+#define PC_REVIVE_MODES 4
+#define PC_SHARE_OPT_MASK 0x7fu
+#define PC_HOST_OPT2_MASK 0x3fu
+#define PC_HOST_OPT2_ARENA_MASK 0x38u
+#define PC_HOST_OPT2_ARENA_SHIFT 3u
+#define PC_ARENA_LEVELS 4
+// (0.3.5 reliable events with no counterpart here: 40 SHAREDINV, 41 REST, 42 SHAREDINV_DISH, 43 KOROK)
+#define PC_EV_SHAREDINV 40
+#define PC_EV_KOROK 43
 static CoopPcSeen pc_seen[COOP_MAX_PLAYERS];  // translated traffic, by direct connection
 static int pc_host_hp = -1, pc_host_revive = -1;  // (what a PC host's name packets say; -1 not heard)
 void coop_net_pc_seen(CoopPcSeen *out) {
@@ -810,6 +839,7 @@ void coop_net_pc_seen(CoopPcSeen *out) {
         out->settings += pc_seen[g].settings;
         out->revive_events += pc_seen[g].revive_events;
         out->drops += pc_seen[g].drops;
+        out->ignored_events += pc_seen[g].ignored_events;
     }
     pthread_mutex_unlock(&lock);
 }
@@ -822,7 +852,7 @@ void coop_net_set_pc_mode(bool on) { pc_wanted = on; }
 bool coop_net_pc_mode(void) { return pc_mode; }
 
 static bool weapon_name_ok(const char *w);
-// The PC's held_ok (SavageWind-Coop 0.3.0, runtime/coop_net.c:301-310)
+// The PC's held_ok (SavageWind-Coop 0.3.0 and 0.3.5, runtime/coop_net.c: unchanged between them)
 static bool pc_held_ok(const PcHeldItem *h) {
     if (!memchr(h->name, 0, sizeof h->name) || !weapon_name_ok(h->name)) return false;
     if (h->rot[0] || h->rot[1] || h->rot[2] || h->rot[3]) {
@@ -874,10 +904,17 @@ static const void *pc_out(const void *buf, int len, void *scratch) {
     if (magic == COOP_NAME_MAGIC && len == (int)sizeof(CoopNamePacket)) {
         CoopNamePacket *p = scratch;
         memcpy(p, buf, sizeof *p);
-        // (enemy_hp u16, revive u16: percent / mode + 1, 1 = off; a guest sends 0, "not set")
-        p->pad2 = host_mode ? (pc_quirks ? 51u | (2u << 16) : 1u | (1u << 16)) : 0;
+        // (enemy_hp u16, revive u16: percent / mode + 1, 1 = off; a guest sends 0, "not set". respawn / share_opts 0: not known,
+        // the PC keeps its own; the revive high byte 0: the host options 2 are not known either)
+        p->pad[0] = p->pad[1] = 0;
+        p->pad2 = host_mode ? (pc_quirks ? 51u | (4u << 16) : 1u | (1u << 16)) : 0;
+        if (pc_quirks && host_mode) {  // (a 0.3.5 PC host: respawn 2, shared progression / inventory / rupees, voice range 2,
+                                       // rest mode host only; story and PvP off, Lynel level 3, revive window solo)
+            p->pad[0] = 3, p->pad[1] = 0x01 | 0x02 | 0x04 | (2 << 3) | 0x20 | 0x40;
+            p->pad2 |= ((0x01u | 0x02u | 0x04u | (3u << PC_HOST_OPT2_ARENA_SHIFT)) << 8) << 16;
+        }
         if (pc_quirks)
-            for (int i = 0; i < p->count && i < COOP_MAX_PLAYERS; i++) p->e[i].tint |= PC_LOOK_BIT;
+            for (int i = 0; i < p->count && i < COOP_MAX_PLAYERS; i++) p->e[i].tint = (uint8_t)((p->e[i].tint & 0x0f) | ((1 + i % 15) << PC_LOOK_SHIFT));
         return p;
     }
     return buf;
@@ -908,20 +945,27 @@ static bool pc_in(unsigned char *w, int n, int link, bool host_settings) {
     }
     if (magic == COOP_NAME_MAGIC && n == (int)sizeof(CoopNamePacket)) {
         CoopNamePacket *p = (CoopNamePacket *)w;
-        unsigned hp = p->pad2 & 0xffffu, revive = p->pad2 >> 16;
-        if (hp > PC_ENEMY_HP_MAX + 1 || revive > 3) return false;  // (the PC's coop_name_packet_ok)
-        if (hp > 1 || revive > 1) seen->settings++;
+        unsigned hp = p->pad2 & 0xffffu, revive = (p->pad2 >> 16) & 0xffu, opt2 = p->pad2 >> 24;
+        // (the PC's coop_name_packet_ok: respawn, share_opts, revive's two bytes; a look in a tint is any index 0..15)
+        if (hp > PC_ENEMY_HP_MAX + 1 || revive > PC_REVIVE_MODES || p->pad[0] > PC_RESPAWN_MODES || (p->pad[1] & ~PC_SHARE_OPT_MASK) ||
+            (opt2 & ~PC_HOST_OPT2_MASK) || ((opt2 & PC_HOST_OPT2_ARENA_MASK) >> PC_HOST_OPT2_ARENA_SHIFT) > PC_ARENA_LEVELS)
+            return false;
+        if (hp > 1 || revive > 1 || p->pad[0] || p->pad[1] || opt2) seen->settings++;
         if (host_settings && hp && (int)hp - 1 != pc_host_hp) {
             pc_host_hp = (int)hp - 1;
             if (pc_host_hp > 0) LOG("[coop] PC host: enemy life +%d%% per extra player - not applied on this device (shared enemies may die earlier there)\n", pc_host_hp);
         }
         if (host_settings && revive && (int)revive - 1 != pc_host_revive) {
             pc_host_revive = (int)revive - 1;
-            if (pc_host_revive > 0) LOG("[coop] PC host: when a player dies = %d (0 off, 1 revive window, 2 shared fate) - downed / revive is not supported on this device\n", pc_host_revive);
+            if (pc_host_revive > 0) LOG("[coop] PC host: when a player dies = %d (0 off, 1 revive window, 2 shared fate, 3 solo window) - downed / revive is not supported on this device\n", pc_host_revive);
         }
-        p->pad2 = 0;  // (the host's enemy life and death mode: not ours)
-        for (int i = 0; i < p->count && i < COOP_MAX_PLAYERS; i++)
-            if (p->e[i].tint & PC_LOOK_BIT) seen->looks++, p->e[i].tint &= (uint8_t)~PC_LOOK_BIT;
+        // (the host's enemy life, death mode, respawn, shared progression / inventory, voice range, rest mode and options 2:
+        // not ours; our own name packet check wants these bytes 0)
+        p->pad2 = 0, p->pad[0] = p->pad[1] = 0;
+        for (int i = 0; i < p->count && i < COOP_MAX_PLAYERS; i++) {
+            if (p->e[i].tint >> PC_LOOK_SHIFT) seen->looks++;  // (a look: only the PC's overlay draws it)
+            p->e[i].tint &= 0x0fu;
+        }
         return true;
     }
     return true;
@@ -961,22 +1005,53 @@ static bool pc_event_out(int link, int origin, uint16_t type, const void **data,
     if (type == 39 && *len == (int)sizeof(CoopThrowFly)) return false;  // (ours; the PC's 39 is a 16-byte revive)
     if (type == COOP_EV_LIGHTNING && !host_mode) return false;         // (a PC host drops a guest's)
     if (type == COOP_EV_DROP && *len == (int)sizeof(CoopDrop)) {
-        memcpy(pad, *data, (size_t)*len);
-        memset(pad + *len, 0, PC_DROP_BYTES - (size_t)*len);
+        CoopDrop o;
+        PcDrop d;
+        memcpy(&o, *data, sizeof o);
+        memset(&d, 0, sizeof d);  // (rot all 0: orientation unknown; vel, angvel 0: none)
+        d.id = o.id, d.area = o.area, d.life = o.life, d.flags = o.flags;
+        memcpy(d.pos, o.pos, sizeof d.pos);
+        memcpy(d.name, o.name, sizeof d.name);
+        memcpy(pad, &d, sizeof d);
         *data = pad, *len = PC_DROP_BYTES;
     }
     return true;
+}
+// The PC's coop_drop_ok (0.3.5) for what is not checked on our form of the drop: the orientation, speed, spin, pad2
+static bool pc_drop_ok(const PcDrop *d) {
+    float qlen = 0;
+    for (int i = 0; i < 4; i++) {
+        if (!isfinite(d->rot[i]) || fabsf(d->rot[i]) > 1.01f) return false;
+        qlen += d->rot[i] * d->rot[i];
+    }
+    if (qlen > 1e-6f && (qlen < 0.9f || qlen > 1.1f)) return false;
+    for (int i = 0; i < 3; i++)
+        if (!isfinite(d->vel[i]) || fabsf(d->vel[i]) > 60 || d->angvel[i] < -32512 || d->angvel[i] > 32512) return false;
+    return !d->pad2;
 }
 // An event from a PC (our copy): false: ignored (acknowledged, not acted on)
 static bool pc_event_in(int link, CoopEvent *e) {
     uint16_t type = e->type & 0xff;
     if (type == 39) return pc_seen[link].revive_events++, false;  // (COOP_EV_REVIVE: a downed / revive game we do not have)
+    if (type >= PC_EV_SHAREDINV && type <= PC_EV_KOROK) return pc_seen[link].ignored_events++, false;  // (40..43: see above)
     if (type == COOP_EV_DROP && e->len == PC_DROP_BYTES) {
-        float v[3];
-        memcpy(v, e->data + sizeof(CoopDrop), sizeof v);
-        for (int k = 0; k < 3; k++)
-            if (!isfinite(v[k]) || fabsf(v[k]) > 60) return false;  // (the PC's coop_drop_ok)
-        memset(e->data + sizeof(CoopDrop), 0, sizeof v);
+        PcDrop d;
+        memcpy(&d, e->data, sizeof d);
+        if (!pc_drop_ok(&d)) return false;
+        CoopDrop o;
+        memset(&o, 0, sizeof o);
+        o.id = d.id, o.area = d.area, o.life = d.life, o.flags = d.flags;
+        memcpy(o.pos, d.pos, sizeof o.pos);
+        memcpy(o.name, d.name, sizeof o.name);
+        memcpy(o.pad, d.pad, sizeof o.pad);
+        if (d.rot[0] || d.rot[1] || d.rot[2] || d.rot[3]) {  // (our yaw: degrees about up, from the quaternion's matrix terms)
+            float x = d.rot[0], y = d.rot[1], z = d.rot[2], w = d.rot[3];
+            o.yaw = atan2f(2.0f * (x * z + w * y), 1.0f - 2.0f * (x * x + y * y)) * 180.0f / 3.14159265f;
+            if (!isfinite(o.yaw)) o.yaw = 0;
+        }
+        if (!coop_drop_ok(&o)) return false;
+        memset(e->data, 0, sizeof e->data);
+        memcpy(e->data, &o, sizeof o);
         e->len = (uint16_t)sizeof(CoopDrop);
         pc_seen[link].drops++;
     }
@@ -3419,7 +3494,7 @@ static void handle_datagram(const unsigned char *wire, int n, struct sockaddr_in
             said_ns = now;
             LOG("[coop] %s runs co-op protocol %u, this build has %u: %s\n", addr_str(&from), (unsigned)wire[4],
                 (unsigned)COOP_VERSION_OWN,
-                pc_mode ? "PC mode needs Savage Wind Co-op 0.3.0 (protocol 105) on the PC"
+                pc_mode ? "PC mode needs Savage Wind Co-op 0.3.5 (protocol 111) on the PC"
                         : "both PCs need the same co-op build (send the new SavageWind-Coop.zip and run Co-op Setup.bat again)");
         }
         return;
