@@ -569,8 +569,11 @@ bool widescreen_map_open(float wide) {
 // "Center world map at 16:9" on a wide screen (g > 1): the map isn't stretched across the screen, the present crops the
 // middle 16:9 part (widescreen_cropped). (It only did so on narrow screens, g < 1: on a phone wider than 16:9 the option
 // did nothing and the map filled the screen, #620.)
+// (LARECOMP_CENTER_WORLD_MAP=1: on whatever the settings file says - a test switch, #620)
+bool widescreen_center_map(void) { return g_settings.center_world_map || ENV("LARECOMP_CENTER_WORLD_MAP"); }
+
 bool widescreen_map_centred(float wide) {
-    return g_settings.center_world_map && wide > 1.001f && widescreen_map_open(wide);
+    return widescreen_center_map() && wide > 1.001f && widescreen_map_open(wide);
 }
 
 // LARECOMP_LOG_MAP=1 (#620: the centred map not showing on a wide screen): once a second in a menu, the inputs of
@@ -595,7 +598,7 @@ bool widescreen_cropped(void) {
     uint64_t sf = atomic_load_explicit(&scope_frame, memory_order_acquire);
     bool scope = frame_recent(renderer_present_count(), sf, 3);
     float wide = load_wide();
-    bool r = scope || framepace_on_title() || (g_settings.center_world_map && widescreen_map_open(wide));
+    bool r = scope || framepace_on_title() || (widescreen_center_map() && widescreen_map_open(wide));
     log_map_inputs(wide, r);
     return r;
 }

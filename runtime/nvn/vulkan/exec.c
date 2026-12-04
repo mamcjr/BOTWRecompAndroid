@@ -2944,6 +2944,7 @@ static bool g_off_layout;  // (this draw is a menu layout's pane placed past the
 extern void widescreen_map_seen(void);
 extern bool widescreen_map_open(float wide);
 extern bool widescreen_map_centred(float wide);
+extern bool widescreen_center_map(void);
 
 static VkRect2D scissor_rect(void) {
     int w, h;
@@ -2984,7 +2985,7 @@ static VkRect2D scissor_rect(void) {
                     float c = (x + sw * 0.5f - t0->width * 0.5f) * g;
                     sw = (int)lroundf(sw * g), x = (int)lroundf(t0->width * 0.5f + c - sw * 0.5f);
                     }
-                } else if (g < 0.999f && !g_settings.center_world_map) {
+                } else if (g < 0.999f && !widescreen_center_map()) {
                     float c = (y + sh * 0.5f - t0->height * 0.5f) / g;
                     sh = (int)lroundf(sh / g), y = (int)lroundf(t0->height * 0.5f + c - sh * 0.5f);
                 }
