@@ -194,9 +194,10 @@ bool cheat_system_load_txt(CheatSystem *sys, const char *file_path) {
         char buf[512];
         snprintf(buf, sizeof(buf), "%s", trimmed);
 
-        char *tok1 = strtok(buf, " \t");
-        char *tok2 = strtok(NULL, " \t");
-        char *tok3 = strtok(NULL, " \t");
+        char *saveptr = NULL;
+        char *tok1 = strtok_r(buf, " \t", &saveptr);
+        char *tok2 = strtok_r(NULL, " \t", &saveptr);
+        char *tok3 = strtok_r(NULL, " \t", &saveptr);
 
         if (!tok1) {
             continue;
