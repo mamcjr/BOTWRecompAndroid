@@ -2616,6 +2616,7 @@ uint64_t vk_scene_frame(void) { return g_scene_frame; }
 static VkRect2D scissor_rect(void);
 static NvnTexture *inplace_tex[4];  // (targets this draw samples in place while writing them: resolve_feedback)
 static int ninplace;
+static int nfeedback;  // (the copies it samples instead: resolve_feedback)
 static void snapshots_invalidate_for(NvnTexture *t, const char *why);
 // No submissions in the middle of a frame (LARECOMP_VK_CHUNK_US, LARECOMP_VK_SPLIT_US) while a menu is up (inventory, map,
 // pause: hle/framepace.c framepace_in_menu): each one has the vertex cache read the game's memory again (vc_flush), and
@@ -2888,6 +2889,7 @@ static void begin_pass(void) {
                     (void *)b, b ? (void *)b->image : NULL, (unsigned long long)vk_frame_counter());
         }
     }
+    vk_pass_ring_note(pass_dup_null, nfeedback, ninplace);  // (a crash report's last passes: rpcompat.c)
     if (!vk_begin_rendering(cb, &ri, pass_color, pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
                             (VkSampleCountFlagBits)pass_samples))
         return;

@@ -83,6 +83,10 @@ bool vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkF
                         VkSampleCountFlagBits samples);
 void vk_end_rendering(VkCommandBuffer cb);
 bool vk_rendering_active(void);
+// The last passes this thread began, printed in a crash report (a crash in the driver's begin: #240, #301): on by
+// default on Huawei Maleoon, LARECOMP_PASS_RING=1 / 0 anywhere. The note: what exec.c's next pass follows.
+void vk_pass_ring_note(uint32_t dup_null, int nfeedback, int ninplace);
+void vk_pass_ring_dump(void);
 // A render pass a pipeline is made against (VK_NULL_HANDLE with dynamic rendering: VkPipelineRenderingCreateInfo then)
 VkRenderPass vk_rp_compat(uint32_t ncolor, const VkFormat *colors, VkFormat depth, VkFormat stencil, VkSampleCountFlagBits samples);
 void vk_rp_forget_view(VkImageView v);  // (a view destroyed: the framebuffers holding it go)

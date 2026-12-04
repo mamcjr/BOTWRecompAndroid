@@ -2024,7 +2024,8 @@ static void prelaunch_tab(float sc) {
         {   // dynamic rendering (settings.h dyn_render, vulkan/device.c)
             std::string dr_d = tr("On: draws begin passes without building render-pass objects. Off: uses classic "
                                   "render passes instead, avoiding driver memory churn on newer Mali drivers. Automatic: "
-                                  "off on ARM Mali r49 and newer, on for other drivers that support it. Applies when "
+                                  "off on ARM Mali r49 and newer and on Huawei Maleoon GPUs, on for other drivers that "
+                                  "support it. Applies when "
                                   "BOTWRecompAndroid restarts.");
             if (!vk_dyn_render_supported()) {
                 dr_d += std::string("\n\n") + tr("This driver doesn't support dynamic rendering: classic render passes are always used.");
