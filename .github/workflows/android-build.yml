@@ -73,7 +73,7 @@ jobs:
 
           for apk in $(find android/botwrecompandroid -path "*/build/outputs/apk/release/*.apk"); do
             "$APKSIGNER" sign --ks "$KEYSTORE" \
-              --ks-key-pass pass:android --ks-pass pass:android \
+              --ks-pass pass:android \
               --out "${apk%.apk}-signed.apk" "$apk"
           done
 
