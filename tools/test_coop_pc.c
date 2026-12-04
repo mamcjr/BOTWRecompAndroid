@@ -1,6 +1,6 @@
 // Unit tests of the PC compatibility mode inside runtime/coop_net.c (included, like test_coop_net_units.c): packets built the way
-// Savage Wind Co-op 0.3.0 (protocol 105) builds them are accepted in PC mode and turned into ours; ours, sent in PC mode, pass the
-// PC's validators (copied below from SavageWind-Coop 0.3.0, runtime/coop_net.c / coop_net.h, git a54e569, lines cited); and with
+// Savage Wind Co-op 0.3.5 (protocol 111) builds them are accepted in PC mode and turned into ours; ours, sent in PC mode, pass the
+// PC's validators (copied below from SavageWind-Coop 0.3.5, runtime/coop_net.c / coop_net.h, git 980c6a2); and with
 // PC mode off nothing changes. Run under sanitizers (tools/test_coop_pc.sh).
 #include "../runtime/coop_net.c"
 #include <assert.h>
@@ -19,32 +19,38 @@ static int checks, fails;
 #define CHECK(c) do { checks++; if (!(c)) { fails++; printf("FAIL line %d: %s\n", __LINE__, #c); } } while (0)
 
 // ======================================================================================================== the PC's side
-// PC 0.3.0 coop_net.h: CoopHeldItem (name[24], pos, int16 rot[4]) - PcHeldItem in coop_net.c; CoopDrop + vel[3] (92 B)
+// PC 0.3.5 coop_net.h: CoopHeldItem (name[24], pos, int16 rot[4]) - PcHeldItem in coop_net.c; CoopDrop (112 B, no yaw) - PeerDrop here
+// (the runtime's own PcDrop is what is under test)
 typedef struct {
     uint32_t id, area;
-    float pos[3], yaw;
+    float pos[3], rot[4];
     int32_t life;
     uint8_t flags, pad[3];
     char name[COOP_DROP_NAME];
     float vel[3];
-} PcDrop;
-_Static_assert(sizeof(PcDrop) == 92, "PC drop");
-// PC 0.3.0 coop_net.h: CoopRevive (16 B)
+    int16_t angvel[3];
+    uint16_t pad2;
+} PeerDrop;
+_Static_assert(sizeof(PeerDrop) == 112, "PC drop");
+// PC 0.3.5 coop_net.h: CoopRevive (16 B)
 typedef struct { uint8_t what, target, seconds, pad; float pos[3]; } PcRevive;
 enum { PC_REVIVE_DOWNED = 1, PC_REVIVE_UP, PC_REVIVE_REVIVE, PC_REVIVE_DIE };
-// PC 0.3.0 coop_net.c:2605 CoopNamePacket: enemy_hp and revive instead of our pad2
+// PC 0.3.5 coop_net.c:395-405 CoopNamePacket: respawn / share_opts instead of our pad[2], enemy_hp and revive instead of our pad2
 typedef struct {
     uint32_t magic;
-    uint8_t version, count;
-    uint8_t pad[2];
+    uint8_t version, count, respawn, share_opts;
     uint64_t session, echo, t_ns, echo_t_ns;
     uint32_t echo_hold_us;
     uint16_t enemy_hp, revive;
     CoopNameEntry e[COOP_MAX_PLAYERS];
 } PcNamePacket;
 _Static_assert(sizeof(PcNamePacket) == sizeof(CoopNamePacket), "PC name packet size");
+#define PEER_SHARE_OPT_MASK 0x7fu
+#define PEER_HOST_OPT2_MASK 0x3fu
+#define PEER_REVIVE_MODES 4
+#define PEER_RESPAWN_MODES 3
 
-// PC coop_net.c:1681 coop_revive_ok
+// PC coop_net.c coop_revive_ok
 static bool pc_revive_ok(const PcRevive *e) {
     if (e->what < PC_REVIVE_DOWNED || e->what > PC_REVIVE_DIE || e->pad) return false;
     if (e->what == PC_REVIVE_REVIVE ? e->target >= COOP_MAX_PLAYERS : e->target != 0) return false;
@@ -53,12 +59,20 @@ static bool pc_revive_ok(const PcRevive *e) {
         if (!isfinite(e->pos[k]) || fabsf(e->pos[k]) > 10000.0f) return false;
     return true;
 }
-// PC coop_net.c:1730 coop_drop_ok
-static bool pc_drop_ok(const PcDrop *d) {
-    if (!(d->id & COOP_DROP_ID) || d->life < -1 || d->life > 10000000 || !isfinite(d->yaw) || fabsf(d->yaw) > 720) return false;
+// PC 0.3.5 coop_net.c:1845 coop_drop_ok
+static bool peer_drop_ok(const PeerDrop *d) {
+    if (!(d->id & COOP_DROP_ID) || d->life < -1 || d->life > 10000000 || d->pad2) return false;
     if ((d->flags & ~(COOP_DROP_F_MOVING | COOP_DROP_F_UPDATE)) || d->pad[0] || d->pad[1] || d->pad[2]) return false;
+    float qlen = 0;
+    for (int i = 0; i < 4; i++) {
+        if (!isfinite(d->rot[i]) || fabsf(d->rot[i]) > 1.01f) return false;
+        qlen += d->rot[i] * d->rot[i];
+    }
+    if (qlen > 1e-6f && (qlen < 0.9f || qlen > 1.1f)) return false;
     for (int i = 0; i < 3; i++)
-        if (!isfinite(d->pos[i]) || fabsf(d->pos[i]) > 100000 || !isfinite(d->vel[i]) || fabsf(d->vel[i]) > 60) return false;
+        if (!isfinite(d->pos[i]) || fabsf(d->pos[i]) > 100000 || !isfinite(d->vel[i]) || fabsf(d->vel[i]) > 60 ||
+            d->angvel[i] < -32512 || d->angvel[i] > 32512)
+            return false;
     if (strncmp(d->name, "Weapon_", 7) && strncmp(d->name, "Item_", 5) && strncmp(d->name, "Obj_", 4) &&
         strncmp(d->name, "Animal_Insect_", 14) && strcmp(d->name, "BeeHome"))
         return false;
@@ -69,18 +83,21 @@ static bool pc_drop_ok(const PcDrop *d) {
     }
     return false;
 }
-// PC coop_net.c:2605 coop_name_packet_ok (COOP_LOOK_BIT 0x10, COOP_REVIVE_MODES 3, COOP_ENEMY_HP_MAX 400)
+// PC 0.3.5 coop_net.c:2730 coop_name_packet_ok (COOP_REVIVE_MODES 4, COOP_RESPAWN_MODES 3, COOP_ENEMY_HP_MAX 400, COOP_ARENA_LEVELS 4)
 static bool pc_name_packet_ok(const PcNamePacket *p, int version) {
-    if (p->magic != COOP_NAME_MAGIC || p->version != version || p->count > COOP_MAX_PLAYERS || !p->session || p->pad[0] || p->pad[1] ||
-        p->revive > 3 || p->enemy_hp > 400 + 1)
+    if (p->magic != COOP_NAME_MAGIC || p->version != version || p->count > COOP_MAX_PLAYERS || !p->session ||
+        p->respawn > PEER_RESPAWN_MODES || (p->share_opts & ~PEER_SHARE_OPT_MASK) || (p->revive & 0xff) > PEER_REVIVE_MODES ||
+        p->enemy_hp > 400 + 1)
         return false;
+    unsigned o2 = (unsigned)(p->revive >> 8);
+    if ((o2 & ~PEER_HOST_OPT2_MASK) || ((o2 & 0x38u) >> 3) > 4) return false;
     for (int i = 0; i < p->count; i++) {
         const CoopNameEntry *e = &p->e[i];
-        if ((e->pid >= COOP_MAX_PLAYERS && e->pid != 0xff) || (e->tint & ~0x10) >= COOP_TINT_COUNT || !coop_name_ok(e->name)) return false;
+        if ((e->pid >= COOP_MAX_PLAYERS && e->pid != 0xff) || (e->tint & 0x0f) >= COOP_TINT_COUNT || !coop_name_ok(e->name)) return false;
     }
     return true;
 }
-// PC coop_net.c:301 held_ok is pc_held_ok in coop_net.c, copied from there; this is a second, test-side copy to check it against
+// PC held_ok is pc_held_ok in coop_net.c, copied from there; this is a second, test-side copy to check it against
 static bool t_pc_held_ok(const PcHeldItem *h) {
     if (!memchr(h->name, 0, sizeof h->name) || !weapon_name_ok(h->name)) return false;
     if (h->rot[0] || h->rot[1] || h->rot[2] || h->rot[3]) {
@@ -92,7 +109,7 @@ static bool t_pc_held_ok(const PcHeldItem *h) {
         if (!isfinite(h->pos[i]) || fabsf(h->pos[i]) > 5) return false;
     return true;
 }
-// PC 0.3.0 coop_net.c:457 CoopVoicePacket (192 B, magic "SWCS")
+// PC 0.3.5 CoopVoicePacket (192 B, magic "SWCS")
 typedef struct {
     uint32_t magic;
     uint8_t version, origin, flags, len;
@@ -132,7 +149,7 @@ static void test_version(void) {
     pc_mode = false;
     CHECK(COOP_VERSION_OWN == 103);
     pc_mode = true;
-    CHECK(COOP_VERSION_PC == 105);
+    CHECK(COOP_VERSION_PC == 111);
     pc_mode = false;
 }
 
@@ -175,7 +192,7 @@ static void test_held(void) {
     // the other way: a PC's state packet with real rotations, a dye on an armor piece
     CoopPacket pcp;
     memset(&pcp, 0, sizeof pcp);
-    pcp.magic = COOP_MAGIC, pcp.version = 105, pcp.session = 9, pcp.area = 1, pcp.flags = COOP_FLAG_IN_WORLD;
+    pcp.magic = COOP_MAGIC, pcp.version = 111, pcp.session = 9, pcp.area = 1, pcp.flags = COOP_FLAG_IN_WORLD;
     PcHeldItem a, b;
     memset(&a, 0, sizeof a), memset(&b, 0, sizeof b);
     snprintf(a.name, sizeof a.name, "Item_Fruit_A");
@@ -230,7 +247,8 @@ static void test_held(void) {
 static void test_names(void) {
     pc_mode = true, pc_quirks = false;
     uint64_t scratch[(MAX_DATAGRAM + 7) / 8];
-    // ours -> the PC: a host sends pad2 = enemy_hp 1 (off), revive 1 (off); a guest 0, 0; the PC's validator accepts both
+    // ours -> the PC: a host sends pad2 = enemy_hp 1 (off), revive 1 (off), respawn / share_opts / options 2 0 (not known); a guest
+    // 0, 0; the PC's validator accepts both
     for (int host = 0; host < 2; host++) {
         host_mode = host;
         CoopNamePacket n = our_names(host);
@@ -238,11 +256,12 @@ static void test_names(void) {
         PcNamePacket pn;
         memcpy(&pn, o, sizeof pn);
         pn.version = COOP_VERSION_PC;
-        CHECK(pc_name_packet_ok(&pn, 105));
+        CHECK(pc_name_packet_ok(&pn, 111));
         CHECK(host ? pn.enemy_hp == 1 && pn.revive == 1 : !pn.enemy_hp && !pn.revive);
+        CHECK(!pn.respawn && !pn.share_opts);
         CHECK(pn.e[0].tint == COOP_TINT_BLUE && !strcmp(pn.e[0].name, n.e[0].name));
     }
-    // quirks: a real PC's settings and the look bit
+    // quirks: a real PC's settings (0.3.5: respawn, share options, options 2, the solo window) and look indexes in the high nibble
     pc_quirks = true, host_mode = true;
     {
         CoopNamePacket n = our_names(true);
@@ -250,8 +269,10 @@ static void test_names(void) {
         PcNamePacket pn;
         memcpy(&pn, o, sizeof pn);
         pn.version = COOP_VERSION_PC;
-        CHECK(pc_name_packet_ok(&pn, 105) && pn.enemy_hp == 51 && pn.revive == 2 && (pn.e[0].tint & 0x10) && (pn.e[1].tint & 0x10));
-        // ours, as it is, drops every such packet (pad2 != 0, tint >= COOP_TINT_COUNT); after the translation it is taken
+        CHECK(pc_name_packet_ok(&pn, 111) && pn.enemy_hp == 51 && (pn.revive & 0xff) == 4 && (pn.revive >> 8) == 0x1f);
+        CHECK(pn.respawn == 3 && pn.share_opts == 0x77);
+        CHECK((pn.e[0].tint & 0x0f) == COOP_TINT_BLUE && (pn.e[0].tint >> 4) == 1 && (pn.e[1].tint & 0x0f) == COOP_TINT_RED && (pn.e[1].tint >> 4) == 2);
+        // ours, as it is, drops every such packet (pad != 0, tint >= COOP_TINT_COUNT); after the translation it is taken
         CoopNamePacket raw;
         memcpy(&raw, &pn, sizeof raw);
         CHECK(!coop_name_packet_ok(&raw));
@@ -264,24 +285,51 @@ static void test_names(void) {
         CoopNamePacket got;
         memcpy(&got, w, sizeof got);
         got.version = COOP_VERSION_OWN;
-        CHECK(coop_name_packet_ok(&got) && got.pad2 == 0 && got.e[0].tint == COOP_TINT_BLUE && got.e[1].tint == COOP_TINT_RED);
+        CHECK(coop_name_packet_ok(&got) && got.pad2 == 0 && !got.pad[0] && !got.pad[1] && got.e[0].tint == COOP_TINT_BLUE && got.e[1].tint == COOP_TINT_RED);
         CHECK(after.looks == before.looks + 2 && after.settings == before.settings + 1);
-        // the PC's limits: enemy_hp <= 401, revive <= 3
+        // the PC's limits: enemy_hp <= 401, revive <= 4, respawn <= 3, share_opts bit 7 never, options 2 bits 6..7 never, Lynel level <= 4
         PcNamePacket pn2 = pn;
         pn2.enemy_hp = 402;
-        CHECK(!pc_name_packet_ok(&pn2, 105));
+        CHECK(!pc_name_packet_ok(&pn2, 111));
         memcpy(w, &pn2, sizeof w);
         CHECK(!pc_in(w, (int)sizeof w, 0, true));
-        pn2 = pn, pn2.revive = 4;
+        pn2 = pn, pn2.revive = (uint16_t)((pn.revive & 0xff00) | 5);
+        CHECK(!pc_name_packet_ok(&pn2, 111));
         memcpy(w, &pn2, sizeof w);
         CHECK(!pc_in(w, (int)sizeof w, 0, true));
-        pn2 = pn, pn2.revive = 3, pn2.enemy_hp = 401;
+        pn2 = pn, pn2.revive = (uint16_t)((pn.revive & 0xff00) | 4), pn2.enemy_hp = 401;
+        CHECK(pc_name_packet_ok(&pn2, 111));
         memcpy(w, &pn2, sizeof w);
         CHECK(pc_in(w, (int)sizeof w, 0, true));
-        // a tint that is neither a colour nor the look bit: ours refuses it after the mask, as the PC does
+        pn2 = pn, pn2.respawn = 4;
+        CHECK(!pc_name_packet_ok(&pn2, 111));
+        memcpy(w, &pn2, sizeof w);
+        CHECK(!pc_in(w, (int)sizeof w, 0, true));
+        pn2 = pn, pn2.share_opts |= 0x80;
+        CHECK(!pc_name_packet_ok(&pn2, 111));
+        memcpy(w, &pn2, sizeof w);
+        CHECK(!pc_in(w, (int)sizeof w, 0, true));
+        pn2 = pn, pn2.revive = (uint16_t)((pn.revive & 0xff) | (0x40u << 8));
+        CHECK(!pc_name_packet_ok(&pn2, 111));
+        memcpy(w, &pn2, sizeof w);
+        CHECK(!pc_in(w, (int)sizeof w, 0, true));
+        pn2 = pn, pn2.revive = (uint16_t)((pn.revive & 0xff) | (0x28u << 8));  // (Lynel level 5)
+        CHECK(!pc_name_packet_ok(&pn2, 111));
+        memcpy(w, &pn2, sizeof w);
+        CHECK(!pc_in(w, (int)sizeof w, 0, true));
+        // every look index 0..15 is the PC's and is stripped; a colour above ours is refused after the mask, as the PC does
+        for (int look = 0; look < 16; look++) {
+            pn2 = pn, pn2.e[0].tint = (uint8_t)((look << 4) | COOP_TINT_GREEN);
+            CHECK(pc_name_packet_ok(&pn2, 111));
+            memcpy(w, &pn2, sizeof w);
+            CHECK(pc_in(w, (int)sizeof w, 0, true));
+            memcpy(&got, w, sizeof got);
+            got.version = COOP_VERSION_OWN;
+            CHECK(coop_name_packet_ok(&got) && got.e[0].tint == COOP_TINT_GREEN);
+        }
         pn2 = pn, pn2.e[0].tint = 0x10 | 9;
         memcpy(w, &pn2, sizeof w);
-        CHECK(!pc_name_packet_ok(&pn2, 105) && pc_in(w, (int)sizeof w, 0, true));
+        CHECK(!pc_name_packet_ok(&pn2, 111) && pc_in(w, (int)sizeof w, 0, true));
         memcpy(&got, w, sizeof got);
         CHECK(!coop_name_packet_ok(&got));
     }
@@ -324,44 +372,90 @@ static void test_events(void) {
     host_mode = true;
     CHECK(pc_event_out(0, 0, COOP_EV_LIGHTNING, &data, &len, pad) && len == (int)sizeof lt);
     host_mode = false;
-    // our drop: 80 B, the PC's 92 with a zero speed; the PC's validator takes it
+    // our drop: 80 B (a yaw), the PC's 112 (an orientation: unknown, all 0; no speed, no spin); the PC's validator takes it
     CoopDrop d;
     memset(&d, 0, sizeof d);
-    d.id = COOP_DROP_ID | 0x4000000u | 3, d.area = 1, d.pos[1] = 2, d.life = -1, d.flags = COOP_DROP_F_MOVING;
+    d.id = COOP_DROP_ID | 0x4000000u | 3, d.area = 1, d.pos[1] = 2, d.life = -1, d.flags = COOP_DROP_F_MOVING, d.yaw = 33;
     snprintf(d.name, sizeof d.name, "Item_Fruit_A");
     CHECK(coop_drop_ok(&d));
     data = &d, len = (int)sizeof d;
-    CHECK(pc_event_out(0, 0, COOP_EV_DROP, &data, &len, pad) && len == 92 && data == pad);
-    PcDrop pd;
+    CHECK(pc_event_out(0, 0, COOP_EV_DROP, &data, &len, pad) && len == 112 && data == pad);
+    PeerDrop pd;
     memcpy(&pd, pad, sizeof pd);
-    CHECK(pc_drop_ok(&pd) && !memcmp(&pd, &d, sizeof d) && !pd.vel[0] && !pd.vel[1] && !pd.vel[2]);
-    // already 92 (the bot): untouched
-    data = &pd, len = 92;
-    CHECK(pc_event_out(0, 0, COOP_EV_DROP, &data, &len, pad) && data == &pd && len == 92);
+    CHECK(peer_drop_ok(&pd) && pd.id == d.id && pd.area == 1 && pd.pos[1] == 2 && pd.life == -1 && pd.flags == COOP_DROP_F_MOVING &&
+          !strcmp(pd.name, "Item_Fruit_A"));
+    CHECK(!pd.rot[0] && !pd.rot[1] && !pd.rot[2] && !pd.rot[3] && !pd.vel[0] && !pd.vel[1] && !pd.vel[2] && !pd.angvel[0] &&
+          !pd.angvel[1] && !pd.angvel[2] && !pd.pad2);
+    // already 112 (the bot): untouched
+    data = &pd, len = 112;
+    CHECK(pc_event_out(0, 0, COOP_EV_DROP, &data, &len, pad) && data == &pd && len == 112);
     // other events pass as they are
     data = &d, len = (int)sizeof d;
     CHECK(pc_event_out(0, 0, COOP_EV_DROP_GONE, &data, &len, pad) && data == &d && len == (int)sizeof d);
+    // events 40..43 of ours do not exist: nothing of ours is held back or changed for them either
+    for (uint16_t t = 40; t <= 43; t++) {
+        data = &d, len = 24;
+        CHECK(pc_event_out(0, 0, t, &data, &len, pad) && data == &d && len == 24);
+    }
 
-    // from the PC: a 92-byte drop becomes ours; the speed is checked as the PC does
+    // from the PC: a 112-byte drop becomes ours; the quaternion, speed and spin are checked as the PC does
     CoopEvent e;
     memset(&e, 0, sizeof e);
-    e.id = 1, e.type = COOP_EV_DROP, e.len = 92;
+    e.id = 1, e.type = COOP_EV_DROP, e.len = 112;
+    pd.rot[0] = 0, pd.rot[1] = 0.38268343f, pd.rot[2] = 0, pd.rot[3] = 0.92387953f;  // (45 degrees about up)
     pd.vel[0] = 1.5f, pd.vel[1] = -2, pd.vel[2] = 0.5f;
-    CHECK(pc_drop_ok(&pd));
+    pd.angvel[0] = 256, pd.angvel[1] = -32512, pd.angvel[2] = 32512;
+    CHECK(peer_drop_ok(&pd));
     memcpy(e.data, &pd, sizeof pd);
     CoopEvent e2 = e;
-    CHECK(pc_event_in(0, &e2) && e2.len == 80 && !memcmp(e2.data, e.data, 80));
+    CoopPcSeen sd0, sd1;
+    coop_net_pc_seen(&sd0);
+    CHECK(pc_event_in(0, &e2) && e2.len == 80);
+    coop_net_pc_seen(&sd1);
+    CHECK(sd1.drops == sd0.drops + 1);
     CoopDrop back;
     memcpy(&back, e2.data, sizeof back);
-    CHECK(coop_drop_ok(&back) && !strcmp(back.name, "Item_Fruit_A") && back.pos[1] == 2);
+    CHECK(coop_drop_ok(&back) && !strcmp(back.name, "Item_Fruit_A") && back.pos[1] == 2 && back.id == pd.id && back.area == 1 &&
+          back.life == -1 && back.flags == COOP_DROP_F_MOVING);
+    CHECK(fabsf(back.yaw - 45.0f) < 0.01f);  // (the quaternion's yaw)
+    for (size_t k = 80; k < COOP_EVENT_DATA; k++) CHECK(!e2.data[k]);
+    // an unknown orientation (all 0, what we send): yaw 0
+    {
+        PeerDrop z = pd;
+        memset(z.rot, 0, sizeof z.rot);
+        CHECK(peer_drop_ok(&z));
+        e2 = e, memcpy(e2.data, &z, sizeof z);
+        CHECK(pc_event_in(0, &e2) && e2.len == 80);
+        memcpy(&back, e2.data, sizeof back);
+        CHECK(coop_drop_ok(&back) && back.yaw == 0);
+    }
     for (int k = 0; k < 3; k++) {
-        PcDrop bad = pd;
+        PeerDrop bad = pd;
         bad.vel[k] = 61;
-        CHECK(!pc_drop_ok(&bad));
+        CHECK(!peer_drop_ok(&bad));
         e2 = e, memcpy(e2.data, &bad, sizeof bad);
         CHECK(!pc_event_in(0, &e2));
         bad.vel[k] = NAN;
-        CHECK(!pc_drop_ok(&bad));
+        CHECK(!peer_drop_ok(&bad));
+        e2 = e, memcpy(e2.data, &bad, sizeof bad);
+        CHECK(!pc_event_in(0, &e2));
+        bad = pd, bad.angvel[k] = -32768;
+        CHECK(!peer_drop_ok(&bad));
+        e2 = e, memcpy(e2.data, &bad, sizeof bad);
+        CHECK(!pc_event_in(0, &e2));
+    }
+    {
+        PeerDrop bad = pd;
+        bad.rot[3] = 0.5f;  // (length^2 0.4: not a unit quaternion)
+        CHECK(!peer_drop_ok(&bad));
+        e2 = e, memcpy(e2.data, &bad, sizeof bad);
+        CHECK(!pc_event_in(0, &e2));
+        bad = pd, bad.rot[0] = NAN;
+        CHECK(!peer_drop_ok(&bad));
+        e2 = e, memcpy(e2.data, &bad, sizeof bad);
+        CHECK(!pc_event_in(0, &e2));
+        bad = pd, bad.pad2 = 1;
+        CHECK(!peer_drop_ok(&bad));
         e2 = e, memcpy(e2.data, &bad, sizeof bad);
         CHECK(!pc_event_in(0, &e2));
     }
@@ -374,6 +468,26 @@ static void test_events(void) {
     CHECK(!pc_event_in(0, &e2));
     coop_net_pc_seen(&s1);
     CHECK(s1.revive_events == s0.revive_events + 2);
+    // the PC's events 40 SHAREDINV (60 B), 41 REST (4 B), 42 SHAREDINV_DISH (68 B), 43 KOROK (24 B): ignored (the caller has
+    // acknowledged them), whoever they are addressed to; the neighbours 38 and 44 are not touched here
+    {
+        static const struct { uint16_t type, len; } nv[] = {{40, 60}, {41, 4}, {42, 68}, {43, 24}};
+        CoopPcSeen n0, n1;
+        coop_net_pc_seen(&n0);
+        for (int i = 0; i < 4; i++)
+            for (int to = 0; to < 2; to++) {
+                e2 = e, e2.type = (uint16_t)(nv[i].type | (to << 8)), e2.len = nv[i].len;
+                CHECK(!pc_event_in(0, &e2));
+            }
+        coop_net_pc_seen(&n1);
+        CHECK(n1.ignored_events == n0.ignored_events + 8);
+        e2 = e, e2.type = 38, e2.len = 16;
+        CoopEvent keep38 = e2;
+        CHECK(pc_event_in(0, &e2) && !memcmp(&e2, &keep38, sizeof e2));
+        e2 = e, e2.type = 44, e2.len = 16;
+        CoopEvent keep44 = e2;
+        CHECK(pc_event_in(0, &e2) && !memcmp(&e2, &keep44, sizeof e2));
+    }
     // an ordinary event (a map mark) passes unchanged
     e2 = e, e2.type = COOP_EV_MAPMARK, e2.len = 24;
     CoopEvent keep = e2;
@@ -386,7 +500,7 @@ static void test_passthrough_and_voice(void) {
     pc_mode = true;
     CoopEnemyPacket ep;
     memset(&ep, 0, sizeof ep);
-    ep.magic = COOP_ENEMY_MAGIC, ep.version = 105, ep.count = 1, ep.session = 5, ep.echo = 6, ep.hour = 13.5f;
+    ep.magic = COOP_ENEMY_MAGIC, ep.version = 111, ep.count = 1, ep.session = 5, ep.echo = 6, ep.hour = 13.5f;
     ep.e[0].hash = 0xBEEF, ep.e[0].damage = 5, ep.e[0].flags = COOP_ENEMY_POS | COOP_ENEMY_LOADED, ep.e[0].rot[3] = 1;
     unsigned char w[sizeof ep];
     memcpy(w, &ep, sizeof w);
@@ -395,7 +509,7 @@ static void test_passthrough_and_voice(void) {
     CHECK(pc_out(&ep, (int)sizeof ep, scratch) == &ep);
     CoopObjPacket op;
     memset(&op, 0, sizeof op);
-    op.magic = COOP_OBJ_MAGIC, op.version = 105;
+    op.magic = COOP_OBJ_MAGIC, op.version = 111;
     CHECK(pc_out(&op, (int)sizeof op, scratch) == &op);
     // SWCS: 192 B, a size no other kind has; handle_datagram drops it silently (no state, no counters)
     CHECK(sizeof(PcVoicePacket) != sizeof(CoopObjPacket) && sizeof(PcVoicePacket) != sizeof(CoopEventPacket) &&
@@ -406,7 +520,7 @@ static void test_passthrough_and_voice(void) {
           sizeof(PcVoicePacket) != sizeof(CoopBeacon));
     PcVoicePacket v;
     memset(&v, 0, sizeof v);
-    v.magic = 0x53435753u, v.version = 105, v.len = 20, v.seq = 1, v.session = 7, v.echo = 8;
+    v.magic = 0x53435753u, v.version = 111, v.len = 20, v.seq = 1, v.session = 7, v.echo = 8;
     memset(v.data, 0x5a, v.len);
     struct sockaddr_in from = {0};
     from.sin_family = AF_INET, from.sin_port = htons(47000);
@@ -414,7 +528,7 @@ static void test_passthrough_and_voice(void) {
     uint64_t at0 = views[0].at_ns;
     handle_datagram((const unsigned char *)&v, (int)sizeof v, from);
     CHECK(received == r0 && views[0].at_ns == at0);
-    // the same in the old mode: also ignored (a protocol 105 voice packet is a wrong version there: the log says so, nothing else)
+    // the same in the old mode: also ignored (a protocol 111 voice packet is a wrong version there: the log says so, nothing else)
     pc_mode = false;
     handle_datagram((const unsigned char *)&v, (int)sizeof v, from);
     CHECK(received == r0);
@@ -446,7 +560,7 @@ static void test_wire_bytes(void) {
         if (!pc) {
             CHECK(!memcmp(&got, &p, sizeof p) && got.version == 103);  // (byte for byte what it was)
         } else {
-            CHECK(got.version == 105 && n == 1464 + 8);  // (the unpacked 1472-byte datagram)
+            CHECK(got.version == 111 && n == 1464 + 8);  // (the unpacked 1472-byte datagram)
             PcHeldItem h;
             memcpy(&h, &got.held[0], sizeof h);
             CHECK(t_pc_held_ok(&h) && !strcmp(h.name, "Item_Fruit_A"));
@@ -459,7 +573,7 @@ static void test_wire_bytes(void) {
         CoopNamePacket gn;
         memcpy(&gn, w, sizeof gn);
         if (!pc) CHECK(!memcmp(&gn, &nm, sizeof nm) && coop_name_packet_ok(&gn));
-        else CHECK(gn.version == 105 && gn.pad2 == (1u | (1u << 16)));
+        else CHECK(gn.version == 111 && gn.pad2 == (1u | (1u << 16)) && !gn.pad[0] && !gn.pad[1]);
         host_mode = false;
     }
     coop_close(a), coop_close(b);
@@ -532,7 +646,7 @@ static void test_host_settings(void) {
     CoopNamePacket n = our_names(true);
     PcNamePacket pn;
     memcpy(&pn, &n, sizeof pn);
-    pn.version = 105, pn.enemy_hp = 51, pn.revive = 3;  // (value + 1: +50 %, shared fate 2)
+    pn.version = 111, pn.enemy_hp = 51, pn.revive = 3;  // (value + 1: +50 %, shared fate 2)
     unsigned char w[2048];
     memcpy(w, &pn, sizeof pn);
     CHECK(pc_in(w, (int)sizeof pn, 0, true));
@@ -540,8 +654,17 @@ static void test_host_settings(void) {
     CHECK(hp == 50 && rv == 2);
     CoopNamePacket got;
     memcpy(&got, w, sizeof got);
-    CHECK(got.pad2 == 0);  // (still not applied to our packet)
-    pn.enemy_hp = 1, pn.revive = 1;  // (a default PC host: 0 %, off)
+    CHECK(got.pad2 == 0 && !got.pad[0] && !got.pad[1]);  // (still not applied to our packet)
+    pn.enemy_hp = 11, pn.revive = (uint16_t)(4 | (0x0b << 8)), pn.respawn = 2, pn.share_opts = 0x03;  // (0.3.5: the solo window = 3; options 2 known, story off; respawn at the save; shared progression)
+    CHECK(pc_name_packet_ok(&pn, 111));
+    memcpy(w, &pn, sizeof pn);
+    CHECK(pc_in(w, (int)sizeof pn, 0, true));
+    coop_net_pc_host_settings(&hp, &rv);
+    CHECK(hp == 10 && rv == 3);
+    memcpy(&got, w, sizeof got);
+    CHECK(got.pad2 == 0 && !got.pad[0] && !got.pad[1]);
+    pn.respawn = 0, pn.share_opts = 0;
+    pn.enemy_hp = 1, pn.revive = 1, pn.respawn = pn.share_opts = 0;  // (a default PC host: 0 %, off)
     memcpy(w, &pn, sizeof pn);
     CHECK(pc_in(w, (int)sizeof pn, 0, true));
     coop_net_pc_host_settings(&hp, &rv);
@@ -559,8 +682,8 @@ static void test_version_order(void) {
     pc_mode = true;
     CoopNamePacket n = our_names(true);
     unsigned char w[2048];
-    for (int v = 99; v <= 106; v++) {
-        if (v == 105) continue;
+    for (int v = 99; v <= 112; v++) {
+        if (v == 111) continue;
         PcNamePacket pn;
         memcpy(&pn, &n, sizeof pn);
         pn.version = (uint16_t)v, pn.enemy_hp = 51, pn.revive = 2;
@@ -576,10 +699,10 @@ static void test_version_order(void) {
     CHECK(pc_in(w, (int)sizeof q, 0, true) && !memcmp(w, &q, sizeof q));
     pc_mode = false;
 }
-// The sizes and numbers of every event the PC 0.3.0 and we both send (read from its source: coop/*.inc, net.h)
+// The sizes and numbers of every event the PC 0.3.5 and we both send (read from its source: coop/*.inc, net.h)
 static void test_struct_sizes(void) {
     CHECK(sizeof(CoopArrowFly) == 40 && offsetof(CoopArrowFly, stop) == 10 && offsetof(CoopArrowFly, pos) == 12);
-    CHECK(sizeof(CoopDrop) == 80 && PC_DROP_BYTES == 92);
+    CHECK(sizeof(CoopDrop) == 80 && PC_DROP_BYTES == 112 && sizeof(PcDrop) == 112 && sizeof(PeerDrop) == 112);
     CHECK(sizeof(CoopHeldItem) == 44 && sizeof(PcHeldItem) == 44);
     CHECK(sizeof(PcNamePacket) == sizeof(CoopNamePacket));
     CHECK(COOP_EV_WORLD == 1 && COOP_EV_ITEM == 2);
@@ -612,15 +735,15 @@ static void test_mixed_events(void) {
     accept_pc = true;
     struct sockaddr_in from = {.sin_family = AF_INET};
     CHECK(dialect_allowed(103, COOP_MAGIC, sizeof(CoopPacket), &from, -1));
-    CHECK(dialect_allowed(105, COOP_MAGIC, sizeof(CoopPacket), &from, -1));
-    CHECK(!dialect_allowed(105, COOP_NAME_MAGIC, sizeof(CoopNamePacket), &from, -1));
+    CHECK(dialect_allowed(111, COOP_MAGIC, sizeof(CoopPacket), &from, -1));
+    CHECK(!dialect_allowed(111, COOP_NAME_MAGIC, sizeof(CoopNamePacket), &from, -1));
     CHECK(!dialect_allowed(101, COOP_MAGIC, sizeof(CoopPacket), &from, -1));
     CHECK(!dialect_allowed(102, COOP_MAGIC, sizeof(CoopPacket), &from, -1));
-    CHECK(!dialect_allowed(105, COOP_MAGIC, sizeof(CoopPacket), &from, 1));
+    CHECK(!dialect_allowed(111, COOP_MAGIC, sizeof(CoopPacket), &from, 1));
     CHECK(!dialect_allowed(103, COOP_MAGIC, sizeof(CoopPacket), &from, 2));
-    CHECK(dialect_allowed(105, COOP_NAME_MAGIC, sizeof(CoopNamePacket), &from, 2));
+    CHECK(dialect_allowed(111, COOP_NAME_MAGIC, sizeof(CoopNamePacket), &from, 2));
     accept_pc = false;
-    CHECK(!dialect_allowed(105, COOP_MAGIC, sizeof(CoopPacket), &from, -1));
+    CHECK(!dialect_allowed(111, COOP_MAGIC, sizeof(CoopPacket), &from, -1));
     memset(wl, 0, sizeof wl);
     memset(pc_arrows, 0, sizeof pc_arrows);
 

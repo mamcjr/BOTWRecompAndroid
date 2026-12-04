@@ -25,9 +25,10 @@
 //                (same area): the phone sets the flag, opens the chest and gets the items. -w and -p can be used together.
 //     -a FILE    records every reliable event the phone sends (any type) with its time; -b FILE plays them back as the bot's own,
 //                at the same pace, 5 s after it connected (a fresh start of the same save sees what it did done by the other)
-//   coop_bot ... -P: speaks a PC's Savage Wind Co-op 0.3.0 (protocol 105) exactly as the PC would, as a stand-in PC peer for a phone in
-//     PC mode (tools/test_coop_pc_lan.sh): version 105, plain datagrams, held items with a rotation, the name packet's
-//     look bit / enemy life / death mode, event 39 = revive, 92-byte drops. Works as guest or with -H.
+//   coop_bot ... -P: speaks a PC's Savage Wind Co-op 0.3.5 (protocol 111) exactly as the PC would, as a stand-in PC peer for a phone in
+//     PC mode (tools/test_coop_pc_lan.sh): version 111, plain datagrams, held items with a rotation, the name packet's
+//     look nibble / enemy life / death mode / respawn / share options, event 39 = revive, events 40..43, 112-byte drops. Works as
+//     guest or with -H.
 //   coop_bot -D [-t SECONDS]: only listens for LAN room beacons (default 5 s) and prints the rooms it hears (one line a
 //     second); exit code 0 when at least one was heard, 1 otherwise.
 // A guest whose name another player in the room already uses is refused by the host: the bot prints the reason and
@@ -670,10 +671,10 @@ static void bot_internet(bool host, double t) {
     }
 }
 
-// ---- -P: the bot speaks to a PC's Savage Wind Co-op 0.3.0 (protocol 105) as the PC would: our net layer in PC mode with
-// SAVAGEWIND_COOP_PC_QUIRKS=1 (runtime/coop_net.c: version 105, held items with a rotation quaternion, the host's enemy life /
-// death mode, the look bit, an armor dye) plus what only a PC sends as events: COOP_EV_REVIVE (event 39, 16 B) and a 92-byte
-// CoopDrop (event 10, with a speed). It also holds an item and wears an armor piece, and sends one enemy. Every 5 s it prints
+// ---- -P: the bot speaks to a PC's Savage Wind Co-op 0.3.5 (protocol 111) as the PC would: our net layer in PC mode with
+// SAVAGEWIND_COOP_PC_QUIRKS=1 (runtime/coop_net.c: version 111, held items with a rotation quaternion, the host's enemy life /
+// death mode, respawn, share options, a look index, an armor dye) plus what only a PC sends as events: COOP_EV_REVIVE (event 39,
+// 16 B), events 40..43 and a 112-byte CoopDrop (event 10, with an orientation, a speed and a spin). It also holds an item and wears an armor piece, and sends one enemy. Every 5 s it prints
 // what a PC sent that had to be translated ("PC: ...").
 static bool pc_bot, mixed_fixture;
 static void pc_dress(CoopState *s) {
@@ -702,16 +703,28 @@ static void pc_events(double t) {
         float pos[3] = {1, 2, 3};
         memcpy(rev + 4, pos, sizeof pos);
         coop_net_send_event(39, rev, (int)sizeof rev);
-        uint8_t drop[92];
+        // (0.3.5's CoopDrop, 112 B: id, area, pos[3], rot[4] (a unit quaternion), life, flags + pad[3], name[48], vel[3], angvel[3] (int16,
+        // rad/s * 256), pad2)
+        uint8_t drop[112];
         memset(drop, 0, sizeof drop);
-        CoopDrop d;
-        memset(&d, 0, sizeof d);
-        d.id = COOP_DROP_ID | 0x4000000u | 77, d.area = 1, d.pos[0] = 4, d.pos[1] = 1, d.pos[2] = 5, d.life = -1, d.flags = COOP_DROP_F_MOVING;
-        snprintf(d.name, sizeof d.name, "Item_Fruit_A");
-        memcpy(drop, &d, sizeof d);
+        uint32_t id = COOP_DROP_ID | 0x4000000u | 77, area = 1;
+        float dpos[3] = {4, 1, 5}, rot[4] = {0, 0.38268343f, 0, 0.92387953f};  // (45 degrees about up)
+        int32_t life = -1;
+        memcpy(drop, &id, 4), memcpy(drop + 4, &area, 4), memcpy(drop + 8, dpos, 12), memcpy(drop + 20, rot, 16);
+        memcpy(drop + 36, &life, 4);
+        drop[40] = COOP_DROP_F_MOVING;
+        snprintf((char *)drop + 44, COOP_DROP_NAME, "Item_Fruit_A");
         float vel[3] = {1.5f, -2, 0.5f};
-        memcpy(drop + sizeof d, vel, sizeof vel);
+        int16_t angvel[3] = {256, -512, 0};
+        memcpy(drop + 92, vel, sizeof vel), memcpy(drop + 104, angvel, sizeof angvel);
         coop_net_send_event(COOP_EV_DROP, drop, (int)sizeof drop);
+        // (events 40 SHAREDINV, 41 REST, 42 SHAREDINV_DISH, 43 KOROK: a phone acknowledges and ignores them; their bytes do not matter)
+        uint8_t other[68];
+        memset(other, 0, sizeof other);
+        coop_net_send_event(40, other, 60);
+        coop_net_send_event(41, other, 4);
+        coop_net_send_event(42, other, 68);
+        coop_net_send_event(43, other, 24);
         CoopEnemyDamage e;
         memset(&e, 0, sizeof e);
         e.hash = 0xBEEF01, e.damage = 5, e.flags = COOP_ENEMY_POS | COOP_ENEMY_LOADED, e.pos[1] = 1, e.rot[3] = 1;
@@ -728,8 +741,8 @@ static void pc_events(double t) {
         int ne = coop_net_enemies_of(0, en, age, 4) + coop_net_enemies_of(1, en, age, 4);
         printf("coop_bot: PC: pc mode %d, names:", coop_net_pc_mode());
         for (int i = 0; i < 2; i++) printf(" %d=%s", i, coop_net_player_name(i, nm, sizeof nm) ? nm : "-");
-        printf("; seen: look bits %u, held rotations %u, armor dyes %u, host settings %u, revive events ignored %u, drops with speed %u; remote enemies %d\n",
-               s.looks, s.held_rot, s.dye, s.settings, s.revive_events, s.drops, ne);
+        printf("; seen: look bits %u, held rotations %u, armor dyes %u, host settings %u, revive events ignored %u, drops with speed %u, new events ignored %u; remote enemies %d\n",
+               s.looks, s.held_rot, s.dye, s.settings, s.revive_events, s.drops, s.ignored_events, ne);
         fflush(stdout);
     }
 }
