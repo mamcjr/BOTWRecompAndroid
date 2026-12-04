@@ -618,6 +618,8 @@ static bool driver_error_dialog(const char *text) {
 }
 
 void plat_fatal_notice(void) {
+    extern void vk_pass_ring_dump(void);
+    vk_pass_ring_dump();  // (the crashing thread's last passes, where kept: vulkan/rpcompat.c)
     fflush(stderr);
     char message[1400];
     snprintf(message, sizeof message, "BOTWRecompAndroid stopped because of an error.\n\n%s\n\n"

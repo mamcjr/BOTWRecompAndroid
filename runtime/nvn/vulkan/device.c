@@ -478,6 +478,15 @@ void vk_device_fault_probe(void) {
 // vsync before one (backend_vsync_offset). LARECOMP_PACE_VSYNC=0: off, the extension not even enabled.
 static bool display_timing;
 static bool g_driver_props;
+// Huawei Maleoon (vendor 0x19e5): classic render passes on Automatic. The 920C crashed in its vkCmdBeginRendering
+// on entering the world in all five #240 logs (0.5.3 with each 16-bit depth, 0.6.0 with copies instead of in-place
+// reads: the same driver frames, "accessing 0x28"), the 920 likewise (#301: its driver said "info.imageViews[0] =
+// null" just before). The 910, without dynamic rendering, plays in the world on render passes (#636). The Dynamic
+// rendering setting On, or LARECOMP_NO_DYNAMIC_RENDERING=0, brings it back for a test.
+static bool dyn_render_maleoon_off(const char *no_dr_env, int setting) {
+    bool v;
+    return g_vk.props.vendorID == 0x19e5 && setting < 0 && !vk_compat_parse_env_bool(no_dr_env, &v);
+}
 #endif
 
 static void create_device(void) {
@@ -535,8 +544,9 @@ static void create_device(void) {
     // Keep physical-device support separate from whether OPT_DR extensions are enabled below 1.3.
     bool dr_ext_ok = cg[OPT_DR];
     if (g_vk.api < VK_API_VERSION_1_3) {
+        int dr_set = dyn_render_maleoon_off(no_dr_env, g_settings.dyn_render) ? 0 : g_settings.dyn_render;
         cg[OPT_DR] &= vk_dyn_render_want(cg[OPT_DR], (uint32_t)driver.driverID, driver.driverInfo, driver_props,
-                                         no_dr_env, g_settings.dyn_render, NULL);
+                                         no_dr_env, dr_set, NULL);
         cg[OPT_SYNC2] &= !no_s2, cg[OPT_EDS] &= !no_eds, cg[OPT_EDS2] &= !no_eds2;
     }
     for (size_t i = 0; i < N_COMPAT_EXT; i++)
@@ -721,9 +731,12 @@ static void create_device(void) {
     int dr_setting = g_settings.dyn_render;
     const char *dr_reason = NULL;
     no_dr_env = getenv("LARECOMP_NO_DYNAMIC_RENDERING");
-    bool dr_auto = dr_supported && vk_dyn_render_auto_default((uint32_t)driver.driverID, driver.driverInfo, driver_props);
+    bool maleoon_off = dyn_render_maleoon_off(no_dr_env, dr_setting);  // (Automatic on a Maleoon: off, #240 #301)
+    bool dr_auto = dr_supported && g_vk.props.vendorID != 0x19e5 &&
+                   vk_dyn_render_auto_default((uint32_t)driver.driverID, driver.driverInfo, driver_props);
     g_vk.dyn_render = vk_dyn_render_want(dr_supported, (uint32_t)driver.driverID, driver.driverInfo,
-                                         driver_props, no_dr_env, dr_setting, &dr_reason);
+                                         driver_props, no_dr_env, maleoon_off ? 0 : dr_setting, &dr_reason);
+    if (maleoon_off && dr_supported) dr_reason = "automatic: Huawei Maleoon, #240";
     vk_dyn_render_note_start(dr_supported, dr_auto, g_vk.dyn_render);
     bool dr_env_valid = false;
     bool dr_env_off = false;
