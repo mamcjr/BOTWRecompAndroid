@@ -277,5 +277,6 @@ void loader_load(const char *exefs) {
         load_nso(m, cm.mod_path[i], at);
         at += codemods_module_size(cm.mod_path[i]);
     }
+    codemods_note_loaded(&cm);
     for (int i = 0; i < g_nmodules; i++) relocate(&g_modules[i]);
 }

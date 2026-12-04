@@ -1153,3 +1153,5 @@
  "Avec cette mise à jour, les PC peuvent rejoindre un salon hébergé sur Android. Les anciennes versions n’acceptent que les téléphones."},
 {"A PC is in the room. Each player stays in their own world.",
  "Un PC est dans le salon. Chaque joueur reste dans son propre monde."},
+{"%s's own code stopped the game last time, so it was turned off. To try it again: Settings > Mods.",
+ "Le code propre de %s a bloqué le jeu la dernière fois : il a été désactivé. Pour réessayer : Réglages > Mods."},

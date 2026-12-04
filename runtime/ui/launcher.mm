@@ -48,6 +48,7 @@ extern "C" {
 #endif
 #include "platform.h"
 #include "paths.h"
+#include "codemods.h"
 #include "gamebuild.h"
 #include "gamelib.h"
 #include "romfs_build.h"
@@ -281,6 +282,9 @@ static const char k_dlc_mixed[] = "The DLC's files are mixed into the game's";
 static const char k_dlc_mixed_hint[] =
     "The game may stop at a white screen after the intro. Set up the game files again from a folder with only the game and "
     "its update, and install the DLC on its own in Settings > Files.";
+// A mod's own code stopped the last start before the game began (#656): turned off (runtime/codemods.h)
+static const char k_mod_code_off[] =
+    "%s's own code stopped the game last time, so it was turned off. To try it again: Settings > Mods.";
 static std::atomic<bool> g_dlc_mixed;  // the setup's romfs/ has them (while it runs: nothing to look at yet)
 
 extern "C" bool native_wanted(void);  // (Native game code: nothing to build - runtime/native.c)
@@ -2502,7 +2506,12 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
     y += (low ? 12 : 22) * k;
     {   // the installation's state: ready, what's missing, setting up (a pulsing dot), the failure
         bool dlc = state == 0 && dlc_mixed_in(g_root);  // (#632)
-        std::string st = dlc ? std::string(tr(k_dlc_mixed)) + ". " + tr(k_dlc_mixed_hint)
+        const char *code_off = codemods_turned_off();
+        char off_line[300] = "";
+        if (state == 0 && !dlc && *code_off) snprintf(off_line, sizeof off_line, tr(k_mod_code_off), code_off);
+        dlc |= *off_line != 0;  // (shown the same way: a notice in the status line)
+        std::string st = *off_line ? std::string(off_line)
+                       : dlc ? std::string(tr(k_dlc_mixed)) + ". " + tr(k_dlc_mixed_hint)
                        : state == 0 ? tr("Everything is ready to start.") : state == 2 ? tr("Setting up the game files...")
                        : state == 3 && !job.empty() ? tr(job.c_str()) : tr(status.c_str());
         ImU32 c = dlc ? col::notice_text : state == 0 ? UI_RGBA(0xBD, 0xCE, 0xBD, 0xFF) : state == 3 ? col::error_text : col::notice_text;

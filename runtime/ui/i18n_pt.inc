@@ -1469,3 +1469,5 @@
  "Trilha sonora. Entra em vigor ao reiniciar o jogo."},
 {"Interface, footsteps, combat and ambient sounds. Applies when the game restarts.",
  "Interface, passos, combate e sons do ambiente. Entra em vigor ao reiniciar o jogo."},
+{"%s's own code stopped the game last time, so it was turned off. To try it again: Settings > Mods.",
+ "O código próprio de %s travou o jogo da última vez e foi desligado. Para tentar de novo: Configurações > Mods."},

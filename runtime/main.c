@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include "codemods.h"
 #include "gamelib.h"
 #include "paths.h"
 #include "settings.h"
@@ -39,8 +40,11 @@ static void module_init(Cpu *c, Module *m) {
 static void rtld_init_sdk(Cpu *c) { module_init(c, &g_modules[1]); }
 static void rtld_init_main(Cpu *c) {
     // (code mods' modules first, as the Switch's rtld runs the modules after main before it: runtime/codemods.h)
+    // (written down while they start: one that never returns has its mod's code turned off next time - #656)
+    codemods_init_begin();
     for (int i = 2; i < g_nmodules; i++)
         if (g_modules[i].init || g_modules[i].init_array_sz) module_init(c, &g_modules[i]);
+    codemods_init_end();
     module_init(c, &g_modules[0]);
 }
 
@@ -83,7 +87,9 @@ static void rtld_start_legacy(Cpu *c) {
     call_sym(c, "nninitInitializeAbortObserver", false);
     call_sym(c, "nninitStartup", true);
     call_sym(c, "__nnDetailInitLibc2", true);
+    codemods_init_begin();
     for (int i = 0; i < g_nmodules; i++) module_init(c, &g_modules[i]);
+    codemods_init_end();
     { extern void watch_arm(void); watch_arm(); }  // (LARECOMP_WATCH from the start)
     call_sym(c, "nnMain", true);
     call_sym(c, "nninitFinalizeSdkModule", false);
