@@ -14,7 +14,7 @@ O projeto parte do motor do **[LAS Recomp](https://github.com/peiikai/LASRecomp)
 > [!WARNING]
 > **Beta.** Testado principalmente em um celular (POCO F7 Ultra, Adreno 830, driver Mesa Turnip). O desempenho e a
 > compatibilidade variam entre aparelhos; espere bugs, sobretudo em GPUs ainda não testadas fisicamente. Veja as
-> [notas da 0.6.3-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.6.3-beta) e as
+> [notas da 0.6.4-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.6.4-beta) e as
 > [notas de desenvolvimento](docs/BOTW-PORT.md).
 
 ## Plataforma suportada
@@ -132,6 +132,14 @@ Windows, Linux e macOS podem continuar sendo usados como ambientes de desenvolvi
   primeiro plano, do BananaNative). Texturas BC3 e BC5 como ASTC nas GPUs sem BC (PR #579), leitura de um alvo
   depois de um clear no mesmo passo pelo caminho de feedback (do PR #612) e duas opções da Mali, desligadas por
   padrão (PRs #652, #653).
+- **0.6.4:** importar saves guarda as três últimas cópias dos saves de antes, e **Restaurar saves anteriores** os
+  traz de volta (#600). **Buscar controle**, em Configurações > Controles, diz se o Android vê o controle e se o jogo
+  o usa (#642). **Centralizar o mapa em 16:9** funciona também em telas mais largas que 16:9 (#620). As GPUs Huawei
+  Maleoon usam render passes clássicos no Automático, para o fechamento ao entrar no mundo (#240, #301). Um convite
+  do co-op colado pelo teclado do celular entra inteiro, e não 31 caracteres por vez (#666). Co-op: jogar com um PC
+  agora usa o Savage Wind Co-op 0.3.5. Os outros jogadores aparecem como setas no minimapa e no mapa (Opções > Co-op >
+  Jogadores no mapa). Um baú travado aberto para outro jogador é liberado depois de uns 20 s quando o item dele não
+  chega, e o baú de ferro de santuário não flutua mais ao ser liberado.
 - **Problemas conhecidos:** a grama baixa só aparece de perto; reflexos da água podem acompanhar a câmera; o fundo
   do menu de pausa pode ficar preto no driver padrão da Qualcomm; Link pode piscar no primeiro golpe no modo nativo;
   a chuva cai mais devagar que no console.
@@ -188,7 +196,7 @@ Desde a **0.2.12-beta**, enquanto você joga no mundo, os controles de toque mos
    segure o ícone do app e escolha **Escolher driver** antes de iniciar o jogo.
 
 Ao atualizar de uma versão anterior à 0.6.0-beta, a tela inicial pede para compilar o código do jogo de novo uma vez.
-A atualização da 0.6.0-beta ou mais nova para a 0.6.3-beta reutiliza o código existente. Os shaders são compilados
+A atualização da 0.6.0-beta ou mais nova para a 0.6.4-beta reutiliza o código existente. Os shaders são compilados
 novamente uma vez, então os primeiros minutos podem ter travadinhas. Para relatar um problema, abra uma
 [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) com celular, GPU, driver, versão do jogo e um log de
 **Configurações > Arquivos > Salvar um arquivo de log**.
@@ -235,7 +243,7 @@ giroscópio e raios.
 
 **Com um PC:** até quatro jogadores no mesmo Wi-Fi com a versão 1.9.0 do jogo em todos os aparelhos.
 No PC, use [Savage Wind](https://github.com/Revivedx/SavageWindRecomp) 0.7.0-beta.1 com
-[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.3.0.
+[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.3.5 (a 0.3.0 e a 0.3.4 não conectam mais).
 
 1. **Celular hospeda:** carregue um save, abra **Configurações > Multijogador > Criar sala** e use o endereço e o código
    exibidos para entrar pelo menu Co-op do PC. Se deixar o campo vazio, o app gera um código. Celulares entram pela
