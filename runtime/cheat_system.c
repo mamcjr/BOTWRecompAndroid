@@ -58,7 +58,7 @@ static bool write_u32_safe(uintptr_t addr, uint32_t val, uint32_t *out_prev) {
     uintptr_t page_end = ((addr + sizeof(uint32_t) - 1) & ~(page_size - 1)) + page_size;
     size_t prot_len = (size_t)(page_end - page_start);
 
-    /* Coba ubah proteksi halaman menjadi RWX/RW agar aman ditulis */
+    /* Ubah proteksi halaman menjadi RWX/RW agar aman ditulis */
     int prot_changed = mprotect((void *)page_start, prot_len, PROT_READ | PROT_WRITE | PROT_EXEC);
     if (prot_changed != 0) {
         prot_changed = mprotect((void *)page_start, prot_len, PROT_READ | PROT_WRITE);
@@ -97,11 +97,40 @@ void cheat_system_init(CheatSystem *sys, uintptr_t code_base) {
     if (!sys) {
         return;
     }
+    bool had_lock = sys->lock_initialized;
+    pthread_mutex_t existing_lock = sys->lock;
+
     memset(sys, 0, sizeof(*sys));
     sys->code_base = code_base;
     sys->ready = false;
-    if (pthread_mutex_init(&sys->lock, NULL) == 0) {
+
+    if (had_lock) {
+        sys->lock = existing_lock;
         sys->lock_initialized = true;
+    } else if (pthread_mutex_init(&sys->lock, NULL) == 0) {
+        sys->lock_initialized = true;
+    }
+}
+
+void cheat_system_reset(CheatSystem *sys) {
+    if (!sys) {
+        return;
+    }
+    if (sys->lock_initialized) {
+        pthread_mutex_lock(&sys->lock);
+    }
+    for (size_t i = 0; i < sys->count; i++) {
+        CheatEntry *entry = &sys->items[i];
+        entry->enabled = false;
+        for (size_t j = 0; j < entry->op_count; j++) {
+            entry->ops[j].applied = false;
+            entry->ops[j].has_orig = false;
+            entry->ops[j].orig_value = 0;
+        }
+    }
+    sys->code_base = 0;
+    if (sys->lock_initialized) {
+        pthread_mutex_unlock(&sys->lock);
     }
 }
 
