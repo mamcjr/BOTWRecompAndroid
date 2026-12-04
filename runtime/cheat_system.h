@@ -1,6 +1,7 @@
 #ifndef SYSTEM_CHEAT_H
 #define SYSTEM_CHEAT_H
 
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -22,6 +23,9 @@ typedef struct {
     CheatOpType type;
     uint64_t offset;
     uint32_t value;
+    uint32_t orig_value;
+    bool has_orig;
+    bool applied;
 } CheatInstruction;
 
 typedef struct {
@@ -36,13 +40,18 @@ typedef struct {
     size_t count;
     uintptr_t code_base; /* Alamat dasar target memori/kode */
     bool ready;
+    pthread_mutex_t lock;
+    bool lock_initialized;
 } CheatSystem;
 
 void cheat_system_init(CheatSystem *sys, uintptr_t code_base);
+void cheat_system_set_code_base(CheatSystem *sys, uintptr_t code_base);
 bool cheat_system_load_txt(CheatSystem *sys, const char *file_path);
 void cheat_system_set_enabled(CheatSystem *sys, size_t index, bool enabled);
 bool cheat_system_toggle(CheatSystem *sys, size_t index);
 bool cheat_system_is_enabled(const CheatSystem *sys, size_t index);
+size_t cheat_system_count(const CheatSystem *sys);
+const char *cheat_system_get_name(const CheatSystem *sys, size_t index);
 void cheat_system_tick(CheatSystem *sys); /* Dipanggil tiap frame/loop saat game jalan */
 
 #ifdef __cplusplus
