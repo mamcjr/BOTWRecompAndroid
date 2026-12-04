@@ -45,6 +45,7 @@ typedef struct {
 } CheatSystem;
 
 void cheat_system_init(CheatSystem *sys, uintptr_t code_base);
+void cheat_system_reset(CheatSystem *sys);
 void cheat_system_set_code_base(CheatSystem *sys, uintptr_t code_base);
 bool cheat_system_load_txt(CheatSystem *sys, const char *file_path);
 void cheat_system_set_enabled(CheatSystem *sys, size_t index, bool enabled);
