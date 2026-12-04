@@ -1371,6 +1371,53 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         }
     }
 
+    // Controls > Search for controller (ui/launcher.mm): the gamepads and joysticks Android itself lists, one per line as
+    // "name<TAB>vendor:product (hex)<TAB>number of axes", so the app can tell "Android doesn't see one" from "Android
+    // sees it and SDL doesn't". Also asks SDL's Java side to look at the devices again (a pad that came up after the
+    // app started, or whose hot-plug event was missed). null: the device list can't be read.
+    public static String findControllers() {
+        try {
+            try {   // (SDLControllerManager.pollInputDevices is package-private: reflection; it adds what SDL hasn't seen)
+                Class<?> c = Class.forName("org.libsdl.app.SDLControllerManager");
+                java.lang.reflect.Method m = c.getDeclaredMethod("pollInputDevices");
+                m.setAccessible(true);
+                m.invoke(null);
+            } catch (Throwable t) {
+                Log.w("BOTWRecompAndroid", "findControllers: rescan: " + t);
+            }
+            StringBuilder sb = new StringBuilder();
+            for (int id : android.view.InputDevice.getDeviceIds()) {
+                android.view.InputDevice d = android.view.InputDevice.getDevice(id);
+                if (d == null || d.isVirtual()) continue;
+                if (!d.supportsSource(android.view.InputDevice.SOURCE_GAMEPAD)
+                        && !d.supportsSource(android.view.InputDevice.SOURCE_JOYSTICK)) continue;
+                int axes = 0;
+                for (android.view.InputDevice.MotionRange r : d.getMotionRanges())
+                    if ((r.getSource() & android.view.InputDevice.SOURCE_CLASS_JOYSTICK) != 0) axes++;
+                sb.append(d.getName().replace('\t', ' ').replace('\n', ' ')).append('\t')
+                  .append(String.format("%04x:%04x", d.getVendorId(), d.getProductId())).append('\t')
+                  .append(axes).append('\n');
+            }
+            return sb.toString();
+        } catch (Throwable t) {
+            Log.w("BOTWRecompAndroid", "findControllers: " + t);
+            return null;
+        }
+    }
+
+    // Android's Bluetooth settings, for a controller that has to be paired (Search for controller finds none)
+    public static void openBluetoothSettings() {
+        BOTWRecompAndroidActivity a = self;
+        if (a == null) return;
+        a.runOnUiThread(() -> {
+            try {
+                a.startActivity(new Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS));
+            } catch (Exception e) {
+                Log.w("BOTWRecompAndroid", "openBluetoothSettings: " + e);
+            }
+        });
+    }
+
     // The game's vibration on the phone's (or a handheld's) own motor, where the controller has none (hle/input.c
     // input_rumble_apply, Controls > Vibration): a one-shot of ms at amplitude 1-255 the native side renews while the
     // game keeps vibrating, so a stalled game stops it; 0 stops it now.
