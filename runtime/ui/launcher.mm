@@ -840,6 +840,21 @@ extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidAc
 // Saves (Settings > Saves; BOTWRecompAndroidActivity importSave / exportSave): this version's save_0, and the result
 static std::string g_save_msg;  // (g_lock) the last import's or export's, shown under the buttons
 static bool g_save_failed, g_save_busy;
+static int g_save_copies = -1;  // (g_lock) 1: a copy of the saves from before an import is there (Restore shown), 0: none, -1: look
+
+// Is there a save_0.before-import* folder beside this version's save_0 (BOTWRecompAndroidActivity installSave)?
+static bool save_copy_exists() {
+    char r[1024];
+    if (!rt_version_root(rt_game_version(), r, sizeof r)) return false;
+    std::string dir = std::string(r) + "/save";
+    DIR *d = opendir(dir.c_str());
+    if (!d) return false;
+    bool found = false;
+    while (struct dirent *e = readdir(d))
+        if (!strncmp(e->d_name, "save_0.before-import", 20)) found = true;
+    closedir(d);
+    return found;
+}
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeSaveDir(JNIEnv *env, jclass) {
     char r[1024];
@@ -856,15 +871,22 @@ extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidAc
     switch (result) {
     case 0:
         if (d.empty()) snprintf(msg, sizeof msg, "%s", tr("Saves imported."));
-        else snprintf(msg, sizeof msg, tr("Saves imported. The ones before are kept beside them as %s."), d.c_str());
+        else snprintf(msg, sizeof msg, tr("Saves imported. A copy of the ones before was kept as %s: Restore previous saves brings it back."), d.c_str());
         break;
+    case 5:
+        if (d.empty()) snprintf(msg, sizeof msg, "%s", tr("Saves restored."));
+        else snprintf(msg, sizeof msg, tr("Saves restored. The ones before are kept as %s."), d.c_str());
+        break;
+    case 6: snprintf(msg, sizeof msg, tr("Saves imported. The ones before are the same as the copy %s, which stays."), d.c_str()); break;
+    case 7: snprintf(msg, sizeof msg, "%s", tr("There are no saves from before an import to restore.")); break;
     case 1: snprintf(msg, sizeof msg, tr("Saves exported to %s."), d.c_str()); break;
     case 2: msg[0] = 0; break;
     case 3: snprintf(msg, sizeof msg, "%s", tr("No BOTW save there: look for the one that holds 0, 1, 2... and option.sav.")); break;
     default: snprintf(msg, sizeof msg, tr("That didn't work: %s"), d.c_str()); break;
     }
     pthread_mutex_lock(&g_lock);
-    g_save_msg = msg, g_save_failed = result >= 3, g_save_busy = false;
+    g_save_msg = msg, g_save_failed = result == 3 || result == 4 || result == 7, g_save_busy = false;
+    g_save_copies = -1;  // (a copy was made or taken: look again)
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -2116,12 +2138,22 @@ static void prelaunch_tab(float sc) {
             save_job("pickSaveExport");  // (then nativeSaveDone)
         if (sbusy) opt_disable_next();
         if (opt_button("Import saves", "Replaces them with the saves in a .zip - one exported here, or any holding 0, 1, 2... "
-                       "and option.sav. The ones before are kept beside them. A save from a newer version of the game may "
-                       "not load in an older one.", "Import"))
+                       "and option.sav. A copy of the ones before is kept (the last 3), and Restore previous saves brings it "
+                       "back. A save from a newer version of the game may not load in an older one.", "Import"))
             save_job("pickSaveImport");
         if (sbusy) opt_disable_next();
-        if (opt_button("Import from folder", "Takes an emulator's save folder. The ones before are kept beside them.", "Import"))
+        if (opt_button("Import from folder", "Takes an emulator's save folder. A copy of the ones before is kept (the last 3).", "Import"))
             save_job("pickSaveImportFolder");
+        pthread_mutex_lock(&g_lock);
+        if (g_save_copies < 0) g_save_copies = save_copy_exists();
+        bool copies = g_save_copies > 0;
+        pthread_mutex_unlock(&g_lock);
+        if (copies) {
+            if (sbusy) opt_disable_next();
+            if (opt_button("Restore previous saves", "Brings back the saves from before the last import. The ones now are kept "
+                           "as a copy in turn, so this can be undone.", "Restore"))
+                save_job("restoreSaveBackup");
+        }
         opt_group_end();
         if (!msg.empty()) ui::notice(msg.c_str(), failed);
     }

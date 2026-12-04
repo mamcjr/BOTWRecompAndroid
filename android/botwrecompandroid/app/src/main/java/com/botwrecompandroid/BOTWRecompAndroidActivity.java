@@ -624,7 +624,8 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     // (issue #40, the same layout: slots 0/ to 5/ with game_data.sav, option.sav). Export writes it as one .zip where
     // the player saves it; import makes the save in a .zip - or, from a folder, an emulator's - this version's, the one
     // before kept beside it.
-    private static final int SAVE_IMPORTED = 0, SAVE_EXPORTED = 1, SAVE_CANCELLED = 2, SAVE_NONE = 3, SAVE_FAILED = 4;
+    private static final int SAVE_IMPORTED = 0, SAVE_EXPORTED = 1, SAVE_CANCELLED = 2, SAVE_NONE = 3, SAVE_FAILED = 4,
+                              SAVE_RESTORED = 5, SAVE_SAME = 6, SAVE_NO_COPY = 7;
 
     public static void pickSaveImport() {
         pick(REQ_SAVE_IN, () -> {
@@ -703,19 +704,116 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
                 new java.text.SimpleDateFormat("yyyy-MM-dd HH.mm", java.util.Locale.ROOT).format(new java.util.Date()) + ".zip";
     }
 
-    // The new save (tmp, complete) in place of this version's, that one kept as save_0.before-import[-n]
-    private void installSave(File tmp) throws IOException {
-        File dst = new File(nativeSaveDir()), parent = dst.getParentFile();
-        File keep = new File(parent, dst.getName() + ".before-import");
-        for (int n = 2; keep.exists() && n < 100; n++) keep = new File(parent, dst.getName() + ".before-import-" + n);
-        boolean had = dst.exists();
-        if (had && !dst.renameTo(keep)) throw new IOException("can't move the current save aside");
-        if (!tmp.renameTo(dst)) {
-            if (had) keep.renameTo(dst);
-            throw new IOException("can't put the imported save in place");
+    // The saves this version had before an import (issue #600): save_0.before-import-<date>-<time> beside save_0 - a
+    // rename, so a copy that can't be made can't leave the saves half-replaced - the last 3 kept, newest first
+    private static final int SAVE_BACKUPS = 3;
+
+    private static File[] saveBackups(File dst) {
+        File[] l = dst.getParentFile().listFiles((d, n) -> n.startsWith(dst.getName() + ".before-import"));
+        if (l == null) return new File[0];
+        java.util.ArrayList<File> dirs = new java.util.ArrayList<>();
+        for (File f : l) if (f.isDirectory()) dirs.add(f);
+        java.util.Collections.sort(dirs, (a, b) -> a.lastModified() != b.lastModified()
+                ? Long.compare(b.lastModified(), a.lastModified()) : b.getName().compareTo(a.getName()));
+        return dirs.toArray(new File[0]);
+    }
+
+    private static boolean sameTree(File a, File b) throws IOException {
+        if (a.isDirectory() != b.isDirectory()) return false;
+        if (!a.isDirectory()) {
+            if (a.length() != b.length()) return false;
+            try (InputStream x = new FileInputStream(a); InputStream y = new FileInputStream(b)) {
+                byte[] p = new byte[1 << 16], q = new byte[1 << 16];
+                for (int r; (r = x.read(p)) > 0; ) {
+                    int got = 0;
+                    while (got < r) {
+                        int m = y.read(q, got, r - got);
+                        if (m <= 0) return false;
+                        got += m;
+                    }
+                    if (!Arrays.equals(Arrays.copyOf(p, r), Arrays.copyOf(q, r))) return false;
+                }
+            }
+            return true;
         }
-        Log.i(TAG, "save imported into " + dst + (had ? ", the one before kept as " + keep.getName() : ""));
-        nativeSaveDone(SAVE_IMPORTED, had ? keep.getName() : "");
+        String[] na = a.list(), nb = b.list();
+        if (na == null || nb == null || na.length != nb.length) return false;
+        Arrays.sort(na);
+        Arrays.sort(nb);
+        if (!Arrays.equals(na, nb)) return false;
+        for (String n : na) if (!sameTree(new File(a, n), new File(b, n))) return false;
+        return true;
+    }
+
+    // The new save (tmp, complete) in place of this version's. The ones there now (if any) are kept first as a copy
+    // (not again when they are what the newest copy holds already: the same zip imported twice would push the older
+    // copies out), and if that can't be done nothing is replaced. Then only the last 3 copies stay.
+    private void installSave(File tmp, int result) throws IOException {
+        String path = nativeSaveDir();
+        if (path.isEmpty()) throw new IOException("no game version is set up");
+        File dst = new File(path), parent = dst.getParentFile();
+        String[] now = dst.list();
+        boolean had = now != null && now.length > 0;  // (no saves yet - or no folder: nothing to keep)
+        File[] old = saveBackups(dst);
+        File keep = null;
+        String kept = "";
+        boolean same = false;
+        if (had) {
+            if (old.length > 0 && sameTree(dst, old[0])) {
+                same = true;
+                kept = old[0].getName();
+                deleteTree(dst);
+                if (dst.exists()) throw new IOException("can't remove the current save");
+            } else {
+                String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.ROOT).format(new java.util.Date());
+                keep = new File(parent, dst.getName() + ".before-import-" + stamp);
+                for (int n = 2; keep.exists() && n < 100; n++) keep = new File(parent, dst.getName() + ".before-import-" + stamp + "-" + n);
+                if (!dst.renameTo(keep)) throw new IOException("can't keep a copy of the current saves, so nothing was replaced");
+                keep.setLastModified(System.currentTimeMillis());
+                kept = keep.getName();
+            }
+        } else if (dst.exists()) {
+            deleteTree(dst);
+        }
+        if (!tmp.renameTo(dst)) {
+            if (keep != null) keep.renameTo(dst);
+            throw new IOException("can't put the new saves in place");
+        }
+        int left = SAVE_BACKUPS - (kept.isEmpty() ? 0 : 1);
+        for (File f : saveBackups(dst)) {
+            if (f.getName().equals(kept)) continue;
+            if (left-- > 0) continue;
+            deleteTree(f);
+        }
+        Log.i(TAG, "saves put in " + dst + (kept.isEmpty() ? "" : ", the ones before " + (same ? "are the copy " : "kept as ") + kept));
+        nativeSaveDone(same && result == SAVE_IMPORTED ? SAVE_SAME : result, kept);
+    }
+
+    private void installSave(File tmp) throws IOException { installSave(tmp, SAVE_IMPORTED); }
+
+    // Settings > Saves > Restore previous saves: the newest copy is put back, the saves now kept as a copy in turn (so
+    // pressing it again undoes it)
+    public static void restoreSaveBackup() {
+        new Thread(() -> {
+            File tmp = null, copy = null;
+            try {
+                String path = nativeSaveDir();
+                if (path.isEmpty()) throw new IOException("no game version is set up");
+                File[] b = saveBackups(new File(path));
+                if (b.length == 0) {
+                    nativeSaveDone(SAVE_NO_COPY, "");
+                    return;
+                }
+                copy = b[0];
+                tmp = self.importTmp();
+                if (!copy.renameTo(tmp)) throw new IOException("can't take the copy out");
+                self.installSave(tmp, SAVE_RESTORED);
+            } catch (Exception e) {
+                Log.e(TAG, "save restore", e);
+                if (tmp != null && tmp.exists() && copy != null && !copy.exists()) tmp.renameTo(copy);  // (the copy stays a copy)
+                nativeSaveDone(SAVE_FAILED, e.getMessage() != null ? e.getMessage() : e.toString());
+            }
+        }, "saves").start();
     }
 
     private File importTmp() {
