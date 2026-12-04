@@ -573,13 +573,31 @@ bool widescreen_map_centred(float wide) {
     return g_settings.center_world_map && wide > 1.001f && widescreen_map_open(wide);
 }
 
+// LARECOMP_LOG_MAP=1 (#620: the centred map not showing on a wide screen): once a second in a menu, the inputs of
+// widescreen_map_open / widescreen_cropped - which of them is false says where it stops
+static void log_map_inputs(float wide, bool cropped) {
+    extern uint64_t renderer_present_count(void);
+    static int on = -1;
+    static uint64_t last;
+    if (on < 0) on = ENV("LARECOMP_LOG_MAP") != NULL;
+    uint64_t now = renderer_present_count();
+    if (!on || !widescreen_in_menu() || (now - last < 30 && now >= last)) return;
+    last = now;
+    uint64_t seen = atomic_load_explicit(&map_frame, memory_order_acquire);
+    LOG("[widescreen] map frame %llu: wide %.3f reshaped %d map seen at %llu (recent %d) in_menu %d center_world_map %d allowed %d cropped %d\n",
+        (unsigned long long)now, wide, shape_reshaped(wide), (unsigned long long)seen, frame_recent(now, seen, 2),
+        widescreen_in_menu(), g_settings.center_world_map, widescreen_allowed(), cropped);
+}
+
 bool widescreen_cropped(void) {
     extern uint64_t renderer_present_count(void);
     if (!widescreen_allowed()) return false;
     uint64_t sf = atomic_load_explicit(&scope_frame, memory_order_acquire);
     bool scope = frame_recent(renderer_present_count(), sf, 3);
     float wide = load_wide();
-    return scope || framepace_on_title() || (g_settings.center_world_map && widescreen_map_open(wide));
+    bool r = scope || framepace_on_title() || (g_settings.center_world_map && widescreen_map_open(wide));
+    log_map_inputs(wide, r);
+    return r;
 }
 
 void widescreen_present_crop(uint64_t frame, double shape, float crop[4], double *vx, double *vy, double *vw, double *vh) {
