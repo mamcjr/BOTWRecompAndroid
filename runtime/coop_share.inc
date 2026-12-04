@@ -611,6 +611,61 @@ static bool we_open_chest_at(uint64_t chest) {  // (our Link opened one in the l
     float mx = share_f32(chest + ACTOR_MTX + 12) - share_me[0], mz = share_f32(chest + ACTOR_MTX + 44) - share_me[2];
     return mx * mx + mz * mz < 16.0f;
 }
+static void chest_reclose(Cpu *c, uint64_t chest);
+static const char *chest_flag_of(uint32_t hid);
+// A chest locked by chest_early_frame waits for the opener's flag (their item: it is opened here too) or for
+// COOP_EV_CHEST_SHUT (their pouch was full: it closes again here). When neither comes, the copy stayed locked open, the
+// game still offered to open it, and opening a locked chest left our Link stuck in its scene (Discord, 2026-12-04: a
+// full pouch, three players). So each locked chest is watched: CHEST_WATCH_NS after the lock, once the opener's figure
+// has played no chest-opening AS for CHEST_WATCH_CALM_NS (or is gone), and its flag is still off here, it closes and can
+// be opened again, as after COOP_EV_CHEST_SHUT. (Their item, when they got one, reaches their pouch at the pop-up and
+// its flag comes then: seconds after the lock.) SAVAGEWIND_COOP_CHESTWATCH=0: off.
+#define CHEST_WATCH_NS 20000000000ull
+#define CHEST_WATCH_CALM_NS 3000000000ull
+#define CHEST_WATCH_MAX_NS 90000000000ull  // (closed then whatever the opener's figure plays)
+static struct { uint32_t hid; int f, pid; uint64_t lock_ns, calm_ns; } chest_watch[8];
+static void chest_watch_add(Cpu *c, uint64_t chest, int f) {
+    uint32_t hid = actor_hash(c, chest);
+    if (!hid || !share_sw("SAVAGEWIND_COOP_CHESTWATCH")) return;
+    int k = 0;
+    for (int i = 0; i < 8; i++) {
+        if (chest_watch[i].hid == hid) { k = i; break; }
+        if (chest_watch[i].lock_ns < chest_watch[k].lock_ns) k = i;  // (else the oldest, or a free one: lock_ns 0)
+    }
+    chest_watch[k].hid = hid, chest_watch[k].f = f, chest_watch[k].pid = fig[f].pid;
+    chest_watch[k].lock_ns = plat_now_ns(), chest_watch[k].calm_ns = 0;
+}
+static void chest_watch_drop(uint32_t hid) {
+    for (int i = 0; i < 8; i++)
+        if (hid && chest_watch[i].hid == hid) memset(&chest_watch[i], 0, sizeof chest_watch[i]);
+}
+// (every 0.25 s)
+static void chest_watch_frame(Cpu *c, uint64_t now) {
+    if (!share_in_world()) { memset(chest_watch, 0, sizeof chest_watch); return; }
+    for (int i = 0; i < 8; i++) {
+        if (!chest_watch[i].hid) continue;
+        uint32_t hid = chest_watch[i].hid;
+        const char *flag = chest_flag_of(hid);
+        if (flag && gdt_get_bool(flag) == 1) { chest_watch_drop(hid); continue; }  // (opened here: their item came)
+        int f = chest_watch[i].f;
+        bool fig_there = f >= 0 && f < FIGURES && fig[f].pid == chest_watch[i].pid && fig[f].o.actor;
+        uint16_t idx = fig_there ? fig[f].as[0] : 0;
+        bool kick, in_chest_as = fig_there && idx && idx < (uint16_t)as_count && chest_as_name(as_names[idx], &kick);
+        if (in_chest_as) chest_watch[i].calm_ns = 0;
+        else if (!chest_watch[i].calm_ns) chest_watch[i].calm_ns = now;
+        uint64_t age = now - chest_watch[i].lock_ns;
+        bool calm = chest_watch[i].calm_ns && now - chest_watch[i].calm_ns >= CHEST_WATCH_CALM_NS;
+        if (!(age >= CHEST_WATCH_MAX_NS || (age >= CHEST_WATCH_NS && calm))) continue;
+        int pid = chest_watch[i].pid;
+        uint64_t chest = find_by_hashid(hid);
+        chest_watch_drop(hid);
+        if (!chest) continue;  // (unloaded: a fresh copy is not locked)
+        if (we_open_chest_at(chest)) continue;  // (our Link opens it right now: its own scene runs)
+        LOG("[coop] share: chest %s: player %d opened it %.0f s ago and its flag never reached us (no item taken there?):"
+            " ours closes, openable again\n", flag ? flag : "?", pid, (double)age / 1e9);
+        chest_reclose(c, chest);
+    }
+}
 // The partner's Link plays a chest-opening AS (our figure of it was told to): the chest nearest it, within 2.5 m, is
 // locked here and its lid opens, before its flag turns on at the end of their opening scene. SAVAGEWIND_COOP_CHESTEARLY=0:
 // off; _CHESTALL=0: the unlock AS only, not the kick.
@@ -640,6 +695,7 @@ static void chest_early_frame(Cpu *c) {
         }
         chest_lid_open(c, chest);
         chest_early_done[chest_early_next] = chest, chest_early_next = (chest_early_next + 1) % 8;
+        chest_watch_add(c, chest, f);
         LOG("[coop] share: player %d opens a chest (%llx, %s): locked here, lid opening\n", fig[f].pid,
             (unsigned long long)chest, kick ? "kick" : "unlock");
     }
@@ -755,6 +811,13 @@ static void chest_shut_ev(Cpu *c, const uint8_t *data, int len) {
         LOG("[coop] share: the other player's chest %u closed again: we are opening it ourselves, left alone\n", e.hash);
         return;
     }
+    chest_watch_drop(e.hash);
+    chest_reclose(c, chest);
+    LOG("[coop] share: the other player's chest %s closed again (item refused there): ours closes, openable again\n",
+        flag ? flag : "?");
+}
+// Our copy of a chest locked open for the other player (chest_early_frame / chest_lid_open): free again, lid closing
+static void chest_reclose(Cpu *c, uint64_t chest) {
     for (int i = 0; i < 8; i++)
         if (chest_early_done[i] == chest) chest_early_done[i] = 0;
     for (int i = 0; i < 4; i++)
@@ -763,8 +826,6 @@ static void chest_shut_ev(Cpu *c, const uint8_t *data, int len) {
     play_as(c, chest, "Close", 0, 0);
     for (int i = 0; i < 4; i++)  // (then the closed pose, held: stage 2 of the lid steps)
         if (!chest_lid[i].a) { chest_lid[i].a = chest, chest_lid[i].at_ns = plat_now_ns() + 2000000000ull, chest_lid[i].stage = 2; break; }
-    LOG("[coop] share: the other player's chest %s closed again (item refused there): ours closes, openable again\n",
-        flag ? flag : "?");
 }
 
 // An item shared by the other player into our pouch (the game's pouch add), kept out of our own pouch diff.
@@ -953,6 +1014,7 @@ static void share_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int
         peer_w[origin].chest = w.hashid && strstr(w.flag, "_TBox_");
         bool was_off = gdt_get_bool(w.flag) == 0;  // (-1: the game has no such flag)
         gdt_set_bool(c, w.flag, true);
+        chest_watch_drop(w.hashid);  // (a chest of theirs opened here too: no longer waiting for it)
         coop_session_world_flag(&w, origin);
         applied[applied_next].crc = crc_of(w.flag), applied[applied_next].at_ns = plat_now_ns();
         applied_next = (applied_next + 1) % 64;
@@ -1188,6 +1250,7 @@ static void share_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
         share_walk(share_want, named_seen);
     }
     chest_mine_frame(c, now);
+    chest_watch_frame(c, now);
     world_flags(now);  // (first: an item picked up turns its flag on in the same frame it reaches the pouch)
     // Pouch: what came in since the last look (only counted while an acquisition is open).
     static struct PouchCount cur[POUCH_MAX];
