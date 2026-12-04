@@ -14,7 +14,7 @@ O projeto parte do motor do **[LAS Recomp](https://github.com/peiikai/LASRecomp)
 > [!WARNING]
 > **Beta.** Testado principalmente em um celular (POCO F7 Ultra, Adreno 830, driver Mesa Turnip). O desempenho e a
 > compatibilidade variam entre aparelhos; espere bugs, sobretudo em GPUs ainda não testadas fisicamente. Veja as
-> [notas da 0.6.2-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.6.2-beta) e as
+> [notas da 0.6.3-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.6.3-beta) e as
 > [notas de desenvolvimento](docs/BOTW-PORT.md).
 
 ## Plataforma suportada
@@ -127,6 +127,11 @@ Windows, Linux e macOS podem continuar sendo usados como ambientes de desenvolvi
 - **0.6.2:** salas mistas de Android e PC para até quatro jogadores na versão 1.9.0 do jogo. Voz cifrada entre
   Androids, com microfone aberto ou segurar para falar, moderação do anfitrião e volumes separados de música e efeitos.
   Correção das listras ao abrir overlays no Turnip com Adreno 740 e One UI 9.
+- **0.6.3:** um mod cujo código próprio trava o jogo ao iniciar tem esse código desligado na próxima abertura, e a
+  tela inicial diz qual mod foi (#656). O jogo fica na memória enquanto o app está em segundo plano (um serviço em
+  primeiro plano, do BananaNative). Texturas BC3 e BC5 como ASTC nas GPUs sem BC (PR #579), leitura de um alvo
+  depois de um clear no mesmo passo pelo caminho de feedback (do PR #612) e duas opções da Mali, desligadas por
+  padrão (PRs #652, #653).
 - **Problemas conhecidos:** a grama baixa só aparece de perto; reflexos da água podem acompanhar a câmera; o fundo
   do menu de pausa pode ficar preto no driver padrão da Qualcomm; Link pode piscar no primeiro golpe no modo nativo;
   a chuva cai mais devagar que no console.
@@ -183,7 +188,7 @@ Desde a **0.2.12-beta**, enquanto você joga no mundo, os controles de toque mos
    segure o ícone do app e escolha **Escolher driver** antes de iniciar o jogo.
 
 Ao atualizar de uma versão anterior à 0.6.0-beta, a tela inicial pede para compilar o código do jogo de novo uma vez.
-A atualização da 0.6.0-beta ou da 0.6.1-beta para a 0.6.2-beta reutiliza o código existente. Os shaders são compilados
+A atualização da 0.6.0-beta ou mais nova para a 0.6.3-beta reutiliza o código existente. Os shaders são compilados
 novamente uma vez, então os primeiros minutos podem ter travadinhas. Para relatar um problema, abra uma
 [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) com celular, GPU, driver, versão do jogo e um log de
 **Configurações > Arquivos > Salvar um arquivo de log**.
