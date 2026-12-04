@@ -1689,6 +1689,8 @@ static void present_game_half(void) {
     fnprof_frame(renderer_present_count());
     extern void reboot_test_frame(uint64_t frame);  // runtime/main.c (LARECOMP_REBOOT_AT)
     reboot_test_frame(renderer_present_count());
+    extern void runtime_cheat_tick(void);           // runtime/main.c (cheat per-frame)
+    runtime_cheat_tick();    
 }
 
 void vk_present_now(NvnTexture *t, uint64_t asked);
@@ -1850,6 +1852,8 @@ void backend_present(NvnTexture *t) {
     fnprof_frame(total_frames);
     extern void reboot_test_frame(uint64_t frame);  // runtime/main.c (LARECOMP_REBOOT_AT)
     reboot_test_frame(total_frames);
+    extern void runtime_cheat_tick(void);           // runtime/main.c (cheat per-frame)
+    runtime_cheat_tick();
 #endif
     extern void vk_level_change_check(void);
     vk_level_change_check();
