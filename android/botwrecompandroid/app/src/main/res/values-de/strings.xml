@@ -15,4 +15,7 @@
     <string name="build_channel">Bau des Spielcodes</string>
     <string name="build_title">Der Spielcode wird gebaut</string>
     <string name="build_text">BOTWRecompAndroid baut auch bei ausgeschaltetem Bildschirm weiter. Lass das Handy am Ladegerät.</string>
+    <string name="keepalive_channel">Spiel bleibt erhalten</string>
+    <string name="keepalive_title">BOTWRecompAndroid läuft</string>
+    <string name="keepalive_text">Bleibt im Speicher, während du weg bist</string>
 </resources>

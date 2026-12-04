@@ -15,4 +15,7 @@
     <string name="build_channel">게임 코드 빌드</string>
     <string name="build_title">게임 코드를 빌드하는 중</string>
     <string name="build_text">화면이 꺼져도 빌드는 계속됩니다. 휴대폰을 충전기에 연결해 두세요.</string>
+    <string name="keepalive_channel">게임 유지</string>
+    <string name="keepalive_title">BOTWRecompAndroid 실행 중</string>
+    <string name="keepalive_text">자리를 비운 동안 메모리에 유지됩니다</string>
 </resources>

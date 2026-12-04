@@ -1153,3 +1153,5 @@
  "Met deze update kunnen pc’s deelnemen aan een kamer op Android. Oudere Android-hosts accepteren alleen telefoons."},
 {"A PC is in the room. Each player stays in their own world.",
  "Er zit een pc in de kamer. Elke speler blijft in zijn eigen wereld."},
+{"%s's own code stopped the game last time, so it was turned off. To try it again: Settings > Mods.",
+ "De eigen code van %s liet het spel de vorige keer vastlopen en is daarom uitgezet. Opnieuw proberen: Instellingen > Mods."},

@@ -15,4 +15,7 @@
     <string name="build_channel">遊戲程式碼建置</string>
     <string name="build_title">正在建置遊戲程式碼</string>
     <string name="build_text">關閉螢幕後建置仍會繼續。請讓手機保持充電。</string>
+    <string name="keepalive_channel">保留遊戲</string>
+    <string name="keepalive_title">BOTWRecompAndroid 正在執行</string>
+    <string name="keepalive_text">您離開時仍保留在記憶體中</string>
 </resources>

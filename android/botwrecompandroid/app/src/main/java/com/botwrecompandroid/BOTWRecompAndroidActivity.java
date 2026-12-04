@@ -169,6 +169,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         stats.post(report);
         if (watchMap != null) watchMap.resume();
         if (coopVoiceRoom != null) coopVoiceRoom.foreground(true);
+        if (gameOn) GameKeepAlive.ensure(this);  // (refused from the background earlier: asked again while the screen shows)
     }
 
     @Override
@@ -186,6 +187,8 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
 
     @Override
     protected void onDestroy() {
+        gameOn = false;
+        GameKeepAlive.stop(this);
         if (coopVoiceRoom != null) coopVoiceRoom.close();
         if (coopVoiceTest != null) coopVoiceTest.close();
         super.onDestroy();
@@ -293,6 +296,18 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     }
 
     public static void buildServiceStop() { BuildService.stop(self); }
+
+    // ---- the game running (runtime/platform/android.c plat_game_running, from main(): true after Play, false back on
+    // the start screen): the keep-alive foreground service (GameKeepAlive) follows. Any thread.
+    private static volatile boolean gameOn;
+
+    public static void gameRunning(boolean on) {
+        gameOn = on;
+        BOTWRecompAndroidActivity a = self;
+        if (a == null) return;
+        if (on) GameKeepAlive.ensure(a);
+        else GameKeepAlive.stop(a);
+    }
 
     public static void buildServiceProgress(int percent) { BuildService.progress(self, percent); }
 

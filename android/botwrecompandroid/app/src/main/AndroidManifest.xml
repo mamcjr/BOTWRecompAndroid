@@ -20,6 +20,9 @@
     <!-- The game code build in the foreground with the screen off (BuildService) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- A foreground service while the game itself runs (GameKeepAlive): a game in the background is not the first one
+         the low-memory killer ends. The notification permission only shows its notification -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Game files used in place (Game Files > Game files: Use them in place): the picked romfs/ read by its path, no
@@ -72,5 +75,12 @@
             android:name=".BuildService"
             android:foregroundServiceType="dataSync"
             android:exported="false" />
+        <service
+            android:name=".GameKeepAlive"
+            android:foregroundServiceType="specialUse"
+            android:exported="false">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="A running game kept in memory while the player is in another app" />
+        </service>
     </application>
 </manifest>

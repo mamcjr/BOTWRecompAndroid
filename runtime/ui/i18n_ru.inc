@@ -1153,3 +1153,5 @@
  "С этим обновлением ПК могут входить в комнаты, созданные на Android. Старые версии принимают только телефоны."},
 {"A PC is in the room. Each player stays in their own world.",
  "В комнате есть ПК. Каждый игрок остаётся в своём мире."},
+{"%s's own code stopped the game last time, so it was turned off. To try it again: Settings > Mods.",
+ "Собственный код мода %s в прошлый раз остановил игру, поэтому он отключён. Чтобы попробовать снова: Настройки > Моды."},

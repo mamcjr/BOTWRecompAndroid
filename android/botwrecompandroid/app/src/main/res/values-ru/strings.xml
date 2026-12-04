@@ -15,4 +15,7 @@
     <string name="build_channel">Сборка кода игры</string>
     <string name="build_title">Собирается код игры</string>
     <string name="build_text">BOTWRecompAndroid продолжает сборку с выключенным экраном. Держите телефон на зарядке.</string>
+    <string name="keepalive_channel">Игра сохранена</string>
+    <string name="keepalive_title">BOTWRecompAndroid работает</string>
+    <string name="keepalive_text">Остаётся в памяти, пока вы отсутствуете</string>
 </resources>

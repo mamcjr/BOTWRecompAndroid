@@ -1153,3 +1153,5 @@
  "Mit diesem Update können PCs einem auf Android erstellten Raum beitreten. Ältere Android-Hosts erlauben nur Handys."},
 {"A PC is in the room. Each player stays in their own world.",
  "Ein PC ist im Raum. Alle bleiben in ihrer eigenen Welt."},
+{"%s's own code stopped the game last time, so it was turned off. To try it again: Settings > Mods.",
+ "Der eigene Code von %s hat das Spiel beim letzten Mal angehalten und wurde deshalb ausgeschaltet. Erneut versuchen: Einstellungen > Mods."},

@@ -1169,3 +1169,5 @@
  "Los PC pueden entrar en salas alojadas en Android con esta actualización. Las versiones anteriores solo admiten móviles."},
 {"A PC is in the room. Each player stays in their own world.",
  "Hay un PC en la sala. Cada jugador permanece en su propio mundo."},
+{"%s's own code stopped the game last time, so it was turned off. To try it again: Settings > Mods.",
+ "El código propio de %s detuvo el juego la última vez, así que se desactivó. Para probarlo de nuevo: Ajustes > Mods."},

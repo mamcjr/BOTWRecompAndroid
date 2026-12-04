@@ -1153,3 +1153,5 @@
  "이번 업데이트로 Android가 호스트인 방에 PC도 참가할 수 있습니다. 이전 버전에서는 휴대폰만 참가할 수 있습니다."},
 {"A PC is in the room. Each player stays in their own world.",
  "방에 PC가 있습니다. 각 플레이어는 자신의 월드에서 플레이합니다."},
+{"%s's own code stopped the game last time, so it was turned off. To try it again: Settings > Mods.",
+ "지난번에 %s의 자체 코드가 게임을 멈추게 해서 꺼 두었습니다. 다시 시도하려면: 설정 > 모드."},

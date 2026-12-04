@@ -15,4 +15,7 @@
     <string name="build_channel">Compilazione del codice del gioco</string>
     <string name="build_title">Compilazione del codice del gioco</string>
     <string name="build_text">BOTWRecompAndroid continua a schermo spento. Lascia il telefono in carica.</string>
+    <string name="keepalive_channel">Gioco conservato</string>
+    <string name="keepalive_title">BOTWRecompAndroid in esecuzione</string>
+    <string name="keepalive_text">Tenuto in memoria mentre sei via</string>
 </resources>

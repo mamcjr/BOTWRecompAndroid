@@ -1153,3 +1153,5 @@
  "このアップデートでは、Android がホストする部屋に PC が参加できます。以前のバージョンではスマートフォンのみ参加できます。"},
 {"A PC is in the room. Each player stays in their own world.",
  "部屋に PC が参加しています。各プレイヤーは自分の世界でプレイします。"},
+{"%s's own code stopped the game last time, so it was turned off. To try it again: Settings > Mods.",
+ "前回、%s 独自のコードでゲームが止まったため、オフにしました。もう一度試すには: 設定 > Mod。"},

@@ -8,12 +8,65 @@
 
 #include "hle.h"
 #include "mods.h"
+#include "paths.h"
+#include "settings.h"
 
 #ifdef __ANDROID__
 #include <dirent.h>
 #endif
 
 bool g_codemods_active;
+
+// (codemods_init_begin: runtime/codemods.h)
+static char g_turned_off[96];
+static CodeMods g_loaded;
+
+static void pending_path(char *out, size_t cap) { snprintf(out, cap, "%s/codemods-starting.txt", rt_data_root()); }
+
+void codemods_note_loaded(const CodeMods *cm) { g_loaded = *cm; }
+
+void codemods_init_begin(void) {
+    if (!g_loaded.nmod) return;
+    char p[1100];
+    pending_path(p, sizeof p);
+    FILE *f = fopen(p, "w");
+    if (!f) return;
+    for (int i = 0; i < g_loaded.nmod; i++) fprintf(f, "%s\n", g_loaded.mod_owner[i]);
+    fflush(f);
+    fclose(f);
+}
+
+void codemods_init_end(void) {
+    if (!g_loaded.nmod) return;
+    char p[1100];
+    pending_path(p, sizeof p);
+    remove(p);
+}
+
+const char *codemods_turned_off(void) { return g_turned_off; }
+
+// Once per run (the start screen, or the first look at the mods): a start left unfinished turns those mods' code off
+void codemods_recover(void) {
+    static bool done;
+    if (done) return;
+    done = true;
+    char p[1100], line[128];
+    pending_path(p, sizeof p);
+    FILE *f = fopen(p, "r");
+    if (!f) return;
+    bool any = false;
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (!*line) continue;
+        mods_set_code(line, false);
+        if (!*g_turned_off) snprintf(g_turned_off, sizeof g_turned_off, "%s", line);
+        LOG("[codemods] %s: its own code didn't finish starting last time (the app hung or closed there): turned off\n", line);
+        any = true;
+    }
+    fclose(f);
+    remove(p);
+    if (any) settings_save();
+}
 
 static uint8_t *read_all(const char *path, size_t *len) {
     FILE *f = fopen(path, "rb");
@@ -131,6 +184,7 @@ static bool ips_for(const char *file, const char *bid) {
 static int by_str(const void *x, const void *y) { return strcmp((const char *)x, (const char *)y); }
 
 void codemods_find(const char *main_path, CodeMods *out) {
+    codemods_recover();
     memset(out, 0, sizeof *out);
     uint8_t h[0x60];
     if (!read_header(main_path, h)) {
@@ -192,6 +246,7 @@ void codemods_find(const char *main_path, CodeMods *out) {
                     continue;
                 }
                 snprintf(out->mod_name[out->nmod], sizeof out->mod_name[0], "%s", f);
+                snprintf(out->mod_owner[out->nmod], sizeof out->mod_owner[0], "%s", m[i].name);
                 snprintf(out->mod_path[out->nmod++], sizeof out->mod_path[0], "%s", path);
                 hash = hash_file(hash, f, path);
             } else if (strcasecmp(f + (strlen(f) > 4 ? strlen(f) - 4 : 0), ".ips") == 0 || !strcmp(f, "main") ||
@@ -214,6 +269,7 @@ void codemods_find(const char *main_path, CodeMods *out) {
 #else
 void codemods_find(const char *main_path, CodeMods *out) {
     (void)main_path;
+    codemods_recover();
     memset(out, 0, sizeof *out);
 }
 #endif

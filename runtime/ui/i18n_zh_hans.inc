@@ -1153,3 +1153,5 @@
  "更新后，PC 可以加入 Android 主持的房间。旧版本的 Android 房主仅支持手机加入。"},
 {"A PC is in the room. Each player stays in their own world.",
  "房间内有 PC 玩家。每位玩家都留在自己的世界中。"},
+{"%s's own code stopped the game last time, so it was turned off. To try it again: Settings > Mods.",
+ "上次 %s 的自带代码导致游戏卡住，已将其关闭。要再试一次：设置 > 模组。"},
