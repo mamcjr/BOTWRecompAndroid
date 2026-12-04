@@ -14,9 +14,62 @@
 #include "hle.h"
 #include "kernel.h"
 #include "benchmark_perf.h"
+#include "system_cheat.h"
 
 const char *g_romfs_dir;
 const char *g_romfs_link;
+
+static CheatSystem g_cheat_sys;
+
+static bool file_exists_simple(const char *p) {
+    if (!p || !*p) return false;
+    FILE *f = fopen(p, "rb");
+    if (f) fclose(f);
+    return f != NULL;
+}
+
+static void init_cheats_for_boot(const char *root) {
+    cheat_system_init(&g_cheat_sys, (uintptr_t)GUEST_LO);
+
+    char path_root[1200];
+    char path_local[1200];
+    snprintf(path_root, sizeof path_root, "%s/CD57B23FA4BBAD65.txt", root ? root : ".");
+    snprintf(path_local, sizeof path_local, "CD57B23FA4BBAD65.txt");
+
+    if (file_exists_simple(path_root)) {
+        if (cheat_system_load_txt(&g_cheat_sys, path_root)) {
+            LOG("[cheat] loaded %zu entries from %s\n", cheat_system_count(&g_cheat_sys), path_root);
+        }
+    } else if (file_exists_simple(path_local)) {
+        if (cheat_system_load_txt(&g_cheat_sys, path_local)) {
+            LOG("[cheat] loaded %zu entries from %s\n", cheat_system_count(&g_cheat_sys), path_local);
+        }
+    }
+}
+
+void runtime_cheat_tick(void) {
+    cheat_system_tick(&g_cheat_sys);
+}
+
+size_t runtime_cheat_count(void) {
+    return cheat_system_count(&g_cheat_sys);
+}
+
+const char *runtime_cheat_name(size_t index) {
+    return cheat_system_get_name(&g_cheat_sys, index);
+}
+
+bool runtime_cheat_is_enabled(size_t index) {
+    return cheat_system_is_enabled(&g_cheat_sys, index);
+}
+
+void runtime_cheat_set_enabled(size_t index, bool enabled) {
+    cheat_system_set_enabled(&g_cheat_sys, index, enabled);
+}
+
+bool runtime_cheat_toggle(size_t index) {
+    return cheat_system_toggle(&g_cheat_sys, index);
+}
 
 // rtld normally passes these to nn::init::Start: run every module's init/fini arrays.
 static void run_array(Cpu *c, uint64_t arr, uint64_t size) {
@@ -173,6 +226,7 @@ static void teardown(void) {
     kernel_reset();
     if (!plat_reset_guest(GUEST_LO, GUEST_HI)) FATAL("cannot reset guest memory\n");
     backend_guest_memory_reset();
+    cheat_system_reset(&g_cheat_sys);
     g_nmodules = 0;
     g_reboot = RT_REBOOT_NONE;
     LOG("[reboot] game torn down in %llums (%d reset hooks)\n", (unsigned long long)((plat_now_ns() - t0) / 1000000), n);
@@ -210,6 +264,7 @@ static void boot(const char *root) {
     kernel_init();
     if (!native_on()) dispatch_init();
     native_prepare();
+    init_cheats_for_boot(root);
 
     uint32_t stack_size = 0x100000;
     int prio = 44;
