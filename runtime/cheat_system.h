@@ -1,5 +1,5 @@
-#ifndef SYSTEM_CHEAT_H
-#define SYSTEM_CHEAT_H
+#ifndef CHEAT_SYSTEM_H
+#define CHEAT_SYSTEM_H
 
 #include <pthread.h>
 #include <stdbool.h>
@@ -59,4 +59,4 @@ void cheat_system_tick(CheatSystem *sys); /* Dipanggil tiap frame/loop saat game
 }
 #endif
 
-#endif /* SYSTEM_CHEAT_H */
+#endif /* CHEAT_SYSTEM_H */
