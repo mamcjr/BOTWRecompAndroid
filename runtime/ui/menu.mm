@@ -583,7 +583,7 @@ static void tab_display(void) {
                "with bars.");
     if (g_settings.aspect == ASPECT_UNLOCKED)
         opt_toggle("Center world map at 16:9", &g_settings.center_world_map, false,
-                   "On narrow landscape screens, show the map with its original proportions and bars above and below.");
+                   "Show the map with its original 16:9 proportions: bars at the sides on wide screens, above and below on narrow ones.");
 #ifndef __ANDROID__  // (Android: always the whole screen)
     bool fs = g_settings.fullscreen;
     if (opt_toggle("Fullscreen", &fs, false, "Fills the screen. Also: F11, Alt+Enter or Cmd+Ctrl+F.")) {

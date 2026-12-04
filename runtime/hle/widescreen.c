@@ -385,7 +385,12 @@ bool widescreen_in_menu(void) {
     extern uint64_t renderer_present_count(void);
     extern uint64_t vk_scene_frame(void);
     uint64_t now = renderer_present_count();
-    if (framepace_in_menu()) atomic_store_explicit(&menu_last, now + 1, memory_order_release);
+    // The UI screen stack alone (not paused) with the world drawn this frame, off the title: a popup over the game - an item
+    // pickup - not a menu page (those don't draw the 3D scene). Counted as a menu, the hearts and minimap jumped to their
+    // 16:9 positions for the popup's duration, then back to the edges (#620). LARECOMP_MENU_POPUP_IS_MENU=1: the old way.
+    extern bool framepace_menu_screens_only(void);
+    bool popup = framepace_menu_screens_only() && !framepace_on_title() && vk_scene_frame() + 1 >= now && !ENV("LARECOMP_MENU_POPUP_IS_MENU");
+    if (framepace_in_menu() && !popup) atomic_store_explicit(&menu_last, now + 1, memory_order_release);
     if (ENV("LARECOMP_LOG_MENU")) {  // (a test: per frame, the game's menu flag and whether the world was drawn)
         static _Atomic uint64_t logged;
         uint64_t prev = atomic_load_explicit(&logged, memory_order_relaxed);
@@ -561,13 +566,41 @@ bool widescreen_map_open(float wide) {
     return shape_reshaped(wide) && frame_recent(renderer_present_count(), seen, 2) && widescreen_in_menu();
 }
 
+// "Center world map at 16:9" on a wide screen (g > 1): the map isn't stretched across the screen, the present crops the
+// middle 16:9 part (widescreen_cropped). (It only did so on narrow screens, g < 1: on a phone wider than 16:9 the option
+// did nothing and the map filled the screen, #620.)
+// (LARECOMP_CENTER_WORLD_MAP=1: on whatever the settings file says - a test switch, #620)
+bool widescreen_center_map(void) { return g_settings.center_world_map || ENV("LARECOMP_CENTER_WORLD_MAP"); }
+
+bool widescreen_map_centred(float wide) {
+    return widescreen_center_map() && wide > 1.001f && widescreen_map_open(wide);
+}
+
+// LARECOMP_LOG_MAP=1 (#620: the centred map not showing on a wide screen): once a second in a menu, the inputs of
+// widescreen_map_open / widescreen_cropped - which of them is false says where it stops
+static void log_map_inputs(float wide, bool cropped) {
+    extern uint64_t renderer_present_count(void);
+    static int on = -1;
+    static uint64_t last;
+    if (on < 0) on = ENV("LARECOMP_LOG_MAP") != NULL;
+    uint64_t now = renderer_present_count();
+    if (!on || !widescreen_in_menu() || (now - last < 30 && now >= last)) return;
+    last = now;
+    uint64_t seen = atomic_load_explicit(&map_frame, memory_order_acquire);
+    LOG("[widescreen] map frame %llu: wide %.3f reshaped %d map seen at %llu (recent %d) in_menu %d center_world_map %d allowed %d cropped %d\n",
+        (unsigned long long)now, wide, shape_reshaped(wide), (unsigned long long)seen, frame_recent(now, seen, 2),
+        widescreen_in_menu(), g_settings.center_world_map, widescreen_allowed(), cropped);
+}
+
 bool widescreen_cropped(void) {
     extern uint64_t renderer_present_count(void);
     if (!widescreen_allowed()) return false;
     uint64_t sf = atomic_load_explicit(&scope_frame, memory_order_acquire);
     bool scope = frame_recent(renderer_present_count(), sf, 3);
     float wide = load_wide();
-    return scope || framepace_on_title() || (g_settings.center_world_map && wide < 0.999f && widescreen_map_open(wide));
+    bool r = scope || framepace_on_title() || (widescreen_center_map() && widescreen_map_open(wide));
+    log_map_inputs(wide, r);
+    return r;
 }
 
 void widescreen_present_crop(uint64_t frame, double shape, float crop[4], double *vx, double *vy, double *vw, double *vh) {

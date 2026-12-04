@@ -732,6 +732,82 @@ extern "C" const char *launcher_app_version(void) {  // (hle/benchmark.c)
     return v.c_str();
 }
 
+// ---- Controls > Search for controller (#642): what Android lists as a gamepad / joystick against what the game uses.
+// BOTWRecompAndroidActivity.findControllers also makes SDL's Java side look at the devices again.
+static std::string g_ctl_android, g_ctl_game;
+static int g_ctl_state;  // 0 not searched, 1 Android sees none, 2 Android sees some and the game uses none, 3 the game uses one, 4 the list is unreadable
+extern "C" void controller_search(void) {
+    std::string raw;
+    bool ok = false;
+    if (JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv()) {
+        if (jobject act = (jobject)SDL_GetAndroidActivity()) {
+            jclass c = env->GetObjectClass(act);
+            jmethodID m = env->GetStaticMethodID(c, "findControllers", "()Ljava/lang/String;");
+            jstring s = m ? (jstring)env->CallStaticObjectMethod(c, m) : NULL;
+            if (env->ExceptionCheck()) { env->ExceptionClear(); s = NULL; }
+            if (s) {
+                const char *t = env->GetStringUTFChars(s, NULL);
+                if (t) raw = t, ok = true, env->ReleaseStringUTFChars(s, t);
+                env->DeleteLocalRef(s);
+            }
+            env->DeleteLocalRef(c);
+            env->DeleteLocalRef(act);
+        }
+    }
+    // the game's side: the gamepads SDL has (the ones the game reads: input_pad_usable), and the joysticks it has no mapping for
+    std::string game, nomap;
+    int ngame = 0;
+    int n = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&n);
+    for (int i = 0; ids && i < n; i++) {
+        if (!input_pad_usable(ids[i])) continue;
+        const char *nm = SDL_GetGamepadNameForID(ids[i]);
+        char b[160];
+        snprintf(b, sizeof b, "%s%s (%04x:%04x)", ngame ? ", " : "", nm ? nm : "?", SDL_GetGamepadVendorForID(ids[i]), SDL_GetGamepadProductForID(ids[i]));
+        game += b, ngame++;
+    }
+    SDL_free(ids);
+    ids = SDL_GetJoysticks(&n);
+    for (int i = 0; ids && i < n; i++) {
+        if (SDL_IsGamepad(ids[i])) continue;
+        const char *nm = SDL_GetJoystickNameForID(ids[i]);
+        char b[160];
+        snprintf(b, sizeof b, "%s%s (%04x:%04x)", nomap.empty() ? "" : ", ", nm ? nm : "?", SDL_GetJoystickVendorForID(ids[i]), SDL_GetJoystickProductForID(ids[i]));
+        nomap += b;
+    }
+    SDL_free(ids);
+    const int nusable = ngame;
+    // Android's side: one line per device ("name TAB vendor:product TAB axes"); one without axes is no controller to play
+    // with (the game leaves it out too, input_pad_usable)
+    std::string android;
+    int nandroid = 0;
+    for (size_t p = 0; p < raw.size();) {
+        size_t e = raw.find('\n', p);
+        if (e == std::string::npos) e = raw.size();
+        std::string line = raw.substr(p, e - p);
+        p = e + 1;
+        size_t t1 = line.find('\t'), t2 = t1 == std::string::npos ? t1 : line.find('\t', t1 + 1);
+        if (t2 == std::string::npos) continue;
+        if (atoi(line.c_str() + t2 + 1) == 0) continue;
+        android += (nandroid++ ? ", " : "") + line.substr(0, t1) + " (" + line.substr(t1 + 1, t2 - t1 - 1) + ")";
+    }
+    pthread_mutex_lock(&g_lock);
+    g_ctl_android = android, g_ctl_game = nusable == 0 ? nomap : game;  // (none the game uses: the ones SDL lists without a gamepad mapping)
+    g_ctl_state = !ok ? 4 : nandroid == 0 ? 1 : nusable == 0 ? 2 : 3;
+    pthread_mutex_unlock(&g_lock);
+    fprintf(stderr, "[launcher] controller search: android='%s' game=%d (%s) sdl-without-mapping='%s'\n", android.c_str(), nusable, game.c_str(), nomap.c_str());
+}
+// state as above; the names Android lists / the game uses (valid until the next search)
+extern "C" int controller_search_state(const char **android, const char **game) {
+    pthread_mutex_lock(&g_lock);
+    int s = g_ctl_state;
+    if (android) *android = g_ctl_android.c_str();
+    if (game) *game = g_ctl_game.c_str();
+    pthread_mutex_unlock(&g_lock);
+    return s;
+}
+extern "C" void controller_open_bluetooth_settings(void) { android_call("openBluetoothSettings"); }
+
 static void log_folder_read() {  // (BOTWRecompAndroidActivity.logFolderName, once: then from each pick)
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
     jobject act = (jobject)SDL_GetAndroidActivity();
