@@ -28,10 +28,10 @@ jobs:
           accept-android-sdk-licenses: true
           packages: platform-tools
 
-      - name: Install NDK, CMake & Ninja
+      - name: Install NDK, CMake, Build-Tools & Ninja
         run: |
           yes | sdkmanager --licenses >/dev/null
-          sdkmanager "ndk;30.0.16248370" "cmake;3.30.4"
+          sdkmanager "ndk;30.0.16248370" "cmake;3.30.4" "build-tools;34.0.0"
           if ! command -v ninja >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y ninja-build
           fi
@@ -57,8 +57,28 @@ jobs:
           chmod +x ./gradlew
           ./gradlew assembleRelease
 
+      - name: Sign Release APK
+        run: |
+          BUILD_TOOLS_DIR=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
+          APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
+          KEYSTORE="$HOME/.android/debug.keystore"
+
+          if [ ! -f "$KEYSTORE" ]; then
+            mkdir -p "$HOME/.android"
+            keytool -genkeypair -v -keystore "$KEYSTORE" -alias androiddebugkey \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass android -keypass android \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+          for apk in $(find android/botwrecompandroid -path "*/build/outputs/apk/release/*.apk"); do
+            "$APKSIGNER" sign --ks "$KEYSTORE" \
+              --ks-key-pass pass:android --ks-pass pass:android \
+              --out "${apk%.apk}-signed.apk" "$apk"
+          done
+
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: botw-recomp-android-release-apk
-          path: android/botwrecompandroid/**/build/outputs/apk/release
+          path: android/botwrecompandroid/**/build/outputs/apk/release/*-signed.apk
