@@ -47,6 +47,9 @@ void codemods_init_begin(void);
 void codemods_init_end(void);
 // The mod whose code was turned off that way at this start ("" if none)
 const char *codemods_turned_off(void);
+// Does that check now (once per run; the settings must be loaded): the start screen, so its notice shows in Native mode
+// too, where nothing looks at the mods before Play
+void codemods_recover(void);
 // The size an extra module takes (its image, page-aligned)
 uint64_t codemods_module_size(const char *path);
 

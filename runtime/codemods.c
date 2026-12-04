@@ -45,8 +45,8 @@ void codemods_init_end(void) {
 
 const char *codemods_turned_off(void) { return g_turned_off; }
 
-// Once per run, before the first look at the mods: a start left unfinished turns those mods' code off
-static void recover_unfinished_start(void) {
+// Once per run (the start screen, or the first look at the mods): a start left unfinished turns those mods' code off
+void codemods_recover(void) {
     static bool done;
     if (done) return;
     done = true;
@@ -184,7 +184,7 @@ static bool ips_for(const char *file, const char *bid) {
 static int by_str(const void *x, const void *y) { return strcmp((const char *)x, (const char *)y); }
 
 void codemods_find(const char *main_path, CodeMods *out) {
-    recover_unfinished_start();
+    codemods_recover();
     memset(out, 0, sizeof *out);
     uint8_t h[0x60];
     if (!read_header(main_path, h)) {
@@ -269,7 +269,7 @@ void codemods_find(const char *main_path, CodeMods *out) {
 #else
 void codemods_find(const char *main_path, CodeMods *out) {
     (void)main_path;
-    recover_unfinished_start();
+    codemods_recover();
     memset(out, 0, sizeof *out);
 }
 #endif

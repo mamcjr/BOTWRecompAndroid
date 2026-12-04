@@ -2603,6 +2603,7 @@ extern "C" void launcher_run(const char *root) {
         if (pthread_create(&t, NULL, banner_thread, NULL) == 0) pthread_detach(t);
     }
     ui_window_init();
+    codemods_recover();  // (#656, after ui_window_init's settings_load: a mod's code that hung the last start is off)
     SDL_Window *win = ui_window();
     g_launcher_win = win;
 #ifdef __APPLE__
