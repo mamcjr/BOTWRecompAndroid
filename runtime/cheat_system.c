@@ -1,4 +1,4 @@
-#include "cheat_system.h"
+#include "system_cheat.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -16,146 +16,163 @@ static char *trim_whitespace(char *str) {
     return str;
 }
 
-static bool write_checked_u8(CheatManager *mgr, uint64_t offset, uint8_t val) {
-    if (!mgr->ready || mgr->mem_base == 0 || mgr->mem_size == 0) {
+static bool parse_hex_u64(const char *token, uint64_t *out) {
+    if (!token || !*token || !out) {
         return false;
     }
-    if (offset > mgr->mem_size || (mgr->mem_size - offset) < sizeof(uint8_t)) {
+    char *endptr = NULL;
+    unsigned long long val = strtoull(token, &endptr, 16);
+    if (endptr == token || *endptr != '\0') {
         return false;
     }
-    volatile uint8_t *dst = (volatile uint8_t *)(mgr->mem_base + (uintptr_t)offset);
-    *dst = val;
+    *out = (uint64_t)val;
     return true;
 }
 
-static bool write_checked_u32(CheatManager *mgr, uint64_t offset, uint32_t val) {
-    if (!mgr->ready || mgr->mem_base == 0 || mgr->mem_size == 0) {
+static bool parse_hex_u32(const char *token, uint32_t *out) {
+    if (!token || !*token || !out) {
         return false;
     }
-    if (offset > mgr->mem_size || (mgr->mem_size - offset) < sizeof(uint32_t)) {
+    char *endptr = NULL;
+    unsigned long val = strtoul(token, &endptr, 16);
+    if (endptr == token || *endptr != '\0') {
         return false;
     }
-    volatile uint32_t *dst = (volatile uint32_t *)(mgr->mem_base + (uintptr_t)offset);
-    *dst = val;
+    *out = (uint32_t)val;
     return true;
 }
 
-void cheat_manager_init(CheatManager *mgr) {
-    if (!mgr) return;
-    memset(mgr, 0, sizeof(*mgr));
-}
-
-void cheat_manager_reset_state(CheatManager *mgr) {
-    if (!mgr) return;
-    for (size_t i = 0; i < mgr->count; i++) {
-        for (size_t j = 0; j < mgr->entries[i].op_count; j++) {
-            mgr->entries[i].ops[j].applied_once = false;
-        }
+void cheat_system_init(CheatSystem *sys, uintptr_t code_base) {
+    if (!sys) {
+        return;
     }
+    memset(sys, 0, sizeof(*sys));
+    sys->code_base = code_base;
+    sys->ready = false;
 }
 
-void cheat_manager_set_memory_region(CheatManager *mgr, uintptr_t base, size_t size) {
-    if (!mgr) return;
-    mgr->mem_base = base;
-    mgr->mem_size = size;
-    mgr->ready = (base != 0 && size > 0);
-}
+bool cheat_system_load_txt(CheatSystem *sys, const char *file_path) {
+    if (!sys || !file_path || !*file_path) {
+        return false;
+    }
 
-bool cheat_manager_load_txt(CheatManager *mgr, const char *filepath) {
-    if (!mgr || !filepath) return false;
-
-    FILE *fp = fopen(filepath, "r");
+    FILE *fp = fopen(file_path, "r");
     if (!fp) {
         return false;
     }
 
-    mgr->count = 0;
-    CheatEntry *current = NULL;
+    sys->count = 0;
+    sys->ready = false;
+
     char line[512];
+    CheatEntry *current = NULL;
 
-    while (fgets(line, sizeof(line), fp)) {
-        /* Potong komentar di baris */
-        char *comment_semi = strchr(line, ';');
-        if (comment_semi) *comment_semi = '\0';
-        char *comment_hash = strchr(line, '#');
-        if (comment_hash) *comment_hash = '\0';
-
-        char *p = trim_whitespace(line);
-        if (*p == '\0') {
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        char *trimmed = trim_whitespace(line);
+        if (*trimmed == '\0' || *trimmed == '#' || *trimmed == ';') {
             continue;
         }
 
-        /* Header blok [Nama Cheat] */
-        if (*p == '[') {
-            char *end_bracket = strchr(p + 1, ']');
-            if (end_bracket && mgr->count < CHEAT_MAX_ENTRIES) {
-                *end_bracket = '\0';
-                char *name = trim_whitespace(p + 1);
-                if (*name != '\0') {
-                    current = &mgr->entries[mgr->count++];
-                    memset(current, 0, sizeof(*current));
-                    snprintf(current->name, CHEAT_MAX_NAME_LEN, "%s", name);
-                    current->enabled = false; /* Default OFF demi keamanan */
-                }
+        size_t tlen = strlen(trimmed);
+        if (tlen >= 3 && trimmed[0] == '[' && trimmed[tlen - 1] == ']') {
+            if (sys->count >= CHEAT_MAX_ITEMS) {
+                break;
             }
+            trimmed[tlen - 1] = '\0';
+            char *name = trim_whitespace(trimmed + 1);
+
+            current = &sys->items[sys->count++];
+            memset(current, 0, sizeof(*current));
+            snprintf(current->name, CHEAT_MAX_NAME, "%s", (*name) ? name : "Unnamed Cheat");
+            current->enabled = false;
+            current->op_count = 0;
             continue;
         }
 
-        /* Baris instruksi di dalam blok cheat */
-        if (!current || current->op_count >= CHEAT_MAX_OPS) {
+        if (!current || current->op_count >= CHEAT_MAX_LINES) {
             continue;
         }
 
-        unsigned int op_code = 0;
-        unsigned long long offset_val = 0;
-        unsigned long long raw_val = 0;
+        /* Salin baris agar strtok tidak merusak string asli */
+        char buf[512];
+        snprintf(buf, sizeof(buf), "%s", trimmed);
 
-        if (sscanf(p, "%x %llx %llx", &op_code, &offset_val, &raw_val) == 3) {
-            CheatOp *op = &current->ops[current->op_count];
-            if (op_code == 0x01 && raw_val <= 0xFFULL) {
-                op->type = CHEAT_OP_WRITE_U8;
-                op->offset = (uint64_t)offset_val;
-                op->value_u32 = (uint32_t)raw_val;
-                op->applied_once = false;
-                current->op_count++;
-            } else if (op_code == 0x04 && raw_val <= 0xFFFFFFFFULL) {
-                op->type = CHEAT_OP_WRITE_U32;
-                op->offset = (uint64_t)offset_val;
-                op->value_u32 = (uint32_t)raw_val;
-                op->applied_once = false;
-                current->op_count++;
+        char *tok1 = strtok(buf, " \t");
+        char *tok2 = strtok(NULL, " \t");
+        char *tok3 = strtok(NULL, " \t");
+
+        if (!tok1) {
+            continue;
+        }
+
+        uint64_t op_code = 0;
+        if (!parse_hex_u64(tok1, &op_code)) {
+            continue;
+        }
+
+        /* Tipe 04000000: tulis 32-bit ke offset */
+        if (op_code == 0x04000000ULL && tok2 && tok3) {
+            uint64_t offset = 0;
+            uint32_t value = 0;
+            if (parse_hex_u64(tok2, &offset) && parse_hex_u32(tok3, &value)) {
+                CheatInstruction *inst = &current->ops[current->op_count++];
+                inst->type = CHEAT_OP_WRITE32;
+                inst->offset = offset;
+                inst->value = value;
             }
+        } else {
+            /* Blok kontrol/kondisional (seperti 8000..., 20000000) ditandai belum didukung */
+            CheatInstruction *inst = &current->ops[current->op_count++];
+            inst->type = CHEAT_OP_UNKNOWN;
+            inst->offset = op_code;
+            inst->value = 0;
         }
     }
 
     fclose(fp);
-    return true;
+    sys->ready = (sys->count > 0);
+    return sys->ready;
 }
 
-bool cheat_manager_set_enabled(CheatManager *mgr, size_t index, bool enabled) {
-    if (!mgr || index >= mgr->count) return false;
-    mgr->entries[index].enabled = enabled;
-    if (!enabled) {
-        for (size_t j = 0; j < mgr->entries[index].op_count; j++) {
-            mgr->entries[index].ops[j].applied_once = false;
-        }
+void cheat_system_set_enabled(CheatSystem *sys, size_t index, bool enabled) {
+    if (!sys || index >= sys->count) {
+        return;
     }
-    return true;
+    sys->items[index].enabled = enabled;
 }
 
-void cheat_manager_tick(CheatManager *mgr) {
-    if (!mgr || !mgr->ready) return;
+bool cheat_system_toggle(CheatSystem *sys, size_t index) {
+    if (!sys || index >= sys->count) {
+        return false;
+    }
+    sys->items[index].enabled = !sys->items[index].enabled;
+    return sys->items[index].enabled;
+}
 
-    for (size_t i = 0; i < mgr->count; i++) {
-        CheatEntry *entry = &mgr->entries[i];
-        if (!entry->enabled) continue;
+bool cheat_system_is_enabled(const CheatSystem *sys, size_t index) {
+    if (!sys || index >= sys->count) {
+        return false;
+    }
+    return sys->items[index].enabled;
+}
+
+void cheat_system_tick(CheatSystem *sys) {
+    if (!sys || !sys->ready || sys->code_base == 0) {
+        return;
+    }
+
+    for (size_t i = 0; i < sys->count; i++) {
+        const CheatEntry *entry = &sys->items[i];
+        if (!entry->enabled) {
+            continue;
+        }
 
         for (size_t j = 0; j < entry->op_count; j++) {
-            CheatOp *op = &entry->ops[j];
-            if (op->type == CHEAT_OP_WRITE_U8) {
-                (void)write_checked_u8(mgr, op->offset, (uint8_t)(op->value_u32 & 0xFFU));
-            } else if (op->type == CHEAT_OP_WRITE_U32) {
-                (void)write_checked_u32(mgr, op->offset, op->value_u32);
+            const CheatInstruction *op = &entry->ops[j];
+            if (op->type == CHEAT_OP_WRITE32) {
+                /* Penulisan memori aktif akan dihubungkan setelah peta alamat/memori target dipastikan aman */
+                (void)op->offset;
+                (void)op->value;
             }
         }
     }
