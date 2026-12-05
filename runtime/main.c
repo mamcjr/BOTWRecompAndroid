@@ -54,31 +54,32 @@ static void auto_enable_stamina_if_present(void) {
 static void init_cheats_for_boot(const char *root) {
     cheat_system_init(&g_cheat_sys, (uintptr_t)GUEST_LO);
 
-    char path_root[1200];
-    char path_local[1200];
-    snprintf(path_root, sizeof path_root, "%s/CD57B23FA4BBAD65.txt", root ? root : ".");
-    snprintf(path_local, sizeof path_local, "CD57B23FA4BBAD65.txt");
+    char p0[1200];
+    snprintf(p0, sizeof p0, "%s/CD57B23FA4BBAD65.txt", root ? root : ".");
 
-    LOG("[cheat] probing root='%s', path_root='%s', path_local='%s'\n",
-        root ? root : "(null)", path_root, path_local);
+    const char *candidates[] = {
+        p0,
+        "CD57B23FA4BBAD65.txt",
+        "/storage/emulated/0/Android/data/com.botwrecomp.android/files/v190/CD57B23FA4BBAD65.txt",
+        "/storage/emulated/0/Download/zelda1.9.0/CD57B23FA4BBAD65.txt",
+    };
+    size_t num_candidates = sizeof(candidates) / sizeof(candidates[0]);
 
-    if (file_exists_simple(path_root)) {
-        if (cheat_system_load_txt(&g_cheat_sys, path_root)) {
-            LOG("[cheat] loaded %zu entries from %s\n", cheat_system_count(&g_cheat_sys), path_root);
-            auto_enable_stamina_if_present();
-        } else {
-            LOG("[cheat] failed to parse/load %s\n", path_root);
+    for (size_t i = 0; i < num_candidates; i++) {
+        const char *p = candidates[i];
+        LOG("[cheat] trying path[%zu]: '%s'\n", i, p);
+        if (file_exists_simple(p)) {
+            if (cheat_system_load_txt(&g_cheat_sys, p)) {
+                LOG("[cheat] loaded %zu entries from %s\n", cheat_system_count(&g_cheat_sys), p);
+                auto_enable_stamina_if_present();
+            } else {
+                LOG("[cheat] found but failed to parse/load %s\n", p);
+            }
+            return;
         }
-    } else if (file_exists_simple(path_local)) {
-        if (cheat_system_load_txt(&g_cheat_sys, path_local)) {
-            LOG("[cheat] loaded %zu entries from %s\n", cheat_system_count(&g_cheat_sys), path_local);
-            auto_enable_stamina_if_present();
-        } else {
-            LOG("[cheat] failed to parse/load %s\n", path_local);
-        }
-    } else {
-        LOG("[cheat] file not found at root or local path\n");
     }
+
+    LOG("[cheat] file not found in any candidate path\n");
 }
 
 void runtime_cheat_tick(void) {
@@ -194,7 +195,6 @@ __attribute__((constructor(101))) static void reserve_guest_space(void) {
     perror("re-exec");
     exit(1);
 }
-
 // ------------------------------------------------------------------ boot / in-place reboot
 // Restarting the game and going back to the start screen reboot the game inside this process: the window,
 // GPU device, settings and shader caches stay. rt_request_reboot (menu, any thread) makes ui_run return on the
