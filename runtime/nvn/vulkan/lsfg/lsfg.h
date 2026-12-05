@@ -27,7 +27,7 @@ const char *lsfg_status_name(int status);
 typedef struct {
     double last_frame, stable_until, probe_until, next_probe, deficit_since;   // seconds (CLOCK_MONOTONIC); 0 = unset
     float smoothed_interval, output_credit, probe_base_rate, unloaded_base_rate;
-    size_t issued, probe_previous_limit, limit; uint32_t probe_failures;
+    size_t issued, probe_previous_limit, limit; uint32_t probe_failures, slow_frames;
 } lsfg_pacer;
 typedef struct { size_t generations; int warm; } lsfg_plan;
 // multiplier 2..4 (images per game frame with target_rate 0), target_rate 0 or the output rate to hold (the multiplier then follows it)

@@ -10,6 +10,8 @@
 
 #define INTERVAL_SMOOTHING 0.25f
 #define MINIMUM_BASE_RATE 10.0f
+#define HITCH_INTERVAL 0.25f               // (not in Eden: a frame this slow is a load or a menu: stabilize)
+#define SLOW_FRAMES_TO_STABILIZE 3u        // (not in Eden: this many frames under MINIMUM_BASE_RATE in a row: stabilize)
 #define BURST_CADENCE_RATIO 3.0f
 #define BURST_TARGET_RATIO 2.0f
 #define PROBE_THROUGHPUT_TOLERANCE 0.95f
@@ -88,7 +90,20 @@ lsfg_plan lsfg_pacer_plan(lsfg_pacer *p, size_t capacity, int multiplier, int ta
         if (target > 0 && target * BURST_TARGET_RATIO > burst) burst = target * BURST_TARGET_RATIO;
         if (1.0f / interval > burst) { defer_evaluations(p, interval); p->output_credit = 0; return none; }
     }
-    if (interval > 1.0f / MINIMUM_BASE_RATE) { stabilize(p, now); return none; }
+    if (interval > 1.0f / MINIMUM_BASE_RATE) {
+        // Eden waits a second for a steady rate after any frame slower than 10 fps. A game at 15-20 fps
+        // with a 100-130 ms frame every second or two (a village on a Mali-G715, Discord 2026-12-05) then had generation
+        // stop and start about once a second, a visible stutter. A lone slow frame now only skips generation for itself:
+        // the history stays. A hitch (over HITCH_INTERVAL) or SLOW_FRAMES_TO_STABILIZE slow frames in a row still wait.
+        if (interval > HITCH_INTERVAL || p->smoothed_interval <= 0 || ++p->slow_frames >= SLOW_FRAMES_TO_STABILIZE) {
+            p->slow_frames = 0;
+            stabilize(p, now);
+            return none;
+        }
+        defer_evaluations(p, interval); p->output_credit = 0;
+        return (lsfg_plan){0, !p->stable_until};  // (the chain's history still follows on)
+    }
+    p->slow_frames = 0;
     p->smoothed_interval = p->smoothed_interval > 0 ? p->smoothed_interval + (interval - p->smoothed_interval) * INTERVAL_SMOOTHING : interval;
     if (!previous_generations) {
         float measured = 1.0f / p->smoothed_interval;
