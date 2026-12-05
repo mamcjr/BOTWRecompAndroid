@@ -868,8 +868,6 @@ static void tab_display(void) {
 #endif
     opt_end();
 }
-    
-#ifdef __cplusplus
 #ifdef __cplusplus
 extern "C" {
 #endif
