@@ -869,6 +869,33 @@ static void tab_display(void) {
     opt_end();
 }
     
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+static size_t runtime_cheat_count(void) {
+    return 0;
+}
+
+static const char *runtime_cheat_name(size_t index) {
+    (void)index;
+    return "";
+}
+
+static bool runtime_cheat_is_enabled(size_t index) {
+    (void)index;
+    return false;
+}
+
+static void runtime_cheat_set_enabled(size_t index, bool enabled) {
+    (void)index;
+    (void)enabled;
+}
+
+#ifdef __cplusplus
+}
+#endif
+    
 static void tab_cheats(void) {
     opt_begin("##cheats", ImGui::GetFontSize() / 34);
     opt_page("Cheats", "Toggle loaded cheats from CD57B23FA4BBAD65.txt on or off.");
