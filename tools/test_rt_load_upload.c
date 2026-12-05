@@ -436,6 +436,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL n_pl(VkDevice d, const VkPipelineLayoutCre
 static _Atomic int s_gp_calls, s_dp_calls;
 static _Atomic bool s_gp_fail_cache_only, s_gp_stray_on_fail;
 static _Atomic uint32_t s_gp_last_flags;
+static VkResult s_gp_result = VK_SUCCESS;  // (the vertex binding and out-of-memory checks: what a build returns)
+static struct { uint32_t na, nb, nd; VkVertexInputAttributeDescription va[32]; VkVertexInputBindingDescription vb[17];
+                VkVertexInputBindingDivisorDescriptionEXT vd[17]; } s_gp_vi;
+static bool s_gp_keep_vi;
 static VKAPI_ATTR VkResult VKAPI_CALL n_gp(VkDevice d, VkPipelineCache pc, uint32_t n, const VkGraphicsPipelineCreateInfo *c, const VkAllocationCallbacks *a, VkPipeline *p) {
     (void)d, (void)pc, (void)a;
     atomic_fetch_add_explicit(&s_gp_calls, 1, memory_order_relaxed);
@@ -444,6 +448,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL n_gp(VkDevice d, VkPipelineCache pc, uint3
         atomic_load_explicit(&s_gp_fail_cache_only, memory_order_relaxed)) {
         if (p) p[0] = atomic_load_explicit(&s_gp_stray_on_fail, memory_order_relaxed) ? (VkPipeline)(uintptr_t)0xBAD1 : VK_NULL_HANDLE;
         return VK_PIPELINE_COMPILE_REQUIRED;
+    }
+    if (s_gp_keep_vi && n && c && c[0].pVertexInputState) {
+        const VkPipelineVertexInputStateCreateInfo *v = c[0].pVertexInputState;
+        memset(&s_gp_vi, 0, sizeof s_gp_vi);
+        s_gp_vi.na = v->vertexAttributeDescriptionCount, s_gp_vi.nb = v->vertexBindingDescriptionCount;
+        memcpy(s_gp_vi.va, v->pVertexAttributeDescriptions, s_gp_vi.na * sizeof s_gp_vi.va[0]);
+        memcpy(s_gp_vi.vb, v->pVertexBindingDescriptions, s_gp_vi.nb * sizeof s_gp_vi.vb[0]);
+        const VkPipelineVertexInputDivisorStateCreateInfoEXT *dv = v->pNext;
+        if (dv) s_gp_vi.nd = dv->vertexBindingDivisorCount, memcpy(s_gp_vi.vd, dv->pVertexBindingDivisors, s_gp_vi.nd * sizeof s_gp_vi.vd[0]);
+    }
+    if (s_gp_result != VK_SUCCESS) {
+        if (n && p) p[0] = VK_NULL_HANDLE;
+        return s_gp_result;
     }
     if (n && p) p[0] = (VkPipeline)(uintptr_t)0x600D;
     return VK_SUCCESS;
@@ -1335,6 +1352,65 @@ int main(void) {
                            atomic_load(&p_crp.state) == 2 && p_crp.retry_s > 0 && atomic_load(&pipe_oom) == 1;
         atomic_store(&pipe_oom, 0);
         g_vk.dyn_render = saved_dyn_render;
+
+        // Case 5b: vertex bindings without gaps (vb_compact, Maleoon): the streams 1, 4 and the zero one become 0, 1, 2 in
+        // the attributes, the bindings and the divisors, as the draws bind them (vb_slot); as they are without it.
+        {
+            bool saved_dvi = g_vk.dyn_vi, saved_div = g_vk.divisor, saved_vbc = g_vk.vb_compact;
+            g_vk.dyn_vi = false, g_vk.divisor = true, s_gp_keep_vi = true;
+            PipeKey vk = base_key;
+            vk.attr_mask = 0xF, vk.used_streams = 1u << 1 | 1u << 4 | 1u << ZERO_BINDING;
+            vk.attr_bind[0] = 1, vk.attr_bind[1] = 4, vk.attr_bind[2] = ZERO_BINDING, vk.attr_bind[3] = 1;
+            vk.stride[1] = 24, vk.stride[4] = 64, vk.divisor[4] = 3;
+            static const uint32_t stride[3] = {24, 64, 0};
+            bool ok_vb = true;
+            for (int compact = 0; compact < 2; compact++) {
+                g_vk.vb_compact = compact;
+                const uint32_t want[3] = {compact ? 0 : 1, compact ? 1 : 4, compact ? 2 : ZERO_BINDING};
+                Pipe p_vb = {.k = vk};
+                atomic_init(&p_vb.state, 0);
+                ok_vb &= build_pipeline_ex(&p_vb, false) && s_gp_vi.na == 4 && s_gp_vi.nb == 3 && s_gp_vi.nd == 1;
+                ok_vb &= s_gp_vi.va[0].binding == want[0] && s_gp_vi.va[1].binding == want[1] &&
+                         s_gp_vi.va[2].binding == want[2] && s_gp_vi.va[3].binding == want[0];
+                for (int i = 0; i < 3; i++) ok_vb &= s_gp_vi.vb[i].binding == want[i] && s_gp_vi.vb[i].stride == stride[i];
+                ok_vb &= s_gp_vi.vb[1].inputRate == VK_VERTEX_INPUT_RATE_INSTANCE && s_gp_vi.vd[0].binding == want[1] && s_gp_vi.vd[0].divisor == 3;
+                ok_vb &= vb_slot(vk.used_streams, 1) == want[0] && vb_slot(vk.used_streams, 4) == want[1] &&
+                         vb_slot(vk.used_streams, ZERO_BINDING) == want[2];
+            }
+            g_vk.dyn_vi = saved_dvi, g_vk.divisor = saved_div, g_vk.vb_compact = saved_vbc, s_gp_keep_vi = false;
+            printf("%s vertex bindings: without gaps for a driver that wants none, else as the game numbers them\n", ok_vb ? "ok  " : "FAIL");
+            if (!ok_vb) failures++;
+
+            // Out of host memory again and again (a pipeline the driver can't build): the unused ones are freed once, and it
+            // is tried later and later. Out of device memory: freed each time, 5 s, as before. A success starts over.
+            bool ok_oom = true;
+            uint32_t saved_s = g_exec_s;
+            g_exec_s = 100;
+            Pipe p_o = {.k = base_key};
+            atomic_init(&p_o.state, 0);
+            static const uint32_t waits[10] = {5, 10, 20, 40, 80, 160, 320, 640, 640, 640};
+            s_gp_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+            for (int i = 0; i < 10; i++) {
+                atomic_store(&pipe_oom, 0);
+                ok_oom &= !build_pipeline_ex(&p_o, false) && atomic_load(&p_o.state) == 2 && p_o.retry_s == 100 + waits[i] &&
+                          atomic_load(&pipe_oom) == (i == 0);
+            }
+            s_gp_result = VK_SUCCESS;
+            ok_oom &= build_pipeline_ex(&p_o, false) && atomic_load(&p_o.state) == 1 && p_o.oom_tries == 0;
+            s_gp_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            for (int i = 0; i < 4; i++) {
+                atomic_store(&pipe_oom, 0);
+                ok_oom &= !build_pipeline_ex(&p_o, false) && p_o.retry_s == 105 && atomic_load(&pipe_oom) == 1;
+            }
+            s_gp_result = VK_ERROR_UNKNOWN;  // (not for lack of memory: for good)
+            p_o.retry_s = 0;
+            atomic_store(&pipe_oom, 0);
+            ok_oom &= !build_pipeline_ex(&p_o, false) && atomic_load(&p_o.state) == 2 && p_o.retry_s == 0 && !atomic_load(&pipe_oom);
+            s_gp_result = VK_SUCCESS;
+            g_exec_s = saved_s;
+            printf("%s out of memory: host again frees nothing and waits longer, device as before\n", ok_oom ? "ok  " : "FAIL");
+            if (!ok_oom) failures++;
+        }
 
         // Case 6: warm_inline_budget_refresh() tracks framepace_target() and falls back to 30 fps when !framepace_on().
         unsetenv("LARECOMP_INLINE_WARM_US");
