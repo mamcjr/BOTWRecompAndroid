@@ -29,24 +29,30 @@ static bool file_exists_simple(const char *p) {
     return f != NULL;
 }
 
-static bool name_has_stamina(const char *name) {
+static bool cheat_matches_selected(const char *name) {
     if (!name) return false;
-    char lower[128];
+    char lower[256];
     size_t i = 0;
     for (; name[i] && i + 1 < sizeof(lower); i++) {
         lower[i] = (char)tolower((unsigned char)name[i]);
     }
     lower[i] = '\0';
-    return strstr(lower, "stamina") != NULL;
+
+    if (strstr(lower, "stamina") != NULL) return true;
+    if (strstr(lower, "hp doesnt decrease") != NULL) return true;
+    if (strstr(lower, "experimental health") != NULL) return true;
+    if (strstr(lower, "infinite arrow") != NULL || strstr(lower, "unlimited arrow") != NULL) return true;
+    if (strstr(lower, "thunderproof") != NULL) return true;
+    return false;
 }
 
-static void auto_enable_stamina_if_present(void) {
+static void auto_enable_selected_cheats(void) {
     size_t n = cheat_system_count(&g_cheat_sys);
     for (size_t i = 0; i < n; i++) {
         const char *nm = cheat_system_get_name(&g_cheat_sys, i);
-        if (name_has_stamina(nm)) {
+        if (cheat_matches_selected(nm)) {
             cheat_system_set_enabled(&g_cheat_sys, i, true);
-            LOG("[cheat] enabled stamina entry [%zu]: %s\n", i, nm);
+            LOG("[cheat] enabled selected entry [%zu]: %s\n", i, nm ? nm : "(unnamed)");
         }
     }
 }
@@ -71,7 +77,7 @@ static void init_cheats_for_boot(const char *root) {
         if (file_exists_simple(p)) {
             if (cheat_system_load_txt(&g_cheat_sys, p)) {
                 LOG("[cheat] loaded %zu entries from %s\n", cheat_system_count(&g_cheat_sys), p);
-                auto_enable_stamina_if_present();
+                auto_enable_selected_cheats();
             } else {
                 LOG("[cheat] found but failed to parse/load %s\n", p);
             }
