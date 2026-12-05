@@ -700,7 +700,38 @@ int main(int argc, char **argv) {
     assert(!g_wide_backdrop);
     g_wide_backdrop = false;
 
-    /* 5. rt_persp_fovy: Vert+ frustum FOV matches mFovyTan without mutating mAngle */
+    /* 5. A Divine Beast's hologram (hologram_pane) counts as the minimap: it, its scissor and the gauges go up top */
+    boot(1.0f, ASPECT_UNLOCKED);
+    target.width = 1920; target.height = 1080; pass_w = 1920; pass_h = 1080;
+    vp_sx = vp_sy = 1.0f; vp_ox = vp_oy = 0; mock_pass_sx = mock_pass_sy = 1.0f;
+    frame += 31; scene = frame; menu = false; touch = true; g_cur_fs_hash = 0x2222;
+    assert(widescreen_hud_top(566, -222) == 0.0f);
+    float holo_x[] = {410.0f, 384.0f, 378.0f};  /* (410, or further left by map) */
+    for (int i = 0; i < 3; i++) {
+        widescreen_reset(); boot(1.0f, ASPECT_UNLOCKED);
+        init_f_defaults(f, base); f[16] = f[21] = 0.4f; f[19] = holo_x[i]; f[23] = -218.0f;
+        f[132] = 1280; f[133] = 720; f[134] = -640; f[135] = 360;
+        assert(run_cbuf(f, sizeof f, &target)); eqf(copied[23], 272.0f);
+        assert(widescreen_hud_top(566, -222) == 490.0f);  /* (the gauges with it) */
+        assert(widescreen_minimap_at(1920, 1080, &mx, &my, &mr));  /* (the double tap that opens the map) */
+    }
+    st.scissor[0][0] = 1251; st.scissor[0][1] = 648; st.scissor[0][2] = 660; st.scissor[0][3] = 432;
+    sr = run_scissor_blocks();
+    assert(sr.offset.x == 1251 && sr.offset.y == 0 && sr.extent.width == 660 && sr.extent.height == 345);
+    /* ... in a controller's layout, or 4 frames after it was last drawn, all stays put */
+    touch = false; assert(widescreen_hud_top(566, -222) == 0.0f);
+    touch = true; frame += 4; scene = frame; assert(widescreen_hud_top(566, -222) == 0.0f);
+    /* The map's own screen (full size about the middle), other sizes and places: not it */
+    init_f_defaults(f, base); f[23] = -5.0f; f[132] = 1280; f[133] = 720; f[134] = -640; f[135] = 360;
+    (void)run_cbuf(f, sizeof f, &target); assert(widescreen_hud_top(566, -222) == 0.0f);
+    f[16] = f[21] = 0.4f; f[19] = -410.0f; f[23] = -218.0f;
+    (void)run_cbuf(f, sizeof f, &target); assert(widescreen_hud_top(566, -222) == 0.0f);
+    f[19] = 410.0f; f[132] = 400.0f;
+    (void)run_cbuf(f, sizeof f, &target); assert(widescreen_hud_top(566, -222) == 0.0f);
+    touch = false;
+
+
+    /* 6. rt_persp_fovy: Vert+ frustum FOV matches mFovyTan without mutating mAngle */
     {
         uint32_t orig_bits = 0;
         memcpy(&orig_bits, &orig_fovy, 4);
@@ -862,7 +893,7 @@ int main(int argc, char **argv) {
         boot(0.9f, ASPECT_UNLOCKED);
     }
 
-    puts("PASS: output_scale, device shape, widescreen Vert+/Hor-/20:9/16:9, PROT_NONE guard, map/band/cover/scissor/fovy tests");
+    puts("PASS: output_scale, device shape, widescreen Vert+/Hor-/20:9/16:9, PROT_NONE guard, map/band/cover/scissor/fovy/hologram tests");
     return 0;
 }
 '''
@@ -870,7 +901,7 @@ int main(int argc, char **argv) {
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--wsl', action='store_true')
-    parser.add_argument('--negative-control', choices=['camera', 'ui', 'anchor', 'map', 'center_map', 'crop', 'band', 'crop_title', 'oob_guard', 'tall_ui', 'backdrop', 'fovy'])
+    parser.add_argument('--negative-control', choices=['camera', 'ui', 'anchor', 'map', 'center_map', 'crop', 'band', 'crop_title', 'oob_guard', 'tall_ui', 'backdrop', 'hologram', 'fovy'])
     args = parser.parse_args()
 
     out_scale_src = (ROOT / 'runtime/nvn/output_scale.c').read_text(encoding='utf-8')
@@ -967,6 +998,10 @@ def main():
         old = 'g_wide_backdrop = sx > sy * 1.01f || sx < sy * 0.99f;'
         assert old in source
         source = source.replace(old, 'g_wide_backdrop = sx > sy * 1.01f;', 1)
+    elif args.negative_control == 'hologram':
+        old = '} else if (pane && hologram_pane(f)) {'
+        assert old in source
+        source = source.replace(old, '} else if (pane && false && hologram_pane(f)) {', 1)
     elif args.negative_control == 'fovy':
         old = 'if (!widescreen_allowed() || !shape_vert_plus(shape)) return orig_s0;'
         assert old in source
