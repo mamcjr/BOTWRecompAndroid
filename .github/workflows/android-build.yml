@@ -62,25 +62,6 @@ jobs:
           chmod +x ./gradlew
           ./gradlew assembleRelease
 
-      - name: Generate Keystore Base64 (One-Time)
-        env:
-          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          mkdir -p "$HOME/.android"
-          keytool -genkeypair -v \
-            -keystore "$HOME/.android/temp-release.keystore" \
-            -alias "$KEY_ALIAS" \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass "$STORE_PASSWORD" \
-            -keypass "${KEY_PASSWORD:-$STORE_PASSWORD}" \
-            -dname "CN=BOTWRecomp,O=Mod,C=ID"
-          echo "=== COPY BASE64 BELOW ==="
-          base64 -w 0 "$HOME/.android/temp-release.keystore"
-          echo ""
-          echo "=== END BASE64 ==="
-
       - name: Sign Release APK
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -93,12 +74,7 @@ jobs:
           KEYSTORE="$HOME/.android/release-update.keystore"
 
           mkdir -p "$HOME/.android"
-          if [ -f "$HOME/.android/temp-release.keystore" ]; then
-            cp "$HOME/.android/temp-release.keystore" "$KEYSTORE"
-            KS_PASS="$STORE_PASSWORD"
-            ALIAS="$KEY_ALIAS"
-            KEY_PASS="${KEY_PASSWORD:-$STORE_PASSWORD}"
-          elif [ -n "$KEYSTORE_BASE64" ] && [ "$KEYSTORE_BASE64" != "temp" ]; then
+          if [ -n "$KEYSTORE_BASE64" ] && [ "$KEYSTORE_BASE64" != "temp" ]; then
             echo "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
             KS_PASS="$STORE_PASSWORD"
             ALIAS="$KEY_ALIAS"
