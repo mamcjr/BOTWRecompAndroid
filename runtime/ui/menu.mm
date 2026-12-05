@@ -868,7 +868,37 @@ static void tab_display(void) {
 #endif
     opt_end();
 }
+    
+static void tab_cheats(void) {
+    opt_begin("##cheats", ImGui::GetFontSize() / 34);
+    opt_page("Cheats", "Toggle loaded cheats from CD57B23FA4BBAD65.txt on or off.");
+    opt_section("Loaded Cheats");
 
+    size_t count = runtime_cheat_count();
+    if (count == 0) {
+        opt_empty("No cheats loaded.", "Make sure CD57B23FA4BBAD65.txt is placed in an expected folder before booting.");
+    } else {
+        for (size_t i = 0; i < count; i++) {
+            const char *raw_name = runtime_cheat_name(i);
+            char label[256];
+            if (raw_name && raw_name[0]) {
+                snprintf(label, sizeof label, "%s", raw_name);
+            } else {
+                snprintf(label, sizeof label, "Cheat #%zu", i + 1);
+            }
+
+            bool on = runtime_cheat_is_enabled(i);
+            ImGui::PushID((int)i);
+            if (opt_toggle(label, &on, false, "Tap or press to turn this cheat On or Off.")) {
+                runtime_cheat_set_enabled(i, on);
+            }
+            ImGui::PopID();
+        }
+    }
+
+    opt_end();
+}
+    
 static void tab_audio(void) {
     opt_begin("##audio", ImGui::GetFontSize() / 34);
     opt_page("Audio", "The game's sound, its places and its cutscenes.");
@@ -928,6 +958,13 @@ static void tab_quit(float scale, bool in_game) {
 // amiibo (services/nfp.c): a figure picked here is "touched" on the game's virtual reader. At the top of Controls while
 // the game looks for one (the amiibo rune: a second tap on the touch controls' power opens the menu here), lower down
 // otherwise.
+    extern "C" {
+size_t runtime_cheat_count(void);
+const char *runtime_cheat_name(size_t index);
+bool runtime_cheat_is_enabled(size_t index);
+void runtime_cheat_set_enabled(size_t index, bool enabled);
+    }
+    
 extern "C" int nfp_amiibo_count(void);
 extern "C" const char *nfp_amiibo_name(int i);
 extern "C" int nfp_reader_state(void);
@@ -1173,6 +1210,7 @@ static void settings_page(int id, float scale, bool in_game, void (*prelaunch)(f
 #ifdef __ANDROID__
     case 10: mods_tab_draw(scale); break;  // (ui/mods_tab.mm)
     case 11: coop_menu_draw(scale, in_game); break;  // (ui/coop_menu.mm: co-op, 1.9.0 only)
+    case 12: tab_cheats(); break;            
 #endif
     }
 }
@@ -1185,15 +1223,15 @@ extern "C" bool menu_settings_back_requested() { bool back = g_touch_settings_ba
 static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
     // (id: the page; -1 = Prelaunch)
     struct Tab { const char *name; int id; bool on; };
-    Tab tabs[10];
+    Tab tabs[14];
     int ntabs = 0;
     if (prelaunch) tabs[ntabs++] = {"Prelaunch", -1, true};
     // ids (test hooks: LARECOMP_MENU_TAB) as in LAS Recomp, whose game-specific tabs (2-7) are gone
-    static const char *names[] = {"Video", "Audio", "", "", "", "", "", "", "Controls", "Quit", "Mods", "Multiplayer"};
+        static const char *names[] = {"Video", "Audio", "", "", "", "", "", "", "Controls", "Quit", "Mods", "Multiplayer", "Cheats"};
 #ifdef __ANDROID__
-    static const int order[] = {0, 1, 8, 10, 11, 9};  // Video, Audio, Controls, Mods (runtime/mods.c), Multiplayer, Quit
+    static const int order[] = {0, 1, 8, 12, 10, 11, 9};
 #else
-    static const int order[] = {8, 0, 1, 9};  // Controls, Video, Audio, Quit
+    static const int order[] = {8, 0, 1, 9};
 #endif
     for (int i : order)  // (Quit: in game only - the start screen has its own QUIT)
         if (i != 9 || !prelaunch) {
