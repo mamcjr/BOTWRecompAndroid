@@ -870,27 +870,14 @@ static void tab_display(void) {
 }
     
 #ifdef __cplusplus
+#ifdef __cplusplus
 extern "C" {
 #endif
 
-static size_t runtime_cheat_count(void) {
-    return 0;
-}
-
-static const char *runtime_cheat_name(size_t index) {
-    (void)index;
-    return "";
-}
-
-static bool runtime_cheat_is_enabled(size_t index) {
-    (void)index;
-    return false;
-}
-
-static void runtime_cheat_set_enabled(size_t index, bool enabled) {
-    (void)index;
-    (void)enabled;
-}
+size_t runtime_cheat_count(void);
+const char *runtime_cheat_name(size_t index);
+bool runtime_cheat_is_enabled(size_t index);
+void runtime_cheat_set_enabled(size_t index, bool enabled);
 
 #ifdef __cplusplus
 }
