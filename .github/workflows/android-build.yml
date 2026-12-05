@@ -51,29 +51,76 @@ jobs:
           chmod +x ./android/deps/build_gen_deps.sh ./android/deps/build_unicorn.sh
           ./android/deps/build_gen_deps.sh
 
+      - name: Bump versionCode
+        run: |
+          NEW_VC=$((60 + ${{ github.run_number }}))
+          sed -i "s/versionCode = [0-9]\+/versionCode = ${NEW_VC}/" android/botwrecompandroid/app/build.gradle.kts
+
       - name: Build Release APK
         run: |
           cd android/botwrecompandroid
           chmod +x ./gradlew
           ./gradlew assembleRelease
 
+      - name: Generate Keystore Base64 (One-Time)
+        env:
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p "$HOME/.android"
+          keytool -genkeypair -v \
+            -keystore "$HOME/.android/temp-release.keystore" \
+            -alias "$KEY_ALIAS" \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass "$STORE_PASSWORD" \
+            -keypass "${KEY_PASSWORD:-$STORE_PASSWORD}" \
+            -dname "CN=BOTWRecomp,O=Mod,C=ID"
+          echo "=== COPY BASE64 BELOW ==="
+          base64 -w 0 "$HOME/.android/temp-release.keystore"
+          echo ""
+          echo "=== END BASE64 ==="
+
       - name: Sign Release APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           BUILD_TOOLS_DIR=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
           APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
-          KEYSTORE="$HOME/.android/debug.keystore"
+          KEYSTORE="$HOME/.android/release-update.keystore"
 
-          if [ ! -f "$KEYSTORE" ]; then
-            mkdir -p "$HOME/.android"
-            keytool -genkeypair -v -keystore "$KEYSTORE" -alias androiddebugkey \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass android -keypass android \
-              -dname "CN=Android Debug,O=Android,C=US"
+          mkdir -p "$HOME/.android"
+          if [ -f "$HOME/.android/temp-release.keystore" ]; then
+            cp "$HOME/.android/temp-release.keystore" "$KEYSTORE"
+            KS_PASS="$STORE_PASSWORD"
+            ALIAS="$KEY_ALIAS"
+            KEY_PASS="${KEY_PASSWORD:-$STORE_PASSWORD}"
+          elif [ -n "$KEYSTORE_BASE64" ] && [ "$KEYSTORE_BASE64" != "temp" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
+            KS_PASS="$STORE_PASSWORD"
+            ALIAS="$KEY_ALIAS"
+            KEY_PASS="${KEY_PASSWORD:-$STORE_PASSWORD}"
+          else
+            KEYSTORE="$HOME/.android/debug.keystore"
+            if [ ! -f "$KEYSTORE" ]; then
+              keytool -genkeypair -v -keystore "$KEYSTORE" -alias androiddebugkey \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -storepass android -keypass android \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
+            KS_PASS="android"
+            ALIAS="androiddebugkey"
+            KEY_PASS="android"
           fi
 
-          for apk in $(find android/botwrecompandroid -path "*/build/outputs/apk/release/*.apk"); do
+          for apk in $(find android/botwrecompandroid -path "*/build/outputs/apk/release/*.apk" ! -name "*-signed.apk"); do
             "$APKSIGNER" sign --ks "$KEYSTORE" \
-              --ks-pass pass:android \
+              --ks-key-alias "$ALIAS" \
+              --ks-pass "pass:$KS_PASS" \
+              --key-pass "pass:$KEY_PASS" \
               --out "${apk%.apk}-signed.apk" "$apk"
           done
 
