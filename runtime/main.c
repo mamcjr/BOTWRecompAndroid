@@ -67,28 +67,31 @@ static void auto_enable_defaults(void) {
     }
 }
 
-// Menu: mulai kosong (tidak scan folder game / luar)
-void runtime_cheat_reload(const char *root) {
-    (void)root;
-    reset_cheat_state();
-}
+void runtime_cheat_enter_game(void);
 
-// Menu: cek saja apakah file .txt bisa dibaca
-bool runtime_cheat_set_file_path(const char *path) {
+static bool prepare_cheat_file(const char *path, bool reload_if_active) {
+    bool was_active = g_in_game_loaded && reload_if_active;
     g_in_game_loaded = false;
     if (!path || !*path) {
         reset_cheat_state();
         return false;
     }
-    snprintf(g_cheat_path, sizeof g_cheat_path, "%s", path);
-    if (can_read_txt(path)) {
-        g_txt_ready = true;
-        snprintf(g_cheat_msg, sizeof g_cheat_msg, "Cheat .txt readable (will load in game):\n%s", path);
-        return true;
-    }
-    g_txt_ready = false;
-    snprintf(g_cheat_msg, sizeof g_cheat_msg, "File not readable:\n%s", path);
-    return false;
+    if (path != g_cheat_path) snprintf(g_cheat_path, sizeof g_cheat_path, "%s", path);
+    g_txt_ready = can_read_txt(g_cheat_path);
+    snprintf(g_cheat_msg, sizeof g_cheat_msg,
+             g_txt_ready ? "Cheat .txt readable (will load in game):\n%s" : "File not readable:\n%s",
+             g_cheat_path);
+    if (g_txt_ready && was_active) runtime_cheat_enter_game();
+    return g_txt_ready;
+}
+
+void runtime_cheat_reload(const char *root) {
+    (void)root;
+    prepare_cheat_file(g_cheat_path, false);
+}
+
+bool runtime_cheat_set_file_path(const char *path) {
+    return prepare_cheat_file(path, true);
 }
 
 bool runtime_cheat_txt_confirmed(void) { return g_txt_ready; }
@@ -97,10 +100,9 @@ const char *runtime_cheat_active_path(void) { return g_cheat_path; }
 
 static void init_cheats_for_boot(const char *root) {
     (void)root;
-    reset_cheat_state();
+    prepare_cheat_file(g_cheat_path, false);
 }
 
-// Masuk game: baru load & aktifkan cheat dari .txt yang sudah terkonfirmasi
 void runtime_cheat_enter_game(void) {
     if (g_in_game_loaded) return;
     if (!g_txt_ready || !can_read_txt(g_cheat_path)) {
@@ -295,6 +297,7 @@ static void boot(const char *root) {
     if (!native_on()) dispatch_init();
     native_prepare();
     init_cheats_for_boot(root);
+    runtime_cheat_enter_game();
 
     uint32_t stack_size = 0x100000;
     int prio = 44;
@@ -351,3 +354,13 @@ int main(int argc, char **argv) {
         title = kind == RT_REBOOT_TITLE;
     }
 }
+
+void launcher_pick_cheat_txt(void);
+bool runtime_cheat_set_file_path(const char *path);
+size_t runtime_cheat_count(void);
+const char *runtime_cheat_name(size_t index);
+bool runtime_cheat_is_enabled(size_t index);
+void runtime_cheat_set_enabled(size_t index, bool enabled);
+void runtime_cheat_reload(const char *root);
+const char *runtime_cheat_status_msg(void);
+const char *runtime_cheat_active_path(void);
