@@ -66,6 +66,10 @@ bool widescreen_allowed(void) {
                                                     memory_order_acquire))
             boot_aspect = want;
     }
+    // (not in Handheld mode, services/am.c: its 1280x720 frame took a 16:9 view with the HUD laid out for the wide
+    // screen - the minimap cut in half, a Redmi Note 12 Pro+ at 20:9, 2026-12-06 - so the image stays 16:9 there)
+    extern bool am_handheld_mode(void);
+    if (am_handheld_mode()) return false;
     bool game = g_game_version >= 182 && hooked && boot_aspect == ASPECT_UNLOCKED;
     bool test = (g_allowed || ENV("LARECOMP_WIDESCREEN")) && g_settings.aspect == ASPECT_UNLOCKED;
     return (game || test) && !ENV("LARECOMP_NO_WIDESCREEN");

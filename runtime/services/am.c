@@ -51,11 +51,22 @@ static uint32_t new_signaled_event(void) {
 
 #define UNHANDLED(iface) LOG("[am] %s cmd %u (unhandled, ok)\n", iface, req->cmd)
 
+// Handheld mode (Video > Handheld mode, g_settings.handheld; LARECOMP_HANDHELD=1 / 0 over it): the game told it runs as a
+// Switch off its dock - it renders 1280x720, not 1600x900, with its handheld detail (~25% fewer draws in the world).
+// Read once, at the game's first question, and again after a reboot of it.
+static int handheld_now = -1;
+RT_ON_RESET(am_handheld_reset) { handheld_now = -1; }
 static int am_handheld(void) {
-    static int v = -1;
-    if (v < 0) v = getenv("LARECOMP_HANDHELD") && atoi(getenv("LARECOMP_HANDHELD"));
-    return v;
+    if (handheld_now < 0) {
+        const char *e = getenv("LARECOMP_HANDHELD");
+        int set = g_settings.handheld;
+        handheld_now = e ? atoi(e) != 0 : set >= 0 ? set != 0 : settings_handheld_auto(g_settings.gpu_model);
+        LOG("[am] %s mode (%s)\n", handheld_now ? "handheld" : "docked",
+            e ? "LARECOMP_HANDHELD" : set >= 0 ? "chosen in Video" : handheld_now ? "automatic: a Mali of up to 4 cores" : "automatic");
+    }
+    return handheld_now;
 }
+bool am_handheld_mode(void) { return am_handheld(); }  // (the menu: what the game runs as)
 
 static void common_state_getter(Service *s, IpcReq *req, IpcResp *resp) {
     (void)s;
@@ -73,7 +84,7 @@ static void common_state_getter(Service *s, IpcReq *req, IpcResp *resp) {
         }
         pthread_mutex_unlock(&g_klock);
         break;
-    // (LARECOMP_HANDHELD=1, a test: handheld mode as a Switch off its dock - BOTW renders 1280x720, not 1600x900)
+    // (Handheld mode, am_handheld: a Switch off its dock - BOTW renders 1280x720, not 1600x900)
     case 5: OUT(uint8_t, 0) = am_handheld() ? 0 : 1; resp_size(resp, 1); break;   // GetOperationMode: docked
     case 6: OUT(uint32_t, 0) = am_handheld() ? 0 : 1; resp_size(resp, 4); break;  // GetPerformanceMode: boost
     case 8: OUT(uint8_t, 0) = 0; resp_size(resp, 1); break;   // GetBootMode

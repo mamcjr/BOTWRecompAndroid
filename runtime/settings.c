@@ -70,6 +70,7 @@ Settings g_settings = {
     .lsfg_flow = 75,
     .gpu_heap = -1,
     .low_ram = -1,
+    .handheld = -1,
     .inplace_reads = -1,
     .turnip_lrz = -1,
     .present_fifo = -1,
@@ -265,6 +266,7 @@ void settings_reset_defaults(void) {
     g_settings.shader_int32 = d->shader_int32;
     g_settings.sync_lag = d->sync_lag;
     g_settings.low_ram = d->low_ram;
+    g_settings.handheld = d->handheld;
     g_settings.native_code = d->native_code;
     g_settings.pipe_prewarm = d->pipe_prewarm;
     g_settings.core_turns = d->core_turns;
@@ -332,6 +334,7 @@ void settings_load(void) {
         else if (!strcmp(key, "files_in_place")) g_settings.files_in_place = atoi(val) != 0;
         else if (!strcmp(key, "gpu_heap")) g_settings.gpu_heap = !strcmp(val, "auto") ? -1 : atoi(val) != 0;
         else if (!strcmp(key, "low_ram")) g_settings.low_ram = !strcmp(val, "auto") ? -1 : atoi(val) != 0;
+        else if (!strcmp(key, "handheld")) g_settings.handheld = !strcmp(val, "auto") ? -1 : atoi(val) != 0;
         else if (!strcmp(key, "inplace_reads")) g_settings.inplace_reads = !strcmp(val, "auto") ? -1 : atoi(val) != 0;
         else if (!strcmp(key, "turnip_lrz")) g_settings.turnip_lrz = !strcmp(val, "auto") ? -1 : atoi(val) != 0;
         else if (!strcmp(key, "present_fifo")) g_settings.present_fifo = !strcmp(val, "auto") ? -1 : atoi(val) != 0;
@@ -482,6 +485,7 @@ static void settings_save_locked(void) {
             TRI(g_settings.inplace_reads), TRI(g_settings.turnip_lrz), g_settings.log_file, g_settings.gpu_model);
     fprintf(f, "driver_env = %s\nheap_file = %d\n", g_settings.driver_env, g_settings.heap_file);
     fprintf(f, "low_ram = %s\n", TRI(g_settings.low_ram));
+    fprintf(f, "handheld = %s\n", TRI(g_settings.handheld));
     fprintf(f, "present_fifo = %s\n", TRI(g_settings.present_fifo));
     fprintf(f, "dyn_render = %s\n", TRI(g_settings.dyn_render));
     {
@@ -568,3 +572,16 @@ void settings_set_pad_gyro_axes(int val) {
 // Settings > "Switch-style core turns" (kernel.c core0_init reads it when the game's threads first take turns)
 bool settings_core_turns(void) { return g_settings.core_turns; }
 #endif
+
+// Handheld mode's Automatic: on for a Mali of up to 4 cores ("Mali-G68 MC4", "Mali-G57 MC2", "Mali-G52 MC2"; no core
+// count: off). Its GPU is the limit there: on a Redmi Note 12 Pro+ (Mali-G68 MC4) the world ran at 5.9 fps docked and 7.8
+// handheld, and 13 handheld at Low resolution, 720p output and no shadows (2026-12-06). From the GPU of the last start
+// (gpu_model), as the game starts.
+bool settings_handheld_auto(const char *gpu) {
+    if (!gpu || strncmp(gpu, "Mali-", 5)) return false;
+    const char *p = strstr(gpu, " MC");
+    if (!p) p = strstr(gpu, " MP");
+    if (!p || p[3] < '1' || p[3] > '9') return false;
+    int cores = atoi(p + 3);
+    return cores >= 1 && cores <= 4;
+}

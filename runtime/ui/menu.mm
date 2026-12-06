@@ -30,6 +30,7 @@ extern "C" bool vk_rendering_active(void);    // runtime/nvn/vulkan/rpcompat.c
 extern "C" bool vk_low_ram(void);                // runtime/nvn/vulkan/exec.c: RAM saving as the app started
 extern "C" bool vk_low_ram_auto(long *total_mb); // (what Automatic picks on this device)
 #endif
+extern "C" bool am_handheld_mode(void);  // runtime/services/am.c: Handheld mode as the game started (1280x720 sizes)
 
 extern "C" {
 #include "../hle.h"
@@ -693,6 +694,30 @@ static void tab_display(void) {
                "The game's shadows: of the sun, of Link and of everything around. Off: none are drawn - the picture is "
                "flatter and evenly lit, for a little less GPU work each frame; only worth it on a phone at its limit. "
                "Applies at once.");
+    {   // Handheld mode (services/am.c am_handheld): what the game is told at its start - docked or off the dock
+        void launcher_restart_app(void);  // (ui/launcher.mm)
+        static const char *hh[] = {"Automatic", "On", "Off"};  // display order -> handheld -1 / 1 / 0
+        int hi = g_settings.handheld < 0 ? 0 : g_settings.handheld ? 1 : 2;
+        bool autohh = settings_handheld_auto(g_settings.gpu_model);
+        if (opt_choice("Handheld mode", &hi, hh, 3, 0,
+                       autohh ? "The game runs as a Switch off its dock: a 1280 x 720 image instead of 1600 x 900, and its "
+                                "handheld detail - fewer objects drawn far away. A lot less work for the GPU each frame; the "
+                                "picture is softer and stays 16:9 (Aspect ratio Unlocked doesn't apply). Automatic: on for "
+                                "this GPU (a Mali of up to 4 cores). Applies when BOTWRecompAndroid restarts."
+                              : "The game runs as a Switch off its dock: a 1280 x 720 image instead of 1600 x 900, and its "
+                                "handheld detail - fewer objects drawn far away. A lot less work for the GPU each frame; the "
+                                "picture is softer and stays 16:9 (Aspect ratio Unlocked doesn't apply). Automatic: off for "
+                                "this GPU. Applies when BOTWRecompAndroid restarts."))
+            g_settings.handheld = hi == 0 ? -1 : hi == 1 ? 1 : 0;
+        bool want = g_settings.handheld < 0 ? autohh : g_settings.handheld != 0;
+        if (want != am_handheld_mode() && !getenv("LARECOMP_HANDHELD") &&
+            opt_button("Restart to apply Handheld mode", "Closes BOTWRecompAndroid and opens it again with the new setting. "
+                                                         "Progress since the game's last save is lost.", "Restart"))
+            ImGui::OpenPopup("##handheld_restart");
+        if (ui::confirm("##handheld_restart", "Restart the app?", "BOTWRecompAndroid closes and opens again with the new setting. "
+                        "Progress since the game's last save is lost.", "Restart", true) == 1)
+            launcher_restart_app();
+    }
     {   // Frame generation (vulkan/lsfg/lsfg_present.c): Lossless Scaling's LSFG with the player's own Lossless.dll
         const char *why = "";
         int st = vk_fg_status(&why);
@@ -765,7 +790,7 @@ static void tab_display(void) {
                                          "lower). Dynamic: as sharp as your GPU keeps at "
                                          "full speed. 1x-2x: the Switch's 900p times that. 75%% / 50%% / 25%%: a share of the "
                                          "display, for slower devices.\n\nRendering the 3D image at %.0f x %.0f."),
-                         1600.0 * sx, 900.0 * sy);
+                         (am_handheld_mode() ? 1280.0 : 1600.0) * sx, (am_handheld_mode() ? 720.0 : 900.0) * sy);
         if (g_settings.res_mode == RES_DYNAMIC && n > 0 && n < (int)sizeof d)
             snprintf(d + n, sizeof d - n, tr(" Dynamic: %.0f%% of the display right now."), output_scale_dynamic_factor() * 100);
         if (opt_choice("Internal resolution", &ri, res, NRES, RES_MATCH_AT, d, false)) g_settings.res_mode = res_mode[ri];
@@ -812,7 +837,7 @@ static void tab_display(void) {
                                    "fewer, scaled up at the very end: the game's last passes and the upscaler cost less "
                                    "(most on big and wide screens), the HUD and text are a little softer. Match display "
                                    "(Internal resolution) follows it.\n\nThe final image is %.0f x %.0f."),
-                 1920.0 * ox, 1080.0 * oy);
+                 (am_handheld_mode() ? 1280.0 : 1920.0) * ox, (am_handheld_mode() ? 720.0 : 1080.0) * oy);
         if (on > 0 && on < (int)sizeof od)
             snprintf(od + on, sizeof od - on, "\n\n%s", vk_low_ram()
                          ? tr("Auto: 720p at most, with RAM saving on - on these devices the GPU is the limit, and the "

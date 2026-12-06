@@ -69,6 +69,9 @@ typedef struct {
     bool sync_lag;        // Android: the game's next frame overlaps the GPU's last (nvn/objects.c nvnSyncWait); on by default
     int low_ram;          // RAM saving (vulkan/exec.c vk_low_ram): -1 automatic (devices up to 4 GB), 1 on, 0 off; read once,
                           // as the app starts
+    int handheld;         // the Switch's mode the game is told (services/am.c am_handheld): 1 handheld (1280x720 and the
+                          // game's handheld detail: ~25% fewer draws), 0 docked (1600x900), -1 automatic (handheld on
+                          // Mali GPUs of up to 4 cores, settings_handheld_auto); read once, as the game starts
     // Driver compatibility (the start screen's Settings > Prelaunch, ui/launcher.mm; from LASRecompAndroid), for GPUs
     // where a Turnip path draws wrong: read when the game starts (gpu_heap, inplace_reads) or when the app starts
     // (turnip_lrz, log_file). -1 Automatic: on for the Adreno 8xx GPUs these paths were made on, off elsewhere
@@ -144,6 +147,8 @@ int fps_mode_now(void);
 void framepace_thermal_sample(int thermal, float headroom);  // (once a second, from the activity: platform/android.c)
 void settings_load(void);
 void settings_save(void);
+// Handheld mode's Automatic for a GPU name (g_settings.gpu_model): a Mali of up to 4 cores (settings.c)
+bool settings_handheld_auto(const char *gpu);
 bool settings_migrate_pad_gyro_axes(int *out_prev);
 void settings_set_pad_gyro_axes(int val);
 // The menu's RESTORE DEFAULTS: the Video and Audio options back to the defaults (the language, the controls, the touch
