@@ -89,6 +89,8 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     private static final int REQ_GAME = 0x4c41, REQ_DRIVER = 0x4c42, REQ_MOD = 0x4c46, REQ_LOG = 0x4c47,
             REQ_DRIVER_RECOVER = 0x4c48, REQ_SAVE_IN = 0x4c49, REQ_SAVE_OUT = 0x4c4a, REQ_SAVE_IN_TREE = 0x4c4c,
             REQ_DLC = 0x4c4d, REQ_LSFG = 0x4c4e;
+    private static final int REQ_CHEAT = 0x4c4f;
+    private static native void nativeCheatTxtPicked(int result, String detail);
     private static native void nativeLsfgImported(int result, String detail);  // (0 imported, 1 cancelled, 2 failed)
     private native String nativeBuildDlc(String[] paths, long[] sizes);
     private static native void nativeDlcDone(int result, String detail);
@@ -101,7 +103,24 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     protected String[] getLibraries() {
         return new String[] {"SDL3", "shaderc_shared", "main"};
     }
-
+    public static void pickCheatTxt() {
+        BOTWRecompAndroidActivity act = self;
+        if (act == null) {
+            nativeCheatTxtPicked(2, "Activity not ready");
+            return;
+        }
+        act.runOnUiThread(() -> {
+            try {
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("*/*");
+                intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"text/plain", "application/octet-stream", "*/*"});
+                act.startActivityForResult(intent, REQ_CHEAT);
+            } catch (Exception e) {
+                nativeCheatTxtPicked(2, e.getMessage() != null ? e.getMessage() : "Failed to open picker");
+            }
+        });
+    }
     @Override
     protected void onCreate(Bundle state) {
         try {
@@ -393,7 +412,38 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             restartApp();
         }
     }
-
+     if (req == REQ_CHEAT) {
+            if (result != Activity.RESULT_OK || data == null || data.getData() == null) {
+                nativeCheatTxtPicked(1, "");
+                return;
+            }
+            Uri uri = data.getData();
+            try {
+                File outDir = new File(getFilesDir(), "cheats");
+                if (!outDir.exists() && !outDir.mkdirs()) {
+                    nativeCheatTxtPicked(2, "Cannot create cheats directory");
+                    return;
+                }
+                File outFile = new File(outDir, "selected_cheat.txt");
+                try (InputStream in = getContentResolver().openInputStream(uri);
+                     OutputStream out = new FileOutputStream(outFile)) {
+                    if (in == null) {
+                        nativeCheatTxtPicked(2, "Cannot open selected file");
+                        return;
+                    }
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        out.write(buf, 0, n);
+                    }
+                    out.flush();
+                }
+                nativeCheatTxtPicked(0, outFile.getAbsolutePath());
+            } catch (Exception e) {
+                nativeCheatTxtPicked(2, e.getMessage() != null ? e.getMessage() : "Copy failed");
+            }
+            return;
+}
     // a new process: the driver is loaded once, at start
     public static void restartApp() {
         self.runOnUiThread(() -> {
