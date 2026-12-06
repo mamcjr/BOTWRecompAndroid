@@ -876,19 +876,32 @@ size_t runtime_cheat_count(void);
 const char *runtime_cheat_name(size_t index);
 bool runtime_cheat_is_enabled(size_t index);
 void runtime_cheat_set_enabled(size_t index, bool enabled);
+void runtime_cheat_reload(const char *root);
+const char *runtime_cheat_status_msg(void);
+const char *runtime_cheat_active_path(void);
 
 #ifdef __cplusplus
 }
 #endif
-    
+
 static void tab_cheats(void) {
     opt_begin("##cheats", ImGui::GetFontSize() / 34);
-    opt_page("Cheats", "Toggle loaded cheats from CD57B23FA4BBAD65.txt on or off.");
+    opt_page("Cheats", "Toggle loaded cheats from cheat .txt file on or off.");
+
+    opt_section("Cheat File");
+    const char *st_msg = runtime_cheat_status_msg();
+    if (opt_button("Reload Cheat File",
+                   (st_msg && *st_msg) ? st_msg : "Reload cheat .txt file.",
+                   "Reload")) {
+        runtime_cheat_reload(".");
+    }
+
     opt_section("Loaded Cheats");
 
     size_t count = runtime_cheat_count();
     if (count == 0) {
-        opt_empty("No cheats loaded.", "Make sure CD57B23FA4BBAD65.txt is placed in an expected folder before booting.");
+        opt_empty("No cheats loaded.",
+                  "Make sure CD57B23FA4BBAD65.txt is in an expected folder or tap Reload.");
     } else {
         for (size_t i = 0; i < count; i++) {
             const char *raw_name = runtime_cheat_name(i);
