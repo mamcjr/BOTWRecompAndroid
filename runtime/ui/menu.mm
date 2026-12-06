@@ -901,8 +901,6 @@ Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeCheatTxtPicked(
 #endif
 
 #ifdef __cplusplus
-}
-#endif
     { launcher_pick_cheat_txt();
     }
     opt_section("Loaded Cheats");
@@ -927,7 +925,6 @@ Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeCheatTxtPicked(
                 runtime_cheat_set_enabled(i, on);
             }
             ImGui::PopID();
-        }
     }
 
     opt_end();
