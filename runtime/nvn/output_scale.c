@@ -80,7 +80,12 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
         *o = (OutScale){.sx = 0.1, .sy = 0.1, .scene_sx = 0.1, .scene_sy = 0.1, .shape = 1.0};
         return;
     }
-    double fit = fmin(dw / 1920.0, dh / 1080.0);
+    // the game's own sizes: docked a 1920x1080 final image with a 1600x900 scene; handheld (services/am.c) a 1280x720
+    // final image (in the top-left of its 1920x1080 display images: the window crop, output_scale.h) with a 1280x720 scene
+    extern bool am_handheld_mode(void);
+    const bool hh = am_handheld_mode();
+    const double G = hh ? 720.0 : 1080.0, GW = G * 16.0 / 9.0, S = hh ? 720.0 : SCENE_LINES;
+    double fit = fmin(dw / GW, dh / G);
     static bool env_init;
     static double forced, wide_test;
     if (!env_init) {
@@ -94,7 +99,7 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
     if (wide_test > 0) {
         double ww = fmin(dw, dh * 16.0 / 9.0 * wide_test), wh = ww / (16.0 / 9.0 * wide_test);
         ox = (dw - ww) / 2, oy = (dh - wh) / 2, dw = ww, dh = wh;
-        fit = fmin(dw / 1920.0, dh / 1080.0);
+        fit = fmin(dw / GW, dh / G);
     }
     double shape = (dw / dh) / (16.0 / 9.0);
     // Wider than 16:9 widens the view and HUD; narrow landscape (dw >= dh: 16:10, 3:2, 4:3, unfolded Fold) fills
@@ -102,8 +107,8 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
     // (1.0.0, 1.6.0: reshape_allowed false) keep a centered 16:9 image with bars.
     bool reshape = reshape_allowed && (shape > 1.005 || (shape < 0.995 && dw >= dh));
     if (!reshape) shape = 1.0;
-    // the final image: the window's resolution, in units of the Switch's 1080 lines
-    double h = fmax(reshape ? dh / 1080.0 : fit, 0.1);
+    // the final image: the window's resolution, in units of the game's final image lines (G)
+    double h = fmax(reshape ? dh / G : fit, 0.1);
     double sx = h * shape, sy = h, h_screen = h;
     bool out_auto = false;
     {   // Video tab "Output resolution" (g_settings.out_lines): the final image at most that many lines, scaled up to the
@@ -118,7 +123,7 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
         extern bool vk_low_ram(void);
         double auto_lines = vk_low_ram() ? 720 : 1080;
         double out_lines = env_lines > 0 ? env_lines : out_auto ? auto_lines : g_settings.out_lines;
-        if (out_lines > 0 && sy * 1080.0 > out_lines) { double k = out_lines / (sy * 1080.0); sx *= k; sy *= k; }
+        if (out_lines > 0 && sy * G > out_lines) { double k = out_lines / (sy * G); sx *= k; sy *= k; }
     }
     h = sy;  // (Match display below: the final image's size, which is the screen's unless Output resolution is lower)
     double cap = fmin(MAX_TEX / (1920.0 * sx), MAX_TEX / (1080.0 * sy));
@@ -131,10 +136,10 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
     if (forced > 0) hs = forced;
     else if (mode >= 1 && mode <= 8) hs = mode;
     else {
-        hs = h * 1080.0 / SCENE_LINES;  // Match display
+        hs = h * G / S;  // Match display
         // (Auto output: the shares below are of the screen's lines, as they were before it - only the final image is
         // smaller - and at most the scene's size in it: 50% on a 1440-line screen stays 720 lines, 75% is 1080)
-        double base = out_auto ? h_screen * 1080.0 / SCENE_LINES : hs, share = 1.0;
+        double base = out_auto ? h_screen * G / S : hs, share = 1.0;
         if (mode == RES_DYNAMIC) { dyn_update(now, gpu_ms); share = g_dyn; }
         else if (mode == RES_Q75) share = 0.75;
         else if (mode == RES_Q25) share = 0.25;
@@ -147,6 +152,29 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
     if (scap < 1.0) { o->scene_sx *= scap; o->scene_sy *= scap; }
     // where the image goes in the window: fills it when reshaped, else a fitted 16:9 box
     if (reshape) { o->vw = dw; o->vh = dh; }
-    else { o->vw = 1920.0 * fit; o->vh = 1080.0 * fit; }
+    else { o->vw = GW * fit; o->vh = G * fit; }
     o->vx = ox + (dw - o->vw) / 2; o->vy = oy + (dh - o->vh) / 2;
+}
+
+// (the game's thread sets it as it presents, the render thread reads it as it presents that frame: a crop changes only
+// with the Switch's mode, so a frame read with the last one's is the worst case)
+static float g_win_crop[4] = {0, 0, 1, 1};
+static bool g_win_cropped;
+void output_window_crop_set(const int crop[4], unsigned tex_w, unsigned tex_h) {
+    bool cropped = tex_w && tex_h && crop[2] > 0 && crop[3] > 0 && crop[0] >= 0 && crop[1] >= 0 &&
+                   (unsigned)(crop[0] + crop[2]) <= tex_w && (unsigned)(crop[1] + crop[3]) <= tex_h &&
+                   ((unsigned)crop[2] < tex_w || (unsigned)crop[3] < tex_h);
+    if (cropped != g_win_cropped || (cropped && (g_win_crop[2] != (float)crop[2] / tex_w || g_win_crop[3] != (float)crop[3] / tex_h)))
+        LOG("[present] window crop %d,%d %dx%d of %ux%u: %s\n", crop[0], crop[1], crop[2], crop[3], tex_w, tex_h,
+            cropped ? "shown scaled to the window" : "the whole image");
+    if (cropped) {
+        g_win_crop[0] = (float)crop[0] / tex_w, g_win_crop[1] = (float)crop[1] / tex_h;
+        g_win_crop[2] = (float)crop[2] / tex_w, g_win_crop[3] = (float)crop[3] / tex_h;
+    }
+    g_win_cropped = cropped;
+}
+bool output_window_crop(float uv[4]) {
+    if (!g_win_cropped) return false;
+    for (int i = 0; i < 4; i++) uv[i] = g_win_crop[i];
+    return true;
 }

@@ -1821,6 +1821,13 @@ void backend_present(NvnTexture *t) {
         extern void widescreen_present_crop(uint64_t, double, float *, double *, double *, double *, double *);
         float crop[4];  // uv origin and size
         widescreen_present_crop(total_frames, shape, crop, &vx, &vy, &vw, &vh);
+        {   // the game's window crop (handheld mode: its 1280x720 corner of the 1920x1080 image), the crop above inside it
+            float wc[4];
+            if (output_window_crop(wc)) {
+                crop[0] = wc[0] + crop[0] * wc[2], crop[1] = wc[1] + crop[1] * wc[3];
+                crop[2] *= wc[2], crop[3] *= wc[3];
+            }
+        }
         widescreen_set_factor((float)shape);
         renderer_set_scale((float)sx, (float)sy);
         renderer_set_scene_scale((float)os.scene_sx, (float)os.scene_sy);

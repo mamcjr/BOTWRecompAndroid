@@ -8,6 +8,7 @@
 #include "../settings.h"
 #include "../framepace.h"
 #include "nvn.h"
+#include "output_scale.h"
 #include "vulkan/watchdog.h"
 
 void renderer_sync(void);
@@ -1681,7 +1682,11 @@ NVN(nvnQueuePresentTexture) {
             last_vs = __atomic_load_n(&g_vsync_count, __ATOMIC_RELAXED);
         }
     }
-    if (i >= 0 && i < w->num) backend_present(HOST(NvnTexture, w->textures[i]));
+    if (i >= 0 && i < w->num) {
+        NvnTexture *pt = HOST(NvnTexture, w->textures[i]);
+        output_window_crop_set(w->crop, pt->width, pt->height);  // (handheld: the 1280x720 corner, output_scale.h)
+        backend_present(pt);
+    }
 }
 
 // ================================================================== small state objects
