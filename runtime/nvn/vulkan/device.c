@@ -116,10 +116,12 @@ static bool has_ext(VkExtensionProperties *e, uint32_t n, const char *name) {
 //   OPT_EDS2    extended dynamic state 2 - depth bias and primitive restart as pipeline state (exec.c; Qualcomm's driver
 //               on Adreno 7xx)
 //   OPT_DEMOTE / OPT_TERM - only SPIR-V 1.6 (Vulkan 1.3) uses them; older SPIR-V's discard is OpKill (shaders.c)
-enum { OPT_NONE, OPT_DR, OPT_SYNC2, OPT_EDS, OPT_EDS2, OPT_DEMOTE, OPT_TERM, OPT_N };
+//   OPT_SBL     scalar block layout - no shader of ours needs it: guest blocks are std140 / std430 arrays of uvec4 and
+//               uint (maxwell/translate.c), the backend's own vec4s (shaders.c); frame generation is left off without it
+enum { OPT_NONE, OPT_DR, OPT_SYNC2, OPT_EDS, OPT_EDS2, OPT_DEMOTE, OPT_TERM, OPT_SBL, OPT_N };
 static const char *const OPT_WITHOUT[OPT_N] = {"", "render passes", "Vulkan 1.0 barriers", "states baked into pipelines",
                                                "depth bias and primitive restart in pipelines", "not needed below 1.3",
-                                               "not needed below 1.3"};
+                                               "not needed below 1.3", "not needed (no frame generation)"};
 static const struct { const char *name; uint32_t below; uint8_t optional; } COMPAT_EXT[] = {
     {VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME, VK_API_VERSION_1_3, OPT_DR},
     {VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME, VK_API_VERSION_1_2, OPT_DR},  // (dynamic rendering needs these two)
@@ -132,7 +134,7 @@ static const struct { const char *name; uint32_t below; uint8_t optional; } COMP
     {VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, VK_API_VERSION_1_2},
     {VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME, VK_API_VERSION_1_2},
     {VK_KHR_8BIT_STORAGE_EXTENSION_NAME, VK_API_VERSION_1_2},
-    {VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME, VK_API_VERSION_1_2},
+    {VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME, VK_API_VERSION_1_2, OPT_SBL},
     {VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME, VK_API_VERSION_1_2},
 };
 #define N_COMPAT_EXT (sizeof COMPAT_EXT / sizeof *COMPAT_EXT)
@@ -681,6 +683,7 @@ static void create_device(void) {
         // cut the rest off - Turnip forced to 1.2 answered terminate only, and setup stopped on extendedDynamicState).
         // Only the groups whose extensions are there.
         h12.pNext = NULL;
+        if (!cg[OPT_SBL]) q_b16.pNext = &q_b8;  // (no extension: its structure left out of the query)
         void *q = g_vk.api >= VK_API_VERSION_1_2 ? (void *)&h11 : (void *)&q_b16;
 #define QCHAIN(on, s) do { if (on) { (s).pNext = q; q = &(s); } } while (0)
         QCHAIN(dr_ext_ok, q_dr);
@@ -707,7 +710,7 @@ static void create_device(void) {
             h12.shaderInt8 = q_i8.shaderInt8;
             h12.storageBuffer8BitAccess = q_b8.storageBuffer8BitAccess;
             h12.uniformAndStorageBuffer8BitAccess = q_b8.uniformAndStorageBuffer8BitAccess;
-            h12.scalarBlockLayout = q_sbl.scalarBlockLayout;
+            h12.scalarBlockLayout = cg[OPT_SBL] && q_sbl.scalarBlockLayout;
             h12.samplerMirrorClampToEdge = VK_TRUE;  // (its extension has no feature bit: compat_ok found it)
         }
         LOG("[vk] compat features: eds %u eds2 %u dynamic-rendering %u sync2 %u demote %u terminate %u\n",
@@ -786,7 +789,7 @@ static void create_device(void) {
     VkPhysicalDeviceVulkan12Features f12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
                                             .timelineSemaphore = VK_TRUE, .shaderInt8 = VK_TRUE, .samplerMirrorClampToEdge = VK_TRUE,
                                             .uniformAndStorageBuffer8BitAccess = VK_TRUE, .storageBuffer8BitAccess = VK_TRUE,
-                                            .scalarBlockLayout = VK_TRUE, .pNext = &f13};
+                                            .scalarBlockLayout = h12.scalarBlockLayout, .pNext = &f13};
     VkPhysicalDeviceVulkan11Features f11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
                                             .storageBuffer16BitAccess = VK_TRUE, .pNext = &f12};
     VkPhysicalDeviceFaultFeaturesEXT ff = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT, .deviceFault = VK_TRUE,
@@ -836,7 +839,8 @@ static void create_device(void) {
     VkPhysicalDeviceScalarBlockLayoutFeatures e_sbl = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES,
                                                        .scalarBlockLayout = VK_TRUE, .pNext = &e_b8};
     VkPhysicalDevice16BitStorageFeatures e_b16 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
-                                                  .storageBuffer16BitAccess = h11.storageBuffer16BitAccess, .pNext = &e_sbl};
+                                                  .storageBuffer16BitAccess = h11.storageBuffer16BitAccess,
+                                                  .pNext = h12.scalarBlockLayout ? (void *)&e_sbl : (void *)&e_b8};
     if (g_vk.api < VK_API_VERSION_1_3) {
         void *x = f13.pNext;  // (the 1.3 extensions' in use, ahead of the optional ones f13 led to)
 #define ECHAIN(on, s) do { if (on) { (s).pNext = x; x = &(s); } } while (0)
@@ -882,7 +886,9 @@ static void create_device(void) {
     b->shaderStorageImageWriteWithoutFormat = h->shaderStorageImageWriteWithoutFormat;
 #ifdef __ANDROID__
     if (g_vk.api >= VK_API_VERSION_1_2) f12.shaderFloat16 = h12.shaderFloat16;
-    g_vk.lsfg_features = g_vk.api >= VK_API_VERSION_1_2 && h12.shaderFloat16 && h->shaderStorageImageExtendedFormats &&
+    // (and scalar block layout: Lossless.dll's SPIR-V isn't ours to check, so without it no frame generation)
+    g_vk.lsfg_features = g_vk.api >= VK_API_VERSION_1_2 && h12.shaderFloat16 && h12.scalarBlockLayout &&
+                         h->shaderStorageImageExtendedFormats &&
                          h->shaderStorageImageWriteWithoutFormat;
 #endif
 #ifdef __ANDROID__
