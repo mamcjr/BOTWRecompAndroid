@@ -5,6 +5,7 @@
 #endif
 #include <ctype.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +28,8 @@ const char *g_romfs_link;
 static CheatSystem g_cheat_sys;
 static char g_cheat_active_path[1200] = "";
 static char g_cheat_status_msg[512] = "Not loaded yet.";
+
+static volatile int g_reboot_kind = 0; // 0 = RT_REBOOT_NONE, 1 = RT_REBOOT_GAME, 2 = RT_REBOOT_TITLE
 
 static void cheat_trim_newlines(char *s) {
     if (!s) return;
@@ -228,4 +231,18 @@ bool runtime_cheat_toggle(size_t index) {
     bool res = cheat_system_toggle(&g_cheat_sys, index);
     save_cheat_states();
     return res;
+}
+
+void rt_request_reboot(int kind) {
+    if (kind != 0) {
+        g_reboot_kind = kind;
+    }
+}
+
+int rt_reboot_requested(void) {
+    return g_reboot_kind;
+}
+
+void reboot_test_frame(uint64_t frame) {
+    (void)frame;
 }
