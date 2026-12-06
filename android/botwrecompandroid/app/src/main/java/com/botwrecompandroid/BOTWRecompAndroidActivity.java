@@ -412,38 +412,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             restartApp();
         }
     }
-     if (req == REQ_CHEAT) {
-            if (result != Activity.RESULT_OK || data == null || data.getData() == null) {
-                nativeCheatTxtPicked(1, "");
-                return;
-            }
-            Uri uri = data.getData();
-            try {
-                File outDir = new File(getFilesDir(), "cheats");
-                if (!outDir.exists() && !outDir.mkdirs()) {
-                    nativeCheatTxtPicked(2, "Cannot create cheats directory");
-                    return;
-                }
-                File outFile = new File(outDir, "selected_cheat.txt");
-                try (InputStream in = getContentResolver().openInputStream(uri);
-                     OutputStream out = new FileOutputStream(outFile)) {
-                    if (in == null) {
-                        nativeCheatTxtPicked(2, "Cannot open selected file");
-                        return;
-                    }
-                    byte[] buf = new byte[8192];
-                    int n;
-                    while ((n = in.read(buf)) != -1) {
-                        out.write(buf, 0, n);
-                    }
-                    out.flush();
-                }
-                nativeCheatTxtPicked(0, outFile.getAbsolutePath());
-            } catch (Exception e) {
-                nativeCheatTxtPicked(2, e.getMessage() != null ? e.getMessage() : "Copy failed");
-            }
-            return;
-}
+
     // a new process: the driver is loaded once, at start
     public static void restartApp() {
         self.runOnUiThread(() -> {
