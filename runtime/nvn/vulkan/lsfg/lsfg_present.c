@@ -94,7 +94,7 @@ void vk_fg_dll_imported(void) {
 // The device must have what the shaders use (Float16, storage images of any format, unformatted writes) and storage
 // images of the chain's formats, linearly filterable
 static int device_ok(void) {
-    if (!g_vk.lsfg_features) { unavailable("the GPU lacks shaderFloat16 or storage images of any format (Vulkan 1.2 features)"); return 0; }
+    if (!g_vk.lsfg_features) { unavailable("the GPU lacks shaderFloat16, scalarBlockLayout or storage images of any format (Vulkan 1.2 features)"); return 0; }
     // (no null descriptors - VK_EXT_robustness2, missing on Mali r44 (#402): the chain binds a blank image instead)
     if (!g_vk.null_descriptors) LOG("[lsfg] no null descriptors on this GPU: a blank image in the unbound slots\n");
     VkFormat fmts[3] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT};
