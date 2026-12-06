@@ -868,10 +868,16 @@ static void tab_display(void) {
 #endif
     opt_end();
 }
+#ifdef __ANDROID__
+#include <jni.h>
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+void launcher_pick_cheat_txt(void);
+bool runtime_cheat_set_file_path(const char *path);
 size_t runtime_cheat_count(void);
 const char *runtime_cheat_name(size_t index);
 bool runtime_cheat_is_enabled(size_t index);
@@ -880,22 +886,25 @@ void runtime_cheat_reload(const char *root);
 const char *runtime_cheat_status_msg(void);
 const char *runtime_cheat_active_path(void);
 
-#ifdef __cplusplus
+#ifdef __ANDROID__
+JNIEXPORT void JNICALL
+Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeCheatTxtPicked(
+    JNIEnv *env, jclass, jint result, jstring detail) {
+    const char *p = detail ? env->GetStringUTFChars(detail, NULL) : NULL;
+    if (result == 0 && p && p[0]) {
+        runtime_cheat_set_file_path(p);
+    }
+    if (detail && p) {
+        env->ReleaseStringUTFChars(detail, p);
+    }
 }
 #endif
 
-static void tab_cheats(void) {
-    opt_begin("##cheats", ImGui::GetFontSize() / 34);
-    opt_page("Cheats", "Toggle loaded cheats from cheat .txt file on or off.");
-
-    opt_section("Cheat File");
-    const char *st_msg = runtime_cheat_status_msg();
-    if (opt_button("Reload Cheat File",
-                   (st_msg && *st_msg) ? st_msg : "Reload cheat .txt file.",
-                   "Reload")) {
-        runtime_cheat_reload(".");
+#ifdef __cplusplus
+}
+#endif
+    { launcher_pick_cheat_txt();
     }
-
     opt_section("Loaded Cheats");
 
     size_t count = runtime_cheat_count();
