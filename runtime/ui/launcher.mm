@@ -430,6 +430,11 @@ static void setup_progress(uint64_t done, uint64_t) { g_done = g_phase_base + do
 static void android_call(const char *method);
 static void android_call_int(const char *method, int v);
 #endif
+extern "C" void launcher_pick_cheat_txt(void) {
+#ifdef __ANDROID__
+    android_call("pickCheatTxt");
+#endif
+}
 static void build_progress(double f, const char *step) {
     g_build_frac = (float)f;
 #ifdef __ANDROID__
