@@ -77,6 +77,7 @@ static void save_cheat_file_path(const char *path) {
 }
 
 static void save_cheat_states(void) {
+    if (!g_cheat_in_game_loaded) return;
     FILE *f = fopen(CHEAT_STATE_STORE, "wb");
     if (!f) return;
     size_t n = cheat_system_count(&g_cheat_sys);
@@ -141,12 +142,14 @@ static void auto_enable_selected_cheats(void) {
     }
 }
 
+// Di menu: mulai kosong dulu, tidak scan folder game / Download/zelda
 void runtime_cheat_reload(const char *root) {
     (void)root;
     cheat_reset_selection_state();
     LOG("[cheat] %s\n", g_cheat_status_msg);
 }
 
+// Saat path .txt dipilih: konfirmasi terbaca saja di menu, load cheat ditunda sampai masuk game
 bool runtime_cheat_set_file_path(const char *path) {
     g_cheat_in_game_loaded = false;
     if (!path || !*path) {
@@ -188,6 +191,7 @@ static void init_cheats_for_boot(const char *root) {
     LOG("[cheat] %s\n", g_cheat_status_msg);
 }
 
+// Panggil fungsi ini tepat saat sudah masuk ke dalam game
 void runtime_cheat_enter_game(void) {
     if (g_cheat_in_game_loaded) return;
     if (!g_cheat_txt_confirmed || !g_cheat_active_path[0] || !file_exists_simple(g_cheat_active_path)) {
@@ -222,23 +226,28 @@ void runtime_cheat_tick(void) {
 }
 
 size_t runtime_cheat_count(void) {
+    if (!g_cheat_in_game_loaded) return 0;
     return cheat_system_count(&g_cheat_sys);
 }
 
 const char *runtime_cheat_name(size_t index) {
+    if (!g_cheat_in_game_loaded) return "";
     return cheat_system_get_name(&g_cheat_sys, index);
 }
 
 bool runtime_cheat_is_enabled(size_t index) {
+    if (!g_cheat_in_game_loaded) return false;
     return cheat_system_is_enabled(&g_cheat_sys, index);
 }
 
 void runtime_cheat_set_enabled(size_t index, bool enabled) {
+    if (!g_cheat_in_game_loaded) return;
     cheat_system_set_enabled(&g_cheat_sys, index, enabled);
     save_cheat_states();
 }
 
 bool runtime_cheat_toggle(size_t index) {
+    if (!g_cheat_in_game_loaded) return false;
     bool res = cheat_system_toggle(&g_cheat_sys, index);
     save_cheat_states();
     return res;
