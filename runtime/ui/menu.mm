@@ -942,7 +942,14 @@ static void tab_cheats(void) {
     }
 
     opt_end();
-}
+#ifdef __ANDROID__
+JNIEXPORT void JNICALL
+Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeCheatTxtPicked(
+    JNIEnv *env, jclass, jint result, jstring detail) {
+    const char *p = detail ? env->GetStringUTFChars(detail, NULL) : NULL;
+    if (result == 0 && p && p[0]) {
+        runtime_cheat_set_file_path(p);
+    }
     if (detail && p) {
         env->ReleaseStringUTFChars(detail, p);
     }
@@ -966,6 +973,7 @@ static void tab_cheats(void) {
     }
 
     opt_section("Loaded Cheats");
+
     size_t count = runtime_cheat_count();
     if (count == 0) {
         opt_empty("No cheats loaded.",
@@ -986,11 +994,12 @@ static void tab_cheats(void) {
                 runtime_cheat_set_enabled(i, on);
             }
             ImGui::PopID();
+        }
     }
 
     opt_end();
 }
-    
+
 static void tab_audio(void) {
     opt_begin("##audio", ImGui::GetFontSize() / 34);
     opt_page("Audio", "The game's sound, its places and its cutscenes.");
@@ -1046,7 +1055,7 @@ static void tab_quit(float scale, bool in_game) {
         }
     }
 }
-
+    
 // amiibo (services/nfp.c): a figure picked here is "touched" on the game's virtual reader. At the top of Controls while
 // the game looks for one (the amiibo rune: a second tap on the touch controls' power opens the menu here), lower down
 // otherwise.
