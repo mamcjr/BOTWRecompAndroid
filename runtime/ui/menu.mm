@@ -942,64 +942,7 @@ static void tab_cheats(void) {
     }
 
     opt_end();
-#ifdef __ANDROID__
-JNIEXPORT void JNICALL
-Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeCheatTxtPicked(
-    JNIEnv *env, jclass, jint result, jstring detail) {
-    const char *p = detail ? env->GetStringUTFChars(detail, NULL) : NULL;
-    if (result == 0 && p && p[0]) {
-        runtime_cheat_set_file_path(p);
-    }
-    if (detail && p) {
-        env->ReleaseStringUTFChars(detail, p);
-    }
 }
-#endif
-
-#ifdef __cplusplus
-}
-#endif
-
-static void tab_cheats(void) {
-    opt_begin("##cheats", ImGui::GetFontSize() / 34);
-    opt_page("Cheats", "Toggle loaded cheats from cheat .txt file on or off.");
-
-    opt_section("Cheat File");
-    const char *st_msg = runtime_cheat_status_msg();
-    if (opt_button("Reload Cheat File",
-                   (st_msg && *st_msg) ? st_msg : "Reload cheat .txt file.",
-                   "Reload")) {
-        launcher_pick_cheat_txt();
-    }
-
-    opt_section("Loaded Cheats");
-
-    size_t count = runtime_cheat_count();
-    if (count == 0) {
-        opt_empty("No cheats loaded.",
-                  "Make sure CD57B23FA4BBAD65.txt is in an expected folder or tap Reload.");
-    } else {
-        for (size_t i = 0; i < count; i++) {
-            const char *raw_name = runtime_cheat_name(i);
-            char label[256];
-            if (raw_name && raw_name[0]) {
-                snprintf(label, sizeof label, "%s", raw_name);
-            } else {
-                snprintf(label, sizeof label, "Cheat #%zu", i + 1);
-            }
-
-            bool on = runtime_cheat_is_enabled(i);
-            ImGui::PushID((int)i);
-            if (opt_toggle(label, &on, false, "Tap or press to turn this cheat On or Off.")) {
-                runtime_cheat_set_enabled(i, on);
-            }
-            ImGui::PopID();
-        }
-    }
-
-    opt_end();
-}
-
 static void tab_audio(void) {
     opt_begin("##audio", ImGui::GetFontSize() / 34);
     opt_page("Audio", "The game's sound, its places and its cutscenes.");
