@@ -2,7 +2,6 @@
 #ifdef __ANDROID__
 #include <SDL3/SDL_main.h>
 #endif
-#include <ctype.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -25,7 +24,7 @@ static CheatSystem g_cheat_sys;
 static char g_cheat_path[1200] = "";
 static char g_cheat_msg[512] = "Empty: no cheat .txt selected yet.";
 static bool g_txt_ready = false;
-static bool g_in_game_loaded = false;
+static bool g_cheats_loaded = false;
 static _Atomic int g_reboot;
 
 static bool can_read_txt(const char *p) {
@@ -37,61 +36,109 @@ static bool can_read_txt(const char *p) {
     return ch != EOF;
 }
 
+static void get_saved_path_file(char *out, size_t sz) {
+    if (!out || sz == 0) return;
+    if (g_cheat_path[0]) {
+        const char *slash = strrchr(g_cheat_path, '/');
+        if (slash && (size_t)(slash - g_cheat_path) + 16 < sz) {
+            size_t dir_len = (size_t)(slash - g_cheat_path);
+            memcpy(out, g_cheat_path, dir_len);
+            out[dir_len] = '\0';
+            snprintf(out + dir_len, sz - dir_len, "/cheat_path.txt");
+            return;
+        }
+    }
+    snprintf(out, sz, "/data/user/0/com.botwrecomp.android/files/cheats/cheat_path.txt");
+}
+
+static void save_cheat_path(const char *path) {
+    if (!path || !*path) return;
+    char store[1200];
+    get_saved_path_file(store, sizeof store);
+    FILE *f = fopen(store, "wb");
+    if (!f) return;
+    fputs(path, f);
+    fclose(f);
+}
+
+static void load_saved_cheat_path(void) {
+    if (g_cheat_path[0] && can_read_txt(g_cheat_path)) return;
+
+    char store[1200];
+    get_saved_path_file(store, sizeof store);
+    FILE *f = fopen(store, "rb");
+    if (f) {
+        char buf[1200] = "";
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[n] = '\0';
+        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) {
+            buf[--n] = '\0';
+        }
+        if (n > 0 && can_read_txt(buf)) {
+            snprintf(g_cheat_path, sizeof g_cheat_path, "%s", buf);
+            return;
+        }
+    }
+
+    static const char *fallback = "/data/user/0/com.botwrecomp.android/files/cheats/selected_cheat.txt";
+    if (can_read_txt(fallback)) {
+        snprintf(g_cheat_path, sizeof g_cheat_path, "%s", fallback);
+    }
+}
+
 static void reset_cheat_state(void) {
     g_txt_ready = false;
-    g_in_game_loaded = false;
+    g_cheats_loaded = false;
     g_cheat_path[0] = '\0';
+    cheat_system_reset(&g_cheat_sys);
     snprintf(g_cheat_msg, sizeof g_cheat_msg, "Empty: no cheat .txt selected yet.");
 }
 
-static bool match_default_cheat(const char *name) {
-    if (!name) return false;
-    char low[256];
-    size_t i = 0;
-    for (; name[i] && i + 1 < sizeof(low); i++) low[i] = (char)tolower((unsigned char)name[i]);
-    low[i] = '\0';
-    return strstr(low, "stamina") ||
-           strstr(low, "hp doesnt decrease") ||
-           strstr(low, "experimental health") ||
-           strstr(low, "infinite arrow") ||
-           strstr(low, "unlimited arrow") ||
-           strstr(low, "thunderproof");
-}
-
-static void auto_enable_defaults(void) {
-    size_t n = cheat_system_count(&g_cheat_sys);
-    for (size_t i = 0; i < n; i++) {
-        if (match_default_cheat(cheat_system_get_name(&g_cheat_sys, i))) {
-            cheat_system_set_enabled(&g_cheat_sys, i, true);
-        }
-    }
-}
-
-void runtime_cheat_enter_game(void);
-
-static bool prepare_cheat_file(const char *path, bool reload_if_active) {
-    bool was_active = g_in_game_loaded && reload_if_active;
-    g_in_game_loaded = false;
-    if (!path || !*path) {
-        reset_cheat_state();
-        return false;
-    }
-    if (path != g_cheat_path) snprintf(g_cheat_path, sizeof g_cheat_path, "%s", path);
+static void load_cheats_now(void) {
+    load_saved_cheat_path();
     g_txt_ready = can_read_txt(g_cheat_path);
-    snprintf(g_cheat_msg, sizeof g_cheat_msg,
-             g_txt_ready ? "Cheat .txt readable (will load in game):\n%s" : "File not readable:\n%s",
-             g_cheat_path);
-    if (g_txt_ready && was_active) runtime_cheat_enter_game();
-    return g_txt_ready;
+    if (!g_txt_ready) {
+        g_cheats_loaded = false;
+        snprintf(g_cheat_msg, sizeof g_cheat_msg, "No readable cheat .txt found.");
+        return;
+    }
+
+    cheat_system_reset(&g_cheat_sys);
+    cheat_system_init(&g_cheat_sys, (uintptr_t)GUEST_LO);
+    if (cheat_system_load_txt(&g_cheat_sys, g_cheat_path)) {
+        for (size_t i = 0; i < cheat_system_count(&g_cheat_sys); i++) {
+            cheat_system_set_enabled(&g_cheat_sys, i, false);
+        }
+        g_cheats_loaded = true;
+        snprintf(g_cheat_msg, sizeof g_cheat_msg, "Loaded %zu cheats (all off):\n%s",
+                 cheat_system_count(&g_cheat_sys), g_cheat_path);
+    } else {
+        g_cheats_loaded = false;
+        snprintf(g_cheat_msg, sizeof g_cheat_msg, "Failed to parse .txt:\n%s", g_cheat_path);
+    }
 }
 
 void runtime_cheat_reload(const char *root) {
     (void)root;
-    prepare_cheat_file(g_cheat_path, false);
+    load_cheats_now();
 }
 
 bool runtime_cheat_set_file_path(const char *path) {
-    return prepare_cheat_file(path, true);
+    if (!path || !*path) {
+        reset_cheat_state();
+        return false;
+    }
+    snprintf(g_cheat_path, sizeof g_cheat_path, "%s", path);
+    if (can_read_txt(g_cheat_path)) {
+        save_cheat_path(g_cheat_path);
+        load_cheats_now();
+        return g_txt_ready;
+    }
+    g_txt_ready = false;
+    g_cheats_loaded = false;
+    snprintf(g_cheat_msg, sizeof g_cheat_msg, "File not readable:\n%s", g_cheat_path);
+    return false;
 }
 
 bool runtime_cheat_txt_confirmed(void) { return g_txt_ready; }
@@ -100,44 +147,34 @@ const char *runtime_cheat_active_path(void) { return g_cheat_path; }
 
 static void init_cheats_for_boot(const char *root) {
     (void)root;
-    prepare_cheat_file(g_cheat_path, false);
+    load_cheats_now();
 }
 
 void runtime_cheat_enter_game(void) {
-    if (g_in_game_loaded) return;
-    if (!g_txt_ready || !can_read_txt(g_cheat_path)) {
-        snprintf(g_cheat_msg, sizeof g_cheat_msg, "In-game cheat load skipped: no readable .txt.");
-        return;
-    }
-    cheat_system_reset(&g_cheat_sys);
-    cheat_system_init(&g_cheat_sys, (uintptr_t)GUEST_LO);
-    if (cheat_system_load_txt(&g_cheat_sys, g_cheat_path)) {
-        g_in_game_loaded = true;
-        auto_enable_defaults();
-        snprintf(g_cheat_msg, sizeof g_cheat_msg, "Loaded %zu cheats in game:\n%s",
-                 cheat_system_count(&g_cheat_sys), g_cheat_path);
+    if (!g_cheats_loaded) {
+        load_cheats_now();
     } else {
-        snprintf(g_cheat_msg, sizeof g_cheat_msg, "Failed to parse .txt in game:\n%s", g_cheat_path);
+        cheat_system_set_code_base(&g_cheat_sys, (uintptr_t)GUEST_LO);
     }
 }
 
 void runtime_cheat_tick(void) {
-    if (g_in_game_loaded) cheat_system_tick(&g_cheat_sys);
+    if (g_cheats_loaded) cheat_system_tick(&g_cheat_sys);
 }
 size_t runtime_cheat_count(void) {
-    return g_in_game_loaded ? cheat_system_count(&g_cheat_sys) : 0;
+    return g_cheats_loaded ? cheat_system_count(&g_cheat_sys) : 0;
 }
 const char *runtime_cheat_name(size_t i) {
-    return g_in_game_loaded ? cheat_system_get_name(&g_cheat_sys, i) : "";
+    return g_cheats_loaded ? cheat_system_get_name(&g_cheat_sys, i) : "";
 }
 bool runtime_cheat_is_enabled(size_t i) {
-    return g_in_game_loaded ? cheat_system_is_enabled(&g_cheat_sys, i) : false;
+    return g_cheats_loaded ? cheat_system_is_enabled(&g_cheat_sys, i) : false;
 }
 void runtime_cheat_set_enabled(size_t i, bool en) {
-    if (g_in_game_loaded) cheat_system_set_enabled(&g_cheat_sys, i, en);
+    if (g_cheats_loaded) cheat_system_set_enabled(&g_cheat_sys, i, en);
 }
 bool runtime_cheat_toggle(size_t i) {
-    return g_in_game_loaded ? cheat_system_toggle(&g_cheat_sys, i) : false;
+    return g_cheats_loaded ? cheat_system_toggle(&g_cheat_sys, i) : false;
 }
 
 static void run_array(Cpu *c, uint64_t arr, uint64_t size) {
@@ -261,7 +298,7 @@ static void teardown(void) {
     if (!plat_reset_guest(GUEST_LO, GUEST_HI)) FATAL("cannot reset guest memory\n");
     backend_guest_memory_reset();
     cheat_system_reset(&g_cheat_sys);
-    reset_cheat_state();
+    g_cheats_loaded = false;
     g_nmodules = 0;
     g_reboot = RT_REBOOT_NONE;
 }
