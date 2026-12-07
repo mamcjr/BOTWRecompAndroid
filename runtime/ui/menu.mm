@@ -911,14 +911,17 @@ static void tab_cheats(void) {
     opt_begin("##cheats", ImGui::GetFontSize() / 34);
     opt_page("Cheats", "Change the game's rules while you play. They turn off when the app closes.", "Experimental");
     if (coop_net_on()) ui::notice("Cheats are off while you are in a co-op room.");
-    opt_section("Cheats");
-    bool v = rt_cheat_on(CHEAT_INF_HEALTH);
-    if (opt_toggle("Infinite health", &v, false,
-                   "Link's hearts don't go down. A single hit bigger than all of his hearts can still end the game."))
-        rt_cheat_set(CHEAT_INF_HEALTH, v);
-    v = rt_cheat_on(CHEAT_ONE_HIT);
-    if (opt_toggle("One-hit KO", &v, false, "Any damage to an enemy defeats it, bosses included."))
-        rt_cheat_set(CHEAT_ONE_HIT, v);
+    static const char *const sections[] = {"Link", "Enemies", "Items", "World"};  // (in this order; cheats.h's table)
+    for (const char *sec : sections) {
+        bool header = false;
+        for (int i = 0; i < CHEAT_COUNT; i++) {
+            const RtCheatInfo *ci = rt_cheat_info(i);
+            if (!ci || strcmp(ci->section, sec) || !rt_cheat_available(i)) continue;
+            if (!header) opt_section(sec), header = true;
+            bool v = rt_cheat_on(i);
+            if (opt_toggle(ci->name, &v, false, ci->help)) rt_cheat_set(i, v);
+        }
+    }
     opt_end();
 }
 
