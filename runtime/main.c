@@ -64,7 +64,7 @@ static void build_sidecar_path(char *out, size_t sz, const char *filename) {
         snprintf(out, sz, "%s/botwrecomp_cheats/%s", ext_data, filename);
         return;
     }
-    snprintf(out, sz, "/data/user/0/com.botwrecomp.android/files/cheats/%s", filename);
+    snprintf(out, sz, "/data/user/0/com.botwrecompandroid/files/cheats/%s", filename);
 }
 
 static void save_cheat_path(const char *path) {
@@ -82,7 +82,9 @@ static void load_saved_cheat_path(void) {
     if (g_cheat_path[0] && can_read_txt(g_cheat_path)) return;
 
     const char *candidates[] = {
+        "/data/user/0/com.botwrecompandroid/files/cheats/cheat_path.txt",
         "/data/user/0/com.botwrecomp.android/files/cheats/cheat_path.txt",
+        "/sdcard/Android/data/com.botwrecompandroid/files/cheats/cheat_path.txt",
         "/sdcard/Android/data/com.botwrecomp.android/files/cheats/cheat_path.txt",
         NULL
     };
@@ -90,10 +92,10 @@ static void load_saved_cheat_path(void) {
     char dyn_store[1200];
     build_sidecar_path(dyn_store, sizeof dyn_store, "cheat_path.txt");
 
-    const char *stores[4];
+    const char *stores[6];
     size_t sc = 0;
     stores[sc++] = dyn_store;
-    for (size_t i = 0; candidates[i] && sc < 3; i++) {
+    for (size_t i = 0; candidates[i] && sc < 5; i++) {
         if (strcmp(candidates[i], dyn_store) != 0) stores[sc++] = candidates[i];
     }
     stores[sc] = NULL;
@@ -113,7 +115,9 @@ static void load_saved_cheat_path(void) {
     }
 
     const char *fallbacks[] = {
+        "/data/user/0/com.botwrecompandroid/files/cheats/selected_cheat.txt",
         "/data/user/0/com.botwrecomp.android/files/cheats/selected_cheat.txt",
+        "/sdcard/Android/data/com.botwrecompandroid/files/cheats/selected_cheat.txt",
         "/sdcard/Android/data/com.botwrecomp.android/files/cheats/selected_cheat.txt",
         NULL
     };
