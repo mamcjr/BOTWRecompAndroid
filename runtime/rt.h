@@ -58,6 +58,7 @@ extern uint64_t g_guest_lo;
 // The game's version, from main's build id (loader_load): 100 for v1.0.0, 160 for v1.6.0, 182 / 190 for v1.8.2 / v1.9.0, 0 unknown. What differs
 // between them in the runtime keys on this (1.6.0 is on SDK 7.3.2 with NVN 53, 1.0.0 on SDK 0.12.14 with NVN 52).
 extern int g_game_version;
+extern uint8_t g_main_build_id[8];  // main's build id, first 8 bytes (cheat files are named after it: runtime/cheatvm.c)
 // The version for a main build id (its NSO header's bytes 0x40-0x47; 0: unknown) - runtime/gamebuild.c too
 int game_version_of_build(const uint8_t id[8]);
 typedef struct Module {

@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cheatvm.h"
 #include "coop_net.h"
 #include "cpu.h"
 #include "hle.h"
@@ -1445,6 +1446,7 @@ void rt_coop_frame(Cpu *c) {
         for (int i = 0; i < FIGURES; i++) fig[i].pid = -1;
         coop_net_init();  // (SAVAGEWIND_COOP_PORT / _PEER; nothing without them)
     }
+    if (c && !coop_net_on()) cheatvm_frame();  // (cheat files, runtime/cheatvm.c: any game version, solo only; nothing when none is on)
     bool on = spawn || coop_net_on(), cheats = !coop_net_on() && cheats_any();  // (cheats: coop_cheats.inc, solo only)
     if (!c || (!on && !cheats && !rt_coop_wanted()) || !code_matches()) return;
     float p[3];

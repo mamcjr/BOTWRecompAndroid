@@ -40,6 +40,7 @@ void controls_bindings_draw(float scale);  // controls_ui.mm
 #include "../input_bind.h"
 #include "../paths.h"
 #include "../cheats.h"
+#include "../cheatvm.h"
 int vk_fg_status(const char **why);  // (vulkan/lsfg/lsfg_present.c: frame generation)
 bool framepace_thermal_capped(void);  // hle/framepace.c: the thermal cap holds 60 / 45 fps at 30 now
 const char *vk_fg_dll_path(void);
@@ -922,6 +923,27 @@ static void tab_cheats(void) {
             if (opt_toggle(ci->name, &v, false, ci->help)) rt_cheat_set(i, v);
         }
     }
+    // The cheat file of this game build (runtime/cheatvm.c): its entries as they are named in it (tr() leaves what it
+    // doesn't know as it is). A name twice in a file gets a row of its own (the id: its place).
+    opt_section("Cheat file");
+    if (!cheatvm_loaded()) {
+        char d[1500], more[1300];
+        snprintf(more, sizeof more, tr("Folder: %s"), cheatvm_folder());
+        snprintf(d, sizeof d, "%s ", tr("Put a cheat file named after the game's build ID in the cheats folder."));
+        size_t n = strlen(d);
+        n += (size_t)snprintf(d + n, sizeof d - n, "%s ", more);
+        snprintf(d + n, sizeof d - n, tr("File name: %s.txt"), cheatvm_build_id());
+        opt_info("No cheat file for this game version", NULL, d);
+    }
+    for (int i = 0; i < cheatvm_count(); i++) {
+        const char *why = "";
+        bool usable = cheatvm_usable(i, &why), v = cheatvm_on(i);
+        char d[200] = "";
+        if (!usable) snprintf(d, sizeof d, tr("Can't run: %s"), why), opt_disable_next();
+        ImGui::PushID(i);
+        if (opt_toggle(cheatvm_name(i), &v, false, d)) cheatvm_set(i, v);
+        ImGui::PopID();
+    }
     opt_end();
 }
 
@@ -1231,7 +1253,7 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
 #endif
     for (int i : order)  // (Quit: in game only - the start screen has its own QUIT)
         if (i != 9 || !prelaunch) {
-            if (i == 12 && (prelaunch || !in_game || !rt_cheats_available())) continue;  // (cheats: in game, 1.9.0 only)
+            if (i == 12 && (prelaunch || !in_game || !(rt_cheats_available() || cheatvm_loaded()))) continue;  // (cheats: in game; the built-in ones 1.9.0 only, a cheat file any version)
 #ifdef __ANDROID__
             if (i == 11 && !coop_menu_available()) continue;  // (co-op: 1.9.0 only)
 #endif
