@@ -1309,3 +1309,7 @@
  "每个地址周围的代码已与那个版本的比对:作弊只在代码相同的地方运行。其余的保持关闭,并给出原因。堆上的地址无法移动。"},
 {"Moved: the offsets inside objects it reaches through pointers were not checked.",
  "已移动:通过指针访问的对象内部的偏移量没有检查。"},
+{"GPU clock floor",
+ "GPU 频率下限"},
+{"Keeps the GPU's clock up so a frame doesn't cost more GPU time because the clock had dropped while the GPU idled between frames. Auto: only while frames miss their deadline. On: always while the game runs. Off (default): the GPU's own governor - the clock is what heats the phone and drains the battery, so On and Auto cost both. Applies at once. Adreno GPUs with the Turnip driver.",
+ "让 GPU 频率保持在高位，避免因 GPU 在帧间空闲、频率下降而使下一帧多花 GPU 时间。自动：仅在帧错过期限时。开：游戏运行期间始终保持。关（默认）：由 GPU 自身的调节器控制——频率正是让手机发热、耗电的原因，因此开和自动都有这两项代价。立即生效。适用于使用 Turnip 驱动的 Adreno GPU。"},

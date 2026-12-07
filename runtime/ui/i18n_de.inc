@@ -1309,3 +1309,7 @@
  "Der Code um jede Adresse wurde mit dem jener Version verglichen: Ein Cheat läuft nur dort, wo der Code derselbe ist. Die anderen sind aus, mit Begründung. Adressen im Heap lassen sich nicht übertragen."},
 {"Moved: the offsets inside objects it reaches through pointers were not checked.",
  "Übertragen: Die Offsets innerhalb von Objekten, die er über Zeiger erreicht, wurden nicht geprüft."},
+{"GPU clock floor",
+ "GPU-Takt-Untergrenze"},
+{"Keeps the GPU's clock up so a frame doesn't cost more GPU time because the clock had dropped while the GPU idled between frames. Auto: only while frames miss their deadline. On: always while the game runs. Off (default): the GPU's own governor - the clock is what heats the phone and drains the battery, so On and Auto cost both. Applies at once. Adreno GPUs with the Turnip driver.",
+ "Hält den GPU-Takt oben, damit ein Bild nicht mehr GPU-Zeit kostet, weil der Takt gesunken war, während die GPU zwischen den Bildern ruhte. Auto: nur solange Bilder ihre Frist verpassen. An: immer, solange das Spiel läuft. Aus (Standard): der eigene Regler der GPU - der Takt ist es, der das Telefon erhitzt und den Akku leert, daher kosten An und Auto beides. Gilt sofort. Adreno-GPUs mit dem Turnip-Treiber."},

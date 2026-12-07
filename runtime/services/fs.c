@@ -18,6 +18,7 @@
 #include "../coop_overlay.h"
 #include "../coop_session.h"
 #include "../platform.h"
+#include "../save_journal.h"
 #include "../settings.h"
 
 #define COOP_OVERLAY_DIR "coop/overlay"  // (relative to the version folder, the data root)
@@ -798,8 +799,16 @@ static Service *open_aoc_storage(void) {
 }
 
 // ------------------------------------------------------------------ host-directory filesystem
-typedef struct { char root[1024]; bool save; } HostFs;  // save: a save data's (not the SD card's)
-typedef struct { int fd; char path[1100]; bool save; } HostFile;
+// sj: a save's recovery journal (save_journal.h): before the game changes something for the first time since the last
+// Commit, what is needed to put it back is kept; Commit syncs the files and drops it; a mount finishes an unfinished one.
+typedef struct { char root[1024]; bool save; SaveJournal *sj; } HostFs;  // save: a save data's (not the SD card's)
+typedef struct { int fd; char path[1100]; bool save; SaveJournal *sj; uint32_t jepoch; } HostFile;
+// (under save_mutex) a file's first change in a commit window: its content goes into the journal
+static void save_journal_file(HostFile *f) {
+    if (!f->sj || f->jepoch == sj_epoch(f->sj)) return;
+    sj_before_write(f->sj, f->path);
+    f->jepoch = sj_epoch(f->sj);
+}
 
 // A save being written: the game's changes to a save since its last Commit (0: none). The app in the background holds
 // the game at its next present only once that save is committed (nvn/objects.c nvn_background), so Android killing
@@ -899,6 +908,7 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
             LOG("[save] write %s off %lld size %lld <- guest %llx\n", f->path, (long long)off, (long long)size, (unsigned long long)a->addr);
         if (f->save) pthread_mutex_lock(&save_mutex);
         save_dirty(f->save);
+        save_journal_file(f);
         if (f->save && save_game_path(f->path)) save_game_written = true;
         if (pwrite(f->fd, (void *)(uintptr_t)a->addr, (size_t)size, off) < 0) resp->result = errno_result();
         if (f->save) pthread_mutex_unlock(&save_mutex);
@@ -908,6 +918,7 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
     case 3:
         if (f->save) pthread_mutex_lock(&save_mutex);
         save_dirty(f->save);
+        save_journal_file(f);
         if (ftruncate(f->fd, IN(int64_t, 0))) resp->result = errno_result();
         if (f->save) pthread_mutex_unlock(&save_mutex);
         break;
@@ -994,6 +1005,14 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
     bool locked = changes || (fs->save && req->cmd == 10);
     if (locked) pthread_mutex_lock(&save_mutex);
     save_dirty(changes);
+    if (changes && fs->sj) {  // (before it happens: what is there now is kept)
+        host_path(fs, in_path(req, 1), p2, sizeof p2);
+        switch (req->cmd) {
+        case 0: case 2: sj_before_create(fs->sj, p); break;
+        case 1: case 3: case 4: case 13: sj_before_remove(fs->sj, p); break;
+        case 5: case 6: sj_before_rename(fs->sj, p, p2); break;
+        }
+    }
     switch (req->cmd) {
     case 0: {  // CreateFile(option, size)
         int fd = open(p, O_CREAT | O_EXCL | O_RDWR, 0644);
@@ -1024,6 +1043,7 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
         HostFile *f = calloc(1, sizeof *f);
         f->fd = fd;
         f->save = fs->save;
+        f->sj = fs->sj;
         strlcpy(f->path, p, sizeof f->path);
         ipc_return_object(resp, service_new("IFile", file, f));
         break;
@@ -1040,6 +1060,7 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
     }
     case 10:  // Commit
         if (!fs->save) break;
+        if (fs->sj && !sj_commit(fs->sj)) LOG("[save] Commit: the journal couldn't be dropped (the save itself is written)\n");
         __atomic_store_n(&save_dirty_ns, 0, __ATOMIC_RELAXED);
         if (save_game_written) save_game_written = false, save_commits++, save_commit_ns = plat_now_ns();
         break;
@@ -1133,6 +1154,12 @@ static Service *open_host_fs(const char *sub) {
     if (session) {
         snprintf(fs->root, sizeof fs->root, "%s/%s", session, sub);
         LOG("[fs] co-op session: the game's save is %s\n", fs->root);
+    }
+    if (fs->save) {   // a save the game left in the middle of a change (killed, power lost before its Commit) is put back first
+        fs->sj = sj_open(fs->root);
+        pthread_mutex_lock(&save_mutex);
+        sj_recover(fs->sj);
+        pthread_mutex_unlock(&save_mutex);
     }
     if (!session) {   // LARECOMP_SAVE_SEED=<save folder>: a save that doesn't exist yet starts as a copy of that one's (another game
         // version's data root starting from the player's saves - android/run_v160.sh)

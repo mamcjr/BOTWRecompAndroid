@@ -1309,3 +1309,7 @@
  "De code rond elk adres is vergeleken met die van die versie: een cheat werkt alleen waar de code hetzelfde is. De rest staat uit, met de reden. Adressen op de heap kunnen niet worden verplaatst."},
 {"Moved: the offsets inside objects it reaches through pointers were not checked.",
  "Verplaatst: de offsets binnen objecten die het via pointers bereikt zijn niet gecontroleerd."},
+{"GPU clock floor",
+ "Minimale GPU-klok"},
+{"Keeps the GPU's clock up so a frame doesn't cost more GPU time because the clock had dropped while the GPU idled between frames. Auto: only while frames miss their deadline. On: always while the game runs. Off (default): the GPU's own governor - the clock is what heats the phone and drains the battery, so On and Auto cost both. Applies at once. Adreno GPUs with the Turnip driver.",
+ "Houdt de klok van de GPU hoog, zodat een beeld niet meer GPU-tijd kost doordat de klok was gezakt terwijl de GPU tussen de beelden stilstond. Auto: alleen zolang beelden hun deadline missen. Aan: altijd zolang het spel draait. Uit (standaard): de eigen regelaar van de GPU - de klok is wat de telefoon verhit en de accu leegtrekt, dus Aan en Auto kosten allebei. Geldt direct. Adreno-GPU's met het Turnip-stuurprogramma."},

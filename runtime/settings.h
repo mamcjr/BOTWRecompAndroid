@@ -60,6 +60,7 @@ typedef struct {
     bool event_fps_unlock;  // in-game cutscenes and talks at the chosen frame rate, not 30 (hle/framepace.c)
     int fps_mode;         // 0: the game's own choice (30 / 60, the frame pacer), 1: 30 fps, 2: 60 fps, 3: 20 fps, 4: 45 fps
                           // (what runs: fps_mode_now - 30 while the phone overheats, thermal_cap)
+    int gpu_floor;        // Android, Turnip on an Adreno: the GPU clock floor held through KGSL (vulkan/gpu_floor.c): 0 off, 1 on, 2 auto (only while frames miss their deadline)
     bool thermal_cap;     // Android: 60 (or 40 / 45) fps drop to 30 while Android says the phone is too hot (hle/framepace.c)
     bool shader_int32;    // shader address math in 32-bit words even where the driver offers 64-bit (vulkan/exec.c)
     bool native_code;     // Android: the game's own code on the CPU, no build of it (runtime/native.c); off by default

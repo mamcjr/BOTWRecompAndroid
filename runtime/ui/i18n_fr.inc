@@ -1309,3 +1309,7 @@
  "Le code autour de chaque adresse a été comparé à celui de cette version : un cheat ne tourne que là où le code est le même. Les autres sont désactivés, avec la raison. Les adresses du tas ne peuvent pas être déplacées."},
 {"Moved: the offsets inside objects it reaches through pointers were not checked.",
  "Déplacé : les décalages à l'intérieur des objets atteints par des pointeurs n'ont pas été vérifiés."},
+{"GPU clock floor",
+ "Fréquence minimale du GPU"},
+{"Keeps the GPU's clock up so a frame doesn't cost more GPU time because the clock had dropped while the GPU idled between frames. Auto: only while frames miss their deadline. On: always while the game runs. Off (default): the GPU's own governor - the clock is what heats the phone and drains the battery, so On and Auto cost both. Applies at once. Adreno GPUs with the Turnip driver.",
+ "Maintient la fréquence du GPU haute pour qu'une image ne coûte pas plus de temps GPU parce que la fréquence avait baissé pendant que le GPU était inactif entre les images. Auto : seulement quand les images ratent leur échéance. Oui : toujours pendant que le jeu tourne. Non (par défaut) : le régulateur propre du GPU ; la fréquence est ce qui chauffe le téléphone et vide la batterie, donc Oui et Auto coûtent les deux. S'applique immédiatement. GPU Adreno avec le pilote Turnip."},
