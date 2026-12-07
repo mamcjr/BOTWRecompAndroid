@@ -43,3 +43,9 @@ void mods_select_dlc(bool dlc);
 // The mod's own note - a .txt in its folder (Sobre.txt, README.txt...) - its first `cap` bytes, in the menu font's
 // characters (ASCII and accented Latin letters; symbols and emoji left out). "" if it has none.
 const char *mods_note(const char *name, char *buf, size_t cap);
+// Files made for the Wii U (Cemu's mods: big-endian game files, Model/*.Tex1/Tex2.sbfres textures) are left out by
+// mods_scan - served in place of the Switch's they close the game when it loads them. mods_wiiu_file: `rel` (its RomFS
+// path) with its first n bytes `head` (Yaz0 undone) is one. mods_wiiu_files: how many the mod had at the last scan.
+#include <stdint.h>
+bool mods_wiiu_file(const char *rel, const uint8_t *head, size_t n);
+int mods_wiiu_files(const char *name);

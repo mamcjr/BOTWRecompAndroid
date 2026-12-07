@@ -122,6 +122,16 @@ extern "C" void mods_tab_draw(float scale) {
         }
     }
     opt_group_end();
+    for (int i = 0; i < n; i++) {  // files made for the Wii U, left out at the game's start (runtime/mods.h)
+        int wu = mods[i].on ? mods_wiiu_files(mods[i].name) : 0;
+        if (!wu) continue;
+        char line[600];
+        snprintf(line, sizeof line,
+                 tr("%s: %d of its files are made for the Wii U (Cemu) and were left out - they close the game with the "
+                    "Switch's files. Look for the mod's Switch version."), mods[i].name, wu);
+        ImGui::Dummy(ImVec2(0, 18 * ui::k));
+        ui::notice(line, true);
+    }
     {   // A mod made for the DLC (its folder for the DLC's title, as Relics of the Past ships) with no DLC set up: the
         // game closes at the title screen (#65 - reproduced on 1.6.0, fine with the DLC)
         bool dlc_mod = false;

@@ -1247,3 +1247,7 @@
  "Nome del file: %s.txt"},
 {"Can't run: %s",
  "Non può essere eseguito: %s"},
+{"%s: %d of its files are made for the Wii U (Cemu) and were left out - they close the game with the Switch's files. Look for the mod's Switch version.",
+ "%s: %d dei suoi file sono per Wii U (Cemu) e sono stati esclusi: chiudono il gioco con i file di Switch. Cerca la versione Switch della mod."},
+{"This mod is made for the Wii U (Cemu: a content folder or rules.txt). Its files don't work with the Switch's game files; look for the mod's Switch version, with a romfs folder.",
+ "Questa mod è per Wii U (Cemu: una cartella content o rules.txt). I suoi file non funzionano con i file di gioco di Switch; cerca la versione Switch della mod, con una cartella romfs."},
