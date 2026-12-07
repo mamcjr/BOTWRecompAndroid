@@ -9916,7 +9916,7 @@ static VkPipeline post_pipeline(const char *fs, VkFormat fmt) {
 
 // Post image `i` at w x h in format f (kept until the size or format changes). 0, 1: SMAA edges / weights, 2: SMAA
 // output, 3, 4: FSR EASU / RCAS (or SGSR) of the presented image; 5, 6: the same of the 3D scene (scene_upscale).
-enum { POST_IMAGES = 7 };
+enum { POST_IMAGES = 8 };  // (7: the Color pass)
 static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) {
     static TexBackend img[POST_IMAGES];
     TexBackend *d = &img[i];
@@ -10033,8 +10033,9 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
     }
     int up = pmode == 99 ? g_settings.upscaler : pmode;
     if (pmode == UPSCALE_BILINEAR) fsr = false;
-    if (!smaa && !fxaa && !fsr) return v;
-    gp_mark(cb, "present: %s%s %ux%u -> %ux%u", smaa ? "smaa " : fxaa ? "fxaa " : "", !fsr ? "" : up == UPSCALE_SGSR1 ? "sgsr1" : "easu+rcas",
+    bool color = g_settings.color_saturation != 1.0f || g_settings.color_contrast != 1.0f || g_settings.color_brightness != 1.0f;
+    if (!smaa && !fxaa && !fsr && !color) return v;
+    gp_mark(cb, "present: %s%s%s %ux%u -> %ux%u", smaa ? "smaa " : fxaa ? "fxaa " : "", !fsr ? "" : up == UPSCALE_SGSR1 ? "sgsr1" : "easu+rcas", color ? " color" : "",
             b->width, b->height, ow, oh);
     extern void vk_frame_suspend(void);
     extern void vk_frame_resume(void);
@@ -10077,6 +10078,15 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
         VkImageView ri_[3] = {post_view(e)};
         post_pass(cb, "rcas.frag", ri_, 1, r, pr, false);
         v = post_view(r);
+    }
+    if (color) {  // Video > Color: the last pass, at the size of the image it gets (b's, or the upscaled ow x oh)
+        uint32_t cw = fsr ? ow : b->width, ch = fsr ? oh : b->height;
+        TexBackend *o = post_image(7, cw, ch, VK_FORMAT_R8G8B8A8_UNORM);
+        float pc[8] = {g_settings.color_saturation, g_settings.color_contrast, 1.0f / g_settings.color_brightness};
+        VkImageView ci_[3] = {v};
+        gp_mark(cb, "present: color");
+        post_pass(cb, "color.frag", ci_, 1, o, pc, false);
+        v = post_view(o);
     }
     vk_full_barrier(cb);
     vk_frame_resume();

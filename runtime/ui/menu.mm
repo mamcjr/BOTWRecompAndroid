@@ -833,6 +833,22 @@ static void tab_display(void) {
                "Smooths jagged edges of the game image before it is scaled to the window. SMAA: finds the edges and "
                "blends only along them, so textures stay sharp. FXAA: a single, cheaper pass that also softens the image "
                "a little. Most useful at a lower internal resolution.");
+    opt_section("Color");
+    {   // (rounded to the step: a slider's float must come back to exactly 1 for the pass to be skipped)
+        float sat = g_settings.color_saturation, con = g_settings.color_contrast, bri = g_settings.color_brightness;
+        if (opt_slider("Saturation", &sat, 0.5f, 1.5f, 0.05f, 1.0f, "%.2f",
+                       "How vivid the colors are. 1.00 is the game's own; lower is paler, higher is richer. "
+                       "Applies to the final image."))
+            g_settings.color_saturation = roundf(sat * 100) / 100;
+        if (opt_slider("Contrast", &con, 0.8f, 1.3f, 0.05f, 1.0f, "%.2f",
+                       "The gap between dark and light. 1.00 is the game's own; higher deepens the shadows and "
+                       "brightens the lights."))
+            g_settings.color_contrast = roundf(con * 100) / 100;
+        if (opt_slider("Brightness", &bri, 0.8f, 1.2f, 0.05f, 1.0f, "%.2f",
+                       "Lifts or lowers the midtones without clipping black and white. 1.00 is the game's own. "
+                       "With all three at 1.00 this costs nothing."))
+            g_settings.color_brightness = roundf(bri * 100) / 100;
+    }
 #ifdef __ANDROID__
     opt_toggle("Sync lag", &g_settings.sync_lag, true,
                "The game starts its next frame while the GPU still finishes the last one: a few more fps. What the game reads "
