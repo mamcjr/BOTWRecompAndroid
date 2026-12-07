@@ -1261,3 +1261,7 @@
  "暗部与亮部之间的差距。1.00 为原始值；调高会让阴影更深、高光更亮。"},
 {"Lifts or lowers the midtones without clipping black and white. 1.00 is the game's own. With all three at 1.00 this costs nothing.",
  "在不压缩黑白的前提下提亮或压暗中间调。1.00 为原始值。三项都为 1.00 时没有任何开销。"},
+{"%s: %d of its files are made for the Wii U (Cemu) and were left out - they close the game with the Switch's files. Look for the mod's Switch version.",
+ "%s：其中 %d 个文件是为 Wii U（Cemu）制作的，已被排除——与 Switch 的文件一起会让游戏关闭。请寻找该模组的 Switch 版本。"},
+{"This mod is made for the Wii U (Cemu: a content folder or rules.txt). Its files don't work with the Switch's game files; look for the mod's Switch version, with a romfs folder.",
+ "此模组是为 Wii U（Cemu：content 文件夹或 rules.txt）制作的。它的文件无法用于 Switch 的游戏文件；请寻找带 romfs 文件夹的 Switch 版本。"},

@@ -1261,3 +1261,7 @@
  "어두운 부분과 밝은 부분의 차이입니다. 1.00이 원본 값이며, 높이면 그림자는 깊어지고 밝은 부분은 더 밝아집니다."},
 {"Lifts or lowers the midtones without clipping black and white. 1.00 is the game's own. With all three at 1.00 this costs nothing.",
  "검은색과 흰색을 잘라내지 않고 중간 톤을 올리거나 내립니다. 1.00이 원본 값입니다. 세 값이 모두 1.00이면 부하가 없습니다."},
+{"%s: %d of its files are made for the Wii U (Cemu) and were left out - they close the game with the Switch's files. Look for the mod's Switch version.",
+ "%s: 파일 %d개가 Wii U(Cemu)용이라 제외했습니다. Switch 파일과 함께 쓰면 게임이 종료됩니다. 모드의 Switch 버전을 찾아 주세요."},
+{"This mod is made for the Wii U (Cemu: a content folder or rules.txt). Its files don't work with the Switch's game files; look for the mod's Switch version, with a romfs folder.",
+ "이 모드는 Wii U(Cemu)용입니다(content 폴더 또는 rules.txt). Switch 게임 파일에서는 작동하지 않습니다. romfs 폴더가 있는 Switch 버전을 찾아 주세요."},

@@ -3,9 +3,59 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
+#include <stdint.h>
 
 bool mods_module_file(const char *f) {
     return !strncmp(f, "subsdk", 6) && f[6] >= '1' && f[6] <= '9' && !f[7];
+}
+
+static inline uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+static inline uint32_t le32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+
+// The file's first bytes (up to cap), Yaz0 undone: only the stream's start is decoded (a header is all that's needed)
+static inline size_t file_head(const char *host, uint8_t *out, size_t cap) {
+    uint8_t raw[1024];
+    FILE *f = fopen(host, "rb");
+    if (!f) return 0;
+    size_t n = fread(raw, 1, sizeof raw, f);
+    fclose(f);
+    if (n < 16 || memcmp(raw, "Yaz0", 4)) {
+        if (n > cap) n = cap;
+        memcpy(out, raw, n);
+        return n;
+    }
+    size_t o = 0, i = 16;
+    while (o < cap && i < n) {
+        uint8_t flags = raw[i++];
+        for (int b = 7; b >= 0 && o < cap && i < n; b--) {
+            if (flags >> b & 1) { out[o++] = raw[i++]; continue; }
+            if (i + 1 >= n) return o;
+            uint32_t dist = ((raw[i] & 0xF) << 8 | raw[i + 1]) + 1, len = raw[i] >> 4;
+            i += 2;
+            if (!len) {
+                if (i >= n) return o;
+                len = raw[i++] + 0x12;
+            } else len += 2;
+            if (dist > o) return o;  // (not a valid stream)
+            for (uint32_t k = 0; k < len && o < cap; k++, o++) out[o] = out[o - dist];
+        }
+    }
+    return o;
+}
+
+bool mods_wiiu_file(const char *rel, const uint8_t *h, size_t n) {
+    size_t l = strlen(rel);
+    if (l > 12 && (!strcasecmp(rel + l - 12, ".Tex1.sbfres") || !strcasecmp(rel + l - 12, ".Tex2.sbfres"))) return true;
+    if (n >= 8 && !memcmp(h, "SARC", 4)) return h[6] == 0xFE && h[7] == 0xFF;  // (BOM: the Switch's FF FE)
+    if (n >= 10 && !memcmp(h, "FRES", 4)) return memcmp(h + 4, "    ", 4) && h[8] == 0xFE && h[9] == 0xFF;
+    if (n >= 4 && h[0] == 'B' && h[1] == 'Y' && h[2] == 0 && h[3] >= 1 && h[3] <= 4) return true;  // (BYML: the Switch's "YB")
+    if (n >= 10 && (!memcmp(h, "MsgStdBn", 8) || !memcmp(h, "MsgPrjBn", 8))) return h[8] == 0xFE && h[9] == 0xFF;
+    if (n >= 6 && h[0] == 'F' && (!memcmp(h, "FSTM", 4) || !memcmp(h, "FWAV", 4) || !memcmp(h, "FSTP", 4)))
+        return h[4] == 0xFE && h[5] == 0xFF;
+    if (n >= 4 && !memcmp(h, "Gfx2", 4)) return true;  // (a Wii U texture)
+    if (n >= 8 && !memcmp(h, "RSTB", 4)) return le32(h + 4) > 0x100000 && be32(h + 4) <= 0x100000;  // (its table's count)
+    return false;
 }
 
 #ifdef __ANDROID__
@@ -128,6 +178,24 @@ static int cur;
 
 void mods_select_dlc(bool dlc) { cur = dlc ? 1 : 0; }
 
+// ---- files made for the Wii U (Cemu's mods: most of GameBanana's and Nexus's BOTW mods). The Wii U's game files are
+// big-endian and its textures a format of their own (Model/*.Tex1/Tex2.sbfres, the Switch's being *.Tex.sbfres); served
+// in place of the Switch's they close the game when it loads them (an outfit: when it is put on), so they're left out.
+static int wiiu_count[MODS_MAX];  // (per mod, by its place in the last mods_scan)
+static char wiiu_name[MODS_MAX][96];
+
+static bool wiiu_host(const char *rel, const char *host) {
+    uint8_t h[64];
+    size_t n = file_head(host, h, sizeof h);
+    return mods_wiiu_file(rel, h, n);
+}
+
+int mods_wiiu_files(const char *name) {
+    for (int i = 0; i < MODS_MAX; i++)
+        if (wiiu_count[i] && !strcmp(wiiu_name[i], name)) return wiiu_count[i];
+    return 0;
+}
+
 static void walk(const char *root, const char *rel, int rank) {
     char dirp[1200];
     snprintf(dirp, sizeof dirp, "%s/%s", root, rel);
@@ -142,6 +210,10 @@ static void walk(const char *root, const char *rel, int rank) {
         struct stat sb;
         if (stat(h2, &sb)) continue;
         if (S_ISDIR(sb.st_mode)) { walk(root, r2, rank); continue; }
+        if (rank < MODS_MAX && wiiu_host(r2, h2)) {
+            if (wiiu_count[rank]++ < 5) LOG("[mods] %s: made for the Wii U, left out\n", r2);
+            continue;
+        }
         if (nfiles == capfiles) { capfiles = capfiles ? capfiles * 2 : 64; files = realloc(files, sizeof *files * capfiles); }
         files[nfiles++] = (ModFile){strdup(r2), strdup(h2), rank};
     }
@@ -161,7 +233,9 @@ void mods_scan(void) {
     }
     ModInfo m[MODS_MAX];
     int n = mods_list(m, MODS_MAX);
+    memset(wiiu_count, 0, sizeof wiiu_count);
     for (int i = 0; i < n; i++) {
+        snprintf(wiiu_name[i], sizeof wiiu_name[i], "%s", m[i].name);
         if (!m[i].on) { LOG("[mods] %s: off\n", m[i].name); continue; }
         // (a folder named for the DLC's title is a mod of the DLC's own files - Map/MainField's units, its packs -
         // which go into the DLC's image, not over the game's files of the same paths. Relics of the Past ships one
@@ -173,6 +247,7 @@ void mods_scan(void) {
         snprintf(root, sizeof root, "%s/romfs", base);
         walk(root, "", i);
         LOG("[mods] %s: %d files%s\n", m[i].name, nfiles - before, cur ? " (the DLC's)" : "");
+        if (wiiu_count[i]) LOG("[mods] %s: %d files made for the Wii U (Cemu) left out\n", m[i].name, wiiu_count[i]);
     }
     for (cur = 0; cur < 2; cur++) qsort(files, nfiles, sizeof *files, by_rel);
     cur = was;
@@ -252,5 +327,6 @@ int mods_file_count(void) { return 0; }
 void mods_select_dlc(bool dlc) { (void)dlc; }
 bool mods_file(int i, const char **path, const char **host) { (void)i, (void)path, (void)host; return false; }
 const char *mods_note(const char *name, char *buf, size_t cap) { (void)name; if (cap) buf[0] = 0; return buf; }
+int mods_wiiu_files(const char *name) { (void)name; return 0; }
 bool mods_base(const char *name, char *out, size_t cap) { (void)name, (void)out, (void)cap; return false; }
 #endif

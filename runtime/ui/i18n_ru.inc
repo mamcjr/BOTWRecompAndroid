@@ -1261,3 +1261,7 @@
  "Разница между тёмным и светлым. 1,00 — оригинальное значение; больше — глубже тени и ярче светлые участки."},
 {"Lifts or lowers the midtones without clipping black and white. 1.00 is the game's own. With all three at 1.00 this costs nothing.",
  "Поднимает или опускает средние тона, не обрезая чёрный и белый. 1,00 — оригинальное значение. Когда все три равны 1,00, это ничего не стоит."},
+{"%s: %d of its files are made for the Wii U (Cemu) and were left out - they close the game with the Switch's files. Look for the mod's Switch version.",
+ "%s: %d файлов мода сделаны для Wii U (Cemu) и не используются — с файлами Switch они закрывают игру. Найдите версию мода для Switch."},
+{"This mod is made for the Wii U (Cemu: a content folder or rules.txt). Its files don't work with the Switch's game files; look for the mod's Switch version, with a romfs folder.",
+ "Этот мод сделан для Wii U (Cemu: папка content или rules.txt). Его файлы не работают с файлами игры для Switch; найдите версию мода для Switch с папкой romfs."},

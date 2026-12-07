@@ -1261,3 +1261,7 @@
  "Het verschil tussen donker en licht. 1,00 is de oorspronkelijke waarde; hoger maakt schaduwen dieper en lichten helderder."},
 {"Lifts or lowers the midtones without clipping black and white. 1.00 is the game's own. With all three at 1.00 this costs nothing.",
  "Tilt de middentonen op of verlaagt ze zonder zwart en wit af te kappen. 1,00 is de oorspronkelijke waarde. Met alle drie op 1,00 kost het niets."},
+{"%s: %d of its files are made for the Wii U (Cemu) and were left out - they close the game with the Switch's files. Look for the mod's Switch version.",
+ "%s: %d van de bestanden zijn voor de Wii U (Cemu) en zijn weggelaten - ze sluiten het spel met de Switch-bestanden. Zoek de Switch-versie van de mod."},
+{"This mod is made for the Wii U (Cemu: a content folder or rules.txt). Its files don't work with the Switch's game files; look for the mod's Switch version, with a romfs folder.",
+ "Deze mod is voor de Wii U (Cemu: een content-map of rules.txt). De bestanden werken niet met de spelbestanden van de Switch; zoek de Switch-versie van de mod, met een romfs-map."},

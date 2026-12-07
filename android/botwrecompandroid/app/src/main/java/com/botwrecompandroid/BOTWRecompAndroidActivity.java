@@ -1869,6 +1869,17 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         return null;
     }
 
+    // A Cemu (Wii U) mod: content/ or aoc/ (the Wii U's game and DLC files) or a graphic pack's rules.txt, in dir or a
+    // few levels below it
+    private boolean cemuMod(Uri tree, Doc dir, int depth) {
+        List<Doc> kids = children(tree, dir.id);
+        Doc c = named(kids, "content"), a = named(kids, "aoc"), r = named(kids, "rules.txt");
+        if ((c != null && c.dir) || (a != null && a.dir) || (r != null && !r.dir)) return true;
+        if (depth >= 3) return false;
+        for (Doc k : kids) if (k.dir && cemuMod(tree, k, depth + 1)) return true;
+        return false;
+    }
+
     private void copyDocs(Uri tree, Doc dir, File to) throws IOException {
         if (!to.isDirectory() && !to.mkdirs()) throw new IOException("Could not create " + to.getName());
         for (Doc k : children(tree, dir.id)) {
@@ -1897,7 +1908,9 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             }
             Doc mod = modFolder(tree, root, 0);
             if (mod == null) {
-                nativeModImportDone("0|No romfs or exefs folder in the selected folder.");
+                nativeModImportDone(cemuMod(tree, root, 0)
+                        ? "0|This mod is made for the Wii U (Cemu: a content folder or rules.txt). Its files don't work with the Switch's game files; look for the mod's Switch version, with a romfs folder."
+                        : "0|No romfs or exefs folder in the selected folder.");
                 return;
             }
             String name = mod.name == null ? "mod" : mod.name.replaceAll("[^A-Za-z0-9 ._()\\-]", "_").trim();

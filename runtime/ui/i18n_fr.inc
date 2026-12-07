@@ -1261,3 +1261,7 @@
  "L'écart entre les sombres et les clairs. 1,00 est la valeur d'origine ; plus creuse les ombres et éclaircit les lumières."},
 {"Lifts or lowers the midtones without clipping black and white. 1.00 is the game's own. With all three at 1.00 this costs nothing.",
  "Relève ou abaisse les tons moyens sans écraser le noir ni le blanc. 1,00 est la valeur d'origine. Avec les trois à 1,00, cela ne coûte rien."},
+{"%s: %d of its files are made for the Wii U (Cemu) and were left out - they close the game with the Switch's files. Look for the mod's Switch version.",
+ "%s : %d de ses fichiers sont faits pour la Wii U (Cemu) et ont été écartés : ils ferment le jeu avec les fichiers de la Switch. Cherchez la version Switch du mod."},
+{"This mod is made for the Wii U (Cemu: a content folder or rules.txt). Its files don't work with the Switch's game files; look for the mod's Switch version, with a romfs folder.",
+ "Ce mod est fait pour la Wii U (Cemu : un dossier content ou rules.txt). Ses fichiers ne marchent pas avec les fichiers du jeu Switch ; cherchez la version Switch du mod, avec un dossier romfs."},
