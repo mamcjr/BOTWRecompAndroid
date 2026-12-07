@@ -134,6 +134,7 @@ typedef struct {
     char coop_name[24];
     char coop_room[24];
     char coop_addr[128];
+    char mods_order[1024];  // game mods' order, the top one first (runtime/mods.c: folder names, separated by '|'); it wins ties
     char mods_code[512];  // game mods whose own modules (exefs/subsdkN) are loaded (runtime/mods.c; the same way)
 } Settings;
 
