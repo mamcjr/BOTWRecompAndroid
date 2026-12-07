@@ -63,6 +63,7 @@ bool mods_wiiu_file(const char *rel, const uint8_t *h, size_t n) {
 #include <dirent.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #include "hle.h"
 #include "settings.h"
@@ -125,7 +126,7 @@ static bool has_dir(const char *base, const char *sub) {
 bool mods_base(const char *name, char *out, size_t cap) {
     snprintf(out, cap, "mods/%s", name);
     char p[1200];
-    if (has_dir(out, "romfs") || has_dir(out, "exefs")) return true;
+    if (has_dir(out, "romfs") || has_dir(out, "exefs") || has_dir(out, "bnp")) return true;
     snprintf(p, sizeof p, "mods/%s.link", name);
     FILE *f = fopen(p, "rb");
     if (!f) return false;
@@ -155,6 +156,7 @@ int mods_list(ModInfo *out, int max) {
         out[n].on = !in_list(g_settings.mods_off, name);  // (by the mod's name: a .link's file name stayed on for good - #167, #190)
         out[n].modules = has_modules(base);
         out[n].code = out[n].modules && in_list(g_settings.mods_code, name);
+        out[n].bnp = bnp_is_mod(base);
         n++;
     }
     closedir(d);
@@ -196,6 +198,35 @@ int mods_wiiu_files(const char *name) {
     return 0;
 }
 
+// ---- BCML mods (.bnp): the merged files (runtime/bnp.h), built before each image's scan
+#define BNP_GAME_DIR "mods/.bnp-game"
+#define BNP_DLC_DIR "mods/.bnp-dlc"
+static bool bnp_failed[2];  // (the game's image, the DLC's)
+static char bnp_err[2][300];
+
+static void bnp_line(const char *s) { LOG("%s\n", s); }
+
+void mods_bnp_prepare(bool dlc, BnpRead read, void *ud, const char *game_id) {
+    ModInfo m[MODS_MAX];
+    static char bases[MODS_MAX][1024];
+    const char *dirs[MODS_MAX];
+    int n = mods_list(m, MODS_MAX), k = 0;
+    for (int i = 0; i < n; i++)
+        if (m[i].on && m[i].bnp && mods_base(m[i].name, bases[k], sizeof bases[k])) dirs[k] = bases[k], k++;
+    bnp_log = bnp_line;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    char why[300] = "";
+    bool ok = bnp_merge(dirs, k, dlc, read, ud, game_id, dlc ? BNP_DLC_DIR : BNP_GAME_DIR, why, sizeof why);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    bnp_failed[dlc] = !ok;
+    snprintf(bnp_err[dlc], sizeof bnp_err[dlc], "%s", ok ? "" : why);
+    if (k) LOG("[mods] %d BCML mod(s)%s: %s (%.1f s)%s%s\n", k, dlc ? " (the DLC's files)" : "", ok ? "ready" : "NOT merged",
+               (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9, ok ? "" : ": ", ok ? "" : why);
+}
+
+const char *mods_bnp_error(void) { return bnp_err[0][0] ? bnp_err[0] : bnp_err[1]; }
+
 static void walk(const char *root, const char *rel, int rank) {
     char dirp[1200];
     snprintf(dirp, sizeof dirp, "%s/%s", root, rel);
@@ -210,7 +241,7 @@ static void walk(const char *root, const char *rel, int rank) {
         struct stat sb;
         if (stat(h2, &sb)) continue;
         if (S_ISDIR(sb.st_mode)) { walk(root, r2, rank); continue; }
-        if (rank < MODS_MAX && wiiu_host(r2, h2)) {
+        if (rank >= 0 && rank < MODS_MAX && wiiu_host(r2, h2)) {
             if (wiiu_count[rank]++ < 5) LOG("[mods] %s: made for the Wii U, left out\n", r2);
             continue;
         }
@@ -234,9 +265,16 @@ void mods_scan(void) {
     ModInfo m[MODS_MAX];
     int n = mods_list(m, MODS_MAX);
     memset(wiiu_count, 0, sizeof wiiu_count);
+    // the .bnp mods' merged files first (rank -1: before every mod's own copy - their partial packs above all)
+    for (cur = 0; cur < 2; cur++) {
+        int before = nfiles;
+        walk(cur ? BNP_DLC_DIR "/romfs" : BNP_GAME_DIR "/romfs", "", -1);
+        if (nfiles > before) LOG("[mods] BCML mods: %d merged files%s\n", nfiles - before, cur ? " (the DLC's)" : "");
+    }
     for (int i = 0; i < n; i++) {
         snprintf(wiiu_name[i], sizeof wiiu_name[i], "%s", m[i].name);
         if (!m[i].on) { LOG("[mods] %s: off\n", m[i].name); continue; }
+        if (m[i].bnp && bnp_failed[0]) { LOG("[mods] %s: left out (BCML mods not merged: %s)\n", m[i].name, bnp_err[0]); continue; }
         // (a folder named for the DLC's title is a mod of the DLC's own files - Map/MainField's units, its packs -
         // which go into the DLC's image, not over the game's files of the same paths. Relics of the Past ships one
         // beside the game's, issue #65)
@@ -247,6 +285,14 @@ void mods_scan(void) {
         snprintf(root, sizeof root, "%s/romfs", base);
         walk(root, "", i);
         LOG("[mods] %s: %d files%s\n", m[i].name, nfiles - before, cur ? " (the DLC's)" : "");
+        if (m[i].bnp && !bnp_failed[1]) {  // (a .bnp's DLC files: dlc/romfs)
+            int was_cur = cur, b2;
+            cur = 1, b2 = nfiles;
+            snprintf(root, sizeof root, "%s/dlc/romfs", base);
+            walk(root, "", i);
+            if (nfiles > b2) LOG("[mods] %s: %d files (the DLC's)\n", m[i].name, nfiles - b2);
+            cur = was_cur;
+        }
         if (wiiu_count[i]) LOG("[mods] %s: %d files made for the Wii U (Cemu) left out\n", m[i].name, wiiu_count[i]);
     }
     for (cur = 0; cur < 2; cur++) qsort(files, nfiles, sizeof *files, by_rel);
@@ -329,4 +375,6 @@ bool mods_file(int i, const char **path, const char **host) { (void)i, (void)pat
 const char *mods_note(const char *name, char *buf, size_t cap) { (void)name; if (cap) buf[0] = 0; return buf; }
 int mods_wiiu_files(const char *name) { (void)name; return 0; }
 bool mods_base(const char *name, char *out, size_t cap) { (void)name, (void)out, (void)cap; return false; }
+void mods_bnp_prepare(bool dlc, BnpRead read, void *ud, const char *game_id) { (void)dlc, (void)read, (void)ud, (void)game_id; }
+const char *mods_bnp_error(void) { return ""; }
 #endif

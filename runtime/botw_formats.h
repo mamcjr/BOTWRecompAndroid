@@ -34,6 +34,8 @@ uint8_t *yaz0_decompress(const uint8_t *src, size_t n, size_t *out_n);
 // Wraps data as Yaz0 WITHOUT compressing it (flag byte 0xFF + 8 literals per group: the same layout runtime/services/fs.c
 // serves for a mod's uncompressed files; size 16 + n + ceil(n/8)). The game reads it like any Yaz0.
 uint8_t *yaz0_store(const uint8_t *src, size_t n, size_t *out_n);
+// Compresses data as Yaz0 (greedy LZ77, 4 KiB window): for files written to storage, about a third of yaz0_store's size.
+uint8_t *yaz0_compress(const uint8_t *src, size_t n, size_t *out_n);
 
 // ------------------------------------------------------------------ SARC
 typedef struct {
@@ -162,6 +164,8 @@ bool byml_hash_set_int(BymlNode *hash, const char *key, int64_t v);
 bool byml_hash_set_float(BymlNode *hash, const char *key, float v);
 bool byml_hash_set_bool(BymlNode *hash, const char *key, bool v);
 bool byml_hash_remove(BymlNode *hash, const char *key);
+// Sets key to *val (moved: *val is left a null node), replacing what it held.
+bool byml_hash_put(BymlNode *hash, const char *key, BymlNode *val);
 // Inserts `item` (moved: *item is cleared) into an array at index idx (idx == n appends).
 bool byml_arr_insert(BymlNode *arr, int idx, BymlNode *item);
 bool byml_arr_remove(BymlNode *arr, int idx);
@@ -184,6 +188,8 @@ bool rstb_get(const Rstb *t, const char *name, uint32_t *size);   // the name ta
 // Sets the size of name: the name table entry if it has one, else the crc entry (a crc shared with another name is
 // overwritten: use the name table for such names, adding to it is not supported), else a new crc entry in order.
 bool rstb_set(Rstb *t, const char *name, uint32_t size);
+// Takes name's entry out of the table (the game then sizes that file's resource itself). False: it had none.
+bool rstb_remove(Rstb *t, const char *name);
 
 #ifdef __cplusplus
 }
