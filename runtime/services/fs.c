@@ -472,6 +472,13 @@ static void rom_index(int fd) {
     // the menu's Mods page (runtime/mods.c: mods/<mod>/romfs, Android). The file-meta table is patched (in a copy) to
     // point them at data appended past the end of the image; reads there go to host files.
     if (!R->dlc) coop_overlay_prepare(fd);
+    {   // BCML mods (.bnp): their files merged with this image's own (runtime/mods.h mods_bnp_prepare), before the scan
+        char game_id[64];
+        snprintf(game_id, sizeof game_id, "v%d-%d-%llu", rt_game_version(), rom_nfiles, (unsigned long long)img_size(fd));
+        rom_index_fd = fd;
+        mods_bnp_prepare(R->dlc, coop_rom_read, NULL, game_id);
+        rom_index_fd = -1;
+    }
     mods_scan();
     mods_select_dlc(R->dlc);  // (the DLC's image: the mods of its title)
     for (int i = 0; i < rom_nfiles; i++) {

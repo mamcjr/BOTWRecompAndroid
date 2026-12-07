@@ -140,6 +140,61 @@ uint8_t *yaz0_store(const uint8_t *src, size_t n, size_t *out_n) {
     return out;
 }
 
+// Greedy LZ77 over a 4 KiB window (matches 3..273 bytes), hash chains of 3-byte prefixes, 64 links tried per position.
+uint8_t *yaz0_compress(const uint8_t *src, size_t n, size_t *out_n) {
+    if (n > YAZ0_MAX_OUT) return NULL;
+    enum { WIN = 0x1000, MAXM = 0x111, HBITS = 15, TRIES = 64 };
+    size_t cap = 16 + n + (n + 7) / 8 + 16;  // (the worst case: every byte a literal)
+    uint8_t *out = malloc(cap);
+    int32_t *head = malloc(sizeof *head << HBITS), *prev = malloc(sizeof *prev * WIN);
+    if (!out || !head || !prev) return free(out), free(head), free(prev), NULL;
+    for (size_t i = 0; i < (size_t)1 << HBITS; i++) head[i] = -1;
+    memset(out, 0, 16);
+    memcpy(out, "Yaz0", 4);
+    out[4] = (uint8_t)(n >> 24), out[5] = (uint8_t)(n >> 16), out[6] = (uint8_t)(n >> 8), out[7] = (uint8_t)n;
+    size_t o = 16, i = 0, flag_at = 0;
+    int bit = 8;
+#define YH(p) ((uint32_t)((src[p] << 16 | src[(p) + 1] << 8 | src[(p) + 2]) * 2654435761u) >> (32 - HBITS))
+#define YINSERT(p) do { if ((p) + 2 < n) { uint32_t h_ = YH(p); prev[(p) % WIN] = head[h_]; head[h_] = (int32_t)(p); } } while (0)
+    while (i < n) {
+        if (bit == 8) flag_at = o, out[o++] = 0, bit = 0;
+        size_t best = 0, dist = 0;
+        if (i + 2 < n) {
+            size_t lim = n - i < MAXM ? n - i : MAXM;
+            int32_t c = head[YH(i)];
+            for (int t = 0; c >= 0 && t < TRIES && i - (size_t)c <= WIN; t++) {
+                size_t l = 0;
+                while (l < lim && src[c + l] == src[i + l]) l++;
+                if (l > best) { best = l, dist = i - (size_t)c; if (l == lim) break; }
+                int32_t nx = prev[c % WIN];
+                if (nx >= c) break;  // (a slot reused by a newer position)
+                c = nx;
+            }
+        }
+        if (best >= 3) {
+            size_t d = dist - 1;
+            if (best >= 0x12) {
+                out[o++] = (uint8_t)(d >> 8), out[o++] = (uint8_t)d, out[o++] = (uint8_t)(best - 0x12);
+            } else {
+                out[o++] = (uint8_t)((best - 2) << 4 | d >> 8), out[o++] = (uint8_t)d;
+            }
+            for (size_t k = 0; k < best; k++) YINSERT(i + k);
+            i += best;
+        } else {
+            out[flag_at] |= (uint8_t)(0x80 >> bit);
+            out[o++] = src[i];
+            YINSERT(i);
+            i++;
+        }
+        bit++;
+    }
+#undef YH
+#undef YINSERT
+    free(head), free(prev);
+    *out_n = o;
+    return out;
+}
+
 // ------------------------------------------------------------------ SARC
 static uint32_t sarc_hash(const char *name, uint32_t mul) {
     uint32_t h = 0;
@@ -1012,6 +1067,14 @@ bool byml_hash_set_bool(BymlNode *h, const char *key, bool v) {
     n->type = BYML_BOOL, n->v.b = v;
     return true;
 }
+bool byml_hash_put(BymlNode *h, const char *key, BymlNode *val) {
+    BymlNode *n = byml_hash_slot(h, key);
+    if (!n) return false;
+    *n = *val;
+    memset(val, 0, sizeof *val);
+    val->type = BYML_NULL;
+    return true;
+}
 bool byml_hash_remove(BymlNode *h, const char *key) {
     if (!h || h->type != BYML_HASH) return false;
     for (int i = 0; i < h->v.hash.n; i++) {
@@ -1317,5 +1380,20 @@ bool rstb_set(Rstb *t, const char *name, uint32_t size) {
     memmove(&t->crc[i + 1], &t->crc[i], sizeof *t->crc * (t->ncrc - i));
     t->crc[i].crc = crc, t->crc[i].size = size;
     t->ncrc++;
+    return true;
+}
+
+bool rstb_remove(Rstb *t, const char *name) {
+    RstbNameEntry *ne = rstb_find_name(t, name);
+    if (ne) {
+        uint32_t k = (uint32_t)(ne - t->names);
+        memmove(&t->names[k], &t->names[k + 1], sizeof *t->names * (t->nname - k - 1));
+        t->nname--;
+        return true;
+    }
+    uint32_t crc = botw_name_hash(name), i = rstb_lower_bound(t, crc);
+    if (i >= t->ncrc || t->crc[i].crc != crc) return false;
+    memmove(&t->crc[i], &t->crc[i + 1], sizeof *t->crc * (t->ncrc - i - 1));
+    t->ncrc--;
     return true;
 }

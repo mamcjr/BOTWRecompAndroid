@@ -14,9 +14,11 @@ typedef struct {
     bool on;
     bool modules;   // it brings modules of its own: exefs/subsdk1-9 (code mods: runtime/codemods.h)
     bool code;      // ...and they're loaded: off unless the player turns them on (mods_code; #602)
+    bool bnp;       // a BCML mod (.bnp) unpacked (runtime/bnp.h): merged with the game's files at the game's start
 } ModInfo;
 
-// The mods in mods/ (sorted by name), up to max - a folder with romfs/ or exefs/ (code mods: runtime/codemods.h)
+// The mods in mods/ (sorted by name), up to max - a folder with romfs/ or exefs/ (code mods: runtime/codemods.h), or bnp/
+// (a .bnp, runtime/bnp.h)
 int mods_list(ModInfo *out, int max);
 // A mod's folder (mods/<name>, or where its .link points)
 bool mods_base(const char *name, char *out, size_t cap);
@@ -49,3 +51,10 @@ const char *mods_note(const char *name, char *buf, size_t cap);
 #include <stdint.h>
 bool mods_wiiu_file(const char *rel, const uint8_t *head, size_t n);
 int mods_wiiu_files(const char *name);
+// BCML mods (.bnp, runtime/bnp.h): before mods_scan, the merged files of the ones that are on are built for the image
+// being indexed (dlc: the DLC's; read: its files; game_id: names the game's files) into mods/.bnp-game or .bnp-dlc,
+// which mods_scan serves before every mod. When that fails the .bnp mods are left out (their packs are partial: they
+// crash the game as they are) and mods_bnp_error says why ("" when nothing failed at the last start).
+#include "bnp.h"
+void mods_bnp_prepare(bool dlc, BnpRead read, void *ud, const char *game_id);
+const char *mods_bnp_error(void);

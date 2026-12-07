@@ -82,13 +82,15 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     private static native String nativeImageLoose(int fd);
     private static native void nativeDriverPicked(String name);
     private static native void nativeModImportDone(String message);
+    // A .bnp (BCML mod) unpacked into dir (runtime/bnp.h bnp_unpack): "" done, else why not (English, for the menu)
+    private static native String nativeBnpUnpack(String bnp, String dir);
     private static native void nativeLogFolderPicked(String name);
 
     private static native String nativeSaveDir();  // (this version's save_0, absolute)
     private static native void nativeSaveDone(int result, String detail);
     private static final int REQ_GAME = 0x4c41, REQ_DRIVER = 0x4c42, REQ_MOD = 0x4c46, REQ_LOG = 0x4c47,
             REQ_DRIVER_RECOVER = 0x4c48, REQ_SAVE_IN = 0x4c49, REQ_SAVE_OUT = 0x4c4a, REQ_SAVE_IN_TREE = 0x4c4c,
-            REQ_DLC = 0x4c4d, REQ_LSFG = 0x4c4e;
+            REQ_DLC = 0x4c4d, REQ_LSFG = 0x4c4e, REQ_BNP = 0x4c50;
     private static native void nativeLsfgImported(int result, String detail);  // (0 imported, 1 cancelled, 2 failed)
     private native String nativeBuildDlc(String[] paths, long[] sizes);
     private static native void nativeDlcDone(int result, String detail);
@@ -433,6 +435,12 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             Uri tree = result == Activity.RESULT_OK && data != null ? data.getData() : null;
             if (tree == null) nativeModImportDone("2|");
             else new Thread(() -> importMod(tree), "mod-import").start();
+            return;
+        }
+        if (req == REQ_BNP) {
+            Uri f = result == Activity.RESULT_OK && data != null ? data.getData() : null;
+            if (f == null) nativeModImportDone("2|");
+            else new Thread(() -> importBnpFile(f), "bnp-import").start();
             return;
         }
         if (req == REQ_DRIVER) {
@@ -1855,6 +1863,80 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         });
     }
 
+    // A BCML mod (.bnp, Switch): the file picked (ACTION_OPEN_DOCUMENT), copied in and unpacked into <dir>/<its name>/
+    // (runtime/bnp.c: romfs/, bnp/logs...; merged with the game's files at the game's start). Answers as importMod.
+    public static void importBnp(String dir) {
+        modInPlace = false;
+        modsDir = dir;
+        self.runOnUiThread(() -> {
+            try {
+                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("*/*");  // (.bnp has no MIME type of its own)
+                self.startActivityForResult(i, REQ_BNP);
+            } catch (Exception e) {
+                nativeModImportDone("0|" + e.getMessage());
+            }
+        });
+    }
+
+    private void importBnpFile(Uri f) {
+        String name = null;
+        try (Cursor c = getContentResolver().query(f, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) name = c.getString(0);
+        } catch (Exception ignored) {
+        }
+        try (InputStream in = getContentResolver().openInputStream(f)) {
+            if (in == null) throw new IOException("Could not open the file.");
+            importBnpStream(in, name);
+        } catch (Exception e) {
+            Log.e(TAG, "bnp import", e);
+            nativeModImportDone("0|" + e.getMessage());
+        }
+    }
+
+    // the .bnp's bytes: copied beside the mods, unpacked into a staging folder, moved into place
+    private void importBnpStream(InputStream in, String fileName) throws IOException {
+        String name = fileName == null ? "mod" : fileName;
+        if (name.toLowerCase().endsWith(".bnp")) name = name.substring(0, name.length() - 4);
+        name = name.replaceAll("[^A-Za-z0-9 ._()\\-]", "_").trim();
+        if (name.isEmpty() || name.startsWith(".")) name = "mod";
+        if (name.length() > 80) name = name.substring(0, 80);
+        File mods = new File(modsDir != null ? modsDir : new File(getExternalFilesDir(null), "mods").getPath());
+        if (!mods.isDirectory() && !mods.mkdirs()) throw new IOException("Could not create the mods folder.");
+        File file = new File(mods, ".import-" + name + ".bnp"), stage = new File(mods, ".import-" + name);
+        try {
+            copyNoClose(in, file);
+            deleteTree(stage);
+            String why = nativeBnpUnpack(file.getPath(), stage.getPath());
+            if (why != null && !why.isEmpty()) {
+                nativeModImportDone("0|" + why);
+                return;
+            }
+            new File(mods, name + ".link").delete();  // (one noted before: the unpacked copy from now on)
+            File dst = new File(mods, name);
+            deleteTree(dst);
+            if (!stage.renameTo(dst)) throw new IOException("Could not move the mod into place.");
+            nativeModImportDone("1|" + name);
+        } finally {
+            file.delete();
+            deleteTree(stage);
+        }
+    }
+
+    // a .bnp in dir or a level below it (a folder picked that holds one instead of romfs/)
+    private Doc bnpIn(Uri tree, Doc dir, int depth) {
+        for (Doc k : children(tree, dir.id))
+            if (!k.dir && k.name != null && k.name.toLowerCase().endsWith(".bnp")) return k;
+        if (depth >= 1) return null;
+        for (Doc k : children(tree, dir.id)) {
+            if (!k.dir) continue;
+            Doc b = bnpIn(tree, k, depth + 1);
+            if (b != null) return b;
+        }
+        return null;
+    }
+
     // the folder holding romfs/ or exefs/ (code mods: runtime/codemods.h): dir itself or one below it (3 levels at most)
     private Doc modFolder(Uri tree, Doc dir, int depth) {
         List<Doc> kids = children(tree, dir.id);
@@ -1907,6 +1989,14 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
                 if (c != null && c.moveToFirst()) root.name = c.getString(0);
             }
             Doc mod = modFolder(tree, root, 0);
+            Doc bnp = mod == null ? bnpIn(tree, root, 0) : null;
+            if (bnp != null) {  // (a BCML mod's .bnp in the folder)
+                try (InputStream in = getContentResolver().openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, bnp.id))) {
+                    if (in == null) throw new IOException("Could not open " + bnp.name);
+                    importBnpStream(in, bnp.name);
+                }
+                return;
+            }
             if (mod == null) {
                 nativeModImportDone(cemuMod(tree, root, 0)
                         ? "0|This mod is made for the Wii U (Cemu: a content folder or rules.txt). Its files don't work with the Switch's game files; look for the mod's Switch version, with a romfs folder."
