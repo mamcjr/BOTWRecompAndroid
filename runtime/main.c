@@ -36,25 +36,25 @@ static bool can_read_txt(const char *p) {
     return ch != EOF;
 }
 
-static void get_saved_path_file(char *out, size_t sz) {
+static void build_sidecar_path(char *out, size_t sz, const char *filename) {
     if (!out || sz == 0) return;
     if (g_cheat_path[0]) {
         const char *slash = strrchr(g_cheat_path, '/');
-        if (slash && (size_t)(slash - g_cheat_path) + 16 < sz) {
+        if (slash && (size_t)(slash - g_cheat_path) + strlen(filename) + 2 < sz) {
             size_t dir_len = (size_t)(slash - g_cheat_path);
             memcpy(out, g_cheat_path, dir_len);
             out[dir_len] = '\0';
-            snprintf(out + dir_len, sz - dir_len, "/cheat_path.txt");
+            snprintf(out + dir_len, sz - dir_len, "/%s", filename);
             return;
         }
     }
-    snprintf(out, sz, "/data/user/0/com.botwrecomp.android/files/cheats/cheat_path.txt");
+    snprintf(out, sz, "/data/user/0/com.botwrecomp.android/files/cheats/%s", filename);
 }
 
 static void save_cheat_path(const char *path) {
     if (!path || !*path) return;
     char store[1200];
-    get_saved_path_file(store, sizeof store);
+    build_sidecar_path(store, sizeof store, "cheat_path.txt");
     FILE *f = fopen(store, "wb");
     if (!f) return;
     fputs(path, f);
@@ -65,7 +65,7 @@ static void load_saved_cheat_path(void) {
     if (g_cheat_path[0] && can_read_txt(g_cheat_path)) return;
 
     char store[1200];
-    get_saved_path_file(store, sizeof store);
+    build_sidecar_path(store, sizeof store, "cheat_path.txt");
     FILE *f = fopen(store, "rb");
     if (f) {
         char buf[1200] = "";
@@ -85,6 +85,57 @@ static void load_saved_cheat_path(void) {
     if (can_read_txt(fallback)) {
         snprintf(g_cheat_path, sizeof g_cheat_path, "%s", fallback);
     }
+}
+
+static void save_cheat_states(void) {
+    if (!g_cheats_loaded) return;
+    char store[1200];
+    build_sidecar_path(store, sizeof store, "cheat_states.txt");
+    FILE *f = fopen(store, "wb");
+    if (!f) return;
+
+    size_t n = cheat_system_count(&g_cheat_sys);
+    for (size_t i = 0; i < n; i++) {
+        const char *name = cheat_system_get_name(&g_cheat_sys, i);
+        bool en = cheat_system_is_enabled(&g_cheat_sys, i);
+        if (name && *name) {
+            fprintf(f, "%s=%d\n", name, en ? 1 : 0);
+        }
+    }
+    fclose(f);
+}
+
+static void apply_saved_cheat_states(void) {
+    size_t n = cheat_system_count(&g_cheat_sys);
+    for (size_t i = 0; i < n; i++) {
+        cheat_system_set_enabled(&g_cheat_sys, i, false);
+    }
+
+    char store[1200];
+    build_sidecar_path(store, sizeof store, "cheat_states.txt");
+    FILE *f = fopen(store, "rb");
+    if (!f) return;
+
+    char line[512];
+    while (fgets(line, sizeof line, f) != NULL) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+            line[--len] = '\0';
+        }
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char *target_name = line;
+        int state_val = atoi(eq + 1);
+        for (size_t i = 0; i < n; i++) {
+            const char *cname = cheat_system_get_name(&g_cheat_sys, i);
+            if (cname && strcmp(cname, target_name) == 0) {
+                cheat_system_set_enabled(&g_cheat_sys, i, state_val != 0);
+                break;
+            }
+        }
+    }
+    fclose(f);
 }
 
 static void reset_cheat_state(void) {
@@ -107,11 +158,9 @@ static void load_cheats_now(void) {
     cheat_system_reset(&g_cheat_sys);
     cheat_system_init(&g_cheat_sys, (uintptr_t)GUEST_LO);
     if (cheat_system_load_txt(&g_cheat_sys, g_cheat_path)) {
-        for (size_t i = 0; i < cheat_system_count(&g_cheat_sys); i++) {
-            cheat_system_set_enabled(&g_cheat_sys, i, false);
-        }
         g_cheats_loaded = true;
-        snprintf(g_cheat_msg, sizeof g_cheat_msg, "Loaded %zu cheats (all off):\n%s",
+        apply_saved_cheat_states();
+        snprintf(g_cheat_msg, sizeof g_cheat_msg, "Loaded %zu cheats:\n%s",
                  cheat_system_count(&g_cheat_sys), g_cheat_path);
     } else {
         g_cheats_loaded = false;
@@ -171,10 +220,16 @@ bool runtime_cheat_is_enabled(size_t i) {
     return g_cheats_loaded ? cheat_system_is_enabled(&g_cheat_sys, i) : false;
 }
 void runtime_cheat_set_enabled(size_t i, bool en) {
-    if (g_cheats_loaded) cheat_system_set_enabled(&g_cheat_sys, i, en);
+    if (g_cheats_loaded) {
+        cheat_system_set_enabled(&g_cheat_sys, i, en);
+        save_cheat_states();
+    }
 }
 bool runtime_cheat_toggle(size_t i) {
-    return g_cheats_loaded ? cheat_system_toggle(&g_cheat_sys, i) : false;
+    if (!g_cheats_loaded) return false;
+    bool next = cheat_system_toggle(&g_cheat_sys, i);
+    save_cheat_states();
+    return next;
 }
 
 static void run_array(Cpu *c, uint64_t arr, uint64_t size) {
@@ -297,6 +352,7 @@ static void teardown(void) {
     kernel_reset();
     if (!plat_reset_guest(GUEST_LO, GUEST_HI)) FATAL("cannot reset guest memory\n");
     backend_guest_memory_reset();
+    save_cheat_states();
     cheat_system_reset(&g_cheat_sys);
     g_cheats_loaded = false;
     g_nmodules = 0;
