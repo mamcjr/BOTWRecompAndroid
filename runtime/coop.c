@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cheatvm.h"
 #include "coop_net.h"
 #include "cpu.h"
 #include "hle.h"
@@ -1250,6 +1251,7 @@ static void figure_animate(Cpu *c, int f, bool resync) {
 #include "coop_collide.inc"
 #include "coop_evanim.inc"
 #include "coop_tint.inc"
+#include "coop_cheats.inc"
 
 static void net_frame(Cpu *c, uint64_t pinfo, const float p[3]) {
     net_frames++;
@@ -1444,12 +1446,15 @@ void rt_coop_frame(Cpu *c) {
         for (int i = 0; i < FIGURES; i++) fig[i].pid = -1;
         coop_net_init();  // (SAVAGEWIND_COOP_PORT / _PEER; nothing without them)
     }
-    bool on = spawn || coop_net_on();
-    if (!c || (!on && !rt_coop_wanted()) || !code_matches()) return;
+    if (c && !coop_net_on()) cheatvm_frame();  // (cheat files, runtime/cheatvm.c: any game version, solo only; nothing when none is on)
+    bool on = spawn || coop_net_on(), cheats = !coop_net_on() && cheats_any();  // (cheats: coop_cheats.inc, solo only)
+    if (!c || (!on && !cheats && !rt_coop_wanted()) || !code_matches()) return;
     float p[3];
     uint64_t pinfo = player_pos(p);
     bool world = pinfo && !scene_loading(pinfo);
     atomic_store_explicit(&save_loaded, world, memory_order_relaxed);
+    if (cheats && world) cheats_frame(c, pinfo);
+    else cheats_not_in_world();
     if (!on) return;
     if (!world) {  // (loading, or the title screen)
         revive_world_gone(), map_not_in_world(), tags_store(NULL, 0), enemies_not_in_world(), share_not_in_world(), horse_not_in_world();
@@ -1490,4 +1495,5 @@ RT_ON_RESET(coop_reset) {
     beast_reset(), castle_reset(), gyro_reset(), lightning_reset();
     stasisfoe_reset(), flame_reset(), pvp_reset(), entry_reset(), memset(entry_gone_h, 0, sizeof entry_gone_h), sign_reset();
     at_reset(), ragdoll_reset(), stasisfx_reset(), avsnd_reset(), mounts_reset(), evanim_reset(), tint_reset();
+    cheats_not_in_world();
 }

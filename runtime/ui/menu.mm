@@ -39,6 +39,8 @@ void input_reset(void);
 void controls_bindings_draw(float scale);  // controls_ui.mm
 #include "../input_bind.h"
 #include "../paths.h"
+#include "../cheats.h"
+#include "../cheatvm.h"
 int vk_fg_status(const char **why);  // (vulkan/lsfg/lsfg_present.c: frame generation)
 bool framepace_thermal_capped(void);  // hle/framepace.c: the thermal cap holds 60 / 45 fps at 30 now
 const char *vk_fg_dll_path(void);
@@ -904,6 +906,47 @@ static void tab_audio(void) {
     opt_end();
 }
 
+// Cheats (runtime/cheats.h, coop_cheats.inc): 1.9.0 only, in game only, off at every start and in a co-op room
+extern "C" bool coop_net_on(void);
+static void tab_cheats(void) {
+    opt_begin("##cheats", ImGui::GetFontSize() / 34);
+    opt_page("Cheats", "Change the game's rules while you play. They turn off when the app closes.", "Experimental");
+    if (coop_net_on()) ui::notice("Cheats are off while you are in a co-op room.");
+    static const char *const sections[] = {"Link", "Enemies", "Items", "World"};  // (in this order; cheats.h's table)
+    for (const char *sec : sections) {
+        bool header = false;
+        for (int i = 0; i < CHEAT_COUNT; i++) {
+            const RtCheatInfo *ci = rt_cheat_info(i);
+            if (!ci || strcmp(ci->section, sec) || !rt_cheat_available(i)) continue;
+            if (!header) opt_section(sec), header = true;
+            bool v = rt_cheat_on(i);
+            if (opt_toggle(ci->name, &v, false, ci->help)) rt_cheat_set(i, v);
+        }
+    }
+    // The cheat file of this game build (runtime/cheatvm.c): its entries as they are named in it (tr() leaves what it
+    // doesn't know as it is). A name twice in a file gets a row of its own (the id: its place).
+    opt_section("Cheat file");
+    if (!cheatvm_loaded()) {
+        char d[1500], more[1300];
+        snprintf(more, sizeof more, tr("Folder: %s"), cheatvm_folder());
+        snprintf(d, sizeof d, "%s ", tr("Put a cheat file named after the game's build ID in the cheats folder."));
+        size_t n = strlen(d);
+        n += (size_t)snprintf(d + n, sizeof d - n, "%s ", more);
+        snprintf(d + n, sizeof d - n, tr("File name: %s.txt"), cheatvm_build_id());
+        opt_info("No cheat file for this game version", NULL, d);
+    }
+    for (int i = 0; i < cheatvm_count(); i++) {
+        const char *why = "";
+        bool usable = cheatvm_usable(i, &why), v = cheatvm_on(i);
+        char d[200] = "";
+        if (!usable) snprintf(d, sizeof d, tr("Can't run: %s"), why), opt_disable_next();
+        ImGui::PushID(i);
+        if (opt_toggle(cheatvm_name(i), &v, false, d)) cheatvm_set(i, v);
+        ImGui::PopID();
+    }
+    opt_end();
+}
+
 // Quit: back to the start screen (in game: the game reboots to it) or out to the desktop. Each asks first (progress
 // since the last save is lost); B / Esc or Cancel backs out.
 extern "C" void rt_request_reboot(int kind);  // runtime/main.c (RT_REBOOT_TITLE = 2: the start screen)
@@ -1181,6 +1224,7 @@ static void settings_page(int id, float scale, bool in_game, void (*prelaunch)(f
     case 1: tab_audio(); break;
     case 8: tab_about(); break;
     case 9: tab_quit(scale, in_game); break;
+    case 12: tab_cheats(); break;
 #ifdef __ANDROID__
     case 10: mods_tab_draw(scale); break;  // (ui/mods_tab.mm)
     case 11: coop_menu_draw(scale, in_game); break;  // (ui/coop_menu.mm: co-op, 1.9.0 only)
@@ -1200,14 +1244,16 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
     int ntabs = 0;
     if (prelaunch) tabs[ntabs++] = {"Prelaunch", -1, true};
     // ids (test hooks: LARECOMP_MENU_TAB) as in LAS Recomp, whose game-specific tabs (2-7) are gone
-    static const char *names[] = {"Video", "Audio", "", "", "", "", "", "", "Controls", "Quit", "Mods", "Multiplayer"};
+    static const char *names[] = {"Video", "Audio", "", "", "", "", "", "", "Controls", "Quit", "Mods", "Multiplayer",
+                                  "Cheats"};
 #ifdef __ANDROID__
-    static const int order[] = {0, 1, 8, 10, 11, 9};  // Video, Audio, Controls, Mods (runtime/mods.c), Multiplayer, Quit
+    static const int order[] = {0, 1, 8, 10, 11, 12, 9};  // Video, Audio, Controls, Mods (runtime/mods.c), Multiplayer, Cheats, Quit
 #else
-    static const int order[] = {8, 0, 1, 9};  // Controls, Video, Audio, Quit
+    static const int order[] = {8, 0, 1, 12, 9};  // Controls, Video, Audio, Cheats, Quit
 #endif
     for (int i : order)  // (Quit: in game only - the start screen has its own QUIT)
         if (i != 9 || !prelaunch) {
+            if (i == 12 && (prelaunch || !in_game || !(rt_cheats_available() || cheatvm_loaded()))) continue;  // (cheats: in game; the built-in ones 1.9.0 only, a cheat file any version)
 #ifdef __ANDROID__
             if (i == 11 && !coop_menu_available()) continue;  // (co-op: 1.9.0 only)
 #endif
@@ -1299,7 +1345,7 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
             const char *nm = tr(t.id == -1 ? "Files" : t.name);
             // (the approved Sheikah icon before the name: Files, Video, Audio, Controls - touch -, Mods, Multiplayer, Quit)
             SheikahIcon ti = t.id == -1 ? S_FILES : t.id == 0 ? S_VIDEO : t.id == 1 ? S_AUDIO : t.id == 8 ? S_TOUCH
-                           : t.id == 10 ? S_MODS : t.id == 11 ? S_MULTIPLAYER : t.id == 9 ? S_EXIT : S_NONE;
+                           : t.id == 10 ? S_MODS : t.id == 11 ? S_MULTIPLAYER : t.id == 12 ? S_SETTINGS : t.id == 9 ? S_EXIT : S_NONE;
             float iw = ti != S_NONE ? (32 + 10) * k : 0;
             float tw = text_size(F_TAB, nm).x + 40 * k + iw;
             ImVec2 a = ImGui::GetCursorScreenPos(), b(a.x + tw, a.y + tab_h);
