@@ -646,6 +646,24 @@ static const char *builtin_src(const char *name, int *stage) {
                "  o = vec4(aw > 1.0 / 65536.0 ? min(mx, max(mn, ac / aw)) : fC, alpha);\n"
                "}\n";
     }
+    // Video > Color (exec.c post_process, the last pass): saturation (Rec.709 luma weights, on the gamma-encoded
+    // values), contrast around 0.5, brightness as a midtone gamma pow(c, 1 / brightness). a = (saturation, contrast,
+    // 1 / brightness). Alpha untouched.
+    if (!strcmp(name, "color.frag")) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D ps0;\n"
+               "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "void main() {\n"
+               "  vec4 c = texelFetch(ps0, ivec2(gl_FragCoord.xy), 0);\n"
+               "  float l = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));\n"
+               "  vec3 x = mix(vec3(l), c.rgb, pc.a.x);\n"
+               "  x = (x - 0.5) * pc.a.y + 0.5;\n"
+               "  x = pow(clamp(x, 0.0, 1.0), vec3(pc.a.z));\n"
+               "  o = vec4(x, c.a);\n"
+               "}\n";
+    }
     // Snapdragon Game Super Resolution 1 (sgsr/v1/include/glsl/sgsr1_shader_mobile_edge_direction.frag of
     // github.com/SnapdragonStudios/snapdragon-gsr: Copyright (c) 2025, Qualcomm Innovation Center, Inc. All rights
     // reserved. SPDX-License-Identifier: BSD-3-Clause), its default mode (RGBA, luma from green, no edge direction):

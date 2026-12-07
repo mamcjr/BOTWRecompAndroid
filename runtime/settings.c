@@ -33,6 +33,7 @@ Settings g_settings = {
     .aspect = ASPECT_UNLOCKED,
     .center_world_map = false,
     .fullscreen = false,
+    .color_saturation = 1.0f, .color_contrast = 1.0f, .color_brightness = 1.0f,
     .volume = 1.0f,
     .music_volume = 100,
     .effects_volume = 100,
@@ -238,6 +239,9 @@ void settings_reset_defaults(void) {
     g_settings.upscaler = d->upscaler;
     g_settings.out_lines = d->out_lines;
     g_settings.antialias = d->antialias;
+    g_settings.color_saturation = d->color_saturation;
+    g_settings.color_contrast = d->color_contrast;
+    g_settings.color_brightness = d->color_brightness;
     g_settings.shadows = d->shadows;
     g_settings.volume = d->volume;
     g_settings.music_volume = d->music_volume;
@@ -298,6 +302,9 @@ void settings_load(void) {
         if (!strcmp(key, "aspect")) g_settings.aspect = !strcmp(val, "original") ? ASPECT_ORIGINAL : ASPECT_UNLOCKED;
         else if (!strcmp(key, "center_world_map")) g_settings.center_world_map = atoi(val) != 0, LOG("[settings] center_world_map = '%s' read\n", val);
         else if (!strcmp(key, "fullscreen")) g_settings.fullscreen = atoi(val) != 0;
+        else if (!strcmp(key, "color_saturation")) g_settings.color_saturation = (float)atof(val);
+        else if (!strcmp(key, "color_contrast")) g_settings.color_contrast = (float)atof(val);
+        else if (!strcmp(key, "color_brightness")) g_settings.color_brightness = (float)atof(val);
         else if (!strcmp(key, "volume")) g_settings.volume = (float)atof(val);
         else if (!strcmp(key, "music_volume")) g_settings.music_volume = atoi(val);
         else if (!strcmp(key, "effects_volume")) g_settings.effects_volume = atoi(val);
@@ -432,6 +439,10 @@ void settings_load(void) {
         g_settings.pad_gyro_axes_rev = g_settings.pad_gyro_axes ? 1 : PAD_GYRO_AXES_REV;
     if (!tip_key) g_settings.menu_tip_seen = true;  // (a settings file from before the note: not a first launch)
     if (!aspect_key) g_settings.aspect_asked = true;  // (likewise: the aspect ratio was chosen already)
+#define CLAMPF(v, lo, hi) ((v) != (v) ? 1.0f : (v) < (lo) ? (lo) : (v) > (hi) ? (hi) : (v))
+    g_settings.color_saturation = CLAMPF(g_settings.color_saturation, 0.5f, 1.5f);
+    g_settings.color_contrast = CLAMPF(g_settings.color_contrast, 0.8f, 1.3f);
+    g_settings.color_brightness = CLAMPF(g_settings.color_brightness, 0.8f, 1.2f);
     if (g_settings.volume < 0) g_settings.volume = 0;
     if (g_settings.volume > 2) g_settings.volume = 2;
     g_settings.music_volume = g_settings.music_volume < 0 ? 0 : g_settings.music_volume > 100 ? 100 : g_settings.music_volume;
@@ -514,6 +525,7 @@ static void settings_save_locked(void) {
                                    g_settings.upscaler == UPSCALE_SGSR1 ? "sgsr1" : "bilinear");
     if (g_settings.out_lines > 0) fprintf(f, "output = %d\n", g_settings.out_lines);
     else fprintf(f, "output = %s\n", g_settings.out_lines == OUT_AUTO ? "auto" : "screen");
+    fprintf(f, "color_saturation = %.2f\ncolor_contrast = %.2f\ncolor_brightness = %.2f\n", g_settings.color_saturation, g_settings.color_contrast, g_settings.color_brightness);
     fprintf(f, "antialias = %s\n", g_settings.antialias == AA_SMAA ? "smaa" : g_settings.antialias == AA_FXAA ? "fxaa" : "off");
     fprintf(f, "shadows = %d\n", g_settings.shadows ? 1 : 0);
     if (g_settings.res_mode == RES_DYNAMIC) fprintf(f, "resolution = dynamic\n");
