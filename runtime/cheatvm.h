@@ -32,6 +32,20 @@ bool cheatvm_any_on(void);                                  // the VM has someth
 const char *cheatvm_folder(void);                           // where the file goes: <data root>/cheats
 const char *cheatvm_build_id(void);                         // the file's name without ".txt": 16 lower-case hex digits
 const char *cheatvm_file(void);                             // the file that was loaded ("" if none)
+// A file made for another version of the game, moved to this one (runtime/cheatreloc.h): which version ("1.6.0"; "" when
+// the file is this build's own), and how each entry fared: 0 as written, 1 moved (its main addresses found by the code
+// around them), 2 moved, and it also reaches things through pointers - the offsets inside those objects aren't checked
+const char *cheatvm_moved_from(void);
+int cheatvm_moved(int i);
+
+// ---- moving a file to another version (runtime/cheatreloc.c; the host test, tools/test_cheatreloc.c)
+// The distinct main offsets the entries address by a fixed number (main + offset), ascending: up to max, the count
+int cheatvm_main_offsets(uint64_t *out, int max);
+typedef struct { uint64_t from, to; bool ok; const char *why; } CheatMove;
+// Rewrites each entry's fixed main addresses by `moves` (ascending by from). An entry stays usable only when every one
+// was moved; it is unusable, with the reason, when one wasn't, when it names a fixed heap or absolute address (those
+// can't be matched between versions), or when nothing in it can be checked against the new version.
+void cheatvm_relocate(const CheatMove *moves, int n);
 
 // ---- the game's thread
 void cheatvm_frame(void);                                   // one tick of every cheat that is on

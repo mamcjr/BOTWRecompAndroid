@@ -951,11 +951,16 @@ static void tab_cheats(void) {
         snprintf(d + n, sizeof d - n, tr("File name: %s.txt"), cheatvm_build_id());
         opt_info("No cheat file for this game version", NULL, d);
     }
+    if (cheatvm_moved_from()[0])  // (a file made for another version: runtime/cheatreloc.h)
+        opt_info("Cheat file moved from another game version", cheatvm_moved_from(),
+                 "The code around each address was compared with that version's: a cheat runs only where it is the same "
+                 "code. The others are off, with the reason. Addresses on the heap can't be moved.");
     for (int i = 0; i < cheatvm_count(); i++) {
         const char *why = "";
         bool usable = cheatvm_usable(i, &why), v = cheatvm_on(i);
         char d[200] = "";
         if (!usable) snprintf(d, sizeof d, tr("Can't run: %s"), why), opt_disable_next();
+        else if (cheatvm_moved(i) == 2) snprintf(d, sizeof d, "%s", tr("Moved: the offsets inside objects it reaches through pointers were not checked."));
         ImGui::PushID(i);
         if (opt_toggle(cheatvm_name(i), &v, false, d)) cheatvm_set(i, v);
         ImGui::PopID();

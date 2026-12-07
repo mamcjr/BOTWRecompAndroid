@@ -61,6 +61,7 @@ extern int g_game_version;
 extern uint8_t g_main_build_id[8];  // main's build id, first 8 bytes (cheat files are named after it: runtime/cheatvm.c)
 // The version for a main build id (its NSO header's bytes 0x40-0x47; 0: unknown) - runtime/gamebuild.c too
 int game_version_of_build(const uint8_t id[8]);
+bool game_build_id_of_version(int version, uint8_t id[8]);  // (the table the line above reads; runtime/cheatvm.c)
 typedef struct Module {
     const char *name;
     uint64_t base, size;
