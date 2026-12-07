@@ -37,6 +37,8 @@ import android.os.PowerManager;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
 
 import org.libsdl.app.SDLActivity;
 
@@ -57,6 +59,131 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     private static final String TAG = "BOTWRecompAndroid";
     private static String bootState;
     private static native void nativeMemoryPressure(int level, long available, long total, long threshold, boolean low, int pss);
+
+    // ---- Controllers SDL has no gamepad mapping for (#370; runtime/hle/input.c input_raw_pad_*). Android lists them as a
+    // gamepad or joystick and sends their buttons and axes in its standard layout (KEYCODE_BUTTON_*, AXIS_*), so those events
+    // are read here and handed to the runtime, which makes a virtual gamepad of each. A device SDL has as a gamepad is left
+    // to SDL: the runtime says which (nativePadAttach, asked again every few seconds).
+    private static native int nativePadAttach(int deviceId, int vendor, int product, String name);
+    private static native void nativePadDetach(int deviceId);
+    private static native boolean nativePadKey(int deviceId, int keyCode, boolean down);
+    private static native void nativePadAxes(int deviceId, float lx, float ly, float rx, float ry, float lt, float rt, float hx, float hy);
+
+    private static final class RawPad {
+        boolean candidate;   // looks like a controller (fixed for the device)
+        boolean on;          // the runtime reads it from these events now
+        long asked;          // when nativePadAttach was last asked (uptime ms)
+        // the axes it has: left stick, right stick, triggers, hat (-1: none); trigger ranges
+        int lx = -1, ly = -1, rx = -1, ry = -1, lt = -1, rt = -1, hx = -1, hy = -1;
+        float ltMin, ltMax = 1, rtMin, rtMax = 1;
+    }
+    private final android.util.SparseArray<RawPad> rawPads = new android.util.SparseArray<>();
+    private static final int RAW_RECHECK_MS = 3000;
+
+    private static boolean hasAxis(android.view.InputDevice d, int axis) {
+        return d.getMotionRange(axis, android.view.InputDevice.SOURCE_JOYSTICK) != null;
+    }
+
+    // What the device is: a real (not virtual) gamepad or joystick with a stick, or with the A and B buttons - not a
+    // phone's sensor that registers one button (#477)
+    private static RawPad rawLayout(android.view.InputDevice d) {
+        RawPad p = new RawPad();
+        int src = d.getSources();
+        boolean pad = (src & android.view.InputDevice.SOURCE_GAMEPAD) == android.view.InputDevice.SOURCE_GAMEPAD
+                || (src & android.view.InputDevice.SOURCE_JOYSTICK) == android.view.InputDevice.SOURCE_JOYSTICK;
+        boolean stick = hasAxis(d, android.view.MotionEvent.AXIS_X) && hasAxis(d, android.view.MotionEvent.AXIS_Y);
+        boolean[] ab = d.hasKeys(KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B);
+        p.candidate = pad && !d.isVirtual() && (stick || (ab[0] && ab[1]));
+        if (!p.candidate) return p;
+        if (stick) { p.lx = android.view.MotionEvent.AXIS_X; p.ly = android.view.MotionEvent.AXIS_Y; }
+        // right stick: Z / RZ (Xbox, PlayStation and most pads on Android), else RX / RY
+        boolean zrz = hasAxis(d, android.view.MotionEvent.AXIS_Z) && hasAxis(d, android.view.MotionEvent.AXIS_RZ);
+        boolean rxry = hasAxis(d, android.view.MotionEvent.AXIS_RX) && hasAxis(d, android.view.MotionEvent.AXIS_RY);
+        if (zrz) { p.rx = android.view.MotionEvent.AXIS_Z; p.ry = android.view.MotionEvent.AXIS_RZ; }
+        else if (rxry) { p.rx = android.view.MotionEvent.AXIS_RX; p.ry = android.view.MotionEvent.AXIS_RY; }
+        // triggers: LTRIGGER / RTRIGGER, else BRAKE / GAS, else (the right stick on Z / RZ) RX / RY
+        if (hasAxis(d, android.view.MotionEvent.AXIS_LTRIGGER) && hasAxis(d, android.view.MotionEvent.AXIS_RTRIGGER)) {
+            p.lt = android.view.MotionEvent.AXIS_LTRIGGER; p.rt = android.view.MotionEvent.AXIS_RTRIGGER;
+        } else if (hasAxis(d, android.view.MotionEvent.AXIS_BRAKE) && hasAxis(d, android.view.MotionEvent.AXIS_GAS)) {
+            p.lt = android.view.MotionEvent.AXIS_BRAKE; p.rt = android.view.MotionEvent.AXIS_GAS;
+        } else if (zrz && rxry) {
+            p.lt = android.view.MotionEvent.AXIS_RX; p.rt = android.view.MotionEvent.AXIS_RY;
+        }
+        if (p.lt >= 0) {
+            android.view.InputDevice.MotionRange a = d.getMotionRange(p.lt, android.view.InputDevice.SOURCE_JOYSTICK);
+            android.view.InputDevice.MotionRange b = d.getMotionRange(p.rt, android.view.InputDevice.SOURCE_JOYSTICK);
+            p.ltMin = a.getMin(); p.ltMax = a.getMax(); p.rtMin = b.getMin(); p.rtMax = b.getMax();
+        }
+        if (hasAxis(d, android.view.MotionEvent.AXIS_HAT_X) && hasAxis(d, android.view.MotionEvent.AXIS_HAT_Y)) {
+            p.hx = android.view.MotionEvent.AXIS_HAT_X; p.hy = android.view.MotionEvent.AXIS_HAT_Y;
+        }
+        return p;
+    }
+
+    // The device's entry when the runtime reads it from the events here, else null
+    private RawPad rawPad(android.view.InputDevice d) {
+        if (d == null) return null;
+        int id = d.getId();
+        RawPad p = rawPads.get(id);
+        if (p == null) {
+            p = rawLayout(d);
+            rawPads.put(id, p);
+        }
+        if (!p.candidate) return null;
+        long now = android.os.SystemClock.uptimeMillis();
+        if (p.asked == 0 || now - p.asked >= RAW_RECHECK_MS) {
+            p.asked = now;
+            boolean was = p.on;
+            p.on = nativePadAttach(id, d.getVendorId(), d.getProductId(), d.getName()) != 0;
+            if (was != p.on) Log.i(TAG, "controller " + id + " (" + d.getName() + "): " + (p.on ? "read from Android's input events" : "left to SDL"));
+        }
+        return p.on ? p : null;
+    }
+
+    private static float rawAxis(MotionEvent e, int axis) { return axis < 0 ? 0 : e.getAxisValue(axis); }
+    private static float rawTrigger(MotionEvent e, int axis, float min, float max) {
+        if (axis < 0 || max <= min) return 0;
+        return Math.max(0, Math.min(1, (e.getAxisValue(axis) - min) / (max - min)));
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent e) {
+        int src = e.getSource();
+        if ((src & (android.view.InputDevice.SOURCE_GAMEPAD | android.view.InputDevice.SOURCE_JOYSTICK | android.view.InputDevice.SOURCE_DPAD)) != 0
+                && e.getDevice() != null && !SDLActivity.mBrokenLibraries) {
+            RawPad p = rawPad(e.getDevice());
+            if (p != null) {
+                if (e.getRepeatCount() > 0) return nativePadKey(e.getDeviceId(), e.getKeyCode(), true) || super.dispatchKeyEvent(e);
+                if (nativePadKey(e.getDeviceId(), e.getKeyCode(), e.getAction() == KeyEvent.ACTION_DOWN)) return true;
+            }
+        }
+        return super.dispatchKeyEvent(e);
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent e) {
+        if ((e.getSource() & android.view.InputDevice.SOURCE_JOYSTICK) == android.view.InputDevice.SOURCE_JOYSTICK
+                && e.getAction() == MotionEvent.ACTION_MOVE && !SDLActivity.mBrokenLibraries) {
+            RawPad p = rawPad(e.getDevice());
+            if (p != null) {
+                nativePadAxes(e.getDeviceId(), rawAxis(e, p.lx), rawAxis(e, p.ly), rawAxis(e, p.rx), rawAxis(e, p.ry),
+                        rawTrigger(e, p.lt, p.ltMin, p.ltMax), rawTrigger(e, p.rt, p.rtMin, p.rtMax), rawAxis(e, p.hx), rawAxis(e, p.hy));
+                return true;
+            }
+        }
+        return super.dispatchGenericMotionEvent(e);
+    }
+
+    // A device that went (its virtual gamepad too) or changed: asked about again
+    private final android.hardware.input.InputManager.InputDeviceListener rawPadListener = new android.hardware.input.InputManager.InputDeviceListener() {
+        @Override public void onInputDeviceAdded(int id) { rawPads.remove(id); }
+        @Override public void onInputDeviceChanged(int id) { rawPads.remove(id); }
+        @Override public void onInputDeviceRemoved(int id) {
+            RawPad p = rawPads.get(id);
+            rawPads.remove(id);
+            if (p != null && p.on) nativePadDetach(id);
+        }
+    };
 
     private final Handler stats = new Handler(Looper.getMainLooper());
     private final Runnable report = new Runnable() {
@@ -161,6 +288,8 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         watchMap = new WatchMapServer(this);
         coopVoiceTest = new CoopVoiceTest(this);
         coopVoiceRoom = new CoopVoiceRoom(this);
+        android.hardware.input.InputManager im = (android.hardware.input.InputManager) getSystemService(Context.INPUT_SERVICE);
+        if (im != null) im.registerInputDeviceListener(rawPadListener, stats);
         if (getIntent() != null && WatchMapServer.ACTION.equals(getIntent().getAction()))
             stats.post(() -> watchMap.showSettings());
     }
@@ -191,6 +320,8 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     protected void onDestroy() {
         gameOn = false;
         GameKeepAlive.stop(this);
+        android.hardware.input.InputManager im = (android.hardware.input.InputManager) getSystemService(Context.INPUT_SERVICE);
+        if (im != null) im.unregisterInputDeviceListener(rawPadListener);
         if (coopVoiceRoom != null) coopVoiceRoom.close();
         if (coopVoiceTest != null) coopVoiceTest.close();
         super.onDestroy();

@@ -202,6 +202,13 @@ extern "C" void controls_bindings_draw(float scale) {
                     "on their own (drift). Off: only the game's own.", "Off"))
             g_settings.stick_deadzone = dz / 100.0f;
     }
+    {   // (hle/input.c: the physical controllers' sticks; the touch stick keeps its own)
+        int adz = (int)roundf(g_settings.stick_anti_deadzone * 100);
+        if (opt_int("Stick anti dead zone", &adz, 0, 30, 1, 0, "%d%%",
+                    "For games that ignore small stick movements: a controller's stick that moves past its dead zone starts "
+                    "at this much of its travel instead of at nothing. Off: the stick reads as it is. Not used by the touch stick.", "Off"))
+            g_settings.stick_anti_deadzone = adz / 100.0f;
+    }
     // in the order a player thinks of them: face buttons, shoulders, Plus / Minus, d-pad, sticks
     static const int order[] = {BIND_A, BIND_B, BIND_X, BIND_Y, BIND_L, BIND_R, BIND_ZL, BIND_ZR, BIND_PLUS,
                                 BIND_MINUS, BIND_UP, BIND_DOWN, BIND_LEFT, BIND_RIGHT, BIND_LSTICK, BIND_RSTICK,
