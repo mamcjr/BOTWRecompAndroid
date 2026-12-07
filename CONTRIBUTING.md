@@ -26,7 +26,8 @@ Open a [GitHub issue](https://github.com/mamcjr/BOTWRecompAndroid/issues). Pleas
 ## Building
 
 Android is the only application target. The plan and phase notes are in [docs/BOTW-PORT.md](docs/BOTW-PORT.md) (Portuguese).
-Build the APK with `cd android/botwrecompandroid && ./gradlew assembleDebug` (Windows: `gradlew.bat assembleDebug`).
+Build the APK with `cd android/botwrecompandroid && ./gradlew assembleStandardDebug` (Windows: `gradlew.bat assembleStandardDebug`;
+`assembleDebug` also builds the `antutu` flavor, the same app under AnTuTu's package name, #684).
 Check your dump with `cd tools && python botw_dump.py`. Build its game library with
 `android/build_gamelib.sh Dump/01007EF00011E000/exefs`.
 

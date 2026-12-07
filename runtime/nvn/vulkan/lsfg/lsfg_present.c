@@ -16,6 +16,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#ifdef __ANDROID__
+#include <SDL3/SDL_system.h>
+#endif
 
 static struct {
     int state;  // 0 not tried, 1 ready (modules loaded), -1 unavailable
@@ -65,8 +68,14 @@ const char *vk_fg_dll_path(void) {
     looked = 1;
     const char *e = getenv("LARECOMP_LSFG_DLL");
     if (e && *e) { snprintf(found, sizeof found, "%s", e); return found; }
-    static const char *const places[] = {
-        "/storage/emulated/0/Android/data/com.botwrecomp.android/files/Lossless.dll",
+    // the app's own files: Android/data/<package>/files, whichever package this build is (the AnTuTu-named one, #684)
+    char own[512] = "";
+#ifdef __ANDROID__
+    const char *ext = SDL_GetAndroidExternalStoragePath();
+    if (ext && *ext) snprintf(own, sizeof own, "%s/Lossless.dll", ext);
+#endif
+    const char *const places[] = {
+        own,
         "/storage/emulated/0/Documents/Emulation/bios/Lossless.dll",
         "/storage/emulated/0/Switch2/Lossless.dll",
         "/storage/emulated/0/LSFG/Lossless.dll",
@@ -76,7 +85,7 @@ const char *vk_fg_dll_path(void) {
     struct stat sb;
     const char *seen = NULL;
     for (size_t i = 0; i < sizeof places / sizeof *places; i++) {
-        if (stat(places[i], &sb) != 0 || sb.st_size <= 0) continue;
+        if (!*places[i] || stat(places[i], &sb) != 0 || sb.st_size <= 0) continue;
         FILE *f = fopen(places[i], "rb");
         if (f) { fclose(f); snprintf(found, sizeof found, "%s", places[i]); return found; }
         if (!seen) seen = places[i];

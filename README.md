@@ -178,6 +178,10 @@ icons read from your game files. The game's menus keep the classic buttons.
 
 1. Download the APK from [Releases](https://github.com/mamcjr/BOTWRecompAndroid/releases) and install it (Android 11+,
    ARM64 and Vulkan). You need your own extracted game folder containing `exefs` and `romfs`.
+   Each release also has a `-antutu` APK: the same app under AnTuTu's package name (`com.antutu.ABenchMark`), since
+   some systems keep a benchmark's GPU clocks higher (45 -> 60 fps on a POCO X8 Pro with HyperOS,
+   [#684](https://github.com/mamcjr/BOTWRecompAndroid/issues/684)). It installs as a separate app, with its own game
+   files, saves and settings, and can't be installed while the real AnTuTu is.
 2. In **Game Files**, choose **Game code**: **Native (experimental)** skips the on-phone code build; **Recompiled**
    builds it once. Under **Game files**, choose **Copy them** or **Use them in place**, then select the extracted folder.
    In-place use asks for Android all-files access; keep that folder where it is. Copying needs roughly 16 GB more
@@ -262,11 +266,19 @@ The app enables Android microphone noise suppression where available. Under **Au
 With the Android SDK / NDK, a phone on adb and your dump in `Dump/`:
 
 ```bash
-cd android/botwrecompandroid && ./gradlew assembleDebug    # the app
+cd android/botwrecompandroid && ./gradlew assembleStandardDebug    # the app
 android/build_gamelib.sh Dump/01007EF00011E000/exefs  # the game code (about an hour)
 android/push_game.sh Dump/01007EF00011E000           # game files and game code onto the phone
 android/run_boot.sh 120                               # start the game, log to android/out/boot.log
 ```
+
+The app has two flavors: `standard` (`com.botwrecomp.android`) and `antutu` (`com.antutu.ABenchMark`, version name
+`-antutu`, #684). The `android/*.sh` scripts take `BOTW_PKG=com.antutu.ABenchMark` for the second one.
+
+**Releases** ship both APKs. `./gradlew assembleRelease` builds both, signed with the key from
+`~/.botwrecompandroid/keystore.properties`: `app/build/outputs/apk/standard/release/app-standard-release.apk` as
+`BOTWRecompAndroid-<version>.apk` and `app/build/outputs/apk/antutu/release/app-antutu-release.apk` as
+`BOTWRecompAndroid-<version>-antutu.apk`. The notes say the `-antutu` one can't be installed next to the real AnTuTu.
 
 ## Support the project
 
