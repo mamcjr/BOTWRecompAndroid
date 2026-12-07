@@ -1291,3 +1291,7 @@
  "압축 파일에 안전하지 않은 이름의 파일이 있습니다."},
 {"The .bnp could not be unpacked.",
  ".bnp의 압축을 풀 수 없습니다."},
+{"GPU clock floor",
+ "GPU 클럭 하한"},
+{"Keeps the GPU's clock up so a frame doesn't cost more GPU time because the clock had dropped while the GPU idled between frames. Auto: only while frames miss their deadline. On: always while the game runs. Off (default): the GPU's own governor - the clock is what heats the phone and drains the battery, so On and Auto cost both. Applies at once. Adreno GPUs with the Turnip driver.",
+ "프레임 사이에 GPU가 쉬는 동안 클럭이 내려가 다음 프레임의 GPU 시간이 늘어나는 것을 막기 위해 GPU 클럭을 높게 유지합니다. 자동: 프레임이 기한을 놓치는 동안에만. 켜짐: 게임이 실행되는 동안 항상. 꺼짐(기본): GPU 자체 제어에 맡깁니다. 클럭은 폰을 뜨겁게 하고 배터리를 소모하는 요인이므로 켜짐과 자동은 둘 다 비용이 듭니다. 즉시 적용됩니다. Turnip 드라이버를 쓰는 Adreno GPU용."},

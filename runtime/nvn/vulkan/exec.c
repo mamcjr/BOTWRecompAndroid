@@ -1126,6 +1126,13 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
             si.pSignalSemaphoreInfos = signal ? &sig[1] : NULL;
         }
     }
+#ifdef __ANDROID__
+    {   // (gpu_floor.c: the clock floor's beat, a command on a kernel context of its own, at most every 8 ms; before the
+        // submission, so the clock is up when its work reaches the GPU)
+        extern void vk_gpu_floor_beat(void);
+        vk_gpu_floor_beat();
+    }
+#endif
     {
         PROF_T0();
         dl_note("submit %llu", (unsigned long long)submit_seq + 1);
