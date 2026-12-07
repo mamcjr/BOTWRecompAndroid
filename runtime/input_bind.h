@@ -39,6 +39,12 @@ int bind_label_family(void);                   // the connected controller's fam
 bool input_pad_usable(uint32_t id);  // id: an SDL_JoystickID
 bool input_pad_present(void);
 uint32_t input_pad_first(void);      // the first usable one's id, 0: none
+// Android controllers SDL has no gamepad mapping for (#370; hle/input.c): the activity's key and motion events become a
+// virtual gamepad each. attach: 1 when the device is read this way (asked again every few seconds), 0 when SDL has it
+int input_raw_pad_attach(int dev, int vendor, int product, const char *name);
+void input_raw_pad_detach(int dev);
+bool input_raw_pad_key(int dev, int keycode, bool down);  // false: not a key of the layout (or no such device)
+void input_raw_pad_axes(int dev, float lx, float ly, float rx, float ry, float lt, float rt, float hx, float hy);
 void bind_reset(int dev);
 bool bind_is_default(int dev);
 bool bind_is_default_slot(int dev, int slot);
