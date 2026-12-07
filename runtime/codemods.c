@@ -255,6 +255,14 @@ void codemods_find(const char *main_path, CodeMods *out) {
             }
         }
     }
+    // mods_list gives the player's order, the top mod first. A module the top mod has wins (above: the first one taken);
+    // patches are applied one after the other, a later one over an earlier one, so the top mod's go last
+    for (int a = 0, b = out->nips - 1; a < b; a++, b--) {
+        char t[sizeof out->ips[0]];
+        memcpy(t, out->ips[a], sizeof t);
+        memcpy(out->ips[a], out->ips[b], sizeof t);
+        memcpy(out->ips[b], t, sizeof t);
+    }
     if (out->nips || out->nmod) out->hash = hash ? hash : 1;
     static uint64_t logged = 1;  // (once per change: the start screen asks every frame)
     uint64_t now = out->hash ^ (nskip ? skip_sig : 0);

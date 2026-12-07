@@ -17,11 +17,15 @@ typedef struct {
     bool bnp;       // a BCML mod (.bnp) unpacked (runtime/bnp.h): merged with the game's files at the game's start
 } ModInfo;
 
-// The mods in mods/ (sorted by name), up to max - a folder with romfs/ or exefs/ (code mods: runtime/codemods.h), or bnp/
+// The mods in mods/ in the player's order (the Mods page's Up/Down: botwrecompandroid.ini mods_order; mods with no place in
+// it yet - new ones - come last, by name), up to max - a folder with romfs/ or exefs/ (code mods: runtime/codemods.h), or bnp/
 // (a .bnp, runtime/bnp.h)
 int mods_list(ModInfo *out, int max);
 // A mod's folder (mods/<name>, or where its .link points)
 bool mods_base(const char *name, char *out, size_t cap);
+// Moves a mod up (delta -1) or down (+1) in that order; false at the end of the list. settings_save after. The top mod
+// wins where two have the same file or the same exefs module, and its patches for main are applied over the lower ones'
+bool mods_move(const char *name, int delta);
 // Turns one on or off (botwrecompandroid.ini: settings_save after)
 void mods_set(const char *name, bool on);
 // Lets a mod's own modules (exefs/subsdkN) load, or not (botwrecompandroid.ini mods_code: settings_save after). Off by
@@ -32,8 +36,8 @@ void mods_set_code(const char *name, bool on);
 bool mods_module_file(const char *file);
 // The game opens its RomFS: the files of the mods that are on, looked up by mods_romfs_override from then on
 void mods_scan(void);
-// Host path of the file replacing RomFS file `path` ("regionUS/USen/message/System.msbt"): the first mod that's on (by
-// name) with that file. False: none.
+// Host path of the file replacing RomFS file `path` ("regionUS/USen/message/System.msbt"): the first mod that's on (the top
+// of the order) with that file. False: none.
 bool mods_romfs_override(const char *path, char *out, size_t cap);
 // The files of the mods that are on, after mods_scan: i from 0 to mods_file_count() - 1, sorted by RomFS path, each
 // path once (the mod mods_romfs_override would take). False: past the end.

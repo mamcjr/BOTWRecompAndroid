@@ -24,6 +24,9 @@
 #include <dirent.h>
 #include <pthread.h>
 
+#include <sys/stat.h>
+
+#include "cheatreloc.h"
 #include "kernel.h"
 #include "paths.h"
 #include "rt.h"
@@ -41,7 +44,8 @@ typedef struct {
     _Atomic bool on;
     bool usable;
     const char *why;          // (static text, or whybuf)
-    char whybuf[96];
+    char whybuf[128];
+    int moved;                // 0 as written, 1 moved, 2 moved with pointer offsets unchecked (cheatvm_moved)
     bool err_logged, pause_logged;
     unsigned logs;
     uint8_t latch[CHEATVM_WORDS / 8];  // (C4 once-only: the word's key mask matched the last time it ran)
@@ -255,6 +259,115 @@ int cheatvm_parse(const char *text, size_t len) {
 }
 
 bool cheatvm_has_master(void) { return g_n && g_c[0].master; }
+
+// ---- moving a file made for another game version (cheatvm.h)
+// What a memory instruction addresses: a fixed number in a region (AK_FIXED), a region plus a register (AK_REG), or
+// a register alone, a pointer the cheat loaded (AK_PTR). hi: the address's high bits are the low 8 or 4 bits of the
+// first word.
+enum { AK_NONE, AK_FIXED, AK_REG, AK_PTR };
+typedef struct { int kind, region, hi; } Access;
+
+static Access access_of(const uint32_t *p) {
+    uint32_t w = p[0];
+    int x;
+    switch (w >> 28) {
+    case 0x0: return (Access){nyb(w, 3) ? AK_REG : AK_FIXED, nyb(w, 2), 8};
+    case 0x1: return (Access){nyb(w, 4) == 1 ? AK_REG : AK_FIXED, nyb(w, 2), 8};
+    case 0x5: x = nyb(w, 4); return (Access){x == 0 ? AK_FIXED : x == 3 ? AK_REG : AK_PTR, nyb(w, 2), 8};
+    case 0x6: return (Access){AK_PTR, -1, 0};
+    case 0xa:
+        x = nyb(w, 5);
+        if (x <= 2) return (Access){AK_PTR, -1, 0};
+        return (Access){x == 4 ? AK_FIXED : AK_REG, nyb(w, 6), 4};
+    case 0xc:
+        if ((w >> 24) != 0xc0) break;
+        x = nyb(w, 5);
+        return x > 3 ? (Access){AK_NONE, -1, 0} : (Access){x == 0 ? AK_FIXED : x == 1 ? AK_REG : AK_PTR, nyb(w, 6), 4};
+    case 0xf:
+        if ((w >> 20) != 0xfff) break;
+        x = nyb(w, 5);
+        return x > 3 ? (Access){AK_NONE, -1, 0} : (Access){x == 0 ? AK_FIXED : x == 1 ? AK_REG : AK_PTR, nyb(w, 6), 4};
+    }
+    return (Access){AK_NONE, -1, 0};
+}
+
+static uint64_t fixed_get(const uint32_t *p, const Access *a) {
+    return ((uint64_t)(p[0] & (a->hi == 8 ? 0xffu : 0xfu)) << 32) | p[1];
+}
+static bool fixed_set(uint32_t *p, const Access *a, uint64_t v) {
+    if (v >> (a->hi == 8 ? 40 : 36)) return false;
+    p[0] = (p[0] & ~(a->hi == 8 ? 0xffu : 0xfu)) | (uint32_t)(v >> 32);
+    p[1] = (uint32_t)v;
+    return true;
+}
+
+static int u64_cmp(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+int cheatvm_main_offsets(uint64_t *out, int max) {
+    int n = 0;
+    for (int i = 0; i < g_n; i++) {
+        const Cheat *c = &g_c[i];
+        for (int pc = 0; pc < c->n;) {
+            const char *why;
+            int len = insn_len(c->code + pc, c->n - pc, &why);
+            if (!len) break;
+            Access a = access_of(c->code + pc);
+            if (a.kind == AK_FIXED && a.region == 0 && n < max) out[n++] = fixed_get(c->code + pc, &a);
+            pc += len;
+        }
+    }
+    qsort(out, (size_t)n, sizeof *out, u64_cmp);
+    int k = 0;
+    for (int i = 0; i < n; i++)
+        if (!k || out[i] != out[k - 1]) out[k++] = out[i];
+    return k;
+}
+
+void cheatvm_relocate(const CheatMove *mv, int nm) {
+    for (int i = 0; i < g_n; i++) {
+        Cheat *c = &g_c[i];
+        if (!c->usable) continue;
+        int mapped = 0, accesses = 0;
+        bool ptr = false;
+        const char *fail = NULL;
+        uint64_t fail_at = 0;
+        for (int pc = 0; pc < c->n && !fail;) {
+            const char *why;
+            int len = insn_len(c->code + pc, c->n - pc, &why);
+            Access a = access_of(c->code + pc);
+            if (a.kind != AK_NONE) accesses++;
+            if (a.kind == AK_PTR || a.kind == AK_REG) ptr = true;
+            if (a.kind == AK_FIXED && (a.region == 1 || a.region == 4)) {
+                fail = a.region == 1 ? "it writes or reads a fixed heap address, which can't be matched between versions"
+                                     : "it uses a fixed absolute address, which can't be matched between versions";
+            } else if (a.kind == AK_FIXED && a.region == 0) {
+                uint64_t off = fixed_get(c->code + pc, &a);
+                int lo = 0, hi = nm;
+                while (lo < hi) {
+                    int mid = (lo + hi) / 2;
+                    if (mv[mid].from < off) lo = mid + 1; else hi = mid;
+                }
+                if (lo == nm || mv[lo].from != off) { fail = "its address wasn't looked for in the other version"; fail_at = off; }
+                else if (!mv[lo].ok) { fail = mv[lo].why && *mv[lo].why ? mv[lo].why : "its address wasn't found in this version"; fail_at = off; }
+                else if (!fixed_set(c->code + pc, &a, mv[lo].to)) { fail = "its new address doesn't fit in the code"; fail_at = off; }
+                else mapped++;
+            }
+            pc += len;
+        }
+        if (!fail && accesses && !mapped) fail = "nothing in it can be checked against this version's code";
+        if (fail) {
+            c->usable = false, c->why = c->whybuf;
+            if (fail_at) snprintf(c->whybuf, sizeof c->whybuf, "main+0x%llx: %s", (unsigned long long)fail_at, fail);
+            else snprintf(c->whybuf, sizeof c->whybuf, "%s", fail);
+            c->moved = 0;
+        } else {
+            c->moved = mapped ? (ptr ? 2 : 1) : 0;
+        }
+    }
+}
 
 // ---- the VM
 typedef struct {
@@ -612,73 +725,223 @@ uint64_t cheatvm_reg(int i, int r) {
 // ---- the runtime's side: which file, and the game's memory
 #ifndef CHEATVM_TEST
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
-static char g_folder[1100], g_file[1400], g_bid[17];
+static char g_folder[1100], g_file[1400], g_bid[17], g_moved_from[16];
 static _Atomic bool g_loaded;
 static void ensure_load(void);
 #define CHEATVM_ENSURE() pthread_once(&g_once, ensure_load)
 
-// The file for this build, found by name as the code mods' .ips are: the hex digits the same, case aside, with the
+// The file for a build, found by name as the code mods' .ips are: the hex digits the same, case aside, with the
 // zeros at the end off (other tools name them with 32 or 64 digits)
-static bool name_matches(const char *file) {
+static bool name_matches(const char *file, const char *bid) {
     size_t l = strlen(file);
     if (l < 5 || file[l - 4] != '.' || tolower((unsigned char)file[l - 3]) != 't' || tolower((unsigned char)file[l - 2]) != 'x' ||
         tolower((unsigned char)file[l - 1]) != 't')
         return false;
     char a[80] = "", b[17];
     snprintf(a, sizeof a, "%.*s", (int)(l - 4), file);
-    snprintf(b, sizeof b, "%s", g_bid);
+    snprintf(b, sizeof b, "%s", bid);
     for (char *s = a; *s; s++) *s = (char)tolower((unsigned char)*s);
     for (size_t n = strlen(a); n && a[n - 1] == '0';) a[--n] = 0;
     for (size_t n = strlen(b); n && b[n - 1] == '0';) b[--n] = 0;
     return *a && !strcmp(a, b);
 }
 
-static void ensure_load(void) {
-    const char *root = rt_data_root();
-    snprintf(g_folder, sizeof g_folder, "%s/cheats", root ? root : ".");
-    for (int i = 0; i < 8; i++) snprintf(g_bid + 2 * i, 3, "%02x", g_main_build_id[i]);
-    bool known = false;
-    for (int i = 0; i < 8; i++) known |= g_main_build_id[i] != 0;
-    if (!known) { g_bid[0] = 0; return; }
-    DIR *d = opendir(g_folder);
-    if (!d) { LOG("[cheatvm] no cheats folder (%s): looks for %s.txt there\n", g_folder, g_bid); return; }
+// The cheat file of a build in `folder`: its path in out, its text (malloc; free) - NULL when there is none or it can't be read
+static char *read_cheat_file(const char *folder, const char *bid, char *out, size_t cap, size_t *len, bool quiet) {
+    DIR *d = opendir(folder);
+    if (!d) { if (!quiet) LOG("[cheatvm] no cheats folder (%s): looks for %s.txt there\n", folder, bid); return NULL; }
     char found[256] = "";
     struct dirent *e;
     while ((e = readdir(d)))
-        if (name_matches(e->d_name) && (!found[0] || strcmp(e->d_name, found) < 0)) snprintf(found, sizeof found, "%s", e->d_name);
+        if (name_matches(e->d_name, bid) && (!found[0] || strcmp(e->d_name, found) < 0)) snprintf(found, sizeof found, "%s", e->d_name);
     closedir(d);
-    if (!found[0]) { LOG("[cheatvm] no %s.txt in %s\n", g_bid, g_folder); return; }
-    snprintf(g_file, sizeof g_file, "%s/%s", g_folder, found);
-    FILE *f = fopen(g_file, "rb");
+    if (!found[0]) { if (!quiet) LOG("[cheatvm] no %s.txt in %s\n", bid, folder); return NULL; }
+    snprintf(out, cap, "%s/%s", folder, found);
+    FILE *f = fopen(out, "rb");
     long sz = 0;
     if (f && !fseek(f, 0, SEEK_END)) sz = ftell(f), fseek(f, 0, SEEK_SET);
     if (!f || sz < 0 || sz > (1 << 20)) {
-        LOG("[cheatvm] %s: %s\n", g_file, f ? "bigger than 1 MB: left out" : "cannot be opened");
+        LOG("[cheatvm] %s: %s\n", out, f ? "bigger than 1 MB: left out" : "cannot be opened");
         if (f) fclose(f);
-        g_file[0] = 0;
-        return;
+        return NULL;
     }
     char *buf = malloc((size_t)sz + 1);
     size_t got = buf ? fread(buf, 1, (size_t)sz, f) : 0;
     fclose(f);
-    if (!buf) { g_file[0] = 0; return; }
-    int n = cheatvm_parse(buf, got);
-    free(buf);
+    if (!buf) return NULL;
+    buf[got] = 0;
+    *len = got;
+    return buf;
+}
+
+// ---- a file made for another game version (runtime/cheatreloc.h). Records live in <cheats>/.reloc/: <build>.sig (what
+// the code around each main offset of a cheat file looks like: made while the file's own version is the one that runs,
+// or from its main on this device) and <this build>-from-<that build>.map (where each offset is in this version, or why
+// it isn't), both tied to a hash of the cheat file, so a changed file is looked up again.
+#define RELOC_NEW_MAIN "extracted/exefs/main"
+
+static void reloc_dir(const char *folder, char *out, size_t cap) {
+    snprintf(out, cap, "%s/.reloc", folder);
+    mkdir(out, 0755);
+}
+
+static bool bid_hex8(const uint8_t *id, char *out) {
+    for (int i = 0; i < 8; i++) snprintf(out + 2 * i, 3, "%02x", id[i]);
+    return true;
+}
+
+// The signatures of `offs` from the main at `main_path`, which must be the build `bid8`; NULL when it isn't there or isn't that build
+static RelocSig *sigs_from_main(const char *main_path, const uint8_t *bid8, const uint64_t *offs, int n) {
+    RelocImage im;
+    if (!reloc_nso_load(main_path, &im)) return NULL;
+    RelocSig *sg = NULL;
+    if (!memcmp(im.build_id, bid8, 8) && (sg = calloc((size_t)(n ? n : 1), sizeof *sg))) {
+        for (int i = 0; i < n; i++) sg[i].off = offs[i];
+        reloc_signatures(&im, sg, n);
+    }
+    reloc_free(&im);
+    return sg;
+}
+
+// A cheat file of this build that is read: its signatures are written down for a later update (the file's version may be
+// gone from the device by then)
+static void record_signatures(const char *text, size_t len) {
+    uint64_t offs[2048];
+    int no = cheatvm_main_offsets(offs, 2048);
+    char dir[1200], path[1300];
+    reloc_dir(g_folder, dir, sizeof dir);
+    snprintf(path, sizeof path, "%s/%s.sig", dir, g_bid);
+    uint64_t hash = reloc_hash(text, len);
+    int ns = 0;
+    RelocSig *have = reloc_sigs_read(path, hash, &ns);
+    bool fresh = have && ns == no;
+    for (int i = 0; fresh && i < no; i++) fresh = have[i].off == offs[i];
+    free(have);
+    if (fresh) return;
+    RelocSig *sg = sigs_from_main(RELOC_NEW_MAIN, g_main_build_id, offs, no);
+    if (!sg) { LOG("[cheatvm] signatures for %s not recorded: main isn't readable\n", g_bid); return; }
+    int ok = 0;
+    for (int i = 0; i < no; i++) ok += sg[i].nsites > 0;
+    reloc_sigs_write(path, hash, sg, no);
+    LOG("[cheatvm] signatures of %d main offsets recorded (%d with code to find them by)\n", no, ok);
+    free(sg);
+}
+
+// This build has no file: one made for another version of the game, moved here. false: none could be.
+static bool move_from_other_version(void) {
+    static const int vers[] = {100, 160, 182, 190};
+    int me = rt_game_version(), order[4], no = 0;
+    for (int i = 0; i < 4; i++)
+        if (vers[i] != me) order[no++] = vers[i];
+    for (int a = 0; a < no; a++)  // (the nearest version first)
+        for (int b = a + 1; b < no; b++)
+            if (abs(order[b] - me) < abs(order[a] - me)) { int t = order[a]; order[a] = order[b], order[b] = t; }
+    for (int vi = 0; vi < no; vi++) {
+        int v = order[vi];
+        uint8_t id8[8];
+        char root[1100], folder[1200], bid[17], path[1400];
+        if (!game_build_id_of_version(v, id8) || !rt_version_root(v, root, sizeof root)) continue;
+        bid_hex8(id8, bid);
+        snprintf(folder, sizeof folder, "%s/cheats", root);
+        size_t len = 0;
+        char *text = read_cheat_file(folder, bid, path, sizeof path, &len, true);
+        if (!text) continue;
+        int n = cheatvm_parse(text, len);
+        uint64_t offs[2048];
+        int no2 = cheatvm_main_offsets(offs, 2048);
+        uint64_t hash = reloc_hash(text, len);
+        char dir[1200], map[1400], sig[1400];
+        reloc_dir(g_folder, dir, sizeof dir);
+        snprintf(map, sizeof map, "%s/%s-from-%s.map", dir, g_bid, bid);
+        int nm = 0;
+        RelocMove *mv = reloc_moves_read(map, hash, &nm);
+        bool good = mv && nm == no2;
+        for (int i = 0; good && i < no2; i++) good = mv[i].from == offs[i];
+        if (!good) {
+            free(mv), mv = NULL;
+            char odir[1200];
+            reloc_dir(folder, odir, sizeof odir);
+            snprintf(sig, sizeof sig, "%s/%s.sig", odir, bid);
+            int ns = 0;
+            RelocSig *sg = reloc_sigs_read(sig, hash, &ns);
+            good = sg && ns == no2;
+            for (int i = 0; good && i < no2; i++) good = sg[i].off == offs[i];
+            if (!good) {
+                free(sg);
+                char oldmain[1300];
+                snprintf(oldmain, sizeof oldmain, "%s/" RELOC_NEW_MAIN, root);  // (the other version's own main)
+                sg = sigs_from_main(oldmain, id8, offs, no2);
+                if (sg) reloc_sigs_write(sig, hash, sg, no2);
+            }
+            if (!sg) { LOG("[cheatvm] %s: neither its main nor recorded signatures are on this device\n", path); free(text); cheatvm_unload(); continue; }
+            RelocImage nw;
+            if (!reloc_nso_load(RELOC_NEW_MAIN, &nw) || memcmp(nw.build_id, g_main_build_id, 8)) {
+                LOG("[cheatvm] this version's main isn't readable: nothing moved\n");
+                if (nw.p) reloc_free(&nw);
+                free(sg), free(text), cheatvm_unload();
+                return false;
+            }
+            mv = calloc((size_t)(no2 ? no2 : 1), sizeof *mv);
+            if (mv) reloc_resolve(&nw, sg, mv, no2), reloc_moves_write(map, hash, mv, no2);
+            reloc_free(&nw);
+            free(sg);
+            if (!mv) { free(text), cheatvm_unload(); return false; }
+        }
+        CheatMove *cm = calloc((size_t)(no2 ? no2 : 1), sizeof *cm);
+        if (!cm) { free(mv), free(text), cheatvm_unload(); return false; }
+        int found = 0;
+        for (int i = 0; i < no2; i++) cm[i] = (CheatMove){mv[i].from, mv[i].to, mv[i].ok, mv[i].why}, found += mv[i].ok;
+        cheatvm_relocate(cm, no2);
+        int usable = 0, moved = 0;
+        for (int i = 0; i < g_n; i++) usable += g_c[i].usable, moved += g_c[i].moved != 0;
+        LOG("[cheatvm] %d entries of %s moved from %s: %d usable (%d of them moved), %d offsets found of %d\n", n, path, bid, usable, moved,
+            found, no2);
+        for (int i = 0; i < g_n; i++)
+            if (!g_c[i].usable) LOG("[cheatvm] %s: unusable here: %s\n", g_c[i].name, g_c[i].why);
+        snprintf(g_file, sizeof g_file, "%s", path);
+        snprintf(g_moved_from, sizeof g_moved_from, "%d.%d.%d", v / 100, v / 10 % 10, v % 10);
+        free(cm), free(mv), free(text);
+        atomic_store(&g_loaded, true);
+        return true;
+    }
+    return false;
+}
+
+static void ensure_load(void) {
+    const char *root = rt_data_root();
+    snprintf(g_folder, sizeof g_folder, "%s/cheats", root ? root : ".");
+    bool known = false;
+    for (int i = 0; i < 8; i++) known |= g_main_build_id[i] != 0;
+    if (!known) { g_bid[0] = 0; return; }
+    bid_hex8(g_main_build_id, g_bid);
+    size_t len = 0;
+    char *buf = read_cheat_file(g_folder, g_bid, g_file, sizeof g_file, &len, false);
+    if (!buf) {
+        g_file[0] = 0;
+        if (!move_from_other_version()) g_file[0] = 0;
+        return;
+    }
+    int n = cheatvm_parse(buf, len);
     LOG("[cheatvm] %d cheats from %s\n", n - cheatvm_has_master(), g_file);
     atomic_store(&g_loaded, true);
+    record_signatures(buf, len);
+    free(buf);
 }
 
 bool cheatvm_loaded(void) { CHEATVM_ENSURE(); return atomic_load(&g_loaded); }
 const char *cheatvm_folder(void) { CHEATVM_ENSURE(); return g_folder; }
 const char *cheatvm_build_id(void) { CHEATVM_ENSURE(); return g_bid; }
 const char *cheatvm_file(void) { CHEATVM_ENSURE(); return g_file; }
+const char *cheatvm_moved_from(void) { CHEATVM_ENSURE(); return g_moved_from; }
 #else
 bool cheatvm_loaded(void) { return g_n > 0; }
+const char *cheatvm_moved_from(void) { return ""; }
 #endif
 
 int cheatvm_count(void) { CHEATVM_ENSURE(); return g_n - (g_n && g_c[0].master); }
 const char *cheatvm_name(int i) { CHEATVM_ENSURE(); return i >= 0 && i < cheatvm_count() ? g_c[pub(i)].name : ""; }
 bool cheatvm_on(int i) { CHEATVM_ENSURE(); return i >= 0 && i < cheatvm_count() && atomic_load(&g_c[pub(i)].on); }
+int cheatvm_moved(int i) { CHEATVM_ENSURE(); return i >= 0 && i < cheatvm_count() ? g_c[pub(i)].moved : 0; }
 bool cheatvm_usable(int i, const char **why) {
     CHEATVM_ENSURE();
     if (i < 0 || i >= cheatvm_count()) { if (why) *why = ""; return false; }

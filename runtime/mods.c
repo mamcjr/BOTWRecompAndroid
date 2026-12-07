@@ -111,7 +111,27 @@ static bool has_modules(const char *base) {
     return any;
 }
 
-static int by_name(const void *a, const void *b) { return strcmp(((const ModInfo *)a)->name, ((const ModInfo *)b)->name); }
+// The player's order (mods_order: names separated by '|', first = on top = wins): a mod's place in it, or a big number
+// for a mod that isn't there (a new one: it goes below the ordered ones, by name - so it never overrides a mod the
+// player already placed)
+static int order_pos(const char *name) {
+    size_t n = strlen(name);
+    int i = 0;
+    for (const char *s = g_settings.mods_order; *s; i++) {
+        const char *e = strchr(s, '|');
+        size_t l = e ? (size_t)(e - s) : strlen(s);
+        if (l == n && !strncmp(s, name, n)) return i;
+        if (!e) break;
+        s = e + 1;
+    }
+    return 1 << 20;
+}
+
+static int by_order(const void *a, const void *b) {
+    const ModInfo *x = a, *y = b;
+    int px = order_pos(x->name), py = order_pos(y->name);
+    return px != py ? (px < py ? -1 : 1) : strcmp(x->name, y->name);
+}
 
 // A mod's folder: mods/<name>, or the folder mods/<name>.link names (a mod used in place - Mods > Import a mod folder
 // with Game Files > Game files: Use them in place; BOTWRecompAndroidActivity.importMod). false: neither is there.
@@ -160,16 +180,36 @@ int mods_list(ModInfo *out, int max) {
         n++;
     }
     closedir(d);
-    qsort(out, n, sizeof *out, by_name);
+    qsort(out, n, sizeof *out, by_order);
     return n;
+}
+
+bool mods_move(const char *name, int delta) {
+    ModInfo m[MODS_MAX];
+    int n = mods_list(m, MODS_MAX), at = -1;
+    for (int i = 0; i < n; i++)
+        if (!strcmp(m[i].name, name)) at = i;
+    int to = at + delta;
+    if (at < 0 || to < 0 || to >= n) return false;
+    ModInfo t = m[at];
+    m[at] = m[to];
+    m[to] = t;
+    char list[sizeof g_settings.mods_order] = "";  // (every mod's place is written down: the list is the whole order)
+    for (int i = 0; i < n; i++) {
+        size_t k = strlen(list);
+        if (k + strlen(m[i].name) + 2 >= sizeof list) break;  // (the ones that don't fit stay below, by name)
+        snprintf(list + k, sizeof list - k, "%s%s", k ? "|" : "", m[i].name);
+    }
+    snprintf(g_settings.mods_order, sizeof g_settings.mods_order, "%s", list);
+    return true;
 }
 
 void mods_set(const char *name, bool on) { list_set(g_settings.mods_off, sizeof g_settings.mods_off, name, !on); }
 
 void mods_set_code(const char *name, bool on) { list_set(g_settings.mods_code, sizeof g_settings.mods_code, name, on); }
 
-// ---- the files of the mods that are on: (path in the RomFS, host path), sorted by path; the first mod wins
-typedef struct { char *rel, *host; int rank; } ModFile;  // (rank: the mod's place by name)
+// ---- the files of the mods that are on: (path in the RomFS, host path), sorted by path; the top mod wins
+typedef struct { char *rel, *host; int rank; } ModFile;  // (rank: the mod's place in the player's order)
 // two lists: the game's image and the DLC's (folders named for the DLC's title, 01007EF00011F001); `cur` picks the one
 // the lookups below use (mods_select_dlc)
 static struct { ModFile *f; int n, cap; } lists[2];
@@ -295,7 +335,7 @@ void mods_scan(void) {
         }
         if (wiiu_count[i]) LOG("[mods] %s: %d files made for the Wii U (Cemu) left out\n", m[i].name, wiiu_count[i]);
     }
-    for (cur = 0; cur < 2; cur++) qsort(files, nfiles, sizeof *files, by_rel);
+    for (cur = 0; cur < 2; cur++) if (nfiles) qsort(files, nfiles, sizeof *files, by_rel);
     cur = was;
 }
 
@@ -366,6 +406,7 @@ const char *mods_note(const char *name, char *buf, size_t cap) {
 #else
 int mods_list(ModInfo *out, int max) { (void)out, (void)max; return 0; }
 void mods_set(const char *name, bool on) { (void)name, (void)on; }
+bool mods_move(const char *name, int delta) { (void)name, (void)delta; return false; }
 void mods_set_code(const char *name, bool on) { (void)name, (void)on; }
 void mods_scan(void) {}
 bool mods_romfs_override(const char *path, char *out, size_t cap) { (void)path, (void)out, (void)cap; return false; }
