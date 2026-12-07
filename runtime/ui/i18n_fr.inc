@@ -1295,3 +1295,7 @@
  "Anti zone morte des sticks"},
 {"For games that ignore small stick movements: a controller's stick that moves past its dead zone starts at this much of its travel instead of at nothing. Off: the stick reads as it is. Not used by the touch stick.",
  "Pour les jeux qui ignorent les petits mouvements du stick : un stick de manette qui dépasse sa zone morte démarre à cette part de sa course au lieu de zéro. Désactivé : le stick est lu tel quel. Sans effet sur le stick tactile."},
+{"GPU clock floor",
+ "Fréquence minimale du GPU"},
+{"Keeps the GPU's clock up so a frame doesn't cost more GPU time because the clock had dropped while the GPU idled between frames. Auto: only while frames miss their deadline. On: always while the game runs. Off (default): the GPU's own governor - the clock is what heats the phone and drains the battery, so On and Auto cost both. Applies at once. Adreno GPUs with the Turnip driver.",
+ "Maintient la fréquence du GPU haute pour qu'une image ne coûte pas plus de temps GPU parce que la fréquence avait baissé pendant que le GPU était inactif entre les images. Auto : seulement quand les images ratent leur échéance. Oui : toujours pendant que le jeu tourne. Non (par défaut) : le régulateur propre du GPU ; la fréquence est ce qui chauffe le téléphone et vide la batterie, donc Oui et Auto coûtent les deux. S'applique immédiatement. GPU Adreno avec le pilote Turnip."},
