@@ -980,8 +980,13 @@ static void create_device(void) {
                                   .queueCount = 1, .pQueuePriorities = &prio};
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f, .queueCreateInfoCount = 1,
                              .pQueueCreateInfos = &qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
+#ifdef __ANDROID__
+    extern void vk_gpu_floor_before(bool turnip), vk_gpu_floor_after(void);  // (gpu_floor.c: Turnip's kernel contexts)
+    vk_gpu_floor_before(driver.driverID == VK_DRIVER_ID_MESA_TURNIP);
+#endif
     VK_CHECK(vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.dev));
 #ifdef __ANDROID__
+    vk_gpu_floor_after();
     volkLoadDevice(g_vk.dev);
     compat_aliases();
     if (g_vk.dyn_vi && !vkCmdSetVertexInputEXT) {
@@ -1702,6 +1707,8 @@ void backend_present(NvnTexture *t);
 static void present_game_half(void) {
     extern void vk_pace_frame(void);
     vk_pace_frame();  // (exec.c: the game's 30 fps mode when frames don't fit 60)
+    extern void vk_gpu_floor_frame(uint64_t frame);  // (gpu_floor.c: the GPU clock floor's policy)
+    vk_gpu_floor_frame(renderer_present_count());
     extern void input_frame(uint64_t frame);
     input_frame(renderer_present_count());
     static long slow_ms = -1;

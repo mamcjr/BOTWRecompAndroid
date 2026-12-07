@@ -163,6 +163,10 @@ static uint64_t submit_seq;  // last submitted
 static uint64_t work_seq;
 static bool game_pending;
 static uint64_t last_submit_ns;  // (begin_pass: LARECOMP_VK_CHUNK_US)
+// LARECOMP_VK_FIRST_PART: the draws recorded since the last present, and whether a submission already went out in this
+// frame (any: the first part is then no longer the one the GPU waits for)
+static unsigned frame_draws;
+static bool frame_part_done;
 #endif
 static pthread_mutex_t seq_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool in_pass;
@@ -1134,6 +1138,13 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
             si.pSignalSemaphoreInfos = signal ? &sig[1] : NULL;
         }
     }
+#ifdef __ANDROID__
+    {   // (gpu_floor.c: the clock floor's beat, a command on a kernel context of its own, at most every 8 ms; before the
+        // submission, so the clock is up when its work reaches the GPU)
+        extern void vk_gpu_floor_beat(void);
+        vk_gpu_floor_beat();
+    }
+#endif
     {
         PROF_T0();
         dl_note("submit %llu", (unsigned long long)submit_seq + 1);
@@ -1158,6 +1169,8 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     seq_submitted(submit_seq);
 #ifdef __ANDROID__
     last_submit_ns = SDL_GetTicksNS();
+    if (wait != VK_NULL_HANDLE || signal != VK_NULL_HANDLE) frame_draws = 0, frame_part_done = false;  // (the present: a new frame)
+    else frame_part_done = true;
     if (game_pending) work_seq = submit_seq;  // (cleared when backend_execute is done: flushes inside it come first)
 #endif
     pthread_mutex_unlock(&seq_lock);
@@ -2754,6 +2767,28 @@ static void begin_pass(void) {
         }
         extern int vk_ab(const char *what);
         long ch = chunk > 0 && AB("chunk") == 1 ? 500 : chunk;
+        {   // LARECOMP_VK_FIRST_PART=<draws> (0 off, the default): the frame's first submission goes out at the first pass
+            // boundary after that many draws. BOTW waits for frame N's GPU before it submits N+1, so how soon the GPU
+            // starts on a frame is set by its first part; Peanuts Native cut its parts to 150 draws (Thor, BOTW field
+            // 47.6 -> 52.7 fps). Only at pass boundaries: a split inside a pass makes Turnip draw the larger parts in GMEM,
+            // and a pass reading its own attachment goes wrong (Peanuts 0e3f5d8f, shrine interiors). Under
+            // LARECOMP_AB=<n>:firstpart it is on (150 if unset) in the odd stretches only.
+            static long first = -1;
+            if (first < 0) {
+                const char *e = getenv("LARECOMP_VK_FIRST_PART");
+                first = e ? atol(e) : 0;
+            }
+            long f = first;
+            int fab = AB("firstpart");
+            if (fab >= 0) f = fab == 1 ? (first > 0 ? first : 150) : 0;
+            if (f > 0 && !frame_part_done && frame_draws >= (unsigned)f && vk_async_on() && !no_chunks_now()) {
+                static int logged;
+                if (!logged++) LOG("[vk] first part: submitted after %u draws (LARECOMP_VK_FIRST_PART=%ld)\n", frame_draws, f);
+                frame_part_done = true;
+                renderer_submit();
+                ch = 0;
+            }
+        }
         if (ch > 0 && vk_async_on() && last_submit_ns && SDL_GetTicksNS() - last_submit_ns > (uint64_t)ch * 1000 && !no_chunks_now())
             renderer_submit();
     }
@@ -10817,8 +10852,8 @@ static void exec_list(uint64_t handle, int depth) {
             }
             break;
         case CMD_DISPATCH: dispatch_compute((uint32_t)r->x[0], (uint32_t)r->x[1], (uint32_t)r->x[2]); break;
-        case CMD_DRAW_ARRAYS: draw(r, false); split_long_pass(); break;
-        case CMD_DRAW_ELEMENTS: draw(r, true); split_long_pass(); break;
+        case CMD_DRAW_ARRAYS: frame_draws++; draw(r, false); split_long_pass(); break;
+        case CMD_DRAW_ELEMENTS: frame_draws++; draw(r, true); split_long_pass(); break;
         case CMD_UPDATE_UNIFORM_BUFFER: {
             uint64_t dst = r->x[0] + r->x[2], sz = r->x[3];
             if (ct_on()) LOG("[ct] ubo-update %llx + %llx size %llx%s\n", (unsigned long long)r->x[0], (unsigned long long)r->x[2],

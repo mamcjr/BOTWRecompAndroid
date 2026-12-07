@@ -27,6 +27,7 @@ extern "C" void coop_draw_overlay(void);
 #include "imgui_impl_vulkan.h"
 extern "C" bool vk_imgui_backend_init(void);  // runtime/nvn/vulkan/imgui_glue.cpp
 extern "C" bool vk_rendering_active(void);    // runtime/nvn/vulkan/rpcompat.c
+extern "C" bool vk_driver_is_turnip(void);   // runtime/nvn/vulkan/device.c (the GPU clock floor row)
 extern "C" bool vk_low_ram(void);                // runtime/nvn/vulkan/exec.c: RAM saving as the app started
 extern "C" bool vk_low_ram_auto(long *total_mb); // (what Automatic picks on this device)
 #endif
@@ -684,6 +685,19 @@ static void tab_display(void) {
                            : "While Android says the phone is too hot (its thermal status, or the heat it expects in the next "
                              "seconds), 30 fps instead of a frame rate that jumps as the clocks drop; the chosen one again "
                              "once it has cooled for 30 seconds.");
+        }
+        if (vk_driver_is_turnip()) {  // (vulkan/gpu_floor.c: KGSL, Turnip on an Adreno only)
+            static const char *fl[] = {"Off", "Auto", "On"};
+            static const int fl_mode[] = {0, 2, 1};  // (settings.h gpu_floor: 0 off, 1 on, 2 auto)
+            int gi = 0;
+            for (int i = 0; i < 3; i++) if (fl_mode[i] == g_settings.gpu_floor) gi = i;
+            if (opt_choice("GPU clock floor", &gi, fl, 3, 0,
+                           "Keeps the GPU's clock up so a frame doesn't cost more GPU time because the clock had dropped "
+                           "while the GPU idled between frames. Auto: only while frames miss their deadline. On: always "
+                           "while the game runs. Off (default): the GPU's own governor - the clock is what heats the phone "
+                           "and drains the battery, so On and Auto cost both. Applies at once. Adreno GPUs with the "
+                           "Turnip driver."))
+                g_settings.gpu_floor = fl_mode[gi];
         }
         if (sixty)
             opt_toggle("Cutscenes at 60 fps (experimental)", &g_settings.event_fps_unlock, false,
