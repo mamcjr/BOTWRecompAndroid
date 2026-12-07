@@ -1,10 +1,13 @@
-// Widescreen: what the renderers ask about the output's shape. With Video > Aspect ratio "Unlocked", 1.8.2 fills a
-// window of another shape: its cameras' sead::PerspectiveProjection objects take the output's aspect where the game
+// Widescreen: what the renderers ask about the output's shape. With Video > Aspect ratio "Unlocked", 1.6.0, 1.8.2 and
+// 1.9.0 fill a window of another shape: its cameras' sead::PerspectiveProjection objects take the output's aspect where the game
 // rebuilds their matrix and where it asks for their aspect (rt_persp_update / rt_persp_aspect below, hooked into its
 // game code by tools/patches.py), so a wider view widens horizontally and a narrower landscape view opens vertically
 // (Vert+, expanding fovy in rt_persp_update while fitting the 16:9 UI layout to the width). The HUD's panes nearer
-// the edges move out to the screen's edges (widescreen_hud_shift / widescreen_hud_anchor in vulkan/exec.c). 1.0.0 and
-// 1.6.0 have no hooks: 16:9 with bars (LARECOMP_WIDESCREEN=1 forces the wide targets there for tests);
+// the edges move out to the screen's edges (widescreen_hud_shift / widescreen_hud_anchor in vulkan/exec.c; not on 1.6.0: the menus are told apart only on
+// 1.8.2 and 1.9.0, so its HUD stays in the centred 16:9 part). 1.0.0 has no hooks: 16:9 with bars
+// (LARECOMP_WIDESCREEN=1 forces the wide targets there for tests); 1.6.0's two hooks are at tools/patches.py
+// PATCHES_160 (getAspect 0x7001271870, doUpdateMatrix 0x70012718b0; no frustum hook there: the shadow cascades of a
+// narrow Vert+ view keep the 16:9 frustum);
 // LARECOMP_NO_WIDESCREEN=1: never; LARECOMP_NARROW_HOR_MINUS=1: keep original vertical FOV in narrow mode.
 // How the main camera was found (2026-10-23): LARECOMP_FIND_PROJ (vulkan/exec.c) found its projection in the G-buffer
 // vertex shaders' first constant buffer (0x920 bytes, P at +0x70: fovy 50 degrees, 16:9, near 1, far 25000), from a
@@ -55,7 +58,7 @@ static bool g_allowed;              // (widescreen_set_allowed: tests)
 static _Atomic bool g_hooked;       // (the game code calls rt_persp_update: built with the hooks)
 static _Atomic int g_boot_aspect = -1;  // (the setting this boot of the game started with)
 bool widescreen_allowed(void) {
-    // 1.8.2 once its game code shows the hooks (one built before them would stretch the image: it stays 16:9), with
+    // 1.6.0 and 1.8.2 on, once their game code shows the hooks (one built before them would stretch the image: it stays 16:9), with
     // the setting the game started with: the layouts' camera takes its aspect once, early on (a copy of a projection
     // built on the stack, never rebuilt), so a change applies when the game starts again (a reboot: widescreen_reset)
     int boot_aspect = atomic_load_explicit(&g_boot_aspect, memory_order_acquire);
@@ -66,7 +69,7 @@ bool widescreen_allowed(void) {
                                                     memory_order_acquire))
             boot_aspect = want;
     }
-    bool game = g_game_version >= 182 && hooked && boot_aspect == ASPECT_UNLOCKED;
+    bool game = g_game_version >= 160 && hooked && boot_aspect == ASPECT_UNLOCKED;
     bool test = (g_allowed || ENV("LARECOMP_WIDESCREEN")) && g_settings.aspect == ASPECT_UNLOCKED;
     return (game || test) && !ENV("LARECOMP_NO_WIDESCREEN");
 }
@@ -471,6 +474,7 @@ void widescreen_band_seen(void) {
 // loading bands, and scope intact.
 static float hud_anchor_wide(float x, float y, float row, float wide) {
     extern uint64_t renderer_present_count(void);
+    if (g_game_version < 182) return 0;  // (1.6.0: no menu detection, the HUD stays where the layout camera puts it)
     if (!isfinite(wide) || wide < NARROW_MIN || wide >= 0.999f || !ui_centred_wide(wide) || !in_world()) return 0;
     if (widescreen_in_menu()) return 0;
     uint64_t now = renderer_present_count();
@@ -491,6 +495,7 @@ float widescreen_hud_anchor_text(float x, float y) { return hud_anchor_wide(x, y
 // (row: below this y the prompts' row - a pane's centre or a text's origin, widescreen_hud_shift / _text)
 static float hud_shift_wide(float x, float y, float row, float wide) {
     extern uint64_t renderer_present_count(void);
+    if (g_game_version < 182) return 0;  // (as hud_anchor_wide)
     if (!ui_centred_wide(wide) || wide < 0.999f || widescreen_in_menu() || !in_world()) return 0;
     uint64_t now = renderer_present_count();
     if (frame_recent(now, atomic_load_explicit(&band_frame, memory_order_acquire), 3)) return 0;

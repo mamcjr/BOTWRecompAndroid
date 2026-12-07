@@ -563,6 +563,8 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {100, 0x7000d5dce0, 0, 0xf9404500, fix_tag_null, "tag check, no target yet"},
     {160, 0x7001861440, 0x7001861470, 0xf9400008, fix_clustered_160, "ClusteredRenderer teardown"},
     {160, 0x700161495c, 0, 0xf9412668, fix_ticks_160, "frame duration"},
+    {160, 0x70012718b0, 0, 0xbd409801, fix_persp_matrix, "projection matrix"},
+    {160, 0x7001271870, 0, 0xbd40b000, fix_persp_aspect, "projection aspect"},
     {160, 0x7001296cfc, 0, 0xf9400388, trace_task160_setup, "task queue setup trace"},
     {160, 0x7001297080, 0, 0xf81d0ff5, trace_task160_cancel, "task queue cancellation trace"},
     {160, 0x70012962f4, 0, 0xf900967f, trace_task160_reset, "task node reset trace"},

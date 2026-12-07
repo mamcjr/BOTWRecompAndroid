@@ -148,6 +148,21 @@ PATCHES_190[0x7000eb4a28] = _persp_get_aspect_182
 PATCHES_190[0x7000f90da4] = _frustum_fovy_182
 
 
+# v1.6.0: the same two projection hooks at that build's addresses, found by hand (tools/port_addrs.py finds nothing
+# there: its code is laid out differently). Each word is checked, and each address is a site of the same shape as the
+# 1.8.2 one above (the same vtable slots: entries 7 and 11); the aspect getter also matches Peanuts Native's 1.6.0 table
+# (its game.tsv: main + 0x1271870, word 00b040bd).
+# sead::PerspectiveProjection::doUpdateMatrix, here with its first read in s1
+def _persp_matrix_160(gen, a):
+    assert _w(gen, a) == 0xbd409801, hex(_w(gen, a))  # ldr s1, [x0, #0x98]
+    return ('{ extern void rt_persp_update(uint64_t); rt_persp_update(c->x[0]); c->v[1] = LD32(c->x[0] + 0x98); }'
+            f'  /* {a:#x}: ldr s1, [x0, #0x98] (projection matrix: widescreen; tools/patches.py) */')
+
+
+PATCHES_160[0x70012718b0] = _persp_matrix_160
+PATCHES_160[0x7001271870] = _persp_get_aspect_182  # (the same getter: ldr s0, [x0, #0xb0])
+
+
 # A stale actor (SavageWindRecomp's, MIT: Revivedx bc6031e, 3fd31e5 and d13afb5, its #391 #393 #766 #1011 #1130): the
 # game's target manager (the Sheikah Slate's magnesis and camera targets) keeps a pointer to an actor that is already
 # gone. The helper that asks an actor for its link (1.9.0 0x700120bc40: actor + 0x570, then + 0x88) got a freed pointer -
