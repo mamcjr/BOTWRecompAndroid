@@ -1247,3 +1247,7 @@
  "Имя файла: %s.txt"},
 {"Can't run: %s",
  "Не может работать: %s"},
+{"%s: %d of its files are made for the Wii U (Cemu) and were left out - they close the game with the Switch's files. Look for the mod's Switch version.",
+ "%s: %d файлов мода сделаны для Wii U (Cemu) и не используются — с файлами Switch они закрывают игру. Найдите версию мода для Switch."},
+{"This mod is made for the Wii U (Cemu: a content folder or rules.txt). Its files don't work with the Switch's game files; look for the mod's Switch version, with a romfs folder.",
+ "Этот мод сделан для Wii U (Cemu: папка content или rules.txt). Его файлы не работают с файлами игры для Switch; найдите версию мода для Switch с папкой romfs."},

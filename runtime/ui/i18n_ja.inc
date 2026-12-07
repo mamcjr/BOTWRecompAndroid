@@ -1247,3 +1247,7 @@
  "ファイル名: %s.txt"},
 {"Can't run: %s",
  "実行できません: %s"},
+{"%s: %d of its files are made for the Wii U (Cemu) and were left out - they close the game with the Switch's files. Look for the mod's Switch version.",
+ "%s: %d 個のファイルは Wii U (Cemu) 用のため除外しました。Switch のファイルと一緒だとゲームが終了します。Switch 版の Mod を探してください。"},
+{"This mod is made for the Wii U (Cemu: a content folder or rules.txt). Its files don't work with the Switch's game files; look for the mod's Switch version, with a romfs folder.",
+ "この Mod は Wii U (Cemu) 用です (content フォルダーか rules.txt)。Switch のゲームファイルでは動きません。romfs フォルダーのある Switch 版の Mod を探してください。"},

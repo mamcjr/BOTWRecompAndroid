@@ -1247,3 +1247,7 @@
  "檔案名稱：%s.txt"},
 {"Can't run: %s",
  "無法執行：%s"},
+{"%s: %d of its files are made for the Wii U (Cemu) and were left out - they close the game with the Switch's files. Look for the mod's Switch version.",
+ "%s：其中 %d 個檔案是為 Wii U（Cemu）製作的，已被排除——與 Switch 的檔案一起會讓遊戲關閉。請尋找該模組的 Switch 版本。"},
+{"This mod is made for the Wii U (Cemu: a content folder or rules.txt). Its files don't work with the Switch's game files; look for the mod's Switch version, with a romfs folder.",
+ "此模組是為 Wii U（Cemu：content 資料夾或 rules.txt）製作的。它的檔案無法用於 Switch 的遊戲檔案；請尋找帶 romfs 資料夾的 Switch 版本。"},
