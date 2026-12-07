@@ -8,6 +8,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef __ANDROID__
+#include <pthread.h>
+#include <sys/resource.h>
 #include <android/native_window.h>
 #include <dlfcn.h>
 #include <sys/system_properties.h>
@@ -24,6 +26,8 @@
 #include "device_compat.h"
 #include "../output_scale.h"
 #include "../renderer.h"
+
+static size_t g_pcache_loaded_bytes;  // (the pipeline cache file read at start: the autosave's first size to grow from)
 
 VkG g_vk;
 static SDL_Window *window;
@@ -1056,6 +1060,7 @@ static void create_device(void) {
         pc.initialDataSize = 0;
         VK_CHECK(vkCreatePipelineCache(g_vk.dev, &pc, NULL, &g_vk.pcache));
     }
+    g_pcache_loaded_bytes = sz;
     free(data);
 }
 
@@ -2520,6 +2525,81 @@ void vk_wait_ready(void) {
 }
 #endif
 
+#ifdef __ANDROID__
+// The pipeline cache to disk now and then while it grows. An app is killed rather than exited, so quick_exit_handler never
+// saves it (every start compiled every shader again: missing objects at first). The size query and the save (the driver
+// serializes the whole cache each time, 2-5 s for a cache of tens of MB) ran on this UI thread: the touch controls and the
+// window events stood still for that long, and the driver held its cache lock against the pipelines being made. They run on a
+// thread of their own at nice 10 now. A large cache (over LARECOMP_PCACHE_BIG_MB, 32) with only a little new in it waits
+// LARECOMP_PCACHE_SAVE_BIG_S (150 s, 0: no wait) between saves instead of rewriting all of it every 30 s for a few pipelines.
+// LARECOMP_PCACHE_SAVE_THREAD=0: on this thread as before. The line "[vk-cache] saved" gives the size and the ms it took.
+static pthread_mutex_t pcs_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pcs_cond = PTHREAD_COND_INITIALIZER;
+static bool pcs_req, pcs_up;
+static size_t pcs_saved;      // (the cache's size at the last read or save)
+static uint64_t pcs_saved_ms;
+static unsigned pcs_big_mb(void) {
+    const char *e = getenv("LARECOMP_PCACHE_BIG_MB");
+    return e && *e ? (unsigned)strtoul(e, NULL, 10) : 32u;
+}
+static uint64_t pcs_big_wait_ms(void) {
+    const char *e = getenv("LARECOMP_PCACHE_SAVE_BIG_S");
+    return (e && *e ? (uint64_t)strtoull(e, NULL, 10) : 150ull) * 1000ull;
+}
+static void pcs_save_if_grown(void) {
+    if (!g_vk.dev || !g_vk.pcache) return;
+    uint64_t t0 = SDL_GetTicks();
+    size_t sz = 0;
+    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS) return;
+    if (!pcs_saved) pcs_saved = g_pcache_loaded_bytes;
+    size_t grown = sz > pcs_saved ? sz - pcs_saved : 0;
+    if (grown <= 65536) return;
+    // (a large cache with little new in it: later, a rewrite is all of it)
+    if (pcs_saved_ms && sz >> 20 >= pcs_big_mb() && grown < (1u << 20) && t0 - pcs_saved_ms < pcs_big_wait_ms()) return;
+    vk_pipeline_cache_save();
+    pcs_saved = sz;
+    pcs_saved_ms = SDL_GetTicks();
+    LOG("[vk-cache] saved %zu KB (+%zu KB) in %llu ms (thread %d)\n", sz >> 10, grown >> 10,
+        (unsigned long long)(pcs_saved_ms - t0), (int)pcs_up);
+}
+static void *pcache_saver(void *a) {
+    (void)a;
+    setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
+    for (;;) {
+        pthread_mutex_lock(&pcs_lock);
+        while (!pcs_req) pthread_cond_wait(&pcs_cond, &pcs_lock);
+        pcs_req = false;
+        pthread_mutex_unlock(&pcs_lock);
+        pcs_save_if_grown();
+    }
+    return NULL;
+}
+static void pcache_autosave_poll(void) {
+    static uint64_t last;
+    uint64_t now = SDL_GetTicks();
+    if (!g_vk.dev || !g_vk.pcache || now - last <= 30000) return;
+    last = now;
+    static int thread_ok = -1;
+    if (thread_ok < 0) {
+        const char *e = getenv("LARECOMP_PCACHE_SAVE_THREAD");
+        thread_ok = !(e && *e && atoi(e) == 0);
+        pthread_t t;
+        if (thread_ok && pthread_create(&t, NULL, pcache_saver, NULL) == 0) {
+            pthread_detach(t);
+            pcs_up = true;
+        }
+    }
+    if (pcs_up) {
+        pthread_mutex_lock(&pcs_lock);
+        pcs_req = true;
+        pthread_cond_signal(&pcs_cond);
+        pthread_mutex_unlock(&pcs_lock);
+    } else {
+        pcs_save_if_grown();
+    }
+}
+#endif
+
 int ui_run(void) {
     ui_window_init();
     atomic_store(&ui_ready, true);
@@ -2537,7 +2617,11 @@ int ui_run(void) {
         while (SDL_WaitEventTimeout(&e, 16)) {
 #endif
 #ifdef __ANDROID__
-            if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND && g_vk.dev) vk_pipeline_cache_save();  // (may not come back)
+            if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND && g_vk.dev) {
+                extern void vk_prewarm_flush_now(void);  // (exec.c, pipeline_prewarm.inc: the learned pipeline list, if it grew)
+                vk_prewarm_flush_now();
+                vk_pipeline_cache_save();  // (may not come back)
+            }
 #endif
             if (e.type == SDL_EVENT_QUIT) {
                 LOG("window closed\n");
@@ -2559,21 +2643,7 @@ int ui_run(void) {
         input_rumble_apply();
         menu_apply_window_requests(window);
 #ifdef __ANDROID__
-        {   // the pipeline cache to disk now and then while it grows: an app is killed rather than exited, so
-            // quick_exit_handler never saves it (every start compiled every shader again: missing objects at first)
-            static uint64_t last;
-            static size_t saved;
-            uint64_t now = SDL_GetTicks();
-            if (g_vk.dev && g_vk.pcache && now - last > 30000) {
-                last = now;
-                size_t sz = 0;
-                if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) == VK_SUCCESS && sz > saved + 65536) {
-                    vk_pipeline_cache_save();
-                    saved = sz;
-                    LOG("[vk] pipeline cache saved (%zu KB)\n", sz >> 10);
-                }
-            }
-        }
+        pcache_autosave_poll();  // (the pipeline cache to disk now and then while it grows: pcache_saver below)
 #endif
     }
 }

@@ -141,6 +141,23 @@ static uint64_t hash_words(uint64_t h, const void *p, size_t n) {
 }
 
 static void build_pipeline(void *arg) { (void)arg; }
+
+// the warm lane (exec.c): a job is kept here, not run
+static bool mock_lane_ok, mock_lane_busy;
+static int mock_lane_calls;
+static void (*mock_lane_fn)(void *);
+static void *mock_lane_arg;
+static uint32_t mock_mem_mb = UINT32_MAX;
+static bool warm_lane_enqueue(void (*fn)(void *), void *arg) {
+    if (!mock_lane_ok) return false;
+    mock_lane_calls++;
+    mock_lane_fn = fn;
+    mock_lane_arg = arg;
+    return true;
+}
+static bool warm_lane_busy(void) { return mock_lane_busy; }
+static uint32_t warm_mem_avail_mb(void) { return mock_mem_mb; }
+static uint32_t warm_mem_floor_mb(void) { return 1280; }
 static bool enqueue_job(void (*fn)(void *), void *arg, bool idle_only) {
     (void)fn; (void)arg; (void)idle_only;
     if (mock_enqueue_busy) return false;
@@ -196,6 +213,8 @@ int main(void) {
     mkdir("/data/local/tmp", 0755);
     assert(mkdtemp(tmpdir) != NULL);
     assert(chdir(tmpdir) == 0);
+
+    setenv("LARECOMP_PIPE_LEARN", "0", 1);  // (the first sections: as before learning; section 5 turns it on)
 
     // 1. Default-off & env override
     unsetenv("LARECOMP_PIPE_PREWARM");
@@ -470,6 +489,111 @@ int main(void) {
 
     g_vk.dyn_vi = false;
     assert(prewarm_parse_and_validate(draw_raw, draw_n) == 0);
+
+    // 5. Learning: menus and loading screens recorded too, built on the warm lane, the list written from the lane
+    free_caches();
+    free(pw_records);
+    pw_records = NULL;
+    pw_alloc_cap = 0;
+    remove(PW_PATH);
+    setenv("LARECOMP_PIPE_LEARN", "1", 1);
+    mock_title = false;
+    mock_menu = false;
+    mock_event = false;
+    mock_lane_ok = false;
+    mock_frame = 240;
+    prewarm_reset();  // (scenes before frame 240 mean nothing now)
+    Prog lp = make_prog(0x8888);
+    vk_object_slot(&prog_cache, 88)->object = &lp;
+    PipeKey lk1 = make_key(&lp, 16), lk2 = make_key(&lp, 24), lk3 = make_key(&lp, 32);
+    mock_frame = 300;
+    g_scene_frame = 250;  // (no scene for 50 frames: a menu or a loading screen)
+    mock_title = true;
+    prewarm_record(&lk1);  // title: never
+    assert(pw_count == 0);
+    mock_title = false;
+    setenv("LARECOMP_PIPE_LEARN", "0", 1);
+    pw_learn_val = -1;
+    prewarm_record(&lk1);  // not learning: as before, only the world
+    assert(pw_count == 0);
+    setenv("LARECOMP_PIPE_LEARN", "1", 1);
+    pw_learn_val = -1;
+    prewarm_record(&lk1);
+    assert(pw_count == 1 && pw_learned_play == 1 && pw_dirty);
+    assert(atomic_load(&pw_published) == 1);
+    g_scene_frame = 299;  // the world
+    prewarm_record(&lk2);
+    assert(pw_count == 2 && pw_learned_play == 1);
+
+    // the list goes to the lane, with a copy of the records; the lane is not busy twice
+    mock_lane_ok = true;
+    assert(prewarm_save());
+    assert(!pw_dirty && mock_lane_calls == 1 && mock_lane_fn == pw_save_job && atomic_load(&pw_save_inflight));
+    {
+        FILE *nf = fopen(PW_PATH, "rb");
+        assert(nf == NULL);  // (not written yet: the lane has not run it)
+    }
+    prewarm_record(&lk3);
+    assert(pw_count == 3 && pw_dirty);
+    assert(prewarm_save() && pw_dirty && mock_lane_calls == 1);  // (one write in flight: waits)
+    mock_lane_fn(mock_lane_arg);  // the lane runs the first write
+    assert(!atomic_load(&pw_save_inflight) && atomic_load(&pw_saved_count) == 2);
+    assert(prewarm_save() && !pw_dirty && mock_lane_calls == 2);
+    mock_lane_fn(mock_lane_arg);
+    assert(atomic_load(&pw_saved_count) == 3);
+    pw_dirty = true;  // the event thread's flush: nothing newer than the file, nothing written
+    vk_prewarm_flush_now();
+    assert(atomic_load(&pw_saved_count) == 3);
+    pw_dirty = false;
+    prewarm_reset();
+    prewarm_load();
+    assert(pw_count == 3);
+
+    // building in play: the lane, a gap between two, not while the lane is busy, not short of memory
+    mock_frame = 400;
+    g_scene_frame = 399;
+    mock_pipe_keep = 0;
+    mock_lane_calls = 0;
+    prewarm_reset();
+    pw_reset_frame = 0;  // (the scene frames above)
+    prewarm_load();
+    assert(pw_count == 3);
+    mock_lane_busy = true;
+    prewarm_tick();
+    assert(!pw_loading && mock_lane_calls == 0);
+    mock_lane_busy = false;
+    mock_mem_mb = 500;  // (under the floor)
+    mock_frame = 401;
+    g_scene_frame = 400;
+    prewarm_tick();
+    assert(mock_lane_calls == 0 && pw_mem_stops == 1);
+    mock_mem_mb = UINT32_MAX;
+    mock_frame = 402;
+    g_scene_frame = 401;
+    prewarm_tick();
+    assert(mock_lane_calls == 1 && mock_lane_fn == pw_lane_build_job && pw_queued_lane == 1 && pw_queued_load == 0);
+    Pipe *lane_pipe = pw_pending;
+    assert(lane_pipe != NULL && lane_pipe->prewarmed);
+    atomic_store(&lane_pipe->state, 1);
+    mock_frame = 403;
+    g_scene_frame = 402;
+    prewarm_tick();
+    assert(mock_lane_calls == 1);  // (a gap of PW_PLAY_GAP_FRAMES frames)
+    mock_frame = 402 + PW_PLAY_GAP_FRAMES;
+    g_scene_frame = mock_frame - 1;
+    prewarm_tick();
+    assert(mock_lane_calls == 2 && pw_queued_lane == 2);
+    mock_lane_fn(mock_lane_arg);  // (the counted build: pw_lane_build_job)
+    assert(atomic_load(&pw_lane_built) == 1);
+    // no lane at all (off): play builds nothing, no pipeline leaked into the cache
+    mock_lane_ok = false;
+    size_t before = pipe_cache.count;
+    atomic_store(&pw_pending->state, 1);
+    mock_frame += PW_PLAY_GAP_FRAMES;
+    g_scene_frame = mock_frame - 1;
+    prewarm_tick();
+    assert(pipe_cache.count == before);
+    setenv("LARECOMP_PIPE_LEARN", "0", 1);
 
     free_caches();
     free(pw_records);
