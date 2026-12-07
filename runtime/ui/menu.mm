@@ -905,15 +905,25 @@ Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeCheatTxtPicked(
 #endif
 
 static void tab_cheats(void) {
+    if (runtime_cheat_count() == 0) {
+        runtime_cheat_reload(NULL);
+    }
+
     opt_begin("##cheats", ImGui::GetFontSize() / 34);
     opt_page("Cheats", "Toggle loaded cheats from cheat .txt file on or off.");
 
     opt_section("Cheat File");
     const char *st_msg = runtime_cheat_status_msg();
-    if (opt_button("Reload Cheat File",
-                   (st_msg && *st_msg) ? st_msg : "Reload cheat .txt file.",
-                   "Reload")) {
+    if (opt_button("Pick Cheat File",
+                   (st_msg && *st_msg) ? st_msg : "Pick or reload cheat .txt file.",
+                   "Pick")) {
         launcher_pick_cheat_txt();
+    }
+
+    if (opt_button("Reload Saved Cheats",
+                   "Reload saved cheat .txt and toggle states without re-picking.",
+                   "Reload")) {
+        runtime_cheat_reload(NULL);
     }
 
     opt_section("Loaded Cheats");
@@ -921,7 +931,7 @@ static void tab_cheats(void) {
     size_t count = runtime_cheat_count();
     if (count == 0) {
         opt_empty("No cheats loaded.",
-                  "Make sure CD57B23FA4BBAD65.txt is in an expected folder or tap Reload.");
+                  "Make sure CD57B23FA4BBAD65.txt is in an expected folder or tap Pick Cheat File.");
     } else {
         for (size_t i = 0; i < count; i++) {
             const char *raw_name = runtime_cheat_name(i);
