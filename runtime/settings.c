@@ -358,6 +358,7 @@ void settings_load(void) {
         else if (!strcmp(key, "touch_cam_aim")) g_settings.touch_cam_aim = fminf(fmaxf((float)atof(val), 0.1f), 5);
         else if (!strcmp(key, "touch_cam_sens_y")) g_settings.touch_cam_sens_y = fminf(fmaxf((float)atof(val), 0.1f), 5);
         else if (!strcmp(key, "stick_deadzone")) g_settings.stick_deadzone = fminf(fmaxf((float)atof(val), 0), 0.4f);
+        else if (!strcmp(key, "stick_anti_deadzone")) g_settings.stick_anti_deadzone = fminf(fmaxf((float)atof(val), 0), 0.3f);
         else if (!strcmp(key, "vibration")) g_settings.vibration = atoi(val) < 0 ? 0 : atoi(val) > 100 ? 100 : atoi(val);
         else if (!strcmp(key, "vibration_phone")) g_settings.vibration_phone = atoi(val) != 0;
         else if (!strcmp(key, "touch_sticks_hidden")) g_settings.touch_sticks_hidden = atoi(val) != 0;
@@ -507,6 +508,7 @@ static void settings_save_locked(void) {
             g_settings.touch_cam_direct, g_settings.touch_cam_sens, g_settings.touch_cam_sens_y, g_settings.touch_cam_aim);
     fprintf(f, "touch_minimap_top = %d\n", g_settings.touch_minimap_top ? 1 : 0);
     fprintf(f, "stick_deadzone = %.2f\n", g_settings.stick_deadzone);
+    fprintf(f, "stick_anti_deadzone = %.2f\n", g_settings.stick_anti_deadzone);
     fprintf(f, "vibration = %d\nvibration_phone = %d\n", g_settings.vibration, g_settings.vibration_phone ? 1 : 0);
     fprintf(f, "touch_scale = %.2f\ntouch_opacity = %.2f\ntouch_layout = ", g_settings.touch_scale, g_settings.touch_opacity);
     for (int i = 0; i < TOUCH_NCTL; i++)

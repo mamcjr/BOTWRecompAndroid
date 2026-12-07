@@ -1291,3 +1291,7 @@
  "压缩包中有名称不安全的文件。"},
 {"The .bnp could not be unpacked.",
  "无法解压 .bnp。"},
+{"Stick anti dead zone",
+ "摇杆反死区"},
+{"For games that ignore small stick movements: a controller's stick that moves past its dead zone starts at this much of its travel instead of at nothing. Off: the stick reads as it is. Not used by the touch stick.",
+ "适用于会忽略摇杆微小移动的游戏：手柄摇杆越过死区后，从行程的这个比例开始，而不是从零开始。关闭：按摇杆原值读取。不适用于触屏摇杆。"},

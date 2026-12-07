@@ -1291,3 +1291,7 @@
  "Het archief bevat een bestand met een onveilige naam."},
 {"The .bnp could not be unpacked.",
  "Kan de .bnp niet uitpakken."},
+{"Stick anti dead zone",
+ "Anti-dode zone van de sticks"},
+{"For games that ignore small stick movements: a controller's stick that moves past its dead zone starts at this much of its travel instead of at nothing. Off: the stick reads as it is. Not used by the touch stick.",
+ "Voor games die kleine stickbewegingen negeren: een controllerstick die voorbij zijn dode zone komt, begint bij dit deel van zijn bereik in plaats van bij nul. Uit: de stick wordt gelezen zoals hij is. Niet voor de touchstick."},

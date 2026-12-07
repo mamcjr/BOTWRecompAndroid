@@ -1291,3 +1291,7 @@
  "В архиве есть файл с небезопасным именем."},
 {"The .bnp could not be unpacked.",
  "Не удалось распаковать .bnp."},
+{"Stick anti dead zone",
+ "Анти-мёртвая зона стиков"},
+{"For games that ignore small stick movements: a controller's stick that moves past its dead zone starts at this much of its travel instead of at nothing. Off: the stick reads as it is. Not used by the touch stick.",
+ "Для игр, которые игнорируют небольшие движения стика: стик геймпада, вышедший за мёртвую зону, начинает с этой доли хода, а не с нуля. Выкл.: стик читается как есть. Для сенсорного стика не используется."},

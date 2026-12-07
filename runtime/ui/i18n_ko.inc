@@ -1291,3 +1291,7 @@
  "압축 파일에 안전하지 않은 이름의 파일이 있습니다."},
 {"The .bnp could not be unpacked.",
  ".bnp의 압축을 풀 수 없습니다."},
+{"Stick anti dead zone",
+ "스틱 안티 데드존"},
+{"For games that ignore small stick movements: a controller's stick that moves past its dead zone starts at this much of its travel instead of at nothing. Off: the stick reads as it is. Not used by the touch stick.",
+ "작은 스틱 움직임을 무시하는 게임용입니다. 컨트롤러 스틱이 데드존을 넘으면 0이 아니라 이 비율의 위치에서 입력이 시작됩니다. 끔: 스틱 값을 그대로 씁니다. 터치 스틱에는 적용되지 않습니다."},

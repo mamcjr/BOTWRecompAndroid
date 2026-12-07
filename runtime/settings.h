@@ -116,6 +116,8 @@ typedef struct {
     float touch_cam_sens, touch_cam_sens_y, touch_cam_aim;
     float stick_deadzone;  // a controller's sticks: a round dead zone (share of the travel, 0-0.4), rescaled past it
                            // (hle/input.c): worn sticks that drift. 0: the game's own only
+    float stick_anti_deadzone;  // 0-0.3: past the dead zone a stick reads at least this much (hle/input.c), for games that
+                                // ignore small stick movements; 0: off
     int vibration;         // a controller's rumble from the game's vibration (hle/input.c), % (0: off; 100 by default)
     bool vibration_phone;  // the phone's own motor where no controller has one (hle/input.c; off by default)
 #endif

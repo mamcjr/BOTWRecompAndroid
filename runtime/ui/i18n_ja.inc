@@ -1291,3 +1291,7 @@
  "アーカイブに安全でない名前のファイルがあります。"},
 {"The .bnp could not be unpacked.",
  ".bnp を展開できませんでした。"},
+{"Stick anti dead zone",
+ "スティックのアンチデッドゾーン"},
+{"For games that ignore small stick movements: a controller's stick that moves past its dead zone starts at this much of its travel instead of at nothing. Off: the stick reads as it is. Not used by the touch stick.",
+ "スティックの小さな動きを無視するゲーム向けです。コントローラーのスティックがデッドゾーンを超えると、0 ではなく、この割合の位置から入力が始まります。オフ：スティックの値をそのまま使います。タッチ操作のスティックには使われません。"},

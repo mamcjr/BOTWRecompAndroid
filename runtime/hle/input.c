@@ -88,7 +88,11 @@ static void recompute_pad(void) {
     float dz = fmaxf(g_settings.stick_deadzone, 0.08f);
     for (int s = 0; dz > 0 && s < 2; s++) {
         float x = ax[2 * s] / 32767.0f, y = ax[2 * s + 1] / 32767.0f, m = sqrtf(x * x + y * y);
-        float k = m <= dz ? 0 : fminf((m - dz) / (1 - dz), 1) / m;
+        float t = m <= dz ? 0 : fminf((m - dz) / (1 - dz), 1);
+        // Settings > Controls' anti dead zone: past the dead zone the stick starts at that share of the travel instead
+        // of 0 (and the rest is stretched to full), for a game that ignores small stick movements; the angle is kept
+        if (t > 0 && g_settings.stick_anti_deadzone > 0) t = g_settings.stick_anti_deadzone + t * (1 - g_settings.stick_anti_deadzone);
+        float k = m > 0 ? t / m : 0;
         ax[2 * s] = (int32_t)(x * k * 32767), ax[2 * s + 1] = (int32_t)(y * k * 32767);
     }
     pad_lx = ax[0], pad_ly = ax[1], pad_rx = ax[2], pad_ry = ax[3];

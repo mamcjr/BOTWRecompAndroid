@@ -1607,3 +1607,7 @@
  "O arquivo compactado tem um arquivo com um nome inseguro."},
 {"The .bnp could not be unpacked.",
  "Não foi possível descompactar o .bnp."},
+{"Stick anti dead zone",
+ "Anti zona morta dos analógicos"},
+{"For games that ignore small stick movements: a controller's stick that moves past its dead zone starts at this much of its travel instead of at nothing. Off: the stick reads as it is. Not used by the touch stick.",
+ "Para jogos que ignoram pequenos movimentos do analógico: um analógico do controle que passa da zona morta começa nesta parte do curso em vez de começar do zero. Desligada: o analógico é lido como está. Não vale para o analógico de toque."},

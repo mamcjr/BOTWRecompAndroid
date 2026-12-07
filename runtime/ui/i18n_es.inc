@@ -1307,3 +1307,7 @@
  "El archivo comprimido tiene un archivo con un nombre inseguro."},
 {"The .bnp could not be unpacked.",
  "No se pudo descomprimir el .bnp."},
+{"Stick anti dead zone",
+ "Anti zona muerta de los sticks"},
+{"For games that ignore small stick movements: a controller's stick that moves past its dead zone starts at this much of its travel instead of at nothing. Off: the stick reads as it is. Not used by the touch stick.",
+ "Para juegos que ignoran los movimientos pequeños del stick: un stick del mando que supera su zona muerta empieza en esta parte de su recorrido en lugar de en nada. Desactivado: el stick se lee tal cual. No se usa con el stick táctil."},

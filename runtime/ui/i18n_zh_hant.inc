@@ -1291,3 +1291,7 @@
  "壓縮檔中有名稱不安全的檔案。"},
 {"The .bnp could not be unpacked.",
  "無法解壓縮 .bnp。"},
+{"Stick anti dead zone",
+ "搖桿反死區"},
+{"For games that ignore small stick movements: a controller's stick that moves past its dead zone starts at this much of its travel instead of at nothing. Off: the stick reads as it is. Not used by the touch stick.",
+ "適用於會忽略搖桿微小移動的遊戲：手把搖桿越過死區後，從行程的這個比例開始，而不是從零開始。關閉：依搖桿原值讀取。不適用於觸控搖桿。"},

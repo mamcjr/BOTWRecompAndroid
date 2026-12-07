@@ -1291,3 +1291,7 @@
  "L'archivio contiene un file con un nome non sicuro."},
 {"The .bnp could not be unpacked.",
  "Impossibile estrarre il .bnp."},
+{"Stick anti dead zone",
+ "Anti zona morta degli stick"},
+{"For games that ignore small stick movements: a controller's stick that moves past its dead zone starts at this much of its travel instead of at nothing. Off: the stick reads as it is. Not used by the touch stick.",
+ "Per i giochi che ignorano i piccoli movimenti dello stick: uno stick del controller che supera la sua zona morta parte da questa parte della corsa invece che da zero. Disattivato: lo stick è letto così com'è. Non vale per lo stick touch."},
