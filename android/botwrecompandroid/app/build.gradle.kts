@@ -109,11 +109,25 @@ android {
     }
 }
 
-// the launcher shortcuts' target package, per flavor (res/xml/shortcuts.xml: XML resources get no ${applicationId})
+// The launcher shortcuts (res/xml/shortcuts.xml) name their own package, and the launcher takes targetPackage as plain
+// text (a @string there stays "@2130837504"): written per build from src/main/shortcuts.xml with its package (#684)
+abstract class ShortcutsXml : DefaultTask() {
+    @get:InputFile abstract val template: RegularFileProperty
+    @get:Input abstract val appId: Property<String>
+    @get:OutputDirectory abstract val resDir: DirectoryProperty
+    @TaskAction fun write() {
+        val out = resDir.get().asFile.resolve("xml/shortcuts.xml")
+        out.parentFile.mkdirs()
+        out.writeText(template.get().asFile.readText().replace("@APPLICATION_ID@", appId.get()))
+    }
+}
 androidComponents {
     onVariants { v ->
-        v.resValues.put(v.makeResValueKey("string", "app_package"),
-                        com.android.build.api.variant.ResValue(v.applicationId.get(), "this build's package"))
+        val t = tasks.register<ShortcutsXml>("write${v.name.replaceFirstChar { it.uppercase() }}Shortcuts") {
+            template.set(file("src/main/shortcuts.xml"))
+            appId.set(v.applicationId)
+        }
+        v.sources.res?.addGeneratedSourceDirectory(t, ShortcutsXml::resDir)
     }
 }
 
