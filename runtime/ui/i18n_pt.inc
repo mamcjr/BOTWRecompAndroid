@@ -1607,3 +1607,7 @@
  "O arquivo compactado tem um arquivo com um nome inseguro."},
 {"The .bnp could not be unpacked.",
  "Não foi possível descompactar o .bnp."},
+{"GPU clock floor",
+ "Clock mínimo da GPU"},
+{"Keeps the GPU's clock up so a frame doesn't cost more GPU time because the clock had dropped while the GPU idled between frames. Auto: only while frames miss their deadline. On: always while the game runs. Off (default): the GPU's own governor - the clock is what heats the phone and drains the battery, so On and Auto cost both. Applies at once. Adreno GPUs with the Turnip driver.",
+ "Mantém o clock da GPU alto para que um quadro não custe mais tempo de GPU porque o clock tinha caído enquanto a GPU ficava ociosa entre os quadros. Auto: só enquanto os quadros perdem o prazo. Ligado: sempre enquanto o jogo roda. Desligado (padrão): o regulador próprio da GPU; o clock é o que esquenta o celular e gasta a bateria, então Ligado e Auto custam as duas coisas. Vale na hora. GPUs Adreno com o driver Turnip."},
