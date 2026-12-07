@@ -185,6 +185,10 @@ Desde a **0.2.12-beta**, enquanto você joga no mundo, os controles de toque mos
 
 1. Baixe o APK em [Releases](https://github.com/mamcjr/BOTWRecompAndroid/releases) e instale (Android 11+, ARM64 e
    Vulkan). Tenha a sua própria pasta extraída com `exefs` e `romfs`.
+   Cada release também tem um APK `-antutu`: o mesmo app com o nome de pacote do AnTuTu (`com.antutu.ABenchMark`), já
+   que alguns sistemas mantêm o clock da GPU mais alto para um benchmark (45 -> 60 fps num POCO X8 Pro com HyperOS,
+   [#684](https://github.com/mamcjr/BOTWRecompAndroid/issues/684)). Ele é instalado como outro app, com arquivos do
+   jogo, saves e configurações próprios, e não pode ser instalado enquanto o AnTuTu de verdade estiver.
 2. Em **Arquivos do jogo**, escolha **Código do jogo**: **Nativo (experimental)** dispensa a compilação no celular;
    **Recompilado** compila uma vez. Em **Arquivos do jogo**, escolha **Copiar** ou **Usar no lugar** e selecione a pasta
    extraída. Usar no lugar pede acesso a todos os arquivos do Android; mantenha a pasta no mesmo local. Copiar exige
@@ -271,11 +275,20 @@ O app ativa a supressão de ruído do Android quando o aparelho oferece esse efe
 Com o Android SDK / NDK, um celular no adb e o seu dump em `Dump/`:
 
 ```bash
-cd android/botwrecompandroid && ./gradlew assembleDebug    # o app
+cd android/botwrecompandroid && ./gradlew assembleStandardDebug    # o app
 android/build_gamelib.sh Dump/01007EF00011E000/exefs  # o código do jogo (cerca de uma hora)
 android/push_game.sh Dump/01007EF00011E000           # arquivos e código do jogo para o celular
 android/run_boot.sh 120                               # abre o jogo, log em android/out/boot.log
 ```
+
+O app tem dois flavors: `standard` (`com.botwrecomp.android`) e `antutu` (`com.antutu.ABenchMark`, versão com
+`-antutu`, #684). Os scripts `android/*.sh` aceitam `BOTW_PKG=com.antutu.ABenchMark` para o segundo.
+
+**Releases** levam os dois APKs. `./gradlew assembleRelease` gera os dois, assinados com a chave de
+`~/.botwrecompandroid/keystore.properties`: `app/build/outputs/apk/standard/release/app-standard-release.apk` como
+`BOTWRecompAndroid-<versão>.apk` e `app/build/outputs/apk/antutu/release/app-antutu-release.apk` como
+`BOTWRecompAndroid-<versão>-antutu.apk`. As notas dizem que o `-antutu` não pode ser instalado junto com o AnTuTu de
+verdade.
 
 ## Apoie o projeto
 
