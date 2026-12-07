@@ -1413,7 +1413,18 @@ NvnDescPool *nvn_find_pool(NvnDescPool **reg, uint64_t guest_pool) {
 
 // ================================================================== programs
 NVN(nvnProgramInitialize) { SET_HOST(A(0), calloc(1, sizeof(NvnProgram))); RET(1); }
-NVN(nvnProgramFinalize) { free(HOST(NvnProgram, A(0))); SET_HOST(A(0), 0); }
+#ifdef __ANDROID__
+void vk_compute_note(const NvnShaderStage *s);  // (vulkan/exec.c: compute programs made ahead)
+void vk_compute_forget(uint64_t code);
+#endif
+NVN(nvnProgramFinalize) {
+    NvnProgram *p = HOST(NvnProgram, A(0));
+#ifdef __ANDROID__
+    if (p && (p->stage_mask & (1u << 5))) vk_compute_forget(p->stages[5].code_addr);
+#endif
+    free(p);
+    SET_HOST(A(0), 0);
+}
 NVN(nvnProgramSetDebugLabel) { (void)c; }
 NVN(nvnProgramSetSampleShading) { (void)c; }
 NVN(nvnProgramSetSubroutineLinkage) { RET(1); }
@@ -1445,6 +1456,9 @@ static void set_shaders(Cpu *c, int stride) {
         p->stages[stage].const_offset = *(const uint32_t *)(control + 0x700);
         p->stages[stage].const_size = *(const uint32_t *)(control + 0x6FC);
         p->stage_mask |= 1u << stage;
+#ifdef __ANDROID__
+        if (stage == 5) vk_compute_note(&p->stages[5]);
+#endif
     }
     RET(1);
 }

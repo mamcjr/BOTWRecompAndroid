@@ -15,6 +15,9 @@
 #include <string.h>
 #include <time.h>
 #include <sys/stat.h>
+#ifdef __ANDROID__
+#include <sys/resource.h>
+#endif
 #include <unistd.h>
 #ifdef __ANDROID__
 #include <sys/mman.h>
@@ -98,6 +101,15 @@ uint64_t prof_up_cum;  // (the same, never reset)
 #define PROF_ADD(v) do { if (prof) v += SDL_GetTicksNS() - prof_t0_; } while (0)
 static _Atomic int stat_compiles;
 static _Atomic int live_programs, live_gpipes, live_cpipes;  // (made so far: the memory mappings log, vk_live_counts)
+#ifdef __ANDROID__
+// Compute programs made ahead (compute_warm below): how each first dispatch found its program.
+static _Atomic unsigned cw_stat_hit;   // ready at the first dispatch (made ahead)
+static _Atomic unsigned cw_stat_late;  // made ahead but still being made at the first dispatch (it was skipped)
+static _Atomic unsigned cw_stat_cold;  // made at the first dispatch (not ahead)
+static void warm_report(const char *where);
+static void cw_reset(void);
+static void prewarm_report(const char *where);
+#endif
 static void pipe_evict(void);  // (graphics pipelines: below)
 static void prog_evict(void);  // (their programs: below)
 static uint32_t g_exec_s;  // seconds, updated at each submission (Prog.used_s, Pipe.used_s: no clock read per draw)
@@ -1616,12 +1628,90 @@ static void *translator(void *a) {
     return NULL;
 }
 
+#ifdef __ANDROID__
+// The warm lane: one thread at nice 10 for what the frame does not wait on - pipelines made ahead (pipeline_prewarm.inc), the
+// compute programs warmed at start (compute_warm_*), the learned list's file. The workers above are at the game's own priority,
+// four of them on a big phone: a pipeline made while playing took cores from the game. A draw that needs a lane job's pipeline
+// steals it (wait_built_job) as it does for the workers' queue, so nothing waits for a nice-10 thread to be scheduled.
+// LARECOMP_WARM_LANE=0: no lane (the callers fall back to the workers or do without).
+static Job *wjobs_head, *wjobs_tail;
+static pthread_mutex_t wjobs_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t wjobs_cond = PTHREAD_COND_INITIALIZER;
+static int wjobs_active;
+static void *warm_lane(void *a) {
+    (void)a;
+    pthread_setname_np(pthread_self(), "vk-warm");
+    setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
+    for (;;) {
+        Job *j = mw_job_pop_active(&wjobs_lock, &wjobs_cond, &wjobs_head, &wjobs_tail, &wjobs_active);
+        j->fn(j->arg);
+        free(j);
+        finish_active_job(&wjobs_lock, &wjobs_head, &wjobs_active);
+    }
+    return NULL;
+}
+static pthread_once_t warm_lane_once = PTHREAD_ONCE_INIT;
+static bool warm_lane_started;
+static void warm_lane_start(void) {
+    const char *e = getenv("LARECOMP_WARM_LANE");
+    if (e && *e && atoi(e) == 0) return;
+    pthread_t t;
+    if (pthread_create(&t, NULL, warm_lane, NULL) == 0) {
+        pthread_detach(t);
+        warm_lane_started = true;
+    }
+}
+// False when there is no lane (off, no thread, or LARECOMP_SYNC_SHADERS): the caller does not make it.
+static bool warm_lane_enqueue(void (*fn)(void *), void *arg) {
+    if (sync_shaders() || g_inline_steal || atomic_load_explicit(&jobs_abort, memory_order_acquire)) return false;
+    pthread_once(&warm_lane_once, warm_lane_start);
+    if (!warm_lane_started) return false;
+    return mw_job_push(&wjobs_lock, &wjobs_cond, &wjobs_head, &wjobs_tail, fn, arg, false);
+}
+// What the phone has available (MemAvailable, MB; read at most once a second), for the things made ahead: they wait while it is
+// under LARECOMP_WARM_MEM_MB (1280) - an 8 GB phone playing is often not far above that, and a killed game learns nothing.
+static uint32_t warm_mem_avail_mb(void) {
+    static _Atomic uint64_t at_ns;
+    static _Atomic uint32_t mb = UINT32_MAX;
+    uint64_t now = plat_now_ns(), last = atomic_load_explicit(&at_ns, memory_order_relaxed);
+    if (last && now - last < 1000000000ull) return atomic_load_explicit(&mb, memory_order_relaxed);
+    atomic_store_explicit(&at_ns, now, memory_order_relaxed);
+    uint32_t v = UINT32_MAX;
+    FILE *f = fopen("/proc/meminfo", "re");
+    if (f) {
+        char line[128];
+        while (fgets(line, sizeof line, f))
+            if (!strncmp(line, "MemAvailable:", 13)) { v = (uint32_t)(atoll(line + 13) / 1024); break; }
+        fclose(f);
+    }
+    atomic_store_explicit(&mb, v, memory_order_relaxed);
+    return v;
+}
+static uint32_t warm_mem_floor_mb(void) {
+    static uint32_t floor_mb = UINT32_MAX;
+    if (floor_mb == UINT32_MAX) {
+        const char *e = getenv("LARECOMP_WARM_MEM_MB");
+        floor_mb = e && *e ? (uint32_t)strtoul(e, NULL, 10) : 1280u;
+    }
+    return floor_mb;
+}
+static bool warm_lane_busy(void) {
+    pthread_mutex_lock(&wjobs_lock);
+    bool busy = wjobs_head || wjobs_active;
+    pthread_mutex_unlock(&wjobs_lock);
+    return busy;
+}
+#endif
+
 static bool jobs_all_idle(void) {
     pthread_mutex_lock(&jobs_lock);
     pthread_mutex_lock(&tjobs_lock);
     bool idle = !jobs_head && jobs_active == 0 && !tjobs_head && tjobs_active == 0;
     pthread_mutex_unlock(&tjobs_lock);
     pthread_mutex_unlock(&jobs_lock);
+#ifdef __ANDROID__
+    if (idle) idle = !warm_lane_busy();
+#endif
     return idle;
 }
 
@@ -1814,6 +1904,7 @@ void vk_shader_build_report(const char *where) {
         LOG("[vk] shader-meta (%s): %llu hits / %llu misses\n", where ? where : "?",
             (unsigned long long)hits, (unsigned long long)misses);
 #ifdef __ANDROID__
+    warm_report(where);
     uint64_t wprog = atomic_exchange_explicit(&stat_warm_prog_hits, 0, memory_order_relaxed);
     uint64_t wpipe_h = atomic_exchange_explicit(&stat_warm_pipe_hits, 0, memory_order_relaxed);
     uint64_t wpipe_m = atomic_exchange_explicit(&stat_warm_pipe_misses, 0, memory_order_relaxed);
@@ -1837,6 +1928,9 @@ static void wait_built_job(_Atomic int *state, _Atomic int *urgent_flag, void *s
         if (urg && steal_arg) {
             Job *j = steal_job(&jobs_lock, &jobs_head, &jobs_tail, steal_arg);
             if (!j && urgent_flag) j = steal_job(&tjobs_lock, &tjobs_head, &tjobs_tail, steal_arg);
+#ifdef __ANDROID__
+            if (!j) j = steal_job(&wjobs_lock, &wjobs_head, &wjobs_tail, steal_arg);  // (the warm lane's: nice 10)
+#endif
             if (j) {
                 atomic_fetch_add_explicit(&stat_stolen_jobs, 1, memory_order_relaxed);
                 bool prev_steal = g_inline_steal;
@@ -7562,6 +7656,7 @@ void vk_exec_reset(void) {
     jobs_drain();
 #ifdef __ANDROID__
     prewarm_reset();
+    cw_reset();
     vk_warm_budget_reset(&warm_budget);
     warm_budget_fps_frame = ~0ull;
 #endif
@@ -7940,7 +8035,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
 }
 
 // ================================================================== compute
-typedef struct { Prog p; ShaderInfo *si; VkPipeline pipe; uint32_t local[3]; uint64_t code_addr; } CsProg;
+typedef struct { Prog p; ShaderInfo *si; VkPipeline pipe; uint32_t local[3]; uint64_t code_addr; bool warmed, warm_seen; } CsProg;
 
 static void build_compute(void *arg) {
     CsProg *cp = arg;
@@ -8001,7 +8096,13 @@ static void cs_free(CsProg *cp) {
     free(cp);
 }
 
-static CsProg *compute_program(NvnProgram *np, const ShaderKey *slk) {
+// The compute index is read by the render thread and by the warm lane (compute_warm_job): its lock covers the slot only,
+// not the translation that follows (the entry is in the index with state 0 meanwhile, as for any program being made).
+static pthread_mutex_t compute_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// warm: called on the warm lane (compute_warm_job): NULL for one already in the index, else translated and built on this
+// thread (not queued to the workers), the program with its state set.
+static CsProg *compute_program_ex(NvnProgram *np, const ShaderKey *slk, bool warm) {
     NvnShaderStage *ss = &np->stages[5];
     if (!ss->code_addr) return NULL;
     uint64_t key = ss->code_addr;
@@ -8009,11 +8110,21 @@ static CsProg *compute_program(NvnProgram *np, const ShaderKey *slk) {
         key = hash_words(key, &slk->soft_linear, 4 * sizeof(uint64_t));
         if (!key) key = 1;
     }
+    pthread_mutex_lock(&compute_cache_lock);
     VkObjectEntry *entry = vk_object_slot(&compute_cache, key);
-    if (entry->object) return entry->object;
+    if (entry->object) {
+        void *have = warm ? NULL : entry->object;
+        pthread_mutex_unlock(&compute_cache_lock);
+        return have;
+    }
     CsProg *cp = calloc(1, sizeof *cp);
     cp->code_addr = ss->code_addr;
+    cp->warmed = warm;
     entry->object = cp;
+    pthread_mutex_unlock(&compute_cache_lock);
+#ifdef __ANDROID__
+    if (!warm) atomic_fetch_add_explicit(&cw_stat_cold, 1, memory_order_relaxed);
+#endif
     pthread_mutex_lock(&translate_lock);  // (the translator's globals too: the translator thread sets them for graphics)
     maxwell_gmem_base = HEAP_BASE;
     maxwell_gmem_size = HEAP_MAX;
@@ -8067,19 +8178,27 @@ static CsProg *compute_program(NvnProgram *np, const ShaderKey *slk) {
         return cp;
     }
 #endif
+    if (warm) {
+        build_compute(cp);
+        return cp;
+    }
     run_job(build_compute, cp);
     return cp;
 }
 
+static CsProg *compute_program(NvnProgram *np, const ShaderKey *slk) { return compute_program_ex(np, slk, false); }
+
 // (vk_exec_reset) every compute program not still building freed, the index emptied
 static int compute_reset(void) {
     int n = 0;
+    pthread_mutex_lock(&compute_cache_lock);
     for (size_t i = 0; i < compute_cache.capacity; i++) {
         CsProg *cp = compute_cache.entries[i].object;
         if (cp && atomic_load(&cp->p.state) != 0) { cs_free(cp); n++; }
     }
     free(compute_cache.entries);
     compute_cache = (VkObjectCache){0};
+    pthread_mutex_unlock(&compute_cache_lock);
     return n;
 }
 
@@ -8088,6 +8207,166 @@ static bool cs_writes_image(const ShaderInfo *si) {
     for (int i = 0; si && i < si->ntex; i++)
         if (si->tex[i].is_image) return true;
     return false;
+}
+#endif
+
+#ifdef __ANDROID__
+// ---- compute programs made ahead, off the frame path. A compute shader was translated and its pipeline made at its first
+// dispatch: translation on the render thread, the pipeline (45-105 ms on Adreno, seconds for a large one on a cold cache)
+// in a worker, the dispatch skipped meanwhile - effects and culling passes missing for those frames. The game hands its
+// compute shaders over when it sets a program's shaders (objects.c set_shaders), long before most are dispatched: they are
+// noted here (code address, control section, a hash of both to see that the memory is still what it was), and one at a time,
+// while the workers and the translator are idle and the phone has memory, the warm lane (nice 10) translates one and makes
+// its pipeline, the same CsProg a dispatch would make (compute_program_ex). Peanuts Native's compute warm-up, but its list is
+// what the game sets, not a shader library. Default on for Adreno (Turnip and Qualcomm's driver), off elsewhere (Mali: the
+// driver keeps memory for every pipeline); LARECOMP_CS_WARM=0/1 forces it, LARECOMP_CS_WARM_MAX (128) caps how many,
+// LARECOMP_WARM_MEM_MB (1280) is the MemAvailable it waits above. [compute-warm] lines: how many, how long; the report
+// (vk_shader_build_report) says how the first dispatches found them: hit (ready), late (still being made), cold (not warmed).
+enum { CW_MAX = 512 };
+typedef struct {
+    uint64_t code, check;
+    const uint8_t *control;
+    uint32_t const_offset, const_size;
+    uint8_t state;  // 0 noted, 1 queued or done, 2 forgotten
+} CwEnt;
+static CwEnt cw_ent[CW_MAX];
+static unsigned cw_n, cw_scan;
+static pthread_mutex_t cw_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int cw_inflight;
+static bool cw_dead;
+static uint64_t cw_last_frame;
+static _Atomic unsigned cw_made, cw_had, cw_bad, cw_failed;
+static _Atomic uint64_t cw_ns;
+static unsigned cw_logged_made;
+
+static uint64_t cw_check(uint64_t code, const uint8_t *control) {
+    uint64_t h = hash_words(0xcbf29ce484222325ull, (const void *)(uintptr_t)code, 64);
+    return hash_words(h, control + 0x6F0, 0x70);
+}
+
+void vk_compute_note(const NvnShaderStage *s) {
+    if (!s || !s->code_addr || !s->control) return;
+    pthread_mutex_lock(&cw_lock);
+    bool have = false;
+    for (unsigned i = 0; i < cw_n && !have; i++) have = cw_ent[i].code == s->code_addr && cw_ent[i].state != 2;
+    if (!have && cw_n < CW_MAX) {
+        CwEnt *e = &cw_ent[cw_n++];
+        e->code = s->code_addr;
+        e->control = s->control;
+        e->const_offset = s->const_offset;
+        e->const_size = s->const_size;
+        e->check = cw_check(s->code_addr, s->control);
+        e->state = 0;
+    }
+    pthread_mutex_unlock(&cw_lock);
+}
+
+void vk_compute_forget(uint64_t code) {
+    pthread_mutex_lock(&cw_lock);
+    for (unsigned i = 0; i < cw_n; i++)
+        if (cw_ent[i].code == code && cw_ent[i].state == 0) cw_ent[i].state = 2;
+    pthread_mutex_unlock(&cw_lock);
+}
+
+static void cw_reset(void) {  // (vk_exec_reset, workers drained: the guest's addresses mean nothing after a reboot)
+    pthread_mutex_lock(&cw_lock);
+    cw_n = cw_scan = 0;
+    memset(cw_ent, 0, sizeof cw_ent);
+    pthread_mutex_unlock(&cw_lock);
+    atomic_store(&cw_inflight, 0);
+    cw_last_frame = 0;
+}
+
+static bool cw_enabled(void) {
+    static int on = -1;
+    if (on < 0) {
+        if (!g_vk.dev) return false;  // (the driver is not known yet)
+        extern bool vk_driver_is_qualcomm(void);
+        extern bool vk_driver_is_turnip(void);
+        const char *e = getenv("LARECOMP_CS_WARM");
+        on = e && *e ? atoi(e) != 0 : (vk_driver_is_qualcomm() || vk_driver_is_turnip());
+        if (g_vk.exec_stats || sync_shaders()) on = 0;
+        LOG("[compute-warm] %s (LARECOMP_CS_WARM)\n", on ? "on" : "off");
+    }
+    return on > 0;
+}
+
+static void compute_warm_job(void *arg) {
+    unsigned idx = (unsigned)(uintptr_t)arg - 1;
+    CwEnt e;
+    pthread_mutex_lock(&cw_lock);
+    e = cw_ent[idx];
+    pthread_mutex_unlock(&cw_lock);
+    uint64_t t0 = plat_now_ns();
+    if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) {
+        atomic_fetch_add(&cw_bad, 1);
+    } else if (cw_check(e.code, e.control) != e.check ||
+               *(const uint32_t *)(e.control + 0x700) != e.const_offset || *(const uint32_t *)(e.control + 0x6FC) != e.const_size) {
+        atomic_fetch_add(&cw_bad, 1);  // (the memory is not the shader it was: left alone)
+    } else {
+        NvnProgram np;
+        memset(&np, 0, sizeof np);
+        np.stages[5] = (NvnShaderStage){.stage = 5, .code_addr = e.code, .control = e.control,
+                                        .const_offset = e.const_offset, .const_size = e.const_size};
+        np.stage_mask = 1u << 5;
+        CsProg *cp = compute_program_ex(&np, NULL, true);
+        if (!cp) atomic_fetch_add(&cw_had, 1);
+        else if (atomic_load(&cp->p.state) == 1) atomic_fetch_add(&cw_made, 1);
+        else atomic_fetch_add(&cw_failed, 1);
+    }
+    atomic_fetch_add(&cw_ns, plat_now_ns() - t0);
+    atomic_store_explicit(&cw_inflight, 0, memory_order_release);
+}
+
+// The render thread, once per submitted list: starts the next one when nothing else is building.
+static void compute_warm_tick(void) {
+    if (cw_dead || atomic_load_explicit(&cw_inflight, memory_order_acquire) || !cw_enabled()) return;
+    uint64_t frame = renderer_present_count();
+    if (frame < 120 || (cw_last_frame && frame - cw_last_frame < 2)) return;
+    cw_last_frame = frame;
+    int pick = -1;
+    pthread_mutex_lock(&cw_lock);
+    unsigned left = 0;
+    for (unsigned i = cw_scan; i < cw_n; i++) {
+        if (cw_ent[i].state != 0) {
+            if (i == cw_scan) cw_scan++;
+            continue;
+        }
+        left++;
+        if (pick < 0) pick = (int)i;
+    }
+    unsigned cap = 128;
+    const char *ce = getenv("LARECOMP_CS_WARM_MAX");
+    if (ce && *ce) cap = (unsigned)strtoul(ce, NULL, 10);
+    if (pick >= 0 && atomic_load(&cw_made) + atomic_load(&cw_had) + atomic_load(&cw_failed) >= cap) pick = -1;
+    if (pick >= 0 && (!prewarm_workers_idle() || warm_lane_busy() || warm_mem_avail_mb() < warm_mem_floor_mb())) pick = -1;
+    if (pick >= 0) cw_ent[pick].state = 1;
+    pthread_mutex_unlock(&cw_lock);
+    if (pick < 0) {
+        unsigned made = atomic_load(&cw_made);
+        if (!left && made != cw_logged_made && !atomic_load(&cw_inflight) && cw_logged_made < 1000000) {  // (the list is done: once per batch)
+            cw_logged_made = made;
+            LOG("[compute-warm] %u made ahead, %u already there, %u failed, %u memory changed or aborted, %.0f ms on the lane (%u noted)\n",
+                made, atomic_load(&cw_had), atomic_load(&cw_failed), atomic_load(&cw_bad), atomic_load(&cw_ns) / 1e6, cw_n);
+        }
+        return;
+    }
+    atomic_store_explicit(&cw_inflight, 1, memory_order_release);
+    if (!warm_lane_enqueue(compute_warm_job, (void *)(uintptr_t)(pick + 1))) {
+        atomic_store_explicit(&cw_inflight, 0, memory_order_release);
+        pthread_mutex_lock(&cw_lock);
+        cw_ent[pick].state = 0;
+        pthread_mutex_unlock(&cw_lock);
+        if (!atomic_load_explicit(&jobs_abort, memory_order_acquire)) cw_dead = true;  // (no lane: nothing to warm with)
+    }
+}
+
+static void warm_report(const char *where) {
+    unsigned hit = atomic_exchange(&cw_stat_hit, 0), late = atomic_exchange(&cw_stat_late, 0), cold = atomic_exchange(&cw_stat_cold, 0);
+    if (hit || late || cold || atomic_load(&cw_made))
+        LOG("[compute-warm] (%s): first dispatches: %u ready, %u still being made, %u not made ahead; %u made ahead in %.0f ms on the lane\n",
+            where ? where : "?", hit, late, cold, atomic_load(&cw_made), atomic_load(&cw_ns) / 1e6);
+    prewarm_report(where);
 }
 #endif
 
@@ -8103,6 +8382,12 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
                     (unsigned long long)st.sbuf[5][i].size);
     }
     CsProg *cp = compute_program(st.program, NULL);
+#ifdef __ANDROID__
+    if (cp && cp->warmed && !cp->warm_seen) {  // (made ahead: was it there at its first dispatch?)
+        cp->warm_seen = true;
+        atomic_fetch_add_explicit(atomic_load(&cp->p.state) == 1 ? &cw_stat_hit : &cw_stat_late, 1, memory_order_relaxed);
+    }
+#endif
     if (cp && !atomic_load(&cp->p.state)) stat_skipped_building++;
     if (!cp || atomic_load(&cp->p.state) != 1) { stat_skipped++; return; }
     if (vk_any_format_no_linear()) {
@@ -10676,6 +10961,7 @@ void backend_execute(uint64_t handle) {
 #endif
 #ifdef __ANDROID__
     if (prewarm_enabled()) prewarm_tick();
+    compute_warm_tick();
 #endif
     PROF_T0();
 #ifdef __ANDROID__
@@ -10698,6 +10984,7 @@ void backend_execute(uint64_t handle) {
 #ifdef __ANDROID__
     game_pending = false;
     if (prewarm_enabled()) prewarm_tick();
+    compute_warm_tick();
 #endif
 }
 
