@@ -21,6 +21,12 @@
 //   - holds 30 fps in the menus (title screen, pause menu, map), the events (cutscenes, talks: some of their waits
 //     count frames) and while a movie plays (movie.c);
 //   - steps the controllers' hold counters by the frame's length (CONTROLLER_STEP).
+// 1.6.0 (opt-in: LARECOMP_FRAMEPACE=1; off otherwise, and the Video tab offers no 60 fps there): the clock's code is
+// that of 1.8.2 at other addresses (tools/patches.py PATCHES_160: the vsync wait's two paths, 0x700124f20c and
+// 0x700124f278; the VFR update, inlined into the function at 0x7001c01224). What 1.8.2 reads from its globals is
+// not known there yet: the pause state (the VFR updates twice a frame while paused, which rt_vfr_update takes as the
+// pause), the UI screens (no 30 fps in the menus), the event manager (no 30 fps in cutscenes: they run at the chosen
+// rate), and the controllers' step (1.6.0's sead counts the hold counters in whole frames: no such float).
 // Switches:
 //   LARECOMP_FPS=<n>             frame rate instead of the setting (0: no limit)
 //   LARECOMP_FRAMEPACE=0         the game's own pacing and clock (its 30 / 20 fps, as before)
@@ -51,6 +57,7 @@ extern volatile int g_movie_playing;  // runtime/hle/movie.c: video decoders run
 #define VF(T, base, off) (*(T *)(uintptr_t)((base) + (off)))
 #define PAUSE_STATE GV(0x7001cb48a4ull, 0x7001e1611cull)  // (u32: 0 playing, 2 in the pause menu or the map)
 #define UI_SCREENS GV(0x7001c05d88ull, 0x7001d66d58ull)
+#define KNOWN_GLOBALS (g_game_version >= 182)  // (the addresses above and below exist for 1.8.2 and 1.9.0 only)
 
 static int env_int(const char *name, int def) {
     const char *e = getenv(name);
@@ -59,7 +66,10 @@ static int env_int(const char *name, int def) {
 
 bool framepace_on(void) {
     static int on = -1;
-    if (on < 0) on = g_game_version >= 182 && env_int("LARECOMP_FRAMEPACE", 1) != 0;
+    if (on < 0) {
+        if (g_game_version >= 182) on = env_int("LARECOMP_FRAMEPACE", 1) != 0;
+        else on = g_game_version == 160 && env_int("LARECOMP_FRAMEPACE", 0) != 0;  // (1.6.0: only when asked for)
+    }
     return on;
 }
 
@@ -67,6 +77,7 @@ bool framepace_on(void) {
 // The menus: the game is paused (pause menu, map), or the title screen's menu is up (screen 1 in the UI screen
 // manager [0x7001c05d88]: +0x28 count, +0x30 screens by id).
 static bool in_menu(void) {
+    if (!KNOWN_GLOBALS) return false;
     if (*(uint32_t *)(uintptr_t)PAUSE_STATE) return true;
     uint64_t mgr = *(uint64_t *)(uintptr_t)*(uint64_t *)(uintptr_t)UI_SCREENS;
     return mgr && VF(uint32_t, mgr, 0x28) > 1 && VF(uint64_t, mgr, 0x30) &&
@@ -98,6 +109,7 @@ bool framepace_on_title(void) {
 // An event is running: a cutscene, a talk, an item fanfare (ksys::evt::Manager [0x7001cd8db8]: its active event at
 // +0x1d2b8). Some of their waits count frames: the new game's opening gave Link control 2 s early at 60 fps.
 static bool in_event(void) {
+    if (!KNOWN_GLOBALS) return false;
     uint64_t evt = *(uint64_t *)(uintptr_t)GV(0x7001cd8db8ull, 0x7001e3a638ull);
     return evt && *(uint64_t *)(uintptr_t)(evt + 0x1d2b8);
 }
@@ -250,7 +262,7 @@ void framepace_presented(uint64_t t, bool on_grid) {
     g_grid_streak = on_grid ? g_grid_streak + 1 : 0;
     static int fixed = -1;
     if (fixed < 0) fixed = env_int("LARECOMP_NO_CONTROLLER_STEP", 0);
-    if (!fixed) *(float *)(uintptr_t)CONTROLLER_STEP = g_step;
+    if (!fixed && KNOWN_GLOBALS) *(float *)(uintptr_t)CONTROLLER_STEP = g_step;
 }
 
 // ------------------------------------------------------------------ the game's clock (ksys::VFR)
@@ -266,6 +278,19 @@ void framepace_presented(uint64_t t, bool on_grid) {
 // (nvn/objects.c nvnWindowSetPresentInterval)
 static uint32_t g_vfr_iv = 2;
 uint32_t framepace_interval(void) { return g_vfr_iv; }
+
+// The game is paused (the pause menu, the map). 1.8.2 and 1.9.0 have the state in a variable; for 1.6.0 (its variable
+// not found) the pause shows in the clock: a paused game updates it twice a frame, so a second update since the last
+// present, or two in the frame before, says so. Called once an update.
+static bool paused_now(void) {
+    if (KNOWN_GLOBALS) return *(uint32_t *)(uintptr_t)PAUSE_STATE != 0;
+    extern uint64_t renderer_present_count(void);
+    static uint64_t seen;
+    static int calls, before;
+    uint64_t p = renderer_present_count();
+    if (p != seen) before = calls, calls = 0, seen = p;
+    return ++calls >= 2 || before >= 2;
+}
 
 void rt_vfr_update(uint64_t vfr) {
     extern bool g_benchmark;
@@ -291,7 +316,7 @@ void rt_vfr_update(uint64_t vfr) {
     double s = last_t && now > last_t ? (now - last_t) / 1e9 : 1.0 / 30;
     last_t = now;
     float ratio;
-    bool paused = *(uint32_t *)(uintptr_t)PAUSE_STATE != 0;
+    bool paused = paused_now();
     if (paused) {
         // paused (it updates twice a frame): the frame's length between presents, nothing owed
         ratio = g_step;
