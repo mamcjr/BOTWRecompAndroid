@@ -1,15 +1,17 @@
 // Performance overlay on Android (the in-game menu's Show FPS, ui/menu.mm; on by default there): Swap2-Native's
 // (android/.../PerformanceOverlay.java), drawn the same, on the same canvas units. A double tap on it switches the two
 // modes (ui/touch_controls.mm), a finger drags it anywhere on the screen (g_settings.overlay_pos):
-// - Compact, one line (520 x 34; 600 with the TURNIP badge): the frame rate (with frame generation, the game's > the
+// - Compact, one line (520 x 34; about 600 with a driver badge): the frame rate (with frame generation, the game's > the
 //   shown), the frame time, the app's RAM, the SoC's and the battery's temperature.
-// - Detailed (270 x 286): the GPU's maker (or TURNIP) and name, the frame rate and time, charts of the frame rate, frame
+// - Detailed (270 x 286): the GPU's maker (or the driver's badge) and name, the frame rate and time, charts of the frame rate, frame
 //   time and RAM (96 samples of 500 ms: 48 s), the GPU's time a frame, the CPU clusters' clock caps, the temperatures
 //   and battery level, the phone's free memory and Android's thermal state.
 // Settings (Video): size 40-150 % (75 % Swap2's), opacity 20-100 %, and a switch per item (g_settings.overlay_*): an
 // item switched off reads "--", as there. The readings: runtime/platform/android.c plat_device_stats (the battery and
 // thermal state from the activity, reportDeviceStats), the CPU caps from cpufreq (each cluster's scaling_max_freq),
 // frame generation from vulkan/lsfg/lsfg_present.c.
+// The driver's badge (orange, TURNIP's since the start): only when a driver the user chose runs, not the system's -
+// TURNIP, PANVK, RADV, ADRENO, MALI... (vulkan/device.c vk_driver_badge).
 #ifdef __ANDROID__
 #include <SDL3/SDL.h>
 #include <ctype.h>
@@ -25,6 +27,7 @@ extern "C" {
 #include "platform.h"
 #include "../settings.h"
 const char *vk_gpu_desc(void);  // vulkan/device.c: "<device> - <driver>"
+const char *vk_driver_badge(const char **full);  // vulkan/device.c: "TURNIP"... ("" the system's driver)
 double vk_frame_gpu_ms(void);   // vulkan/exec.c
 uint64_t renderer_present_count(void);  // vulkan/device.c: the game's frames
 int vk_fg_status(const char **why);     // vulkan/lsfg/lsfg_present.c: 1 generating, 2 on and waiting, 0 off, -1 unavailable
@@ -197,16 +200,15 @@ void perf_overlay_draw(ImVec2 display, float scale) {
         if (n) snprintf(cpu + n, sizeof cpu - n, " MHz");
     }
 
-    // the GPU: its name, maker and driver (Turnip, Mesa's, is marked: it changes what runs)
+    // the GPU: its name, maker and driver (one the user chose, not the system's, is marked: it changes what runs)
     static char gpu[96];
-    static const char *brand = "GPU";
-    static bool turnip;
+    static const char *brand = "GPU", *drv = "", *drv_full = "";
     if (!gpu[0]) {
         const char *d = vk_gpu_desc();
         const char *sep = strstr(d, " - ");
         if (d[0]) {
             snprintf(gpu, sizeof gpu, "%.*s", sep ? (int)(sep - d) : (int)strlen(d), d);
-            turnip = sep && strstr(sep, "Turnip");
+            drv = vk_driver_badge(&drv_full);
             char low[96];
             for (int i = 0; i < (int)sizeof low; i++) low[i] = (char)tolower((unsigned char)gpu[i]);
             brand = strstr(low, "adreno") ? "QUALCOMM" : strstr(low, "mali") || strstr(low, "immortalis") ? "ARM"
@@ -241,7 +243,10 @@ void perf_overlay_draw(ImVec2 display, float scale) {
         cw[i] = fmaxf(text_w(cs[i], csz[i]), text_w(widest[i], csz[i]));
         cx += cw[i] + CGAP;
     }
-    float W = detail ? 270 : cx - CGAP + 12 + (turnip ? 66 + CGAP - 4 : 0), H = detail ? 286 : 34;
+    // the driver's badge: TURNIP's 66 (82 in the detailed view), wider for a longer name
+    bool custom = drv[0];
+    float bw = custom ? fmaxf(66, text_w(drv, 10) + 12) : 0;
+    float W = detail ? 270 : cx - CGAP + 12 + (custom ? bw + CGAP - 4 : 0), H = detail ? 286 : 34;
     // a unit is a dp, as Swap2's (this draws at the swapchain's size, the screen's scaled by display.y / its height)
     u = (g_screen_dp > 0 ? g_screen_dp : 2.75f) * size * (g_screen_h_px > 0 ? display.y / g_screen_h_px : scale);
     u = fminf(u, fminf(display.x / W, display.y / H));
@@ -263,10 +268,13 @@ void perf_overlay_draw(ImVec2 display, float scale) {
             text(cs[i], x, 23, csz[i], ccol[i]);
             x += cw[i] + CGAP;
         }
-        if (turnip) badge("TURNIP", x - 4, 7, 66, 0xFF4A2A12, 0xFFFF9F43);
+        if (custom) badge(drv, x - 4, 7, bw, 0xFF4A2A12, 0xFFFF9F43);
     } else {
         // (the maker's name in a badge, not a recreation of its logo)
-        if (turnip) badge("TURNIP", 178, 9, 82, 0xFF4A2A12, 0xFFFF9F43);
+        if (custom) {
+            float w = fminf(fmaxf(82, bw), 150);  // (right-aligned at 260, as TURNIP's)
+            badge(drv, 260 - w, 9, w, 0xFF4A2A12, 0xFFFF9F43);
+        }
         else {
             rect(178, 9, 260, 29, 5, 0xFF203A50);
             text(brand, 184, 23, 10, 0xFF6DE6EF);
@@ -284,8 +292,8 @@ void perf_overlay_draw(ImVec2 display, float scale) {
         chart(2, 164, 0xFFA699FF, "RAM MB");
         snprintf(s, sizeof s, "GPU %s ms  |  RAM %s", number(a, gms), ram);
         text(s, 12, 212, 11, 0xFFE3EAF5);
-        snprintf(s, sizeof s, "CPU cap %s%s", cpu, turnip ? "  |  Turnip (Mesa)" : "");
-        text(s, 12, 229, 10, turnip ? 0xFFFF9F43 : 0xFFE3EAF5);
+        snprintf(s, sizeof s, "CPU cap %s%s%s", cpu, custom ? "  |  " : "", custom ? drv_full : "");
+        text(s, 12, 229, 10, custom ? 0xFFFF9F43 : 0xFFE3EAF5);
         char lv[8];
         if (level < 0) strcpy(lv, "--");
         else snprintf(lv, sizeof lv, "%d%%", level);

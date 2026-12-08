@@ -1,6 +1,7 @@
 // Vulkan device, window, swapchain and presentation (counterpart of the window/present half of metal.m).
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
+#include <ctype.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -2415,6 +2416,48 @@ const char *vk_gpu_desc(void) {
     const char *drv = strstr(d.driverName, "turnip") ? "Turnip" : strstr(d.driverName, "Qualcomm") ? "Qualcomm" : d.driverName;
     snprintf(s, sizeof s, "%s - %s", p.properties.deviceName, drv);
     return s;
+}
+
+// For the performance overlay: a driver the user chose (files/drivers), not the system's, as its badge says it
+// ("TURNIP", "PANVK", "RADV"...; "" with the system driver), and *full as the detailed view's line says it ("Turnip
+// (Mesa)"). A Qualcomm or Arm build loaded the same way reads ADRENO / MALI; another, its driverName's first word.
+const char *vk_driver_badge(const char **full) {
+    static char b[16], f[48];
+    static bool done;
+    if (!done && g_vk.phys) {
+        done = true;
+        if (vk_driver_custom()) {
+            VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+            VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
+            vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
+            static const struct { VkDriverId id; const char *badge, *full; } known[] = {
+                {VK_DRIVER_ID_MESA_TURNIP, "TURNIP", "Turnip (Mesa)"},
+                {VK_DRIVER_ID_MESA_PANVK, "PANVK", "PanVK (Mesa)"},
+                {VK_DRIVER_ID_MESA_RADV, "RADV", "RADV (Mesa)"},
+                {VK_DRIVER_ID_MESA_NVK, "NVK", "NVK (Mesa)"},
+                {VK_DRIVER_ID_MESA_V3DV, "V3DV", "V3DV (Mesa)"},
+                {VK_DRIVER_ID_MESA_VENUS, "VENUS", "Venus (Mesa)"},
+                {VK_DRIVER_ID_MESA_LLVMPIPE, "LAVAPIPE", "Lavapipe (Mesa)"},
+                {VK_DRIVER_ID_QUALCOMM_PROPRIETARY, "ADRENO", "Qualcomm (custom)"},
+                {VK_DRIVER_ID_ARM_PROPRIETARY, "MALI", "Arm (custom)"},
+            };
+            for (size_t i = 0; i < sizeof known / sizeof *known && !b[0]; i++)
+                if (d.driverID == known[i].id) {
+                    snprintf(b, sizeof b, "%s", known[i].badge);
+                    snprintf(f, sizeof f, "%s", known[i].full);
+                }
+            if (!b[0]) {  // (another: its name's first word, "panfrost..." -> PANFROST)
+                int n = 0;
+                for (const char *c = d.driverName; *c && *c != ' ' && n < 10; c++)
+                    if (isalnum((unsigned char)*c)) b[n++] = (char)toupper((unsigned char)*c);
+                b[n] = 0;
+                if (!n) strcpy(b, "CUSTOM");
+                snprintf(f, sizeof f, "%.40s (custom)", d.driverName[0] ? d.driverName : "driver");
+            }
+        }
+    }
+    if (full) *full = f;
+    return b;
 }
 
 // The driver as it names itself, for the start screen's Vulkan driver section ("turnip Mesa driver - Mesa 26.3.0-devel
