@@ -2852,6 +2852,8 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     ShaderInfo *info = c->info;
     const ShaderKey *key = c->key;
     int stage = c->stage;
+    if (stage == STAGE_FRAGMENT && key && key->emulate_linear_inputs)
+        info->linear_input_mask = c->in_attr_mask & c->noperspective_mask & ~c->flat_mask;
     Str body = {0};
     info->cbwin_mask = 0;
     if (maxwell_cb_window && (stage == STAGE_VERTEX || stage == STAGE_FRAGMENT))
@@ -3052,7 +3054,10 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         for (int i = 0; i < 32; i++) {
             if (!(c->in_attr_mask & (1u << i))) continue;
             const char *interp = (c->flat_mask & (1u << i)) ? "flat " : (c->noperspective_mask & (1u << i)) ? "noperspective " : "";
-            sp(&s, "layout(location = %d) %sin vec4 v%d;\n", i, interp, i);
+            if (info->linear_input_mask & (1u << i))
+                sp(&s, "layout(location = %d) in vec4 linear_v%d;\n", i, i);
+            else
+                sp(&s, "layout(location = %d) %sin vec4 v%d;\n", i, interp, i);
         }
         for (int rt = 0; rt < 8; rt++) {
             if (!((c->omap_target >> (rt * 4)) & 0xF)) continue;
@@ -3072,6 +3077,9 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         if (c->uses_shared) sp(&s, "shared uint smem[%d];\n", SMEM_WORDS);
     }
     sp(&s, "void main() {\n");
+    for (int i = 0; i < 32; i++)
+        if (info->linear_input_mask & (1u << i))
+            sp(&s, "  vec4 v%d = linear_v%d * gl_FragCoord.w;\n", i, i);
     if (stage == STAGE_VERTEX) {
         sp(&s, "  gl_Position = vec4(0, 0, 0, 1);\n");
         for (int i = 0; i < 32; i++)
@@ -3105,6 +3113,11 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         if (key && key->flip_y) sp(&s, "  gl_Position.y = -gl_Position.y;\n");
         if (key && key->flip_x) sp(&s, "  gl_Position.x = -gl_Position.x;\n");
         if (key && key->depth_minus_one) sp(&s, "  gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;\n");
+        // Perspective interpolation divides by W per vertex. Preweight by W, then remove
+        // the normalization in the fragment stage to recover screen-linear interpolation.
+        for (int i = 0; key && i < 32; i++)
+            if (key->linear_output_mask & c->out_attr_mask & (1u << i))
+                sp(&s, "  v%d *= gl_Position.w;\n", i);
     } else if (stage == STAGE_FRAGMENT) {
         int r = 0;
         for (int rt = 0; rt < 8; rt++) {
@@ -3149,6 +3162,17 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     return info;
 }
 
+uint32_t maxwell_screen_linear_mask(const uint8_t *blob, size_t max_size) {
+    if (max_size < 0x80) return 0;
+    uint32_t mask = 0;
+    // SPH ImapGenericVector: mode 3 in any of the four packed components.
+    for (int i = 0; i < 32; i++) {
+        uint8_t modes = blob[0x30 + 0x18 + i];
+        if (modes & (modes >> 1) & 0x55) mask |= 1u << i;
+    }
+    return mask;
+}
+
 ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, const ShaderKey *key) {
     return maxwell_translate_bounded(blob, max_size, 0, stage, key);
 }
@@ -3171,12 +3195,7 @@ ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size
     if (stage == STAGE_FRAGMENT) {
         c->omap_target = *(const uint32_t *)(sph + 0x48);
         c->omap_depth = (*(const uint32_t *)(sph + 0x4C) >> 1) & 1;
-        // ImapGenericVector[32] (SPH 0x18): 2 bits per component of each generic input, 1 constant, 2 perspective,
-        // 3 screen-linear. An input with a screen-linear component is noperspective (in practice all its used
-        // components agree).
-        for (int i = 0; i < 32; i++)
-            for (int k = 0; k < 4; k++)
-                if (((sph[0x18 + i] >> (k * 2)) & 3) == 3) c->noperspective_mask |= 1u << i;
+        c->noperspective_mask = maxwell_screen_linear_mask(blob, max_size);
     }
     // find the end: the last EXIT followed by self-branch padding, or max_size
     size_t n = (max_size - (code - blob)) / 8;
