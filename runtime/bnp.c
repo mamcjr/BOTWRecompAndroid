@@ -645,6 +645,11 @@ static uint8_t *edit_in_sarc(Ctx *C, const uint8_t *d, size_t n, char **parts, i
         if (sub) e = edit_in_sarc(C, sub, sn, parts, np, k + 1, fn, diff, &en);
         free(sub);
         if (!e) goto done;
+        // the archive between (an actor pack) grows too: past its RSTB size the game can't load it and waits
+        // on the loading screen for good (Stasis No Cooldown: GameROMPlayer 2861708 -> 2867852, RSTB 2862240)
+        char name[192];
+        rstb_name_from_path(parts[k], name, sizeof name);
+        touch(C, name, sn, en);
         if (was) {
             nd = yaz0_compress(e, en, &nn);
             free(e);
@@ -1353,7 +1358,7 @@ static bool merge_rstb(Ctx *C, const Mod *mods, int nm) {
         bool archive = dot && (strstr(dot, "sarc") || strstr(dot, "pack"));
         uint64_t need = (uint64_t)cur + ((C->t[i].new_n - C->t[i].old_n) * (archive ? 1 : 4) + 0x1FF) / 0x100 * 0x100;
         if (need > 0xFFFFFFFFull) need = 0xFFFFFFFFull;
-        ok = rstb_set(&t, C->t[i].name, (uint32_t)need);
+        ok = rstb_set(&t, C->t[i].name, (uint32_t)need), set++;
     }
     for (int i = 0; ok && i < C->nw; i++) {  // the merged actor packs: at least their size and some room
         char name[1100];
