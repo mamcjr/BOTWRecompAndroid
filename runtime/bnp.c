@@ -645,6 +645,11 @@ static uint8_t *edit_in_sarc(Ctx *C, const uint8_t *d, size_t n, char **parts, i
         if (sub) e = edit_in_sarc(C, sub, sn, parts, np, k + 1, fn, diff, &en);
         free(sub);
         if (!e) goto done;
+        // the archive between (an actor pack) grows too: past its RSTB size the game can't load it and waits
+        // on the loading screen for good (Stasis No Cooldown: GameROMPlayer 2861708 -> 2867852, RSTB 2862240)
+        char name[192];
+        rstb_name_from_path(parts[k], name, sizeof name);
+        touch(C, name, sn, en);
         if (was) {
             nd = yaz0_compress(e, en, &nn);
             free(e);
@@ -1353,7 +1358,7 @@ static bool merge_rstb(Ctx *C, const Mod *mods, int nm) {
         bool archive = dot && (strstr(dot, "sarc") || strstr(dot, "pack"));
         uint64_t need = (uint64_t)cur + ((C->t[i].new_n - C->t[i].old_n) * (archive ? 1 : 4) + 0x1FF) / 0x100 * 0x100;
         if (need > 0xFFFFFFFFull) need = 0xFFFFFFFFull;
-        ok = rstb_set(&t, C->t[i].name, (uint32_t)need);
+        ok = rstb_set(&t, C->t[i].name, (uint32_t)need), set++;
     }
     for (int i = 0; ok && i < C->nw; i++) {  // the merged actor packs: at least their size and some room
         char name[1100];
@@ -1534,6 +1539,17 @@ bool bnp_unpack(const char *bnp_path, const char *mod_dir, char *why, size_t why
     if (ok) {
         bool content = false;
         for (size_t i = 0; i < 2; i++) snprintf(p, sizeof p, "%s/%s", tmp, parts[i][0]), content |= is_dir(p);
+        // (or only logs: a mod that edits values inside the game's files - "Stasis No Cooldown and Ultra Long
+        // Duration" has just logs/deepmerge.aamp, its 5 values in TitleBG.pack's Player_Link.bgparamlist - merged
+        // from the player's own files at each start like any other log)
+        snprintf(p, sizeof p, "%s/logs", tmp);
+        DIR *ld = content ? NULL : opendir(p);
+        for (struct dirent *e; ld && !content && (e = readdir(ld));) {
+            if (e->d_name[0] == '.') continue;
+            snprintf(q, sizeof q, "%s/%s", p, e->d_name);
+            content = !is_dir(q) && !log_empty(q);
+        }
+        if (ld) closedir(ld);
         if (!content) ok = false, snprintf(why, why_size, "This .bnp has no files for the Switch's game (01007EF00011E000/romfs).");
     }
     if (ok && (rm_rf(mod_dir), !mkdir_p(mod_dir))) ok = false, snprintf(why, why_size, "Could not create %s.", mod_dir);
