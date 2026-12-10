@@ -45,6 +45,10 @@ static bool driver_has_gpu(PFN_vkGetInstanceProcAddr gipa) {
 static char g_rejected[128];
 const char *vk_driver_rejected(void) { return g_rejected; }
 
+// A driver the user chose runs (not the system's): the performance overlay names it in a badge (device.c vk_driver_badge)
+static bool g_custom;
+bool vk_driver_custom(void) { return g_custom; }
+
 void vk_android_load(void) {
     void *lib = NULL;
     const char *drv = getenv("LARECOMP_VK_DRIVER"), *hooks = getenv("LARECOMP_NATIVE_LIB_DIR");
@@ -60,6 +64,7 @@ void vk_android_load(void) {
             LOG("[vk] driver %s: no Vulkan 1.1+ GPU it supports here - using the system driver\n", drv);
             lib = NULL;  // (left loaded: a driver doesn't always unload cleanly)
         }
+        g_custom = lib != NULL;
         if (!lib) {  // (the package's name: its folder, files/drivers/<name>/<library>)
             const char *name = drv;
             if (slash) {
