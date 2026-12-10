@@ -14,7 +14,7 @@ It is built on the engine of **[LAS Recomp](https://github.com/peiikai/LASRecomp
 > [!WARNING]
 > **Beta.** Tested primarily on one phone (POCO F7 Ultra, Adreno 830, Mesa Turnip driver). Performance and compatibility
 > vary by device; expect bugs, especially on GPUs that have not been tested on physical hardware. See the
-> [0.6.4-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.6.4-beta) and the
+> [0.6.5-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.6.5-beta) and the
 > [development notes](docs/BOTW-PORT.md) (in Portuguese).
 
 ## Supported platform
@@ -134,6 +134,12 @@ Windows, Linux or macOS may still be used as development hosts with the Android 
   Co-op: playing with a PC now uses Savage Wind Co-op 0.3.5. The other players show as arrows on the minimap and
   the map (Options > Co-op > Players on the map). A chest locked open for another player is freed after about
   20 s when their item never arrives, and a shrine's iron chest no longer floats up when it is freed.
+- **0.6.5:** BCML mods (.bnp, Switch) are imported from the Mods page and merged with your game files at each start
+  (#695, #708). Wii U (Cemu) files in a mod are left out, with a notice (#693). Each mod shows its place in the order
+  and up / down arrows (#699, #709). A Cheats page with 7 built-in cheats for 1.9.0 and Atmosphere cheat files (#692).
+  Video > Color (saturation, contrast, brightness) (#694). Saves survive a crash in the middle of saving (#697).
+  Stick anti dead zone, and controllers SDL doesn't map (#698, #370). 1.6.0 fills wide screens with Free aspect
+  (#702). The overlay names a driver you chose (#710). Each release also ships an AnTuTu-named APK (#696, #684).
 - **Known issues:** short grass appears only up close; water reflections can move with the camera; the pause menu
   background can be black on Qualcomm's stock driver; Link may flicker on the first hit in Native Mode; rain falls
   slower than on the console.
@@ -193,7 +199,7 @@ icons read from your game files. The game's menus keep the classic buttons.
    and choose **Choose driver** before launching the game.
 
 If you update from a version before 0.6.0-beta, the start screen asks you to build the game code again once.
-Updating from 0.6.0-beta or newer to 0.6.4-beta reuses the existing game code. Shaders compile again once,
+Updating to 0.6.5-beta builds the game code again once in Recompiled mode (Native mode doesn't need it). Shaders compile again once,
 so the first minutes may stutter. To report a problem, open an [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) with
 your phone, GPU, driver, game version and a log from **Settings > Files > Save a log file**.
 
