@@ -5633,9 +5633,11 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
             extern bool widescreen_in_menu(void);
             extern bool widescreen_cropped(void);
             bool centred = widescreen_ui_centred();
+            extern bool widescreen_portrait(float shape);
             float g = centred ? widescreen_factor() : 1.0f, a = fabsf(f[5] / f[0]);
+            bool portrait = centred && widescreen_portrait(g);
             bool tall = centred && g >= 9.0f / 16.0f && g < 0.999f;
-            bool vert_plus = tall && widescreen_narrow_vert_plus();
+            bool vert_plus = (tall || portrait) && widescreen_narrow_vert_plus();
             bool adapted = fabsf(a - 16.0f / 9.0f * g) < 0.01f, fixed = fabsf(a - 16.0f / 9.0f) < 0.01f;
             bool pane = size >= 0x230 && f[15] == 0 && (adapted || fixed);
             bool text = !pane && f[15] > 1.0f;
@@ -5661,7 +5663,23 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 static bool told;
                 if (!told && fabsf(ly) < 80.0f) told = true, LOG("[widescreen] a message box in the middle (y %.0f)\n", ly);
             }
-            if (tall) {
+            if (portrait) {
+                // Portrait (Video > Portrait): the HUD stays in the middle 16:9 band, fitted to the width by its camera
+                // (rebased above). Only the minimap group goes up above the on-screen controls.
+                if (pane && g_cur_fs_hash == 0x3911f651724ed296ull && fabsf(lx) < 1.0f &&
+                    fabsf(fabsf(ly) - 304.0f) < 1.0f) {
+                    extern void widescreen_scope_seen(void);  // (the scope's frame bars: 16:9 crop with bars)
+                    widescreen_scope_seen();
+                }
+                float dy = pane || text ? widescreen_hud_top(lx, ly) : 0;
+                if (dy != 0) {
+                    VkSpan c = vk_transient_copy(f, size, 256);
+                    float *m = (float *)c.ptr;
+                    if (pane) m[23] += dy;
+                    else for (int i = 0; i < 4; i++) m[4 + i] += dy * g / 360.0f * m[12 + i];
+                    return ubo_span(c, size);
+                }
+            } else if (tall) {
                 if (pane && g_cur_fs_hash == 0x3911f651724ed296ull && fabsf(lx) < 1.0f &&
                     fabsf(fabsf(ly) - 304.0f) < 1.0f) {
                     extern void widescreen_scope_seen(void);  // (the scope's frame bars: keep 16:9 crop with bars)
@@ -9446,7 +9464,7 @@ static void draw_(CmdRec *r, bool indexed) {
         extern bool widescreen_ui_centred(void);
         extern float widescreen_factor(void);
         float wf = widescreen_ui_centred() ? widescreen_factor() : 1.0f;
-        bool tall_ui = wf >= 9.0f / 16.0f && wf < 0.999f &&
+        bool tall_ui = wf > 0.0f && wf < 0.999f &&
                        st.ubuf[0][0].addr && st.ubuf[0][0].size >= 64 &&
                        ((const float *)(uintptr_t)st.ubuf[0][0].addr)[12] == 0 &&
                        ((const float *)(uintptr_t)st.ubuf[0][0].addr)[13] == 0 &&

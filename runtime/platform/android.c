@@ -33,6 +33,7 @@
 #include "../paths.h"
 #include "../platform.h"
 #include "../rt.h"
+#include "../settings.h"
 #include "../../android/common/guest_window.h"
 
 uint64_t g_guest_lo;  // the window's start (rt.h GUEST_LO), set by plat_reserve_guest before main()
@@ -139,6 +140,33 @@ float plat_max_refresh_hz(void) {
     (*env)->DeleteLocalRef(env, c);
     (*env)->DeleteLocalRef(env, act);
     return hz;
+}
+
+// Video > Portrait (g_settings.portrait, with Aspect ratio Unlocked): the app may turn upright too. SDL asks the
+// activity for the orientations in SDL_HINT_ORIENTATIONS (the manifest's: landscape either way) as it makes the window,
+// so before that (first) only the hint changes; later the activity is asked again (BOTWRecompAndroidActivity.
+// setPortraitAllowed). Android's auto-rotate lock still holds either way. From the SDL thread, each frame the settings
+// are drawn (ui/menu.mm menu_tabs_draw): it does something only when the setting changed.
+void plat_portrait_follow(void) {
+    static int asked = -1;
+    int on = g_settings.portrait && g_settings.aspect == ASPECT_UNLOCKED;
+    if (on == asked) return;
+    bool first = asked < 0;
+    asked = on;
+    if (first && !on) return;  // (the manifest's hint, as SDL already has it)
+    SDL_SetHintWithPriority(SDL_HINT_ORIENTATIONS,
+                            on ? "LandscapeLeft LandscapeRight Portrait PortraitUpsideDown" : "LandscapeLeft LandscapeRight",
+                            SDL_HINT_OVERRIDE);
+    if (first) return;
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject act = (jobject)SDL_GetAndroidActivity();
+    if (!env || !act) return;
+    jclass c = (*env)->GetObjectClass(env, act);
+    jmethodID m = (*env)->GetStaticMethodID(env, c, "setPortraitAllowed", "(Z)V");
+    if (m) (*env)->CallStaticVoidMethod(env, c, m, (jboolean)on);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->DeleteLocalRef(env, c);
+    (*env)->DeleteLocalRef(env, act);
 }
 
 static int picked_folder_log(bool first) {  // BOTWRecompAndroidActivity.openLog: a descriptor, -1 without a usable folder

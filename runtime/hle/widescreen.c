@@ -17,7 +17,7 @@
 // matrix alone, trees came out dark with black specks). 1.8.2's one 16:9 constant (main 0x158afc8, read at
 // 0x7001381c34: rt_aspect_bits) is some other cameras', not the main one's.
 // Loading screens keep 16:9 proportions via fitted layout scaling; title and scope use 16:9 crop with bars
-// (widescreen_present_crop).
+// (widescreen_present_crop). Portrait (Video > Portrait, output_scale.c) is Vert+ too, its HUD in a centred 16:9 band.
 #include <float.h>
 #include <math.h>
 #include <pthread.h>
@@ -31,7 +31,8 @@
 #include "../rt.h"
 #include "../settings.h"
 
-#define NARROW_MIN (9.0f / 16.0f)
+#define NARROW_MIN (9.0f / 16.0f)  // (a square window; below it, portrait)
+#define SCENE_MAX_FOVY_DEG 100.0f  // (portrait: the main camera's vertical FOV at most this: narrow_half_fovy)
 
 static _Atomic float g_wide = 1.0f;   // the output's shape the renderers use: its aspect divided by 16:9 (1 = normal)
 static _Atomic float g_shape = 1.0f;  // the window's, whether widened or not (widescreen_set_shape: the cameras from the start)
@@ -57,11 +58,23 @@ float widescreen_factor(void) { return load_wide(); }
 void widescreen_set_shape(float f) { atomic_store_explicit(&g_shape, f, memory_order_relaxed); }
 
 static bool hor_minus_env(void) { return ENV("LARECOMP_NARROW_HOR_MINUS"); }
+// (LARECOMP_NARROW_HOR_MINUS: narrow landscape only - a portrait window keeps the 16:9 width, or it would show little)
 static bool shape_vert_plus(float shape) {
-    return isfinite(shape) && shape >= NARROW_MIN && shape < 0.999f && !hor_minus_env();
+    return isfinite(shape) && shape > 0.0f && shape < 0.999f && (shape < NARROW_MIN || !hor_minus_env());
 }
 static bool shape_reshaped(float shape) {
-    return isfinite(shape) && ((shape >= NARROW_MIN && shape < 0.999f) || shape > 1.001f);
+    return isfinite(shape) && ((shape > 0.0f && shape < 0.999f) || shape > 1.001f);
+}
+// Portrait: narrower than a square (output_scale.c reshapes it only with Video > Portrait on)
+bool widescreen_portrait(float shape) { return isfinite(shape) && shape > 0.0f && shape < NARROW_MIN; }
+
+// Vert+: the half vertical FOV that keeps the 16:9 horizontal one. In portrait the main camera (far 25000) stops at
+// SCENE_MAX_FOVY_DEG, so a tall phone sees a little less to the sides instead of a fisheye; the layout camera (far
+// 10000) keeps exact Vert+, or the HUD band would not fit the width.
+static float narrow_half_fovy(float fovy, float shape, float far_z) {
+    float half = atanf(tanf(fovy * 0.5f) / shape);
+    float cap = widescreen_portrait(shape) && far_z == 25000.0f ? SCENE_MAX_FOVY_DEG * (3.141592654f / 360.0f) : 1.49f;
+    return fminf(half, cap);
 }
 
 static bool frame_recent(uint64_t now, uint64_t seen, uint64_t max_age) {
@@ -281,12 +294,8 @@ void rt_persp_update(uint64_t proj) {
             pthread_mutex_unlock(&vert_mu);
             return;
         }
-        float tan_new = tanf(orig_fovy * 0.5f) / shape;
-        float half_new = atanf(tan_new);
-        if (half_new > 1.49f) {
-            half_new = 1.49f;
-            tan_new = tanf(half_new);
-        }
+        float half_new = narrow_half_fovy(orig_fovy, shape, p[1]);
+        float tan_new = tanf(half_new);
         float sin_new = sinf(half_new);
         float cos_new = cosf(half_new);
         float fovy_new = 2.0f * half_new;
@@ -371,9 +380,7 @@ uint32_t rt_persp_fovy(uint64_t proj, uint32_t orig_s0) {
     if (!isfinite(fovy) || fovy <= 0.01f || fovy >= 3.0f) return orig_s0;
     const float *p = (const float *)(uintptr_t)(proj + 0x98);  // near, far, fovy, sin, cos, tan, aspect
     if (is_16_9(p[6])) {
-        float half = atanf(tanf(fovy * 0.5f) / shape);
-        if (half > 1.49f) half = 1.49f;
-        fovy = 2.0f * half;
+        fovy = 2.0f * narrow_half_fovy(fovy, shape, p[1]);
     } else if (is_16_9(p[6] / shape) && isfinite(p[5]) && p[5] > 0.0f && fabsf(p[5] - tanf(fovy * 0.5f)) > 1e-4f) {
         float eff = 2.0f * atanf(p[5]);
         if (isfinite(eff) && eff > 0.01f && eff < 3.0f) fovy = eff;
@@ -391,23 +398,27 @@ static bool ui_centred_wide(float wide) {
 }
 bool widescreen_ui_centred(void) { return ui_centred_wide(load_wide()); }
 
-// The window changed shape (a foldable unfolded): the layouts' camera was copied once, early on, and still has the
-// shape the final image had then. Its projection rows in the renderer's copy m (vulkan/exec.c), never in the game's
-// memory, go from that shape to the final image's now (to; 1: back to 16:9): x by the wide part, y by the narrow
-// part. Only from a shape this boot drew (hud_shapes), so a layout with a camera of its own keeps it; a 16:9 layout
-// camera is the wide and narrow paths' own.
+// The window changed shape (a foldable unfolded, a phone turned): the layouts' camera was copied once, early on, and
+// still has the shape the final image had then. Its projection rows in the renderer's copy m (vulkan/exec.c), never
+// in the game's memory, go from that shape to the final image's now (to; 1: back to 16:9): x by the wide part, y by
+// the narrow part. Only from a shape this boot drew (hud_shapes), so a layout with a camera of its own keeps it - and
+// from 16:9 only into portrait, where the HUD has no other way into the band (wide and narrow landscape screens
+// handle a 16:9 layout camera themselves).
 bool widescreen_ui_rebase(float *m, float to) {
     if (!widescreen_allowed() || !atomic_load_explicit(&g_widened, memory_order_acquire) ||
         !(m[0] > 0) || m[5] == 0 || !isfinite(to) || to <= 0) return false;
     float from = fabsf(m[5] / m[0]) / (16.0f / 9.0f);
     if (!isfinite(from) || fabsf(from - to) <= 4 * FLT_EPSILON * fmaxf(from, to)) return false;
-    if (fabsf(from - 1.0f) <= 4 * FLT_EPSILON) return false;
-    bool known = false;
-    for (int i = 0; i < HUD_SHAPES && !known; i++) {
-        float old = atomic_load_explicit(&hud_shapes[i], memory_order_relaxed);
-        known = fabsf(from - old) <= 4 * FLT_EPSILON * from;
+    if (fabsf(from - 1.0f) <= 4 * FLT_EPSILON) {
+        if (!widescreen_portrait(to)) return false;
+    } else {
+        bool known = false;
+        for (int i = 0; i < HUD_SHAPES && !known; i++) {
+            float old = atomic_load_explicit(&hud_shapes[i], memory_order_relaxed);
+            known = fabsf(from - old) <= 4 * FLT_EPSILON * from;
+        }
+        if (!known) return false;
     }
-    if (!known) return false;
     float x = fmaxf(from, 1.0f) / fmaxf(to, 1.0f), y = fminf(to, 1.0f) / fminf(from, 1.0f);
     for (int i = 0; i < 4; i++) m[i] *= x, m[4 + i] *= y;
     return true;
@@ -566,7 +577,7 @@ bool widescreen_minimap_at(float w, float h, float *x, float *y, float *r) {
     bool centred = ui_centred_wide(wide);
     float k = h / 720.0f, lx = 515.0f + (centred ? hud_shift_wide(515.0f, -245.0f, -316.5f, wide) : 0),
           ly = -245.0f + 490.0f + hud_anchor_wide(515.0f, -245.0f, -316.5f, wide);
-    if (centred && isfinite(wide) && wide >= NARROW_MIN && wide < 0.999f)
+    if (centred && isfinite(wide) && wide > 0.0f && wide < 0.999f)
         k *= wide;  // follow fitted width scaling on narrow screens
     *x = w * 0.5f + lx * k, *y = h * 0.5f - ly * k, *r = 105.0f * k;
     return true;
@@ -606,7 +617,8 @@ void widescreen_map_seen(void) {
 bool widescreen_map_open(float wide) {
     extern uint64_t renderer_present_count(void);
     uint64_t seen = atomic_load_explicit(&map_frame, memory_order_acquire);
-    return shape_reshaped(wide) && frame_recent(renderer_present_count(), seen, 2) && widescreen_in_menu();
+    return shape_reshaped(wide) && !widescreen_portrait(wide) && frame_recent(renderer_present_count(), seen, 2) &&
+           widescreen_in_menu();  // (portrait: the map stays in the 16:9 band, like the rest of the HUD)
 }
 
 // "Center world map at 16:9" on a wide screen (g > 1): the map isn't stretched across the screen, the present crops the
@@ -654,7 +666,7 @@ void widescreen_present_crop(uint64_t frame, double shape, float crop[4], double
         crop[2] = (float)(1.0 / shape), crop[0] = (1.0f - crop[2]) * 0.5f;
         double w = *vw / shape;
         *vx += (*vw - w) * 0.5, *vw = w;
-    } else if (shape >= 9.0 / 16.0 && shape < 0.999) {
+    } else if (shape > 0.0 && shape < 0.999) {  // (narrow landscape and portrait: the middle 16:9 band)
         crop[3] = (float)shape, crop[1] = (1.0f - crop[3]) * 0.5f;
         double h = *vh * shape;
         *vy += (*vh - h) * 0.5, *vh = h;

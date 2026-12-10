@@ -28,6 +28,7 @@ import android.net.Uri;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.content.IntentFilter;
+import android.content.pm.ActivityInfo;
 import android.content.res.AssetManager;
 import android.os.BatteryManager;
 import android.os.Bundle;
@@ -429,6 +430,14 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     }
 
     public static void buildServiceStop() { BuildService.stop(self); }
+
+    // ---- Video > Portrait (runtime/platform/android.c plat_portrait_follow): any way up, or landscape either way - what
+    // SDL asks for from its orientation hint (FULL_USER / USER_LANDSCAPE: both keep Android's auto-rotate lock). Any thread.
+    public static void setPortraitAllowed(boolean on) {
+        BOTWRecompAndroidActivity a = self;
+        if (a == null) return;
+        a.setRequestedOrientation(on ? ActivityInfo.SCREEN_ORIENTATION_FULL_USER : ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE);
+    }
 
     // ---- the game running (runtime/platform/android.c plat_game_running, from main(): true after Play, false back on
     // the start screen): the keep-alive foreground service (GameKeepAlive) follows. Any thread.
