@@ -1094,6 +1094,10 @@ void vk_pipeline_cache_save(void) {
 
 // ================================================================== swapchain
 static bool swapchain_readback = true;  // (Android: false where the surface can't be a transfer source)
+#ifdef __ANDROID__
+static bool g_sc_fifo120;  // (the swapchain was made FIFO for Frame rate 120: made again when that changes)
+static bool want_fifo120(void) { return !getenv("LARECOMP_VK_PRESENT") && g_settings.present_fifo < 0 && fps_mode_now() == 5; }
+#endif
 static VkPresentModeKHR present_mode(void) {
     // MAILBOX by default: the game paces itself (vi.c's emulated 60 Hz vsync), and with FIFO every submission
     // queued behind the one waiting for a window image, so the game's fence waits followed the presentation engine:
@@ -1109,6 +1113,10 @@ static VkPresentModeKHR present_mode(void) {
         extern bool vk_adreno_7xx(const char *name);
         fifo = g_settings.present_fifo < 0 ? vk_adreno_7xx(g_vk.props.deviceName) : g_settings.present_fifo != 0;
     }
+    // (Frame rate 120, Automatic: FIFO - its queue holds the frame the pacer runs ahead, nvn/objects.c; with MAILBOX a
+    // frame queued is replaced by the next and a late one shows late)
+    g_sc_fifo120 = !e && g_settings.present_fifo < 0 && fps_mode_now() == 5;
+    if (g_sc_fifo120) fifo = true;
 #endif
     VkPresentModeKHR want = fifo ? VK_PRESENT_MODE_FIFO_KHR
                           : !e || !strcmp(e, "mailbox") ? VK_PRESENT_MODE_MAILBOX_KHR
@@ -1352,6 +1360,11 @@ static bool android_surface_ready(void) {  // false: no window to draw into now
     struct ANativeWindow *aw = android_window();
     if (!aw) { surface_lost = true; return false; }
     android_frame_rate(aw);
+    if (aw == surface_aw && !surface_lost && g_vk.swapchain && want_fifo120() != g_sc_fifo120) {
+        LOG("[vk] Frame rate 120 %s: the swapchain made again (%s)\n", want_fifo120() ? "on" : "off",
+            want_fifo120() ? "FIFO" : "the usual present mode");
+        recreate_swapchain();
+    }
     if (aw == surface_aw && !surface_lost) return true;
     WdMark wd_mark = vk_wd_enter(WD_R_SWAPCHAIN, 1);  // (freeze watchdog)
     vkDeviceWaitIdle(g_vk.dev);
