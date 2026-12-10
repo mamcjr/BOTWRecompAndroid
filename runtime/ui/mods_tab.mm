@@ -86,8 +86,7 @@ extern "C" void mods_tab_draw(float scale) {
                            tr("Mods replace the game's files: each is a folder with a romfs folder inside, laid out as for "
                               "Yuzu, Eden or Ryujinx (made for this game version). Turning one on or off applies when the "
                               "game starts again: Quit -> Return to start, then Play. Only files the game has are "
-                              "replaced. Where two mods have the same file, the one higher in the list wins: use Up and "
-                              "Down to change the order. New mods go to the bottom."), w, 1.5f);
+                              "replaced."), w, 1.5f);
         ImGui::Dummy(ImVec2(w, h + 20 * ui::k));
     }
     static ModInfo mods[MODS_MAX];
@@ -96,6 +95,14 @@ extern "C" void mods_tab_draw(float scale) {
     double now = SDL_GetTicks() / 1000.0;
     if (n < 0 || now - at > 1) n = mods_list(mods, MODS_MAX), at = now;  // (once a second: a copy can land meanwhile)
     opt_section("Installed mods");
+    if (n > 1) {  // the order's rule, once, under the section's title (the panel opens again with the first row)
+        opt_group_end();
+        float w = ImGui::GetContentRegionAvail().x;
+        float h = ui::text(ImGui::GetWindowDrawList(), ui::F_HELP, ImGui::GetCursorScreenPos(), ui::col::text_secondary,
+                           tr("Where two mods have the same file, the higher one wins. The number is each mod's place in "
+                              "the order: change it with the arrows. New mods go to the bottom."), w, 1.5f);
+        ImGui::Dummy(ImVec2(w, h + 12 * ui::k));
+    }
     if (!n) {   // the empty state: centred in the panel
         ImDrawList *dl = ImGui::GetWindowDrawList();
         ImVec2 p = ImGui::GetCursorScreenPos();
@@ -116,26 +123,16 @@ extern "C" void mods_tab_draw(float scale) {
             snprintf(note_of[i], sizeof note_of[i], "%s", mods[i].name);
         }
         bool on = mods[i].on;
-        if (opt_toggle(mods[i].name, &on, true, notes[i])) {
+        int dir = 0;  // its place in the order (the top wins where two mods have the same file): the row's arrows
+        if (opt_toggle_ordered(mods[i].name, &on, notes[i], i + 1, n, &dir)) {
             mods_set(mods[i].name, on);
             mods[i].on = on;
             settings_save();
         }
-        if (n > 1) {  // its place in the order (the top wins where two mods have the same file), under its row
-            int dir = 0;
-            ImGui::PushID(i);
-            opt_indent(1);
-            if (i == 0) opt_disable_next();
-            if (opt_button("Move up", "Higher in the list: it wins over the mods below it.", "Up")) dir = -1;
-            if (i + 1 == n) opt_disable_next();
-            if (opt_button("Move down", "Lower in the list: the mods above it win over it.", "Down")) dir = 1;
-            opt_indent(-1);
-            ImGui::PopID();
-            if (dir && mods_move(mods[i].name, dir)) {
-                settings_save();
-                n = -1;  // (listed again next frame, in the new order)
-                break;
-            }
+        if (dir && mods_move(mods[i].name, dir)) {
+            settings_save();
+            n = -1;  // (listed again next frame, in the new order)
+            break;
         }
         if (mods[i].modules && mods[i].on) {  // (its exefs/subsdkN: off until turned on here - runtime/mods.h, #602)
             char label[160];

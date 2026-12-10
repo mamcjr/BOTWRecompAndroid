@@ -202,7 +202,8 @@ struct Row {
     const char *name, *desc;
 };
 
-static Row row_layout(const char *label, const char *desc, float cw, float ch, bool full_narrow) {
+// lead: room kept before the name (opt_toggle_ordered's place in the order)
+static Row row_layout(const char *label, const char *desc, float cw, float ch, bool full_narrow, float lead = 0) {
     Row r = {};
     r.name = tr(label);
     r.desc = desc && *desc ? tr(desc) : NULL;
@@ -215,7 +216,7 @@ static Row row_layout(const char *label, const char *desc, float cw, float ch, b
     float ix0 = x0 + px, ix1 = x1 - px, iw = ix1 - ix0;
     bool below = cw > 0 && nar && (full_narrow || iw - cw - gap < iw * 0.55f);
     if (below && full_narrow) cw = iw;
-    float tw = below || cw <= 0 ? iw : iw - cw - gap;
+    float tw = (below || cw <= 0 ? iw : iw - cw - gap) - lead;
     float nh = text_size(F_OPTION, r.name, tw, 1.35f).y;
     float dh = r.desc ? 5 * k + text_size(F_HELP, r.desc, fminf(tw, 690 * k), 1.5f).y : 0;
     float copy_h = nh + dh;
@@ -223,11 +224,11 @@ static Row row_layout(const char *label, const char *desc, float cw, float ch, b
     float h;
     if (below) {
         h = py * 2 + copy_h + gap + ch;
-        r.copy = ImVec2(ix0, p.y + py);
+        r.copy = ImVec2(ix0 + lead, p.y + py);
         r.ctl = ImVec2(ix0, p.y + py + copy_h + gap);
     } else {
         h = fmaxf(83 * k, py * 2 + fmaxf(copy_h, ch));
-        r.copy = ImVec2(ix0, p.y + (h - copy_h) * 0.5f);
+        r.copy = ImVec2(ix0 + lead, p.y + (h - copy_h) * 0.5f);
         r.ctl = ImVec2(ix1 - cw, p.y + (h - ch) * 0.5f);
     }
     r.copy_w = tw, r.ctl_w = cw, r.ctl_h = ch;
@@ -327,6 +328,62 @@ bool opt_toggle(const char *label, bool *v, bool def, const char *desc) {
     if (hit) *v = !*v;
     row_copy(r);
     draw_switch(ImGui::GetWindowDrawList(), r.ctl, *v, r.off ? 0.4f : 1, r.id);
+    row_end(r);
+    ImGui::PopID();
+    return hit;
+}
+
+// An ordered switch row: its place in a box before the name; ▲ / ▼ (44 x 44 each, 8 apart) and 16 before the switch.
+// The arrows are their own tap targets, submitted before the row's so a tap on one never flips the switch (a dimmed
+// one still takes its tap). Not controller targets: Left / Right on the focused row move it instead.
+static void draw_arrow(ImDrawList *dl, ImVec2 a, float s, bool up, float al) {
+    ImVec2 b(a.x + s, a.y + s), c((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f);
+    dl->AddRectFilled(a, b, alpha(col::secondary_fill, al), 10 * k);
+    dl->AddRect(a, b, alpha(col::secondary_border, al), 10 * k, 0, fmaxf(1, k));
+    float hw = 8 * k, hh = 5.5f * k, d = up ? -1 : 1;
+    dl->AddTriangleFilled(ImVec2(c.x, c.y + d * hh), ImVec2(c.x - hw, c.y - d * hh), ImVec2(c.x + hw, c.y - d * hh),
+                          alpha(col::secondary_text, al));
+}
+
+bool opt_toggle_ordered(const char *label, bool *v, const char *desc, int pos, int count, int *move) {
+    *move = 0;
+    if (count < 2) return opt_toggle(label, v, false, desc);
+    char num[16];
+    snprintf(num, sizeof num, "%d", pos);
+    float box = fmaxf(30 * k, text_size(F_BUTTON, num).x + 14 * k), lead = box + 12 * k;
+    float as = 44 * k, cw = as + 8 * k + as + 16 * k + 54 * k;
+    ImGui::PushID(label);
+    Row r = row_layout(label, desc, cw, 44 * k, false, lead);
+    bool ok[2] = {pos > 1 && !r.off, pos < count && !r.off};
+    ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+    for (int i = 0; i < 2; i++) {  // (before the row's item: the first item under a finger takes it)
+        ImGui::SetCursorScreenPos(ImVec2(r.ctl.x + i * (as + 8 * k), r.ctl.y));
+        ImGui::PushID(i);
+        if (ImGui::InvisibleButton("##move", ImVec2(as, as)) && ok[i]) *move = i ? 1 : -1;
+        ImGui::PopID();
+    }
+    ImGui::PopItemFlag();
+    bool foc;
+    bool hit = row_item(r, NULL, &foc);
+    int s = row_step(foc, r);
+    if (s < 0 && ok[0]) *move = -1;
+    if (s > 0 && ok[1]) *move = 1;
+    if (hit) *v = !*v;
+    row_copy(r);
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    float al = r.off ? 0.4f : 1;
+    {   // its place: a small box, centred on the name's first line
+        float lh = size(F_OPTION) * 1.35f;
+        ImVec2 a(r.copy.x - lead, r.copy.y + (lh - 30 * k) * 0.5f), b(a.x + box, a.y + 30 * k);
+        dl->AddRectFilled(a, b, alpha(col::avatar_fill, al), 8 * k);
+        dl->AddRect(a, b, alpha(col::avatar_border, al), 8 * k, 0, fmaxf(1, k));
+        ImVec2 ts = text_size(F_BUTTON, num);
+        text(dl, F_BUTTON, ImVec2((a.x + b.x - ts.x) * 0.5f, (a.y + b.y) * 0.5f - size(F_BUTTON) * 0.5f),
+             alpha(col::gold_text, al), num);
+    }
+    for (int i = 0; i < 2; i++)
+        draw_arrow(dl, ImVec2(r.ctl.x + i * (as + 8 * k), r.ctl.y), as, i == 0, ok[i] ? 1 : 0.4f);
+    draw_switch(dl, ImVec2(r.ctl.x + cw - 54 * k, r.ctl.y), *v, al, r.id);
     row_end(r);
     ImGui::PopID();
     return hit;

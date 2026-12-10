@@ -20,6 +20,11 @@ void opt_section(const char *title);
 // Closes the panel the rows were going in (before free content: notices, buttons, room lists)
 void opt_group_end(void);
 bool opt_toggle(const char *label, bool *v, bool def, const char *desc);
+// A switch row in an ordered list (the Mods page): its place `pos` (from 1, of `count`) in a small box before the name,
+// and up / down arrow buttons before the switch (up dimmed on the first, down on the last). Controller: Left / Right on
+// the focused row move it up / down. *move: -1 up, +1 down, 0 neither. True when the switch flipped. count < 2: a plain
+// opt_toggle (no place, no arrows).
+bool opt_toggle_ordered(const char *label, bool *v, const char *desc, int pos, int count, int *move);
 // A choice: its value and a chevron; A / a tap opens the list of all its values (the current one checked) with Cancel.
 // Left / right step it (wrap: past the last back to the first; false: stops at the ends).
 bool opt_choice(const char *label, int *v, const char *const *names, int n, int def, const char *desc, bool wrap = true);
