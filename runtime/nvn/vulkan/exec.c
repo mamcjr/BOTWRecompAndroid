@@ -5593,6 +5593,21 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         extern bool widescreen_ui_centred(void);
         const float *f = (const float *)(uintptr_t)r.addr;
         NvnTexture *t0 = st.rt.ncolor ? st.rt.color[0] : NULL;
+        VkSpan ui_copy = {0};
+        if (t0 && vk_texture_scale_group(t0) == RS_OUT && f[12] == 0 && f[13] == 0 && f[14] == -1.0f && f[1] == 0 &&
+            f[2] == 0 && f[0] > 0 && ((size >= 0x230 && f[15] == 0) || f[15] > 1.0f)) {
+            // A layout camera copied before the window changed shape (widescreen.c widescreen_ui_rebase): the rest of
+            // this function sees its projection as if made for the window's shape now. Not with Hor- (its 16:9 camera).
+            extern bool widescreen_ui_rebase(float *m, float to);
+            extern bool widescreen_narrow_vert_plus(void);
+            float wg = widescreen_factor(), m[16];
+            memcpy(m, f, sizeof m);
+            if ((wg >= 0.999f || widescreen_narrow_vert_plus()) && widescreen_ui_rebase(m, wg)) {
+                ui_copy = vk_transient_copy(f, size, 256);
+                memcpy(ui_copy.ptr, m, sizeof m);
+                f = (const float *)ui_copy.ptr;
+            }
+        }
         {   // LARECOMP_LOG_PANES=n (finding the HUD's pieces: widescreen.c widescreen_hud_top): every nth frame (1: 600th), the
             // layouts' panes (x, y in layout units) and texts (their matrix)
             static int lp = -1;
@@ -5902,6 +5917,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 }
             }
         }
+        if (ui_copy.ptr) return ubo_span(ui_copy, size);
     }
 #ifdef __ANDROID__
     if (si->cbwin_mask >> k & 1u) {

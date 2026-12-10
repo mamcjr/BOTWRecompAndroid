@@ -18,6 +18,7 @@
 // 0x7001381c34: rt_aspect_bits) is some other cameras', not the main one's.
 // Loading screens keep 16:9 proportions via fitted layout scaling; title and scope use 16:9 crop with bars
 // (widescreen_present_crop).
+#include <float.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -38,7 +39,20 @@ static _Atomic float g_shape = 1.0f;  // the window's, whether widened or not (w
 static float load_wide(void) { return atomic_load_explicit(&g_wide, memory_order_relaxed); }
 static float load_shape(void) { return atomic_load_explicit(&g_shape, memory_order_relaxed); }
 
-void widescreen_set_factor(float f) { atomic_store_explicit(&g_wide, f, memory_order_relaxed); }
+// The shapes the final image had this boot (widescreen_ui_rebase): the first one other than 16:9, for layouts whose
+// camera was copied early on, and the latest ones in a ring.
+enum { HUD_SHAPES = 16 };
+static _Atomic float hud_shapes[HUD_SHAPES];
+static _Atomic unsigned hud_shape_next;
+
+void widescreen_set_factor(float f) {
+    if (f != load_wide() && f != 1.0f) {
+        unsigned n = atomic_fetch_add_explicit(&hud_shape_next, 1, memory_order_relaxed);
+        unsigned i = n == 0 ? 0 : 1 + (n - 1) % (HUD_SHAPES - 1);
+        atomic_store_explicit(&hud_shapes[i], f, memory_order_relaxed);
+    }
+    atomic_store_explicit(&g_wide, f, memory_order_relaxed);
+}
 float widescreen_factor(void) { return load_wide(); }
 void widescreen_set_shape(float f) { atomic_store_explicit(&g_shape, f, memory_order_relaxed); }
 
@@ -123,6 +137,8 @@ static _Atomic uint64_t minimap_frame, talk_frame, band_frame, scope_frame, map_
 
 RT_ON_RESET(widescreen_reset) {
     atomic_store_explicit(&g_wide, 1.0f, memory_order_relaxed);
+    atomic_store_explicit(&hud_shape_next, 0, memory_order_relaxed);
+    for (int i = 0; i < HUD_SHAPES; i++) atomic_store_explicit(&hud_shapes[i], 0, memory_order_relaxed);
     atomic_store_explicit(&g_boot_aspect, -1, memory_order_release);
     atomic_store_explicit(&g_hooked, false, memory_order_release);
     atomic_store_explicit(&g_widened, false, memory_order_release);
@@ -374,6 +390,28 @@ static bool ui_centred_wide(float wide) {
            atomic_load_explicit(&g_widened, memory_order_acquire);
 }
 bool widescreen_ui_centred(void) { return ui_centred_wide(load_wide()); }
+
+// The window changed shape (a foldable unfolded): the layouts' camera was copied once, early on, and still has the
+// shape the final image had then. Its projection rows in the renderer's copy m (vulkan/exec.c), never in the game's
+// memory, go from that shape to the final image's now (to; 1: back to 16:9): x by the wide part, y by the narrow
+// part. Only from a shape this boot drew (hud_shapes), so a layout with a camera of its own keeps it; a 16:9 layout
+// camera is the wide and narrow paths' own.
+bool widescreen_ui_rebase(float *m, float to) {
+    if (!widescreen_allowed() || !atomic_load_explicit(&g_widened, memory_order_acquire) ||
+        !(m[0] > 0) || m[5] == 0 || !isfinite(to) || to <= 0) return false;
+    float from = fabsf(m[5] / m[0]) / (16.0f / 9.0f);
+    if (!isfinite(from) || fabsf(from - to) <= 4 * FLT_EPSILON * fmaxf(from, to)) return false;
+    if (fabsf(from - 1.0f) <= 4 * FLT_EPSILON) return false;
+    bool known = false;
+    for (int i = 0; i < HUD_SHAPES && !known; i++) {
+        float old = atomic_load_explicit(&hud_shapes[i], memory_order_relaxed);
+        known = fabsf(from - old) <= 4 * FLT_EPSILON * from;
+    }
+    if (!known) return false;
+    float x = fmaxf(from, 1.0f) / fmaxf(to, 1.0f), y = fminf(to, 1.0f) / fminf(from, 1.0f);
+    for (int i = 0; i < 4; i++) m[i] *= x, m[4 + i] *= y;
+    return true;
+}
 
 // The HUD out to the screen's edges: how far a pane of the game's 1280x720 layouts moves, from its centre x in
 // layout units (-640..640). The widened layout camera draws the layout in the middle 16:9 part; panes nearer its sides

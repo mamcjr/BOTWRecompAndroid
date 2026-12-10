@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 PRELUDE = r'''
 #include <assert.h>
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <pthread.h>
@@ -92,8 +93,8 @@ typedef struct { void *ptr; } VkSpan;
 typedef VkSpan VkDescriptorBufferInfo;
 static VkSpan vk_transient_copy(const void *f, uint64_t size, int align) {
     assert(size <= sizeof copied && align == 256);
-    memset(copied, 0, sizeof copied);
-    memcpy(copied, f, size);
+    memmove(copied, f, size);  // (f may be copied itself: a rebased layout camera, then moved)
+    memset((char *)copied + size, 0, sizeof copied - size);
     return (VkSpan){copied};
 }
 static VkSpan ubo_span(VkSpan c, uint64_t size) {
@@ -705,6 +706,50 @@ int main(int argc, char **argv) {
     assert(!g_wide_backdrop);
     g_wide_backdrop = false;
 
+    /* 4k. The window changes shape mid-game (a fold): the layout camera copied at the first shape is rebased in the
+       renderer's copy (widescreen_ui_rebase), never in the game's memory, and back to 16:9 too */
+    target.width = 1920; target.height = 1080;
+    boot(1.25f, ASPECT_UNLOCKED);
+    proj[fvi] = orig_fovy; proj[ai] = base;
+    rt_persp_update((uint64_t)(uintptr_t)proj);
+    menu = false; touch = false; frame += 31; scene = frame;
+    widescreen_set_factor(0.9f); widescreen_set_shape(0.9f);  /* 20:9 phone unfolded to 16:10 */
+    init_f_defaults(f, base * 1.25f); f[19] = 100.0f; f[23] = 100.0f;
+    assert(run_cbuf(f, sizeof f, &target));
+    eqf(copied[5] / copied[0], base * 0.9f); eqf(f[5], base * 1.25f); eqf(f[0], 1.0f);
+    widescreen_set_factor(1.0f); widescreen_set_shape(1.0f);  /* back to exactly 16:9 */
+    assert(run_cbuf(f, sizeof f, &target));
+    eqf(copied[5] / copied[0], base); eqf(copied[19], 100.0f); eqf(copied[23], 100.0f);
+    widescreen_set_factor(1.25f); widescreen_set_shape(1.25f);
+    {   /* every pair of cached and current shapes this boot drew: wide, 16:9, narrow, square */
+        const float shapes[] = {1.25f, 0.9f, 0.75f, 0.5625f};
+        for (int a = 0; a < 4; a++) widescreen_set_factor(shapes[a]);
+        for (int a = 0; a < 4; a++)
+            for (int b = 0; b < 4; b++) {
+                float m[16] = {0};
+                m[0] = 0.5f; m[5] = 0.5f * base * shapes[a]; m[3] = 0.25f; m[7] = -0.25f;
+                widescreen_set_factor(shapes[b]);
+                bool did = widescreen_ui_rebase(m, shapes[b]);
+                assert(did == (a != b));
+                eqf(m[5] / m[0], base * shapes[b]);
+                float again[16];
+                memcpy(again, m, sizeof again);
+                assert(!widescreen_ui_rebase(again, shapes[b]));  /* (applied once: no creep) */
+            }
+        float m[16] = {0};  /* a camera of a shape never drawn (1.5) is the layout's own: left alone */
+        m[0] = 1.0f; m[5] = base * 1.5f;
+        assert(!widescreen_ui_rebase(m, 0.9f)); eqf(m[5], base * 1.5f);
+        m[5] = base;  /* a 16:9 camera in landscape: the wide / narrow paths' own (not rebased) */
+        assert(!widescreen_ui_rebase(m, 0.9f)); assert(!widescreen_ui_rebase(m, 1.25f));
+    }
+    /* Hor- (its fixed 16:9 camera) is not rebased */
+    setenv("LARECOMP_NARROW_HOR_MINUS", "1", 1);
+    widescreen_set_factor(0.9f); widescreen_set_shape(0.9f);
+    init_f_defaults(f, base * 1.25f);
+    run_cbuf(f, sizeof f, &target);
+    assert(isnan(copied[0]) || fabsf(copied[5] / copied[0] - base * 1.25f) < 0.0005f);
+    unsetenv("LARECOMP_NARROW_HOR_MINUS");
+
     /* 5. rt_persp_fovy: Vert+ frustum FOV matches mFovyTan without mutating mAngle */
     {
         uint32_t orig_bits = 0;
@@ -875,7 +920,8 @@ int main(int argc, char **argv) {
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--wsl', action='store_true')
-    parser.add_argument('--negative-control', choices=['camera', 'ui', 'anchor', 'map', 'center_map', 'crop', 'band', 'crop_title', 'oob_guard', 'tall_ui', 'backdrop', 'fovy'])
+    parser.add_argument('--negative-control', choices=['camera', 'ui', 'anchor', 'map', 'center_map', 'crop', 'band', 'crop_title', 'oob_guard', 'tall_ui', 'backdrop', 'fovy',
+                                                         'rebase'])
     args = parser.parse_args()
 
     out_scale_src = (ROOT / 'runtime/nvn/output_scale.c').read_text(encoding='utf-8')
@@ -909,10 +955,9 @@ def main():
     vp_end = ex.index('    }\n    {   // camera-attached effects sized for 16:9', vp_start)
     viewport_block = ex[vp_start:vp_end]
 
-    cb_start = ex.index('        if (t0 && vk_texture_scale_group(t0) == RS_OUT && f[12] == 0 && f[13] == 0 && f[14] == -1.0f && f[1] == 0 && f[2] == 0 &&')
+    cb_start = ex.index('        VkSpan ui_copy = {0};')
     cb_end = ex.index('\n    }\n#ifdef __ANDROID__', cb_start)
-    cb_block = ex[cb_start:cb_end]
-    cb_block = cb_block.replace('return ubo_span(c, size);', '{ ubo_span(c, size); return true; }')
+    cb_block = re.sub(r'return ubo_span\((\w+), size\);', r'{ ubo_span(\1, size); return true; }', ex[cb_start:cb_end])
 
     source = (
         PRELUDE
@@ -976,6 +1021,10 @@ def main():
         old = 'if (!widescreen_allowed() || !shape_vert_plus(shape)) return orig_s0;'
         assert old in source
         source = source.replace(old, 'return orig_s0;', 1)
+    elif args.negative_control == 'rebase':
+        old = '&& widescreen_ui_rebase(m, wg)) {'
+        assert old in source
+        source = source.replace(old, '&& false) {', 1)
 
     with tempfile.TemporaryDirectory(prefix='fullscreen-narrow-') as directory:
         binary = Path(directory) / 'test'
