@@ -1528,15 +1528,16 @@ NVN(nvnWindowSetPresentInterval) {
     static int force = -1;  // (LARECOMP_FORCE_INTERVAL=<n>, diagnosis: the game's choice replaced - slow motion if it doesn't fit)
     if (force < 0) force = getenv("LARECOMP_FORCE_INTERVAL") ? atoi(getenv("LARECOMP_FORCE_INTERVAL")) : 0;
     if (force > 0) c->x[1] = (uint64_t)force;
-    // BOTW 1.8.2's frame loop (lr 0x7001012a34, 1.9.0: 0x70011267c4; x19 = the framework; [fw+0x234] the highest
-    // interval it may pick): never 3 while the runtime sets the game's clock (runtime/hle/framepace.c), as
+    // BOTW 1.8.2's frame loop (lr 0x7001012a34, 1.9.0: 0x70011267c4, 1.6.0: 0x7001614924; x19 = the framework;
+    // [fw+0x234] the highest interval it may pick, 1.6.0: [fw+0x22c]): never 3 while the runtime sets the game's clock (runtime/hle/framepace.c), as
     // SavageWindRecomp does - but while the clock is in its 20 fps way (rt_vfr_update's interval 3: Frame rate 20,
     // or frames that slow), 3 always, as on the console. Left to pick, the frame loop went back to 2 within a frame or
     // two, and Link sank into the ground after a hit (2026-11-02; with 3 held he didn't). Following the clock's
     // interval, not the setting, keeps the two together while the frame rate changes too.
-    if (framepace_on() && c->x[30] == GUEST_LO + (g_game_version == 190 ? 0x11267c4ull : 0x1012a34ull)) {
+    if (framepace_on() && c->x[30] == GUEST_LO + (g_game_version == 190 ? 0x11267c4ull
+                                                : g_game_version == 160 ? 0x1614924ull : 0x1012a34ull)) {
         bool twenty = framepace_interval() == 3;
-        uint32_t *max_iv = (uint32_t *)(uintptr_t)(c->x[19] + 0x234), top = twenty ? 3 : 2;
+        uint32_t *max_iv = (uint32_t *)(uintptr_t)(c->x[19] + (g_game_version == 160 ? 0x22c : 0x234)), top = twenty ? 3 : 2;
         if (*max_iv > top) *max_iv = top;
         if (force <= 0 && twenty) c->x[1] = 3;
         else if (force <= 0 && fps_mode_now() == 4) c->x[1] = 1;  // (Frame rate 40 / 45: the clock's interval 1 too)

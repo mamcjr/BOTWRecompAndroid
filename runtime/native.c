@@ -238,6 +238,16 @@ static int fix_ticks_160(Cpu *c) { c->x[8] = (uint64_t)rt_frame_ticks(*(const in
 static int fix_frame_wait(Cpu *c) { (void)c; return rt_frame_wait() ? 2 : 0; }
 void rt_coop_frame(Cpu *c);  // (runtime/coop.c: co-op's game frame, on the game's main thread)
 static int fix_vfr(Cpu *c) { rt_vfr_update(c->x[19]); rt_coop_frame(c); return 0; }
+// 1.6.0 (tools/patches.py, the same sites): the vsync wait's two paths each go where their "no wait" case goes (the alt
+// address) when the runtime paces the frames; its VFR update is in the function that inlines updateInterval (x0 = VFR),
+// and s1 holds the ratio for the first pass of the loop after it, so it is loaded again from + 0x3c.
+static int fix_frame_wait_160(Cpu *c) { (void)c; return rt_frame_wait() ? 1 : 0; }
+static int fix_vfr_160(Cpu *c) {
+    rt_vfr_update(c->x[0]);
+    rt_coop_frame(c);
+    c->v[1] = *(const uint32_t *)(uintptr_t)(c->x[0] + 0x3c);
+    return 0;
+}
 static int fix_persp_matrix(Cpu *c) { rt_persp_update(c->x[0]); return 0; }
 void rt_coop_lookat(uint64_t cam);  // (coop_looks.inc: the view camera's eye and look point, for names over heads)
 static int fix_lookat(Cpu *c) { rt_coop_lookat(c->x[0]); return 0; }
@@ -563,6 +573,11 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {100, 0x7000d5dce0, 0, 0xf9404500, fix_tag_null, "tag check, no target yet"},
     {160, 0x7001861440, 0x7001861470, 0xf9400008, fix_clustered_160, "ClusteredRenderer teardown"},
     {160, 0x700161495c, 0, 0xf9412668, fix_ticks_160, "frame duration"},
+    {160, 0x700124f20c, 0x700124f30c, 0x91078274, fix_frame_wait_160, "frame wait"},
+    {160, 0x700124f278, 0x700124f2e0, 0x91078275, fix_frame_wait_160, "frame wait (locked)"},
+    {160, 0x7001c01224, 0, 0xb9407808, fix_vfr_160, "VFR ratio"},
+    {160, 0x70012718b0, 0, 0xbd409801, fix_persp_matrix, "projection matrix"},
+    {160, 0x7001271870, 0, 0xbd40b000, fix_persp_aspect, "projection aspect"},
     {160, 0x7001296cfc, 0, 0xf9400388, trace_task160_setup, "task queue setup trace"},
     {160, 0x7001297080, 0, 0xf81d0ff5, trace_task160_cancel, "task queue cancellation trace"},
     {160, 0x70012962f4, 0, 0xf900967f, trace_task160_reset, "task node reset trace"},

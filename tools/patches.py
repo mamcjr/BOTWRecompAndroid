@@ -148,6 +148,49 @@ PATCHES_190[0x7000eb4a28] = _persp_get_aspect_182
 PATCHES_190[0x7000f90da4] = _frustum_fovy_182
 
 
+# v1.6.0: the same hooks at that build's addresses, found by hand (tools/port_addrs.py finds nothing there: its code is
+# laid out differently and its globals are reached by other instructions). Each word is checked, and each address is a
+# site of the same shape as the 1.8.2 one above; the aspect sites also match Peanuts Native's 1.6.0 table (its
+# game.tsv: the getter, main + 0x1271870, word 00b040bd).
+# - The vsync wait (0x700124f1c0..: sead's frame loop wait, a larger function than 1.8.2's with two paths): both paths
+#   open with `add xN, x19, #0x1e0` (the event the wait blocks on) and go on to the interval test and the loop. When the
+#   runtime paces the frames (rt_frame_wait) each goes where its own "no wait needed" case goes: 0x700124f30c for the
+#   path without the frame loop's lock, 0x700124f2e0 for the one under it (the lock's release is there).
+def _frame_wait_160(target, word):
+    def patch(gen, a):
+        w = _w(gen, a)
+        assert w == word, hex(w)  # add x20, x19, #0x1e0 / add x21, x19, #0x1e0
+        rd = w & 31
+        return (f'{{ extern int rt_frame_wait(void); if (rt_frame_wait()) goto L_{target:x}; '
+                f'c->x[{rd}] = c->x[19] + 0x1e0ull; }}'
+                f'  /* {a:#x}: add x{rd}, x19, #0x1e0 (frame wait; tools/patches.py) */')
+    return patch
+
+
+# ksys::VFR::updateInterval, inlined in the one function (x0 = VFR): after it sets the interval ratio (+ 0x3c) the
+# runtime puts the frame's real length there (rt_vfr_update). Here the ratio is also in s1 for the first pass of the
+# loop that follows (the later passes read it again from + 0x3c), so s1 is loaded again.
+def _vfr_ratio_160(gen, a):
+    assert _w(gen, a) == 0xb9407808, hex(_w(gen, a))  # ldr w8, [x0, #0x78]
+    return ('{ extern void rt_vfr_update(uint64_t); rt_vfr_update(c->x[0]); c->v[1] = LD32(c->x[0] + 0x3c); '
+            'c->x[8] = (uint64_t)(uint32_t)LD32(c->x[0] + 0x78); }'
+            f'  /* {a:#x}: ldr w8, [x0, #0x78] (VFR: interval ratio; tools/patches.py) */')
+
+
+# sead::PerspectiveProjection::doUpdateMatrix (vtable entry 11, here with its first read in s1) and getAspect (entry 7)
+def _persp_matrix_160(gen, a):
+    assert _w(gen, a) == 0xbd409801, hex(_w(gen, a))  # ldr s1, [x0, #0x98]
+    return ('{ extern void rt_persp_update(uint64_t); rt_persp_update(c->x[0]); c->v[1] = LD32(c->x[0] + 0x98); }'
+            f'  /* {a:#x}: ldr s1, [x0, #0x98] (projection matrix: widescreen; tools/patches.py) */')
+
+
+PATCHES_160[0x700124f20c] = _frame_wait_160(0x700124f30c, 0x91078274)
+PATCHES_160[0x700124f278] = _frame_wait_160(0x700124f2e0, 0x91078275)
+PATCHES_160[0x7001c01224] = _vfr_ratio_160
+PATCHES_160[0x70012718b0] = _persp_matrix_160
+PATCHES_160[0x7001271870] = _persp_get_aspect_182  # (the same getter: ldr s0, [x0, #0xb0])
+
+
 # A stale actor (SavageWindRecomp's, MIT: Revivedx bc6031e, 3fd31e5 and d13afb5, its #391 #393 #766 #1011 #1130): the
 # game's target manager (the Sheikah Slate's magnesis and camera targets) keeps a pointer to an actor that is already
 # gone. The helper that asks an actor for its link (1.9.0 0x700120bc40: actor + 0x570, then + 0x88) got a freed pointer -
