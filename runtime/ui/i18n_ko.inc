@@ -51,6 +51,8 @@
  "자동 (20 / 30)"},
 {"Auto (30 / 60)",
  "자동 (30 / 60)"},
+{"120 fps: for screens of 120 Hz, as smooth as it gets - twice 60's work, so the phone heats and drains faster, and most phones only hold it in lighter places. Menus, cutscenes and videos stay at 30.",
+ "120 fps: 120 Hz 화면용, 가장 부드럽습니다 - 60의 두 배 작업이라 휴대폰이 더 빨리 뜨거워지고 배터리도 더 빨리 닳으며, 대부분의 휴대폰은 가벼운 곳에서만 유지합니다. 메뉴, 컷신, 영상은 30으로 유지됩니다."},
 {"Auto: 60 fps where your device keeps up, 30 where it doesn't (the game's clock stays right either way). 20 fps: for slower devices - steady, and the coolest. 30 fps: steady and cooler - the phone heats less. 40 / 45 fps: between the two, at the rate your screen shows evenly - 40 on a 120 Hz screen, 45 on a 90 Hz one (30 on a 60 Hz one). 60 fps: always aims for 60 (game versions 1.8.2 and 1.9.0; 1.0.0 and 1.6.0 run at 30).",
  "자동: 기기가 따라가는 곳에서는 60fps, 아닌 곳에서는 30fps (어느 쪽이든 게임 시간은 정확하게 흐릅니다). 20fps: 느린 기기용 - 안정적이고 가장 덜 뜨거워집니다. 30fps: 안정적이고 덜 뜨겁습니다. 40 / 45fps: 그 중간으로, 화면이 고르게 보여 주는 속도 - 120 Hz 화면에서는 40, 90 Hz에서는 45 (60 Hz에서는 30). 60fps: 항상 60을 목표로 합니다 (게임 버전 1.8.2와 1.9.0, 1.0.0과 1.6.0은 30으로 실행)."},
 {"Auto: the game picks, as on the Switch, and drops to 20 fps where a frame doesn't fit in 30. 30 fps: always 30 - where a frame takes longer, the game runs slightly slower instead of dropping to 20.",

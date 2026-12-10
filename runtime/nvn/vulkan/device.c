@@ -1312,6 +1312,9 @@ static void android_frame_rate(struct ANativeWindow *aw) {
     static struct ANativeWindow *asked_aw;
     static float asked = -1;
     float want = fps_mode_now() == 4 && vk_between_target() != 30 ? (float)vk_between_target() : 0.0f;
+    // (Frame rate 120: the screen's 120 Hz - HyperOS keeps a game at 60 Hz until it asks, and FIFO then held the frames
+    // to 60; hle/framepace.c framepace_120_ok offers 120 only where the screen has it)
+    if (fps_mode_now() == 5) want = 120.0f;
     bool fg = false;
     {   // Frame generation on: room on the screen for the frames it makes - the chosen frame rate times its multiplier
         // (60 fps x 2: 120 Hz). Android leaves a game at 60 Hz unless asked, and then a 40-50 fps game left no refresh
@@ -1320,8 +1323,7 @@ static void android_frame_rate(struct ANativeWindow *aw) {
         extern int vk_fg_status(const char **why);
         int st = vk_fg_status(NULL);  // (1 generating, 2 waiting, 3 no room; 0 off, -1 unavailable)
         if (st > 0) {
-            int m = fps_mode_now();
-            int base = m == 1 ? 30 : m == 3 ? 20 : m == 4 ? vk_between_fps() : 60;
+            int base = fps_mode_fps();  // (120 x 2 fits no phone screen: none generated, the menu says so)
             int mult = g_settings.lsfg_mult < 2 ? 2 : g_settings.lsfg_mult > 4 ? 4 : g_settings.lsfg_mult;
             want = (float)(base * mult), fg = true;
         }

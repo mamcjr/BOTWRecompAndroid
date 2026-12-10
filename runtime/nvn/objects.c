@@ -1645,7 +1645,7 @@ NVN(nvnQueuePresentTexture) {
         if (on < 0) on = !getenv("LARECOMP_PRESENT_WAIT") || atoi(getenv("LARECOMP_PRESENT_WAIT"));
         extern volatile uint64_t g_vsync_count;
         extern __thread uint64_t g_blocked_ns;  // (kernel.c: the pacer counts this as idle, not frame work)
-        int cap = fps_mode_now() == 2 || fps_mode_now() == 4 ? 1 : fps_mode_now() == 3 ? 3 : 2;  // (20: 3; 45: 60's)
+        int cap = fps_mode_now() == 2 || fps_mode_now() == 4 || fps_mode_now() == 5 ? 1 : fps_mode_now() == 3 ? 3 : 2;  // (20: 3; 45, 120: 60's)
         int n = w->interval > cap ? w->interval : cap;
         if (on && framepace_on()) {
             // BOTW 1.8.2 (runtime/hle/framepace.c): a steady grid at the chosen frame rate, whatever the interval;

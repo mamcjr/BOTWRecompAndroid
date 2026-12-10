@@ -51,6 +51,8 @@
  "自动（20 / 30）"},
 {"Auto (30 / 60)",
  "自动（30 / 60）"},
+{"120 fps: for screens of 120 Hz, as smooth as it gets - twice 60's work, so the phone heats and drains faster, and most phones only hold it in lighter places. Menus, cutscenes and videos stay at 30.",
+ "120 fps：适用于 120 Hz 屏幕，最流畅 - 工作量是 60 的两倍，手机发热和耗电更快，多数手机只能在较轻的场景中保持。菜单、过场动画和视频仍为 30。"},
 {"Auto: 60 fps where your device keeps up, 30 where it doesn't (the game's clock stays right either way). 20 fps: for slower devices - steady, and the coolest. 30 fps: steady and cooler - the phone heats less. 40 / 45 fps: between the two, at the rate your screen shows evenly - 40 on a 120 Hz screen, 45 on a 90 Hz one (30 on a 60 Hz one). 60 fps: always aims for 60 (game versions 1.8.2 and 1.9.0; 1.0.0 and 1.6.0 run at 30).",
  "自动：设备跟得上的地方 60 fps，跟不上的地方 30（两种情况下游戏时间都走得准确）。20 fps：适合较慢的设备——稳定，发热最少。30 fps：稳定且更凉快，手机发热更少。40 / 45 fps：介于两者之间，按屏幕能均匀显示的帧率——120 Hz 屏幕为 40，90 Hz 屏幕为 45（60 Hz 屏幕为 30）。60 fps：始终以 60 为目标（游戏版本 1.8.2 和 1.9.0；1.0.0 和 1.6.0 以 30 运行）。"},
 {"Auto: the game picks, as on the Switch, and drops to 20 fps where a frame doesn't fit in 30. 30 fps: always 30 - where a frame takes longer, the game runs slightly slower instead of dropping to 20.",

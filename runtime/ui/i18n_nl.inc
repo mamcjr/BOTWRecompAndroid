@@ -51,6 +51,8 @@
  "Auto (20 / 30)"},
 {"Auto (30 / 60)",
  "Auto (30 / 60)"},
+{"120 fps: for screens of 120 Hz, as smooth as it gets - twice 60's work, so the phone heats and drains faster, and most phones only hold it in lighter places. Menus, cutscenes and videos stay at 30.",
+ "120 fps: voor schermen van 120 Hz, zo vloeiend als het kan - twee keer het werk van 60, dus de telefoon wordt sneller warm en de batterij loopt sneller leeg, en de meeste telefoons houden het alleen op lichtere plekken vol. Menu's, tussenfilmpjes en video's blijven op 30."},
 {"Auto: 60 fps where your device keeps up, 30 where it doesn't (the game's clock stays right either way). 20 fps: for slower devices - steady, and the coolest. 30 fps: steady and cooler - the phone heats less. 40 / 45 fps: between the two, at the rate your screen shows evenly - 40 on a 120 Hz screen, 45 on a 90 Hz one (30 on a 60 Hz one). 60 fps: always aims for 60 (game versions 1.8.2 and 1.9.0; 1.0.0 and 1.6.0 run at 30).",
  "Auto: 60 fps waar je toestel het bijhoudt, 30 waar niet (de klok van het spel blijft in beide gevallen kloppen). 20 fps: voor tragere toestellen - gelijkmatig, en het koelst. 30 fps: stabiel en koeler, de telefoon wordt minder warm. 40 / 45 fps: daartussenin, op de snelheid die je scherm gelijkmatig toont - 40 op een 120 Hz-scherm, 45 op een 90 Hz-scherm (30 op een 60 Hz-scherm). 60 fps: mikt altijd op 60 (spelversies 1.8.2 en 1.9.0; 1.0.0 en 1.6.0 draaien op 30)."},
 {"Auto: the game picks, as on the Switch, and drops to 20 fps where a frame doesn't fit in 30. 30 fps: always 30 - where a frame takes longer, the game runs slightly slower instead of dropping to 20.",
