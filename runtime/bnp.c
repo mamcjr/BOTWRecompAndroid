@@ -1534,6 +1534,17 @@ bool bnp_unpack(const char *bnp_path, const char *mod_dir, char *why, size_t why
     if (ok) {
         bool content = false;
         for (size_t i = 0; i < 2; i++) snprintf(p, sizeof p, "%s/%s", tmp, parts[i][0]), content |= is_dir(p);
+        // (or only logs: a mod that edits values inside the game's files - "Stasis No Cooldown and Ultra Long
+        // Duration" has just logs/deepmerge.aamp, its 5 values in TitleBG.pack's Player_Link.bgparamlist - merged
+        // from the player's own files at each start like any other log)
+        snprintf(p, sizeof p, "%s/logs", tmp);
+        DIR *ld = content ? NULL : opendir(p);
+        for (struct dirent *e; ld && !content && (e = readdir(ld));) {
+            if (e->d_name[0] == '.') continue;
+            snprintf(q, sizeof q, "%s/%s", p, e->d_name);
+            content = !is_dir(q) && !log_empty(q);
+        }
+        if (ld) closedir(ld);
         if (!content) ok = false, snprintf(why, why_size, "This .bnp has no files for the Switch's game (01007EF00011E000/romfs).");
     }
     if (ok && (rm_rf(mod_dir), !mkdir_p(mod_dir))) ok = false, snprintf(why, why_size, "Could not create %s.", mod_dir);
