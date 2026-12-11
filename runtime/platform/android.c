@@ -47,6 +47,26 @@ static bool g_logf_in_folder;               // g_logf is in the picked folder (e
 static bool g_folder_started, g_root_started;  // this run's file was made there (a later switch on appends)
 static char g_early[64 << 10];
 static size_t g_early_n;
+// The picked folder's file is closed and opened again (append) every LOG_SYNC_S seconds after lines went in, when the
+// app goes to the background (nativeLogSync), and before a crash's message or a quit: some document providers write the
+// file out only when it is closed (#634: HarmonyOS's Android layer left botwrecomp-log.txt at 0 KB). Lines logged while
+// it is reopened - or while a refused reopen waits for the next try - go to g_gap.
+#define LOG_SYNC_S 10
+static bool g_logf_want;                     // the setting (android_log_file), applied after a reopen in progress
+static bool g_logf_dirty;                    // lines went into the picked folder's file since it was opened
+static bool g_logf_reopening, g_logf_retry;  // a reopen in progress / the last one refused: lines go to g_gap
+static int g_logf_fails;                     // reopens refused in a row (3: the data root's file instead)
+static char g_gap[32 << 10];
+static size_t g_gap_n;
+static unsigned g_gap_dropped;
+
+static void log_keep(char *buf, size_t cap, size_t *n, const char *stamp, size_t sn, const char *line, size_t ln) {
+    if (*n + sn + ln + 1 > cap) return;
+    memcpy(buf + *n, stamp, sn);
+    memcpy(buf + *n + sn, line, ln);
+    *n += sn + ln;
+    buf[(*n)++] = '\n';
+}
 
 static void log_file_line(const char *line) {
     struct timespec ts;
@@ -60,11 +80,13 @@ static void log_file_line(const char *line) {
     if (g_logf) {
         fprintf(g_logf, "%s%s\n", stamp, line);
         fflush(g_logf);
-    } else if (!g_folder_started && !g_root_started && g_early_n + (size_t)sn + ln + 1 <= sizeof g_early) {
-        memcpy(g_early + g_early_n, stamp, (size_t)sn);
-        memcpy(g_early + g_early_n + sn, line, ln);
-        g_early_n += (size_t)sn + ln;
-        g_early[g_early_n++] = '\n';
+        g_logf_dirty = true;
+    } else if (g_logf_reopening || g_logf_retry) {
+        size_t before = g_gap_n;
+        log_keep(g_gap, sizeof g_gap, &g_gap_n, stamp, (size_t)sn, line, ln);
+        if (g_gap_n == before) g_gap_dropped++;
+    } else if (!g_folder_started && !g_root_started) {
+        log_keep(g_early, sizeof g_early, &g_early_n, stamp, (size_t)sn, line, ln);
     }
     pthread_mutex_unlock(&g_logf_lock);
 }
@@ -141,18 +163,36 @@ float plat_max_refresh_hz(void) {
     return hz;
 }
 
-static int picked_folder_log(bool first) {  // BOTWRecompAndroidActivity.openLog: a descriptor, -1 without a usable folder
+// BOTWRecompAndroidActivity.openLog / closeLog. openLog's descriptor stays the activity's (its ParcelFileDescriptor is
+// kept open there, so the provider hears of the close): the file here writes to a dup of it, closed before closeLog.
+static int log_java(const char *name, const char *sig, bool first) {
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
     jobject act = (jobject)SDL_GetAndroidActivity();
     if (!env || !act) return -1;
     int fd = -1;
     jclass c = (*env)->GetObjectClass(env, act);
-    jmethodID m = (*env)->GetStaticMethodID(env, c, "openLog", "(Z)I");
-    if (m) fd = (*env)->CallStaticIntMethod(env, c, m, (jboolean)first);
+    jmethodID m = (*env)->GetStaticMethodID(env, c, name, sig);
+    if (m && sig[1] == 'Z') fd = (*env)->CallStaticIntMethod(env, c, m, (jboolean)first);
+    else if (m) (*env)->CallStaticVoidMethod(env, c, m);
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); fd = -1; }
     (*env)->DeleteLocalRef(env, c);
     (*env)->DeleteLocalRef(env, act);
     return fd;
+}
+
+static FILE *picked_folder_log(bool first) {  // NULL without a usable folder
+    int fd = log_java("openLog", "(Z)I", first);
+    int own = fd >= 0 ? fcntl(fd, F_DUPFD_CLOEXEC, 0) : -1;  // (close-on-exec: a spawned child would hold the file open)
+    FILE *f = own >= 0 ? fdopen(own, "a") : NULL;
+    if (own >= 0 && !f) close(own);
+    if (f) fseek(f, 0, SEEK_END);  // (a provider that couldn't open it for appending gave "rw")
+    else if (fd >= 0) log_java("closeLog", "()V", false);
+    return f;
+}
+
+static void picked_folder_close(FILE *f) {
+    fclose(f);
+    log_java("closeLog", "()V", false);
 }
 
 // This run's log so far into a new file: the data root's file when there is one (the folder was picked later), else
@@ -169,29 +209,134 @@ static void log_file_begin(FILE *f, const char *root_file) {
     fflush(f);
 }
 
-void android_log_file(bool on) {
+// The data root's file (<data root>/botwrecomp.log, the run before's kept as botwrecomp-previous.log), for this run
+static FILE *root_log_open(bool begin) {
     char root[1100], root_prev[1100];
     snprintf(root, sizeof root, "%s/botwrecomp.log", rt_data_root());
     snprintf(root_prev, sizeof root_prev, "%s/botwrecomp-previous.log", rt_data_root());
+    if (!g_root_started) rename(root, root_prev);  // (a crash's log survives the next start)
+    FILE *f = fopen(root, g_root_started ? "a" : "w");
+    if (f && begin && !g_root_started) log_file_begin(f, root);
+    g_root_started |= f != NULL;
+    return f;
+}
+
+static void gap_flush(FILE *f) {  // (g_logf_lock held)
+    fwrite(g_gap, 1, g_gap_n, f);
+    if (g_gap_dropped) fprintf(f, "(%u lines left out here: too many while the log file was being reopened)\n", g_gap_dropped);
+    fflush(f);
+    g_gap_n = 0, g_gap_dropped = 0;
+}
+
+// The picked folder's file closed and opened again, if lines went in since the last time (or the last try was refused).
+// Loggers don't wait for the provider meanwhile: their lines go to g_gap. try_lock: from a crash, whose thread may hold
+// the lock.
+static void log_file_sync(bool try_lock) {
+    if (try_lock ? pthread_mutex_trylock(&g_logf_lock) : pthread_mutex_lock(&g_logf_lock)) return;
+    if (!g_logf_in_folder || g_logf_reopening || (!g_logf_dirty && !g_logf_retry)) {
+        pthread_mutex_unlock(&g_logf_lock);
+        return;
+    }
+    FILE *old = g_logf;
+    g_logf = NULL;
+    g_logf_reopening = true;
+    pthread_mutex_unlock(&g_logf_lock);
+    if (old) picked_folder_close(old);
+    FILE *f = picked_folder_log(false);
     pthread_mutex_lock(&g_logf_lock);
-    if (!on) {
-        if (g_logf) fclose(g_logf);
+    g_logf_reopening = false;
+    if (!g_logf_want) {  // (switched off meanwhile)
+        if (f) picked_folder_close(f);
+        g_logf_in_folder = g_logf_retry = false;
+        g_gap_n = 0, g_gap_dropped = 0;
+    } else if (f) {
+        g_logf_dirty = g_gap_n > 0;
+        gap_flush(f);
+        g_logf = f;
+        g_logf_retry = false, g_logf_fails = 0;
+    } else if (++g_logf_fails < 3) {
+        g_logf_retry = true;  // (again at the next tick; the lines wait)
+    } else {  // (the folder went away, or the provider keeps refusing: the rest of the run in the data root's file)
+        g_logf_in_folder = g_logf_retry = false;
+        g_logf = root_log_open(false);
+        if (g_logf) {
+            fprintf(g_logf, "(the picked folder's botwrecomp-log.txt couldn't be opened again: the rest of the log is here)\n");
+            gap_flush(g_logf);
+        }
+    }
+    pthread_mutex_unlock(&g_logf_lock);
+}
+
+// The thread that does it: every LOG_SYNC_S seconds, or at once when woken (nativeLogSync: the app went to the
+// background - the activity's thread only wakes it, the provider may take a while)
+static pthread_mutex_t g_sync_m = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_sync_cv = PTHREAD_COND_INITIALIZER;
+static bool g_sync_now;
+
+static void *log_sync_loop(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_sync_m);
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += LOG_SYNC_S;
+        while (!g_sync_now && pthread_cond_timedwait(&g_sync_cv, &g_sync_m, &until) == 0) {}
+        g_sync_now = false;
+        pthread_mutex_unlock(&g_sync_m);
+        log_file_sync(false);
+    }
+    return NULL;
+}
+
+static void log_sync_start(void) {
+    pthread_t t;
+    if (!pthread_create(&t, NULL, log_sync_loop, NULL)) {
+        pthread_setname_np(t, "log-sync");
+        pthread_detach(t);
+    }
+}
+
+JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeLogSync(JNIEnv *env, jclass c) {
+    (void)env, (void)c;
+    pthread_mutex_lock(&g_sync_m);
+    g_sync_now = true;
+    pthread_cond_signal(&g_sync_cv);
+    pthread_mutex_unlock(&g_sync_m);
+}
+
+// Before a crash's message box and a quit: what was logged reaches the picked folder (the logcat thread gets a moment
+// to pass on the last lines first)
+static void log_file_final(bool crash) {
+    usleep(150000);
+    log_file_sync(crash);
+}
+
+void android_log_file(bool on) {
+    char root[1100];
+    snprintf(root, sizeof root, "%s/botwrecomp.log", rt_data_root());
+    pthread_mutex_lock(&g_logf_lock);
+    g_logf_want = on;
+    if (g_logf_reopening) {  // (log_file_sync applies g_logf_want when it's done)
+    } else if (!on) {
+        if (g_logf && g_logf_in_folder) picked_folder_close(g_logf);
+        else if (g_logf) fclose(g_logf);
         g_logf = NULL;
+        g_logf_in_folder = g_logf_retry = false;
+        g_gap_n = 0, g_gap_dropped = 0;
     } else if (!g_logf || !g_logf_in_folder) {  // (a folder picked while the data root's file is open: it moves)
         if (g_logf) fflush(g_logf);
-        int fd = picked_folder_log(!g_folder_started);
-        FILE *f = fd >= 0 ? fdopen(fd, "a") : NULL;
-        if (fd >= 0 && !f) close(fd);
+        FILE *f = picked_folder_log(!g_folder_started);
         if (f) {
             if (!g_folder_started) log_file_begin(f, root);
             if (g_logf) fclose(g_logf);
             g_logf = f;
             g_logf_in_folder = g_folder_started = true;
-        } else if (!g_logf) {
-            if (!g_root_started) rename(root, root_prev);  // (a crash's log survives the next start)
-            g_logf = fopen(root, g_root_started ? "a" : "w");
-            if (g_logf && !g_root_started) log_file_begin(g_logf, root);
-            g_root_started |= g_logf != NULL;
+            g_logf_retry = false, g_logf_fails = 0;
+            if (g_gap_n) gap_flush(f);
+            static pthread_once_t once = PTHREAD_ONCE_INIT;
+            pthread_once(&once, log_sync_start);
+        } else if (!g_logf && !g_logf_retry) {
+            g_logf = root_log_open(true);
             g_logf_in_folder = false;
         }
     }
@@ -622,6 +767,7 @@ void plat_fatal_notice(void) {
     extern void vk_pass_ring_dump(void);
     vk_pass_ring_dump();  // (the crashing thread's last passes, where kept: vulkan/rpcompat.c)
     fflush(stderr);
+    log_file_final(true);
     char message[1400];
     snprintf(message, sizeof message, "BOTWRecompAndroid stopped because of an error.\n\n%s\n\n"
              "Please include a screenshot of this message and your app/driver version in your bug report.\n"
@@ -820,7 +966,11 @@ static int rm_entry(const char *path, const struct stat *sb, int flag, struct FT
 }
 bool plat_remove_tree(const char *dir) { return nftw(dir, rm_entry, 16, FTW_DEPTH | FTW_PHYS) == 0; }
 
-void plat_terminate(void) { _exit(0); }
+void plat_terminate(void) {
+    fflush(stderr);
+    log_file_final(false);
+    _exit(0);
+}
 
 // ---- device state for the performance overlay (runtime/ui/perf_overlay.mm)
 #include <dirent.h>
