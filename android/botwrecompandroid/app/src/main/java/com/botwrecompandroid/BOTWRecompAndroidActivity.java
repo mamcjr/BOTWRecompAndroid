@@ -468,6 +468,29 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         });
     }
 
+    // The access to all files (Android 11+), what reads game files used in place (runtime/ui/launcher.mm): HyperOS can
+    // take it back after an update (#712)
+    public static boolean allFilesAccess() {
+        return android.os.Build.VERSION.SDK_INT < 30 || android.os.Environment.isExternalStorageManager();
+    }
+
+    // Android's page for it, the app's own where the system has one
+    public static void openAllFilesAccess() {
+        if (android.os.Build.VERSION.SDK_INT < 30) return;
+        self.runOnUiThread(() -> {
+            try {
+                self.startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:" + self.getPackageName())));
+            } catch (Exception e) {
+                try {
+                    self.startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                } catch (Exception e2) {
+                    Log.e(TAG, "all files access page: " + e2);
+                }
+            }
+        });
+    }
+
     // Game files used in place (Game Files > Game files: Use them in place): the native side reads the picked romfs/ by
     // its path (runtime/services/fs.c, romfs.link), which Android allows only with the access to all files. Without it,
     // the system's page for it opens and the setup waits for the folder to be chosen again.

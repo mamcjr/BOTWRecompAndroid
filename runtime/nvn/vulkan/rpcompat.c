@@ -222,7 +222,8 @@ static void drop_all(void) {  // (lock held) the table full: every framebuffer g
     LOG("[vk] framebuffers (no dynamic rendering): table full, made again\n");
 }
 
-static VkFramebuffer get_fb(VkRenderPass rp, const VkImageView *v, uint32_t nv, uint32_t w, uint32_t h) {  // (lock held)
+static VkFramebuffer get_fb(VkRenderPass rp, const VkImageView *v, uint32_t nv, uint32_t w, uint32_t h, bool *made) {  // (lock held)
+    *made = false;
     FbEnt want;
     memset(&want, 0, sizeof want);
     want.rp = rp, want.w = w, want.h = h;
@@ -245,6 +246,7 @@ static VkFramebuffer get_fb(VkRenderPass rp, const VkImageView *v, uint32_t nv, 
         LOG("[vk] framebuffer %ux%u (%u views) failed: %d\n", w, h, nv, r);
         return VK_NULL_HANDLE;
     }
+    *made = true;
     FbEnt *e = &fbs[free_slot];
     if (!e->state) fb_used++;
     *e = want;
@@ -307,6 +309,8 @@ typedef struct {
     VkFormat color[8], ds;
     uint32_t w, h, x, y, layers, samples, dup_null;
     uint8_t ncolor, view[8], load[8], store[8], dview, sview, dload, sload, sstore, dstore, dyn, state;  // state 1: in the begin
+    uint8_t fbnew;      // (render passes: its framebuffer made for it, not found made)
+    uint64_t fb, rp;    // (render passes: the handles)
     int8_t nfb, ninpl;
 } PassRec;
 static __thread PassRec ring[8];
@@ -317,7 +321,10 @@ static int ring_on = -1;
 static bool pass_ring_on(void) {
     if (ring_on < 0) {
         const char *e = getenv("LARECOMP_PASS_RING");
-        ring_on = e && *e ? atoi(e) != 0 : g_vk.props.vendorID == 0x19e5;
+        // (on by default for Maleoon, and for Mali on render passes: the G52 crashed in vkCmdBeginRenderPass after the map,
+        // "accessing 0x28" like the Maleoon's, #707)
+        ring_on = e && *e ? atoi(e) != 0 : g_vk.props.vendorID == 0x19e5 || (g_vk.props.vendorID == 0x13b5 && !g_vk.dyn_render);
+        if (ring_on) LOG("[vk] pass ring on: a crash report names the last 8 passes each thread began\n");
     }
     return ring_on > 0;
 }
@@ -337,6 +344,9 @@ static void ring_describe(const PassRec *r, char *s, size_t n) {
                                  : snprintf(s + k, n - k, " %u:NO VIEW (fmt %d)", i, (int)r->color[i]));
     if (k < n) k += (size_t)snprintf(s + k, n - k, "; depth %s fmt %d %c%c, stencil %s %c%c", r->dview ? "view" : "-", (int)r->ds,
                                      OPC(lo, r->dload), OPC(so, r->dstore), r->sview ? "view" : "-", OPC(lo, r->sload), OPC(so, r->sstore));
+    if (k < n && !r->dyn && r->fb)
+        k += (size_t)snprintf(s + k, n - k, "; framebuffer %#llx (%s) render pass %#llx", (unsigned long long)r->fb,
+                              r->fbnew ? "new" : "kept", (unsigned long long)r->rp);
     if (k < n && r->nfb >= 0)
         snprintf(s + k, n - k, "; same image twice, unbound %#x; feedback copies %d, in place %d", r->dup_null, r->nfb, r->ninpl);
 #undef OPC
@@ -428,13 +438,15 @@ bool vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkF
     uint32_t w = ri->renderArea.offset.x + ri->renderArea.extent.width, h = ri->renderArea.offset.y + ri->renderArea.extent.height;
     pthread_mutex_lock(&lock);
     VkRenderPass rp = get_rp(&k);
-    VkFramebuffer fb = rp ? get_fb(rp, views, nv, w, h) : VK_NULL_HANDLE;
+    bool made = false;
+    VkFramebuffer fb = rp ? get_fb(rp, views, nv, w, h, &made) : VK_NULL_HANDLE;
     pthread_mutex_unlock(&lock);
     begun = fb != VK_NULL_HANDLE;
     if (!fb) {
         if (rec) rec->state = 3;
         return false;
     }
+    if (rec) rec->fb = (uint64_t)(uintptr_t)fb, rec->rp = (uint64_t)(uintptr_t)rp, rec->fbnew = made;
     VkRenderPassBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb,
                                 .renderArea = ri->renderArea, .clearValueCount = nv, .pClearValues = clears};
     vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
