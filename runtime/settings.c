@@ -50,6 +50,7 @@ Settings g_settings = {
     .overlay_scale = 75,
     .vibration = 100,
     .overlay_opacity = 100,
+    .overlay_bg = 100,
     .overlay_items = OVERLAY_ALL,
     .touch_pos = {{-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1},
                   {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}},
@@ -263,6 +264,8 @@ void settings_reset_defaults(void) {
     g_settings.overlay_style = d->overlay_style;
     g_settings.overlay_scale = d->overlay_scale;
     g_settings.overlay_opacity = d->overlay_opacity;
+    g_settings.overlay_bg = d->overlay_bg;
+    g_settings.overlay_fps_color = d->overlay_fps_color;
     g_settings.overlay_items = d->overlay_items;
     g_settings.fps_mode = d->fps_mode;
     g_settings.event_fps_unlock = d->event_fps_unlock;
@@ -322,7 +325,9 @@ void settings_load(void) {
         else if (!strcmp(key, "frame_generation_mult")) g_settings.lsfg_mult = atoi(val);
         else if (!strcmp(key, "frame_generation_flow")) g_settings.lsfg_flow = atoi(val);
 #ifdef __ANDROID__
-        else if (!strcmp(key, "overlay")) g_settings.overlay_style = !strcmp(val, "compact");
+        else if (!strcmp(key, "overlay")) g_settings.overlay_style = !strcmp(val, "compact") ? 1 : !strcmp(val, "fps") ? 2 : 0;
+        else if (!strcmp(key, "overlay_bg")) g_settings.overlay_bg = atoi(val);
+        else if (!strcmp(key, "overlay_fps_color")) g_settings.overlay_fps_color = atoi(val) != 0;
         else if (!strcmp(key, "overlay_pos")) sscanf(val, "%f,%f", &g_settings.overlay_pos[0], &g_settings.overlay_pos[1]);
         else if (!strcmp(key, "overlay_scale")) g_settings.overlay_scale = atoi(val);
         else if (!strcmp(key, "overlay_opacity")) g_settings.overlay_opacity = atoi(val);
@@ -333,7 +338,7 @@ void settings_load(void) {
         else if (!strcmp(key, "cutscenes_60")) g_settings.event_fps_unlock = atoi(val) != 0;
         else if (!strcmp(key, "gpu_floor")) g_settings.gpu_floor = atoi(val) < 0 ? 0 : atoi(val) > 2 ? 2 : atoi(val);
         else if (!strcmp(key, "thermal_cap")) g_settings.thermal_cap = atoi(val) != 0;
-        else if (!strcmp(key, "frame_rate")) g_settings.fps_mode = !strcmp(val, "30") ? 1 : !strcmp(val, "60") ? 2 : !strcmp(val, "20") ? 3 : !strcmp(val, "45") ? 4 : 0;
+        else if (!strcmp(key, "frame_rate")) g_settings.fps_mode = !strcmp(val, "30") ? 1 : !strcmp(val, "60") ? 2 : !strcmp(val, "20") ? 3 : !strcmp(val, "45") ? 4 : !strcmp(val, "120") ? 5 : 0;
         else if (!strcmp(key, "shader_int32")) g_settings.shader_int32 = atoi(val) != 0;
         else if (!strcmp(key, "sync_lag")) g_settings.sync_lag = atoi(val) != 0;
         else if (!strcmp(key, "native_code")) g_settings.native_code = atoi(val) != 0;
@@ -477,7 +482,8 @@ static void settings_save_locked(void) {
     fprintf(f, "frame_generation = %d\nframe_generation_mult = %d\nframe_generation_flow = %d\n", g_settings.lsfg,
             g_settings.lsfg_mult, g_settings.lsfg_flow);
 #ifdef __ANDROID__
-    fprintf(f, "overlay = %s\n", g_settings.overlay_style == 1 ? "compact" : "full");
+    fprintf(f, "overlay = %s\n", g_settings.overlay_style == 1 ? "compact" : g_settings.overlay_style == 2 ? "fps" : "full");
+    fprintf(f, "overlay_bg = %d\noverlay_fps_color = %d\n", g_settings.overlay_bg, g_settings.overlay_fps_color ? 1 : 0);
     fprintf(f, "overlay_pos = %.4f,%.4f\n", g_settings.overlay_pos[0], g_settings.overlay_pos[1]);
     fprintf(f, "overlay_scale = %d\noverlay_opacity = %d\noverlay_items = %d\n", g_settings.overlay_scale,
             g_settings.overlay_opacity, g_settings.overlay_items);
@@ -485,7 +491,7 @@ static void settings_save_locked(void) {
 #ifdef __ANDROID__
     fprintf(f, "touch_controls = %d\n", g_settings.touch_controls);
     fprintf(f, "frame_rate = %s\n", g_settings.fps_mode == 1 ? "30" : g_settings.fps_mode == 2 ? "60" : g_settings.fps_mode == 3 ? "20" :
-               g_settings.fps_mode == 4 ? "45" : "auto");
+               g_settings.fps_mode == 4 ? "45" : g_settings.fps_mode == 5 ? "120" : "auto");
     fprintf(f, "thermal_cap = %d\n", g_settings.thermal_cap ? 1 : 0);
     fprintf(f, "gpu_floor = %d\n", g_settings.gpu_floor);
     fprintf(f, "cutscenes_60 = %d\n", g_settings.event_fps_unlock);

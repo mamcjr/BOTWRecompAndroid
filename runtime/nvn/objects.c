@@ -1645,7 +1645,7 @@ NVN(nvnQueuePresentTexture) {
         if (on < 0) on = !getenv("LARECOMP_PRESENT_WAIT") || atoi(getenv("LARECOMP_PRESENT_WAIT"));
         extern volatile uint64_t g_vsync_count;
         extern __thread uint64_t g_blocked_ns;  // (kernel.c: the pacer counts this as idle, not frame work)
-        int cap = fps_mode_now() == 2 || fps_mode_now() == 4 ? 1 : fps_mode_now() == 3 ? 3 : 2;  // (20: 3; 45: 60's)
+        int cap = fps_mode_now() == 2 || fps_mode_now() == 4 || fps_mode_now() == 5 ? 1 : fps_mode_now() == 3 ? 3 : 2;  // (20: 3; 45, 120: 60's)
         int n = w->interval > cap ? w->interval : cap;
         if (on && framepace_on()) {
             // BOTW 1.8.2 (runtime/hle/framepace.c): a steady grid at the chosen frame rate, whatever the interval;
@@ -1658,7 +1658,16 @@ NVN(nvnQueuePresentTexture) {
             if (last && t0 < target) plat_sleep_until_ns(target);
             uint64_t t1 = plat_now_ns();
             g_blocked_ns += t1 - t0;
-            bool on_grid = last && t1 < target + period;
+            // A frame late by up to catchup periods keeps the grid: the next ones go out without waiting until they are
+            // back on it. With FIFO (Frame rate 120: vulkan/device.c present_mode) the frames that catch up wait in the
+            // swapchain's queue, so the game runs a frame ahead of the screen and the next late frame (BOTW's world
+            // takes ~20 ms every 10-20 frames in a shrine where the rest take ~7) is shown on time - the present
+            // snapshots of Swap2-Native (MKWDroid docs/reference/frame-rate.md), its queue the swapchain's own.
+            // LARECOMP_PACE_CATCHUP=<periods> (1: as before).
+            static int catchup_env = -2;
+            if (catchup_env == -2) catchup_env = getenv("LARECOMP_PACE_CATCHUP") ? atoi(getenv("LARECOMP_PACE_CATCHUP")) : -1;
+            int catchup = catchup_env > 0 ? catchup_env : fps_mode_now() == 5 && framepace_target() == 120 ? 3 : 1;
+            bool on_grid = last && t1 < target + period * (uint64_t)catchup;
             last = on_grid ? target : t1;
             framepace_presented(last, on_grid);
             // The grid's phase against the display (vulkan/device.c backend_vsync_offset): the next frame queued half

@@ -53,15 +53,18 @@ typedef struct {
     bool motion_flat;     // the phone's sensors as the Switch's screen in handheld mode, not a flat controller (hle/motion.c)
 #ifdef __ANDROID__
     bool touch_controls;  // on-screen controls while no controller is connected (ui/touch_controls.mm)
-    int overlay_style;    // Show FPS's overlay (ui/perf_overlay.mm): 0 full, 1 compact (one line)
+    int overlay_style;    // Show FPS's overlay (ui/perf_overlay.mm): 0 full, 1 compact (one line), 2 the frame rate alone
     int overlay_scale, overlay_opacity;  // its size and opacity, % (40..150, 20..100)
+    int overlay_bg;       // its background's opacity, % (0..100: 0 the text alone, outlined), under overlay_opacity
+    bool overlay_fps_color;  // the frame rate green / yellow / red against the frame rate aimed at (hle/framepace.c)
     int overlay_items;    // OVERLAY_* bits: what it shows (all by default)
     float overlay_pos[2]; // its top left, a share of the screen, dragged there with a finger (negative: the corner)
     bool event_fps_unlock;  // in-game cutscenes and talks at the chosen frame rate, not 30 (hle/framepace.c)
-    int fps_mode;         // 0: the game's own choice (30 / 60, the frame pacer), 1: 30 fps, 2: 60 fps, 3: 20 fps, 4: 45 fps
-                          // (what runs: fps_mode_now - 30 while the phone overheats, thermal_cap)
+    int fps_mode;         // 0: the game's own choice (30 / 60, the frame pacer), 1: 30 fps, 2: 60 fps, 3: 20 fps, 4: 45 fps,
+                          // 5: 120 fps (what runs: fps_mode_now - 30 while the phone overheats, thermal_cap; 60 where
+                          // 120 can't run: hle/framepace.c framepace_120_ok)
     int gpu_floor;        // Android, Turnip on an Adreno: the GPU clock floor held through KGSL (vulkan/gpu_floor.c): 0 off, 1 on, 2 auto (only while frames miss their deadline)
-    bool thermal_cap;     // Android: 60 (or 40 / 45) fps drop to 30 while Android says the phone is too hot (hle/framepace.c)
+    bool thermal_cap;     // Android: 60 (or 40 / 45, 120) fps drop to 30 while Android says the phone is too hot (hle/framepace.c)
     bool shader_int32;    // shader address math in 32-bit words even where the driver offers 64-bit (vulkan/exec.c)
     bool native_code;     // Android: the game's own code on the CPU, no build of it (runtime/native.c); off by default
     bool pipe_prewarm;    // Android: recorded graphics pipelines built while a save loads (vulkan/exec.c; experimental, off by default)
@@ -144,8 +147,14 @@ typedef struct {
 extern Settings g_settings;
 
 // The frame rate mode in effect (hle/framepace.c): g_settings.fps_mode, or 1 (30 fps) while the thermal cap holds a
-// 60 or 40 / 45 fps mode down. What the pacer, the swap interval and the resolution go by; the menus show the setting.
+// 60, 40 / 45 or 120 fps mode down (and 2, 60 fps, for a 120 the screen or the game version can't run: framepace_120_ok).
+// What the pacer, the swap interval and the resolution go by; the menus show the setting.
 int fps_mode_now(void);
+// The frame rate a fixed mode runs at (20, 30, 40 / 45, 60, 120; Auto: 60) - fps_mode_now()'s
+int fps_mode_fps(void);
+// 120 fps can run here: game version 1.8.2 or 1.9.0 (or none loaded yet: the start screen) and a screen that offers
+// 110 Hz or more (Video > Frame rate offers it only then)
+bool framepace_120_ok(void);
 void framepace_thermal_sample(int thermal, float headroom);  // (once a second, from the activity: platform/android.c)
 void settings_load(void);
 void settings_save(void);

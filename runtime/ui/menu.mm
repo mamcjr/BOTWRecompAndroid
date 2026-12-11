@@ -608,27 +608,36 @@ static void tab_display(void) {
 #ifdef __ANDROID__
     opt_toggle("Show FPS", &g_settings.show_fps, false,
                "Shows the performance overlay: the frame rate and how the phone is doing. Drag it with a finger to move it; "
-               "double-tap it to switch compact / detailed.");
-    // (folded by default: nine rows under Show FPS crowded the page. The what-it-shows rows only for the detailed
-    // style - the compact line always shows the same five readings)
+               "double-tap it to switch detailed / compact / frame rate only.");
+    // (folded by default: nine rows under Show FPS crowded the page. The what-it-shows rows: the detailed style's six,
+    // the compact line's three - frame rate, memory, temperatures; the frame rate alone has none)
     static bool overlay_open;
     if (g_settings.show_fps) {  // (ui/perf_overlay.mm; LASRecompAndroid's, with Swap2-Native's overlay's settings)
         opt_indent(1);
         if (opt_action("Overlay settings", overlay_open ? "Hide" : "Show",
-                       "The overlay's style, size and opacity, and what the detailed style shows."))
+                       "The overlay's style, size, opacity and background, and what it shows."))
             overlay_open = !overlay_open;
     }
     if (g_settings.show_fps && overlay_open) {
-        static const char *styles[] = {"Detailed", "Compact"};
-        opt_choice("Overlay style", &g_settings.overlay_style, styles, 2, 0,
+        static const char *styles[] = {"Detailed", "Compact", "Frame rate only"};
+        if (g_settings.overlay_style < 0 || g_settings.overlay_style > 2) g_settings.overlay_style = 0;
+        opt_choice("Overlay style", &g_settings.overlay_style, styles, 3, 0,
                    "Detailed: the GPU, frame rate and frame time with 48 s charts, CPU clock caps, temperatures, battery, "
-                   "free memory and thermal state. Compact: one line - frame rate, frame time, RAM and temperatures. "
-                   "Double-tap the overlay to switch; drag it to move it.");
+                   "free memory and thermal state. Compact: one line - frame rate, frame time, RAM and temperatures, each "
+                   "of them can be hidden below. Frame rate only: just the number. Double-tap the overlay to switch; drag "
+                   "it to move it.");
         if (g_settings.overlay_scale < 40 || g_settings.overlay_scale > 150) g_settings.overlay_scale = 75;
         if (g_settings.overlay_opacity < 20 || g_settings.overlay_opacity > 100) g_settings.overlay_opacity = 100;
+        if (g_settings.overlay_bg < 0 || g_settings.overlay_bg > 100) g_settings.overlay_bg = 100;
         opt_int("Overlay size", &g_settings.overlay_scale, 40, 150, 5, 75, "%d%%", "How big the overlay's text is.");
         opt_int("Overlay opacity", &g_settings.overlay_opacity, 20, 100, 5, 100, "%d%%",
                 "How see-through the overlay is: lower lets more of the game show through.");
+        opt_int("Overlay background", &g_settings.overlay_bg, 0, 100, 10, 100, "%d%%",
+                "The panel behind the text: 0% leaves the text alone over the game, with a dark outline to keep it "
+                "readable. The opacity above still applies to all of it.");
+        opt_toggle("Color the frame rate", &g_settings.overlay_fps_color, false,
+                   "The frame rate in green while it holds the rate chosen in Frame rate, yellow a little below it, red "
+                   "well below it.");
         static const struct { int bit; const char *label, *desc; } items[] = {
             {OVERLAY_FPS, "Frame rate and frame time", "The game's frames a second and the time of one; with frame "
                                                        "generation, the game's > the shown rate."},
@@ -639,8 +648,10 @@ static void tab_display(void) {
             {OVERLAY_BATTERY, "Battery and temperatures", "The SoC's and the battery's temperature, and the battery's level."},
             {OVERLAY_MEMORY, "Memory", "The game's memory (and its chart) and the phone's free memory."},
         };
-        if (g_settings.overlay_style == 0)
+        if (g_settings.overlay_style != 2)
             for (const auto &it : items) {
+                if (g_settings.overlay_style == 1 && !(it.bit & (OVERLAY_FPS | OVERLAY_BATTERY | OVERLAY_MEMORY)))
+                    continue;  // (not on the compact line)
                 bool on = (g_settings.overlay_items & it.bit) != 0;
                 if (opt_toggle(it.label, &on, true, it.desc))
                     g_settings.overlay_items = on ? g_settings.overlay_items | it.bit : g_settings.overlay_items & ~it.bit;
@@ -654,30 +665,39 @@ static void tab_display(void) {
     opt_toggle("Touch controls", &g_settings.touch_controls, false,
                "On-screen buttons and stick while no controller is connected. The back button opens this menu.");
     {
-        // 1.8.2: up to 60 (hle/framepace.c keeps the game's clock right at any rate). 1.0.0 / 1.6.0 never run above
-        // 30 - their frame loop picks 2 or 3 vsyncs - so a 60 there counts as 30. (On the start screen the version
-        // isn't loaded yet: the 1.8.2 choices.)
+        // 1.8.2: up to 60 (hle/framepace.c keeps the game's clock right at any rate), and 120 on a screen that has it
+        // (framepace_120_ok). 1.0.0 / 1.6.0 never run above 30 - their frame loop picks 2 or 3 vsyncs - so a 60 there
+        // counts as 30. (On the start screen the version isn't loaded yet: the 1.8.2 choices.)
         extern int g_game_version;
         bool sixty = g_game_version == 0 || g_game_version >= 182;
-        if (!sixty && (g_settings.fps_mode == 2 || g_settings.fps_mode == 4)) g_settings.fps_mode = 1;
-        // display order -> fps_mode (20 and 45 fps came later, 3 and 4, after the ini's values)
+        bool hi = sixty && framepace_120_ok();
+        int m = g_settings.fps_mode;
+        if (!sixty && (m == 2 || m == 4 || m == 5)) g_settings.fps_mode = 1;
+        // display order -> fps_mode (20 and 45 fps came later, 3 and 4, after the ini's values; 120 later still, 5)
         static const char *fr[] = {"Auto (20 / 30)", "20 fps", "30 fps"};
-        static const char *fr60[] = {"Auto (30 / 60)", "20 fps", "30 fps", "40 / 45 fps", "60 fps"};
-        static const int fr_mode[] = {0, 3, 1, 4, 2};
+        static const char *fr60[] = {"Auto (30 / 60)", "20 fps", "30 fps", "40 / 45 fps", "60 fps", "120 fps"};
+        static const int fr_mode[] = {0, 3, 1, 4, 2, 5};
+        int n = !sixty ? 3 : hi ? 6 : 5;
         int fi = 0;
-        for (int i = 0; i < 5; i++) if (fr_mode[i] == g_settings.fps_mode) fi = i;
-        if (!sixty && fi > 2) fi = 2;
-        if (opt_choice("Frame rate", &fi, sixty ? fr60 : fr, sixty ? 5 : 3, 2,
-                       sixty ? "Auto: 60 fps where your device keeps up, 30 where it doesn't (the game's clock stays right "
+        for (int i = 0; i < 6; i++) if (fr_mode[i] == g_settings.fps_mode) fi = i;
+        if (fi >= n) fi = !sixty ? 2 : 4;  // (120 where it can't run: it runs as 60, fps_mode_now)
+        char frd[1400];
+        snprintf(frd, sizeof frd, "%s%s%s", tr("Auto: 60 fps where your device keeps up, 30 where it doesn't (the game's clock stays right "
                                "either way). 20 fps: for slower devices - steady, and the coolest. 30 fps: steady and "
                                "cooler - the phone heats less. 40 / 45 fps: between the two, at the rate your screen shows "
                                "evenly - 40 on a 120 Hz screen, 45 on a 90 Hz one (30 on a 60 Hz one). 60 fps: always aims for 60 "
-                               "(game versions 1.8.2 and 1.9.0; 1.0.0 and 1.6.0 run at 30)."
+                               "(game versions 1.8.2 and 1.9.0; 1.0.0 and 1.6.0 run at 30)."), hi ? " " : "",
+                 hi ? tr("120 fps: for screens of 120 Hz, as smooth as it gets - twice 60's work, so the phone heats and "
+                         "drains faster, and most phones only hold it in lighter places. Menus, cutscenes and videos stay "
+                         "at 30.") : "");
+        if (opt_choice("Frame rate", &fi, sixty ? fr60 : fr, n, 2,
+                       sixty ? frd
                              : "Auto: the game picks, as on the Switch, and drops to 20 fps where a frame doesn't fit in "
                                "30. 20 fps: always 20, for slower devices. 30 fps: always 30 - where a frame takes longer, "
                                "the game runs slightly slower instead of dropping to 20."))
             g_settings.fps_mode = fr_mode[fi];
-        if (sixty && (g_settings.fps_mode == 2 || g_settings.fps_mode == 4)) {  // (hle/framepace.c fps_mode_now)
+        m = g_settings.fps_mode;
+        if (sixty && (m == 2 || m == 4 || m == 5)) {  // (hle/framepace.c fps_mode_now)
             opt_toggle("30 fps when the phone overheats", &g_settings.thermal_cap, true,
                        framepace_thermal_capped()
                            ? "On now: Android says the phone is too hot, so the game runs at 30 fps until it has cooled for 30 "
