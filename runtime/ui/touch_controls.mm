@@ -696,7 +696,7 @@ static bool overlay_drag(const SDL_Event *e, float x, float y) {  // true: the f
         float moved = fabsf(x - overlay_x0) + fabsf(y - overlay_y0), slop = (disp_w < disp_h ? disp_w : disp_h) * 0.03f;
         if (e->type == SDL_EVENT_FINGER_UP && moved < slop && now - overlay_down_ms < 300) {  // a tap
             if (overlay_last_tap_ms && now - overlay_last_tap_ms < 350) {
-                g_settings.overlay_style = g_settings.overlay_style == 1 ? 0 : 1;
+                g_settings.overlay_style = (g_settings.overlay_style + 1) % 3;  // (detailed > compact > the frame rate alone)
                 overlay_last_tap_ms = 0;
             } else overlay_last_tap_ms = now;
         } else overlay_last_tap_ms = 0;

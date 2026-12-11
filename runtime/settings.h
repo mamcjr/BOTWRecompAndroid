@@ -53,8 +53,10 @@ typedef struct {
     bool motion_flat;     // the phone's sensors as the Switch's screen in handheld mode, not a flat controller (hle/motion.c)
 #ifdef __ANDROID__
     bool touch_controls;  // on-screen controls while no controller is connected (ui/touch_controls.mm)
-    int overlay_style;    // Show FPS's overlay (ui/perf_overlay.mm): 0 full, 1 compact (one line)
+    int overlay_style;    // Show FPS's overlay (ui/perf_overlay.mm): 0 full, 1 compact (one line), 2 the frame rate alone
     int overlay_scale, overlay_opacity;  // its size and opacity, % (40..150, 20..100)
+    int overlay_bg;       // its background's opacity, % (0..100: 0 the text alone, outlined), under overlay_opacity
+    bool overlay_fps_color;  // the frame rate green / yellow / red against the frame rate aimed at (hle/framepace.c)
     int overlay_items;    // OVERLAY_* bits: what it shows (all by default)
     float overlay_pos[2]; // its top left, a share of the screen, dragged there with a finger (negative: the corner)
     bool event_fps_unlock;  // in-game cutscenes and talks at the chosen frame rate, not 30 (hle/framepace.c)
