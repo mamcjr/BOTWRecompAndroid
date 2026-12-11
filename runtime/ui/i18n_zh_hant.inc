@@ -1307,3 +1307,7 @@
  "GPU 頻率下限"},
 {"Keeps the GPU's clock up so a frame doesn't cost more GPU time because the clock had dropped while the GPU idled between frames. Auto: only while frames miss their deadline. On: always while the game runs. Off (default): the GPU's own governor - the clock is what heats the phone and drains the battery, so On and Auto cost both. Applies at once. Adreno GPUs with the Turnip driver.",
  "讓 GPU 頻率保持在高位，避免因 GPU 在影格間閒置、頻率下降而使下一個影格多花 GPU 時間。自動：僅在影格錯過期限時。開：遊戲執行期間始終保持。關（預設）：由 GPU 自身的調節器控制——頻率正是讓手機發熱、耗電的原因，因此開和自動都有這兩項代價。立即生效。適用於使用 Turnip 驅動程式的 Adreno GPU。"},
+{"The game files folder was moved or can't be read",
+ "遊戲檔案所在的資料夾已被移動或無法讀取"},
+{"Android doesn't let the app read your game files folder any more: allow access to all files on the page that opened (Settings > Apps > BOTWRecompAndroid), then come back",
+ "Android 不再允許應用程式讀取遊戲檔案所在的資料夾：請在開啟的頁面（設定 > 應用程式 > BOTWRecompAndroid）中允許存取所有檔案，然後返回"},

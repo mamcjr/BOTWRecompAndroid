@@ -1307,3 +1307,7 @@
  "GPU クロック下限"},
 {"Keeps the GPU's clock up so a frame doesn't cost more GPU time because the clock had dropped while the GPU idled between frames. Auto: only while frames miss their deadline. On: always while the game runs. Off (default): the GPU's own governor - the clock is what heats the phone and drains the battery, so On and Auto cost both. Applies at once. Adreno GPUs with the Turnip driver.",
  "フレーム間で GPU が遊んでいる間にクロックが下がり、次のフレームの GPU 時間が増えるのを防ぐため、GPU のクロックを高く保ちます。自動: フレームが期限に間に合わないときだけ。オン: ゲーム実行中は常に。オフ (既定): GPU 自身の制御に任せます。クロックは本体を熱くしバッテリーを消費する要因なので、オンと自動はどちらも負担になります。すぐに反映されます。Turnip ドライバーを使う Adreno GPU 向け。"},
+{"The game files folder was moved or can't be read",
+ "ゲームファイルのフォルダーが移動されたか、読み込めません"},
+{"Android doesn't let the app read your game files folder any more: allow access to all files on the page that opened (Settings > Apps > BOTWRecompAndroid), then come back",
+ "Android がアプリにゲームファイルのフォルダーを読ませなくなりました。開いたページ（設定 > アプリ > BOTWRecompAndroid）ですべてのファイルへのアクセスを許可してから戻ってください"},
