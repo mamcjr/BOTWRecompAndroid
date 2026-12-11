@@ -608,27 +608,36 @@ static void tab_display(void) {
 #ifdef __ANDROID__
     opt_toggle("Show FPS", &g_settings.show_fps, false,
                "Shows the performance overlay: the frame rate and how the phone is doing. Drag it with a finger to move it; "
-               "double-tap it to switch compact / detailed.");
-    // (folded by default: nine rows under Show FPS crowded the page. The what-it-shows rows only for the detailed
-    // style - the compact line always shows the same five readings)
+               "double-tap it to switch detailed / compact / frame rate only.");
+    // (folded by default: nine rows under Show FPS crowded the page. The what-it-shows rows: the detailed style's six,
+    // the compact line's three - frame rate, memory, temperatures; the frame rate alone has none)
     static bool overlay_open;
     if (g_settings.show_fps) {  // (ui/perf_overlay.mm; LASRecompAndroid's, with Swap2-Native's overlay's settings)
         opt_indent(1);
         if (opt_action("Overlay settings", overlay_open ? "Hide" : "Show",
-                       "The overlay's style, size and opacity, and what the detailed style shows."))
+                       "The overlay's style, size, opacity and background, and what it shows."))
             overlay_open = !overlay_open;
     }
     if (g_settings.show_fps && overlay_open) {
-        static const char *styles[] = {"Detailed", "Compact"};
-        opt_choice("Overlay style", &g_settings.overlay_style, styles, 2, 0,
+        static const char *styles[] = {"Detailed", "Compact", "Frame rate only"};
+        if (g_settings.overlay_style < 0 || g_settings.overlay_style > 2) g_settings.overlay_style = 0;
+        opt_choice("Overlay style", &g_settings.overlay_style, styles, 3, 0,
                    "Detailed: the GPU, frame rate and frame time with 48 s charts, CPU clock caps, temperatures, battery, "
-                   "free memory and thermal state. Compact: one line - frame rate, frame time, RAM and temperatures. "
-                   "Double-tap the overlay to switch; drag it to move it.");
+                   "free memory and thermal state. Compact: one line - frame rate, frame time, RAM and temperatures, each "
+                   "of them can be hidden below. Frame rate only: just the number. Double-tap the overlay to switch; drag "
+                   "it to move it.");
         if (g_settings.overlay_scale < 40 || g_settings.overlay_scale > 150) g_settings.overlay_scale = 75;
         if (g_settings.overlay_opacity < 20 || g_settings.overlay_opacity > 100) g_settings.overlay_opacity = 100;
+        if (g_settings.overlay_bg < 0 || g_settings.overlay_bg > 100) g_settings.overlay_bg = 100;
         opt_int("Overlay size", &g_settings.overlay_scale, 40, 150, 5, 75, "%d%%", "How big the overlay's text is.");
         opt_int("Overlay opacity", &g_settings.overlay_opacity, 20, 100, 5, 100, "%d%%",
                 "How see-through the overlay is: lower lets more of the game show through.");
+        opt_int("Overlay background", &g_settings.overlay_bg, 0, 100, 10, 100, "%d%%",
+                "The panel behind the text: 0% leaves the text alone over the game, with a dark outline to keep it "
+                "readable. The opacity above still applies to all of it.");
+        opt_toggle("Color the frame rate", &g_settings.overlay_fps_color, false,
+                   "The frame rate in green while it holds the rate chosen in Frame rate, yellow a little below it, red "
+                   "well below it.");
         static const struct { int bit; const char *label, *desc; } items[] = {
             {OVERLAY_FPS, "Frame rate and frame time", "The game's frames a second and the time of one; with frame "
                                                        "generation, the game's > the shown rate."},
@@ -639,8 +648,10 @@ static void tab_display(void) {
             {OVERLAY_BATTERY, "Battery and temperatures", "The SoC's and the battery's temperature, and the battery's level."},
             {OVERLAY_MEMORY, "Memory", "The game's memory (and its chart) and the phone's free memory."},
         };
-        if (g_settings.overlay_style == 0)
+        if (g_settings.overlay_style != 2)
             for (const auto &it : items) {
+                if (g_settings.overlay_style == 1 && !(it.bit & (OVERLAY_FPS | OVERLAY_BATTERY | OVERLAY_MEMORY)))
+                    continue;  // (not on the compact line)
                 bool on = (g_settings.overlay_items & it.bit) != 0;
                 if (opt_toggle(it.label, &on, true, it.desc))
                     g_settings.overlay_items = on ? g_settings.overlay_items | it.bit : g_settings.overlay_items & ~it.bit;
