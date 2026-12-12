@@ -5406,6 +5406,14 @@ static bool tall_full_cover(const float *f) {
     return (x1 - x0) >= 1279.5f && x0 < 639.5f && x1 > -639.5f && y0 <= -359.5f && y1 >= 359.5f;
 }
 
+// A Divine Beast's hologram where the minimap's disc would be (Hyrule Castle's too): the game's 3D map, AppMapDungeon_00's
+// P_3D_00 - the whole layout's size, at 0.4 about (410, -218) as its minimap (its MiniMap animation), 26 or 32 units
+// further left in some of the maps (DeviceSize). By its shape, not its shader: the map's own screen draws it full size.
+static bool hologram_pane(const float *f) {
+    return f[132] == 1280.0f && f[133] == 720.0f && fabsf(f[16] - 0.4f) < 0.01f && fabsf(f[21] - 0.4f) < 0.01f &&
+           f[19] > 365.0f && f[19] < 425.0f && fabsf(f[23] + 218.0f) < 6.0f;
+}
+
 static void tall_fit_proj(float *m, float g, bool vert_plus, bool fixed) {
     if (vert_plus) {
         if (fixed) { for (int i = 4; i < 8; i++) m[i] *= g; }
@@ -5636,6 +5644,11 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
             if (pane && g_cur_fs_hash == 0xd1d87dfe0c81ad63ull && fabsf(lx - 510.0f) < 30.0f && fabsf(ly + 240.0f) < 30.0f) {
                 extern void widescreen_minimap_seen(void);  // (the minimap's disc, at 510, -240: it's on screen)
                 widescreen_minimap_seen();
+            } else if (pane && hologram_pane(f)) {  // (no disc there, the group stayed down under the buttons: #629)
+                extern void widescreen_minimap_seen(void);
+                widescreen_minimap_seen();
+                static bool told;
+                if (!told) told = true, LOG("[widescreen] a 3D map for a minimap (pane %.1f, %.1f)\n", lx, ly);
             }
             if (pane && g_cur_fs_hash == 0x9b989759db6e6606ull && fabsf(lx) < 1.0f &&
                 ((ly < -200.0f && ly > -270.0f) || fabsf(ly) < 80.0f)) {

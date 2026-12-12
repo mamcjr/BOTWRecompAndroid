@@ -93,7 +93,7 @@ static const struct { int bit; float x, y, r; } IC[I_N] = {
     {TB_MINUS, 0.735f, 0.44f, 0.045f},   // the album (Minus): only with the camera rune selected, where Magnesis's cross
                                          //   sits - the map moved to the minimap and left the camera without it (#202)
     {TB_MINUS, 0.62f, 0.90f, 0.043f},    // the map (Minus): while there is no minimap up top to tap twice (map_button) -
-                                         //   a Divine Beast's hologram, a shrine, the HUD off (#623, #629)
+                                         //   a Divine Beast without its map, a shrine, the HUD off (#623, #629)
 };
 enum { C_ICON = 300, C_EDIT2 = 400 };  // (a finger's ctl: an icon control, C_ICON + I_*; dragged while editing, C_EDIT2 + I_*)
 #define POWER_HOLD_MS 280  // (the power held this long: the rune wheel, and no L)
@@ -395,8 +395,8 @@ static bool bow_held;  // (icon layout) a finger holds the bow or throw (recompu
 static bool bow_drawn;  // (icon layout) a finger holds the bow (recompute)
 
 // (icon layout) the map's button is on the screen: no minimap up top for a moment, so there's nothing to tap twice - in
-// the Divine Beasts (the game draws a hologram of the Beast there, not the disc), shrines, with "Minimap at the top" off,
-// the game's HUD off (Pro), before 1.8.2. Not for a minimap away only while an aim or a talk lasts.
+// the Divine Beasts without their map (no hologram), shrines, with "Minimap at the top" off, the game's HUD off
+// (Pro), before 1.8.2. Not for a minimap away only while an aim or a talk lasts.
 #define MAP_BUTTON_MS 700
 static bool map_button;
 static void map_button_frame(void) {  // once a presented frame
