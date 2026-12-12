@@ -146,7 +146,7 @@ Windows, Linux or macOS may still be used as development hosts with the Android 
   system's floating-point mode, and Qualcomm 891.x driver packages load on Android 15. Mali: 32 learned memory
   windows (#674, #607) and screen-linear varyings on the G1-Ultra (#706); Maleoon: vertex bindings without gaps
   (#643, #636). Overlay styles (frame rate only, background, colors), keyboard bindings for controllers in keyboard
-  mode (#675), the log written on HarmonyOS (#634).
+  mode (#675), the log written on HarmonyOS (#634). Cutscenes and talks keep one frame interval to the end (#678).
 - **Known issues:** short grass appears only up close; water reflections can move with the camera; the pause menu
   background can be black on Qualcomm's stock driver; Link may flicker on the first hit in Native Mode; rain falls
   slower than on the console.

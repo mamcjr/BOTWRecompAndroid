@@ -153,7 +153,8 @@ Windows, Linux e macOS podem continuar sendo usados como ambientes de desenvolvi
   shaders são compilados no modo de ponto flutuante do sistema, e os pacotes de driver Qualcomm 891.x carregam no
   Android 15. Mali: 32 janelas de memória aprendidas (#674, #607) e varyings lineares na tela na G1-Ultra (#706);
   Maleoon: vertex bindings sem buracos (#643, #636). Estilos do overlay (só a taxa, fundo, cores), teclas para
-  controles em modo teclado (#675), o log gravado no HarmonyOS (#634).
+  controles em modo teclado (#675), o log gravado no HarmonyOS (#634). Cenas e conversas mantêm um só intervalo de
+  quadros até o fim (#678).
 - **Problemas conhecidos:** a grama baixa só aparece de perto; reflexos da água podem acompanhar a câmera; o fundo
   do menu de pausa pode ficar preto no driver padrão da Qualcomm; Link pode piscar no primeiro golpe no modo nativo;
   a chuva cai mais devagar que no console.
