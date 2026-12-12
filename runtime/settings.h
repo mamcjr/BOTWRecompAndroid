@@ -134,7 +134,7 @@ typedef struct {
     // coop_name: the nickname (UTF-8, COOP_NAME_LEN); coop_addr: the last address joined; coop_room: the name of the
     // room to create ("": "<nickname>'s room"). No password is stored.
     bool coop_enabled;
-    bool coop_pc;  // PC compatibility mode: play with a PC running Savage Wind Co-op 0.3.5 (coop_net_set_pc_mode)
+    bool coop_pc;  // PC compatibility mode: play with a PC running Savage Wind Co-op 0.6 (coop_net_set_pc_mode)
     bool coop_map_off;  // Options > Co-op "Players on the map" turned off (stored inverted: on by default; coop_map.inc)
     int coop_tint, coop_port;
     char coop_name[24];
