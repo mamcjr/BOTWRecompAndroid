@@ -2209,7 +2209,9 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
                         : "0|No romfs or exefs folder in the selected folder.");
                 return;
             }
-            String name = mod.name == null ? "mod" : mod.name.replaceAll("[^A-Za-z0-9 ._()\\-]", "_").trim();
+            String mn = mod.name;  // (atmosphere/contents/01007EF00011E000: the picked folder's name, not the title ID's)
+            if (mn != null && mn.matches("[0-9A-Fa-f]{16}") && root.name != null) mn = root.name;
+            String name = mn == null ? "mod" : mn.replaceAll("[^A-Za-z0-9 ._()\\-]", "_").trim();
             if (name.isEmpty() || name.startsWith(".")) name = "mod";
             if (name.length() > 80) name = name.substring(0, 80);
             File mods = new File(modsDir != null ? modsDir : new File(getExternalFilesDir(null), "mods").getPath());
