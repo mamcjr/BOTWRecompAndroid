@@ -6923,7 +6923,10 @@ static GaRes *gres_get(uint64_t lo, uint64_t hi, bool create) {
 // the lighting's draws read the light count, next to a light list a compute dispatch writes, without having the list
 // bound (~950k reads a frame, all zero: a dark scene). The shaders record such misses (gmiss, at the arena's end); a
 // miss inside a resident range makes that range part of every table from then on, pointing at its slot.
-#define GL_MAX 16
+// (2026-12-11, #674) 32, was 16: Mali logs (a G925's, a G720's for 2 h) learned the same ~30 windows over and over -
+// 150 and 204 times, each time after a draw read zeros there. The table takes only what its slots leave (gres_prepare:
+// newest first), so more of them costs no failed draws; the arena holds them (up to 320 KB each, 128 MB).
+#define GL_MAX 32
 static GcRange gl_learned[GL_MAX];
 static int gl_n;
 
