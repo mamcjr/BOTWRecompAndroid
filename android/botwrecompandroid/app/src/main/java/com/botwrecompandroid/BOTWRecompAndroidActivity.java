@@ -1437,6 +1437,16 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             root.dir = true;
             find(tree, root, 0);
             if (exefs == null || (romfs == null && romfsImage == null)) {
+                // (#712: a folder that had worked said "no game files" - what the file provider showed goes to the log)
+                StringBuilder seen = new StringBuilder();
+                int shown = 0;
+                for (Doc k : children(tree, root.id)) {
+                    if (shown++ == 12) { seen.append(", ..."); break; }
+                    seen.append(shown > 1 ? ", " : "").append(k.name).append(k.dir ? "/" : "");
+                }
+                nativeImportDetail("exefs " + (exefs != null ? "found" : "not found") + ", romfs " +
+                        (romfs != null || romfsImage != null ? "found" : "not found") + "; " + searched +
+                        " folders looked at; the folder holds: " + (shown == 0 ? "(nothing listed)" : seen.toString()));
                 nativeImportDone(packages ? 3 : 2);
                 return;
             }
@@ -2123,15 +2133,25 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         return null;
     }
 
-    // the folder holding romfs/ or exefs/ (code mods: runtime/codemods.h): dir itself or one below it (3 levels at most)
+    // the folder holding romfs/ or exefs/ (code mods: runtime/codemods.h): dir itself or one below it (6 levels at most:
+    // a zip with both versions, "Mod/Switch/atmosphere/contents/01007EF00011E000/romfs" next to "Mod/WiiU/content", is
+    // the Switch one - #724; at 3 levels only the Wii U's content/ was found). The Wii U's game files (content/, aoc/)
+    // aren't searched, and 400 folders at most are looked into (a big folder picked by mistake).
     private Doc modFolder(Uri tree, Doc dir, int depth) {
+        return modFolder(tree, dir, depth, new int[] {400});
+    }
+
+    private Doc modFolder(Uri tree, Doc dir, int depth, int[] left) {
+        if (--left[0] < 0) return null;
         List<Doc> kids = children(tree, dir.id);
         Doc r = named(kids, "romfs"), x = named(kids, "exefs");
         if ((r != null && r.dir) || (x != null && x.dir)) return dir;
-        if (depth >= 3) return null;
+        if (depth >= 5) return null;
         for (Doc k : kids) {
-            if (!k.dir) continue;
-            Doc f = modFolder(tree, k, depth + 1);
+            if (!k.dir || k.name == null) continue;
+            String n = k.name.toLowerCase(java.util.Locale.ROOT);
+            if (n.equals("content") || n.equals("aoc")) continue;
+            Doc f = modFolder(tree, k, depth + 1, left);
             if (f != null) return f;
         }
         return null;
@@ -2189,7 +2209,9 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
                         : "0|No romfs or exefs folder in the selected folder.");
                 return;
             }
-            String name = mod.name == null ? "mod" : mod.name.replaceAll("[^A-Za-z0-9 ._()\\-]", "_").trim();
+            String mn = mod.name;  // (atmosphere/contents/01007EF00011E000: the picked folder's name, not the title ID's)
+            if (mn != null && mn.matches("[0-9A-Fa-f]{16}") && root.name != null) mn = root.name;
+            String name = mn == null ? "mod" : mn.replaceAll("[^A-Za-z0-9 ._()\\-]", "_").trim();
             if (name.isEmpty() || name.startsWith(".")) name = "mod";
             if (name.length() > 80) name = name.substring(0, 80);
             File mods = new File(modsDir != null ? modsDir : new File(getExternalFilesDir(null), "mods").getPath());

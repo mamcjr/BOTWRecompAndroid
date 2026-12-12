@@ -350,12 +350,26 @@ static void bc_decode_rows(VkFormat bc, const uint8_t *blocks, uint32_t wb, uint
 
 static VkBcPool g_bc_pool;
 
+// BC turned off on a GPU that lists it: LARECOMP_NO_BC=1 (a test: as a GPU without BC, the CPU decode on an Adreno),
+// and PanVK unless LARECOMP_NO_BC=0 - (2026-12-12, from TOTKDroid 60ec7423) PanVK faux123 v1.1.8 / v1.1.9 on a
+// Mali-G68 lists BC, but the game's draws into its BC textures hang the GPU at the boot logo; decoded on the CPU
+// there, as on Arm's own driver, which has no BC
+static bool bc_off(void) {
+    static int off = -1;
+    if (off < 0) {
+        extern bool vk_driver_is_panvk(void);
+        const char *e = getenv("LARECOMP_NO_BC");
+        off = e ? atoi(e) != 0 || !*e : g_vk.phys && vk_driver_is_panvk();
+        if (off && !e) LOG("[vk] PanVK: BC textures decoded on the CPU (its BC hangs the GPU when drawn into)\n");
+    }
+    return off;
+}
+
 static bool bc_cpu_device(void) {
     if (!g_vk.phys) return true;
     VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     return !format_supports(VK_FORMAT_BC1_RGBA_UNORM_BLOCK, need) ||
-           !format_supports(VK_FORMAT_BC7_UNORM_BLOCK, need) ||
-           getenv("LARECOMP_NO_BC") != NULL;
+           !format_supports(VK_FORMAT_BC7_UNORM_BLOCK, need) || bc_off();
 }
 
 static int bc_parallel_threads_cfg(void) {
@@ -599,9 +613,7 @@ static VkFormat resolve_tex_format(const NvnTexture *t, VkFormat *bc_vf_out, uin
     uint8_t bc_am = 0;
     bool astc_used = false;
 #ifdef __ANDROID__
-    static int no_bc = -1;  // LARECOMP_NO_BC=1 (a test): as a GPU without BC - the CPU decode on an Adreno
-    if (no_bc < 0) no_bc = getenv("LARECOMP_NO_BC") != NULL;
-    if (!format_supports(vf, need) || (no_bc && is_bc(vf))) {
+    if (!format_supports(vf, need) || (is_bc(vf) && bc_off())) {
 #else
     if (!format_supports(vf, need)) {
 #endif

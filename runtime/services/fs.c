@@ -546,6 +546,15 @@ static void rom_index(int fd) {
             ov_end = (img_size(fd) + 0xF) & ~0xFull;
         }
         uint64_t rel = ov_end - rom_data_off, size = raw ? yaz0_size(raw) : (uint64_t)sb.st_size;
+        {   // (#703: a mod of 4 files crashed the game at boot, the log said only "4 romfs files replaced" - each one named,
+            //  with the game's size: a file bigger than the game's may outgrow its ResourceSizeTable entry)
+            uint64_t was;
+            memcpy(&was, fmeta + rom_files[i].meta + 0x10, 8);
+            static int nlog;
+            if (nlog++ < 40)
+                LOG("[fs] mods: %s replaced (%llu bytes, the game's %llu%s)\n", rom_files[i].path, (unsigned long long)size,
+                    (unsigned long long)was, size > was ? ": bigger" : "");
+        }
         memcpy(ov_meta + rom_files[i].meta + 8, &rel, 8);
         memcpy(ov_meta + rom_files[i].meta + 0x10, &size, 8);
         if (ov_n == ov_cap) { ov_cap = ov_cap ? ov_cap * 2 : 256; ov = realloc(ov, sizeof *ov * ov_cap); }

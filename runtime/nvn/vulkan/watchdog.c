@@ -11,6 +11,8 @@
 // LARECOMP_WATCHDOG=0: off.
 #ifdef __ANDROID__
 #include <pthread.h>
+#include <ucontext.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -200,6 +202,128 @@ static void report(uint64_t now, double stalled, bool second) {
     fflush(stderr);  // (the log pump reads the pipe: nothing stays in stdio)
 }
 
+// The shader threads (exec.c: the translator, the compile workers, the warm lane) note the job they run. A job over
+// 10 s is a stuck thread, not a slow compile (a pipeline takes ~150 ms on PanVK, ~10 ms on Arm's driver): logged once
+// with its thread, function, kernel state and native frames, again at 40 s (moving or not). With PanVK on a Mali-G68
+// (2026-12-12) every shader build stopped ~105 s in and the world stayed black, the frames still coming - no frame
+// stall for the report above to see; with LARECOMP_SYNC_SHADERS=1 the same builds ran.
+#define JOB_SLOTS 24
+static struct {
+    _Atomic uint64_t since;  // (0: idle)
+    void *_Atomic fn;
+    _Atomic int tid, logged;
+    _Atomic uint64_t what;  // (vk_wd_job_note: what the job compiles, for exec.c vk_job_stuck)
+    pthread_t self;
+    const char *name;
+} jobs[JOB_SLOTS];
+static _Atomic int jobs_used;
+
+int vk_wd_job_slot(const char *name) {
+    int i = atomic_fetch_add_explicit(&jobs_used, 1, memory_order_relaxed);
+    if (i >= JOB_SLOTS) return -1;
+    jobs[i].name = name, jobs[i].self = pthread_self();
+    atomic_store_explicit(&jobs[i].tid, gettid(), memory_order_release);
+    return i;
+}
+void vk_wd_job_begin(int s, void *fn) {
+    if (s < 0) return;
+    atomic_store_explicit(&jobs[s].fn, fn, memory_order_relaxed);
+    atomic_store_explicit(&jobs[s].logged, 0, memory_order_relaxed);
+    atomic_store_explicit(&jobs[s].since, plat_now_ns(), memory_order_release);
+}
+void vk_wd_job_note(int s, uint64_t what) {
+    if (s >= 0 && s < JOB_SLOTS) atomic_store_explicit(&jobs[s].what, what, memory_order_release);
+}
+void vk_wd_job_end(int s) {
+    if (s >= 0) atomic_store_explicit(&jobs[s].since, 0, memory_order_release);
+}
+
+#define JOB_FRAMES 24
+static struct { volatile uint64_t seq; uint64_t pc, lr, frames[JOB_FRAMES]; int n; } job_where;
+static void job_where_handler(int sig, siginfo_t *si, void *ctx) {
+    (void)sig, (void)si;
+    ucontext_t *uc = ctx;
+    uint64_t sp = uc->uc_mcontext.sp, fp = uc->uc_mcontext.regs[29];
+    job_where.pc = uc->uc_mcontext.pc, job_where.lr = uc->uc_mcontext.regs[30];
+    int n = 0;  // (the frame-pointer chain, as kernel.c's c0_where_handler)
+    for (uint64_t f = fp; n < JOB_FRAMES && f >= sp && f < sp + (8u << 20) && !(f & 7); n++) {
+        uint64_t next = ((const uint64_t *)(uintptr_t)f)[0];
+        job_where.frames[n] = ((const uint64_t *)(uintptr_t)f)[1];
+        if (next <= f) { n++; break; }
+        f = next;
+    }
+    job_where.n = n;
+    __atomic_add_fetch(&job_where.seq, 1, __ATOMIC_RELEASE);
+}
+
+static void log_job_frames(int s) {
+    static bool installed;
+    if (!installed) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_sigaction = job_where_handler;
+        sa.sa_flags = SA_SIGINFO | SA_RESTART;
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(SIGURG, &sa, NULL)) return;
+        installed = true;
+    }
+    uint64_t before = __atomic_load_n(&job_where.seq, __ATOMIC_ACQUIRE);
+    if (pthread_kill(jobs[s].self, SIGURG)) return;
+    for (int i = 0; i < 40 && __atomic_load_n(&job_where.seq, __ATOMIC_ACQUIRE) == before; i++) {
+        struct timespec ts = {0, 5000000};
+        nanosleep(&ts, NULL);
+    }
+    if (__atomic_load_n(&job_where.seq, __ATOMIC_ACQUIRE) == before) {
+        LOG("[watchdog]     (it did not answer the signal: in the kernel with signals blocked)\n");
+        return;
+    }
+    char a[200], b[200];
+    where(a, sizeof a, job_where.pc), where(b, sizeof b, job_where.lr);
+    LOG("[watchdog]     pc %s, lr %s\n", a, b);
+    for (int i = 0; i < job_where.n; i++) {
+        where(a, sizeof a, job_where.frames[i]);
+        LOG("[watchdog]     #%d %s\n", i, a);
+    }
+}
+
+static void check_jobs(uint64_t now) {
+    int used = atomic_load_explicit(&jobs_used, memory_order_acquire);
+    for (int s = 0; s < used && s < JOB_SLOTS; s++) {
+        uint64_t since = atomic_load_explicit(&jobs[s].since, memory_order_acquire);
+        int logged = atomic_load_explicit(&jobs[s].logged, memory_order_relaxed);
+        if (!since || now < since) continue;
+        double secs = (now - since) / 1e9;
+        if (!(logged == 0 && secs >= 10.0) && !(logged == 1 && secs >= 40.0)) continue;
+        atomic_store_explicit(&jobs[s].logged, logged + 1, memory_order_relaxed);
+        int tid = atomic_load_explicit(&jobs[s].tid, memory_order_relaxed);
+        char fn[200], path[64], stat[256] = "", wchan[64] = "";
+        where(fn, sizeof fn, (uint64_t)(uintptr_t)atomic_load_explicit(&jobs[s].fn, memory_order_relaxed));
+        snprintf(path, sizeof path, "/proc/self/task/%d/stat", tid);
+        FILE *f = fopen(path, "r");
+        if (f) {
+            if (fgets(stat, sizeof stat, f)) {
+                char *p = strrchr(stat, ')');  // (the state letter after the name: R running, S/D sleeping)
+                if (p && p[1] == ' ') snprintf(stat, sizeof stat, "%c", p[2]);
+            }
+            fclose(f);
+        }
+        snprintf(path, sizeof path, "/proc/self/task/%d/wchan", tid);
+        if ((f = fopen(path, "r"))) {
+            if (!fgets(wchan, sizeof wchan, f)) wchan[0] = 0;
+            fclose(f);
+        }
+        LOG("[watchdog] %s thread %d: one job for %.0f s (%s), state %s%s%s\n", jobs[s].name, tid, secs, fn,
+            stat[0] ? stat : "?", wchan[0] && strcmp(wchan, "0") ? ", in " : "", wchan[0] && strcmp(wchan, "0") ? wchan : "");
+        log_job_frames(s);
+        uint64_t what = atomic_load_explicit(&jobs[s].what, memory_order_acquire);
+        if (logged == 0 && what) {
+            extern void vk_job_stuck(uint64_t what);
+            vk_job_stuck(what);
+        }
+        fflush(stderr);
+    }
+}
+
 static void *watch_main(void *arg) {
     (void)arg;
     const char *e = getenv("LARECOMP_WATCHDOG_S");
@@ -210,6 +334,7 @@ static void *watch_main(void *arg) {
         struct timespec ts = {1, 0};
         nanosleep(&ts, NULL);
         uint64_t now = plat_now_ns(), frames = vk_wd_frames_done();
+        check_jobs(now);
         // (an in-place reboot - Restart, back to the start screen - stops the frames on purpose until the new boot draws:
         // two 0.4.6 reports, #488 and #489, came from that, 5 s after "[reboot] requested")
         if (rt_reboot_requested() || g_rt_unwind) rebooting = true;

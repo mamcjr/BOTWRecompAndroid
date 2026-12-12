@@ -218,3 +218,11 @@ static inline uint16_t vk_depth16_in(uint32_t u, VkFormat f) {  // the wide texe
 }
 bool vk_slot_async_default(void);
 #endif
+
+#ifdef __ANDROID__
+// (device.c) FPCR 0 for the driver's compiler: vk_fp_host returns the caller's (0: nothing to put back), vk_fp_put puts
+// it back; vk_fp_thread at the start of a host thread made from a game thread (it inherited the game's flush-to-zero)
+uint64_t vk_fp_host(const char *where);
+void vk_fp_put(uint64_t v);
+void vk_fp_thread(const char *name);
+#endif
