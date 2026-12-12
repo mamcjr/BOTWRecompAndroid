@@ -9333,7 +9333,18 @@ static void draw_(CmdRec *r, bool indexed) {
         return;
     }
     ss_enabled();
-    if (ss_need(SS_PIPE, ss.pipe == pp->pipe)) { ss.pipe = pp->pipe; stat_pipe_binds++; vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pipe); }
+    if (ss_need(SS_PIPE, ss.pipe == pp->pipe)) {
+        ss.pipe = pp->pipe; stat_pipe_binds++; vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pipe);
+        // (2026-12-12, from TOTKDroid; cod4-recomp 2e0edfeb) Arm's drivers can lose dynamic depth and stencil state set
+        // before a pipeline bind (erratum 3809538, r38p0-r44p0 - a Mali-G615 on r44p1 has #607's black screen with red
+        // lights): set again after each one, on Mali. LARECOMP_MALI_STATE_REBIND=0 / 1: off / on any GPU.
+        static int rebind = -1;
+        if (rebind < 0) {
+            const char *e = getenv("LARECOMP_MALI_STATE_REBIND");
+            rebind = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x13B5;
+        }
+        if (rebind) ss.known &= ~(uint32_t)(SS_DT | SS_DW | SS_DOP | SS_STEN | SS_SFACE0 | SS_SFACE1 | SS_DBE | SS_DB);
+    }
 #ifdef __ANDROID__
     if (g_vk.dyn_vi && ss_need(SS_VI, ss.vi_gen == vi_gen && ss.vi_mask == pr->vi->attr_mask)) {
         ss.vi_gen = vi_gen;
