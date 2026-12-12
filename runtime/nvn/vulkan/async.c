@@ -80,6 +80,9 @@ static uint64_t render_cpu_ns(void) {
 
 static void *render_main(void *arg) {
     (void)arg;
+#ifdef __ANDROID__
+    vk_fp_thread("vk-render");  // (made from a game thread: its FPCR - device.c vk_fp_host)
+#endif
     extern void plat_thread_unpin(void);
     plat_thread_unpin();
 #ifdef __ANDROID__

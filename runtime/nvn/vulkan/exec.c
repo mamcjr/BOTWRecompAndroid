@@ -1604,6 +1604,9 @@ static void finish_active_job(pthread_mutex_t *lock, Job **head, int *active) {
 
 static void *worker(void *a) {
     (void)a;
+#ifdef __ANDROID__
+    vk_fp_thread("vk-compile");  // (made from a game thread: its FPCR - device.c vk_fp_host)
+#endif
     for (;;) {
         Job *j = mw_job_pop_active(&jobs_lock, &jobs_cond, &jobs_head, &jobs_tail, &jobs_active);
         j->fn(j->arg);
@@ -1632,6 +1635,9 @@ static pthread_cond_t tjobs_cond = PTHREAD_COND_INITIALIZER;
 static int tjobs_active;
 static void *translator(void *a) {
     (void)a;
+#ifdef __ANDROID__
+    vk_fp_thread("vk-translate");  // (made from a game thread: its FPCR - device.c vk_fp_host)
+#endif
     for (;;) {
         Job *j = mw_job_pop_active(&tjobs_lock, &tjobs_cond, &tjobs_head, &tjobs_tail, &tjobs_active);
         j->fn(j->arg);
@@ -1653,6 +1659,9 @@ static pthread_cond_t wjobs_cond = PTHREAD_COND_INITIALIZER;
 static int wjobs_active;
 static void *warm_lane(void *a) {
     (void)a;
+#ifdef __ANDROID__
+    vk_fp_thread("vk-warm");  // (made from a game thread: its FPCR - device.c vk_fp_host)
+#endif
     pthread_setname_np(pthread_self(), "vk-warm");
     setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
     for (;;) {
