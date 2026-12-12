@@ -14,7 +14,7 @@ O projeto parte do motor do **[LAS Recomp](https://github.com/peiikai/LASRecomp)
 > [!WARNING]
 > **Beta.** Testado principalmente em um celular (POCO F7 Ultra, Adreno 830, driver Mesa Turnip). O desempenho e a
 > compatibilidade variam entre aparelhos; espere bugs, sobretudo em GPUs ainda não testadas fisicamente. Veja as
-> [notas da 0.6.5-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.6.5-beta) e as
+> [notas da 0.7.0-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.7.0-beta) e as
 > [notas de desenvolvimento](docs/BOTW-PORT.md).
 
 ## Plataforma suportada
@@ -147,6 +147,14 @@ Windows, Linux e macOS podem continuar sendo usados como ambientes de desenvolvi
   uma queda no meio do salvamento (#697). Anti zona morta nos analógicos e controles que o SDL não reconhece (#698,
   #370). A 1.6.0 preenche telas largas com a proporção Livre (#702). O overlay mostra o driver que você escolheu
   (#710). Cada versão também traz um APK com o nome do AnTuTu (#696, #684).
+- **0.7.0:** Vídeo > Taxa de quadros 120 em telas de 120 Hz (1.8.2 / 1.9.0); quente demais, desce primeiro para 60.
+  O co-op com o PC usa o Savage Wind Co-op 0.6 (#726), e o co-op não fecha mais com um mod do BCML ligado. A pasta de
+  dados do jogo aparece no app Arquivos do Android (#711, #600, #589). O cache de pipelines é um arquivo por driver, os
+  shaders são compilados no modo de ponto flutuante do sistema, e os pacotes de driver Qualcomm 891.x carregam no
+  Android 15. Mali: 32 janelas de memória aprendidas (#674, #607) e varyings lineares na tela na G1-Ultra (#706);
+  Maleoon: vertex bindings sem buracos (#643, #636). Estilos do overlay (só a taxa, fundo, cores), teclas para
+  controles em modo teclado (#675), o log gravado no HarmonyOS (#634). Cenas e conversas mantêm um só intervalo de
+  quadros até o fim (#678).
 - **Problemas conhecidos:** a grama baixa só aparece de perto; reflexos da água podem acompanhar a câmera; o fundo
   do menu de pausa pode ficar preto no driver padrão da Qualcomm; Link pode piscar no primeiro golpe no modo nativo;
   a chuva cai mais devagar que no console.
@@ -207,8 +215,8 @@ Desde a **0.2.12-beta**, enquanto você joga no mundo, os controles de toque mos
    segure o ícone do app e escolha **Escolher driver** antes de iniciar o jogo.
 
 Ao atualizar de uma versão anterior à 0.6.0-beta, a tela inicial pede para compilar o código do jogo de novo uma vez.
-A atualização para a 0.6.5-beta compila o código do jogo de novo uma vez no modo Recompilado (o modo Native não precisa). Os shaders são compilados
-novamente uma vez, então os primeiros minutos podem ter travadinhas. Para relatar um problema, abra uma
+Atualizar da 0.6.5-beta para a 0.7.0-beta não compila o código do jogo de novo. Os shaders são compilados novamente uma vez (o cache agora é
+um por driver), então os primeiros minutos podem ter travadinhas. Para relatar um problema, abra uma
 [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) com celular, GPU, driver, versão do jogo e um log de
 **Configurações > Arquivos > Salvar um arquivo de log**.
 
@@ -253,8 +261,8 @@ clima, lua de sangue, cavalos, runas, flechas, fogo e grama, NPCs, as Feras Divi
 giroscópio e raios.
 
 **Com um PC:** até quatro jogadores no mesmo Wi-Fi com a versão 1.9.0 do jogo em todos os aparelhos.
-No PC, use [Savage Wind](https://github.com/Revivedx/SavageWindRecomp) 0.7.0-beta.1 com
-[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.3.5 (a 0.3.0 e a 0.3.4 não conectam mais).
+No PC, use [Savage Wind](https://github.com/Revivedx/SavageWindRecomp) 0.7.1-beta.1 com
+[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.6.2 (a 0.6.0 e a 0.6.1 também conectam; a 0.5.8.2 e as anteriores não conectam mais).
 
 1. **Celular hospeda:** carregue um save, abra **Configurações > Multijogador > Criar sala** e use o endereço e o código
    exibidos para entrar pelo menu Co-op do PC. Se deixar o campo vazio, o app gera um código. Celulares entram pela

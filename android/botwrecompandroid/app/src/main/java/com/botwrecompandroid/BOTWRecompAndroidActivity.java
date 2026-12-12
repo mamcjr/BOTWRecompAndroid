@@ -213,6 +213,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     // A .bnp (BCML mod) unpacked into dir (runtime/bnp.h bnp_unpack): "" done, else why not (English, for the menu)
     private static native String nativeBnpUnpack(String bnp, String dir);
     private static native void nativeLogFolderPicked(String name);
+    private static native void nativeLogSync();
 
     private static native String nativeSaveDir();  // (this version's save_0, absolute)
     private static native void nativeSaveDone(int result, String detail);
@@ -306,6 +307,11 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
 
     @Override
     protected void onPause() {
+        try {
+            nativeLogSync();  // (the log file closed and opened again: some providers write it out only on close, #634)
+        } catch (Throwable t) {
+            Log.w(TAG, "log sync", t);
+        }
         stats.removeCallbacks(report);
         if (coopVoiceTest != null) coopVoiceTest.close();
         if (coopVoiceRoom != null) coopVoiceRoom.foreground(false);
@@ -764,9 +770,25 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         return path.isEmpty() ? "/" : path;
     }
 
-    // A file descriptor to write the log to (native code owns it), -1 without a usable folder. first: the run's first
-    // open - the last run's log becomes the previous one and a new file starts; otherwise this run's is appended to.
-    public static int openLog(boolean first) {
+    // A file descriptor to write the log to, -1 without a usable folder. first: the run's first open - the last run's
+    // log becomes the previous one and a new file starts; otherwise this run's is appended to. The descriptor stays
+    // logPfd's until closeLog (native code writes to a dup): detachFd() tells a provider that waits for close() that
+    // there will be none, and HarmonyOS's Android layer then left the file at 0 KB (#634). Native code closes it and
+    // opens it again every few seconds and when the app goes to the background (runtime/platform/android.c).
+    private static android.os.ParcelFileDescriptor logPfd;
+
+    public static synchronized void closeLog() {
+        if (logPfd == null) return;
+        try {
+            logPfd.close();
+        } catch (Exception e) {
+            Log.w(TAG, "closing the log file", e);
+        }
+        logPfd = null;
+    }
+
+    public static synchronized int openLog(boolean first) {
+        closeLog();
         Uri tree = logTree();
         if (tree == null) return -1;
         try {
@@ -782,8 +804,18 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             Uri file = cur != null ? DocumentsContract.buildDocumentUriUsingTree(tree, cur.id)
                 : DocumentsContract.createDocument(cr, DocumentsContract.buildDocumentUriUsingTree(tree, treeId), "text/plain", LOG_NAME);
             if (file == null) return -1;
-            android.os.ParcelFileDescriptor pfd = cr.openFileDescriptor(file, first ? "wt" : "wa");
-            return pfd == null ? -1 : pfd.detachFd();
+            android.os.ParcelFileDescriptor pfd = null;
+            for (String mode : first ? new String[] {"wt", "w"} : new String[] {"wa", "rw"}) {  // (not every provider takes "wt" / "wa")
+                try {
+                    pfd = cr.openFileDescriptor(file, mode);
+                } catch (Exception e) {
+                    Log.w(TAG, "log file mode " + mode + ": " + e);
+                }
+                if (pfd != null) break;
+            }
+            if (pfd == null) return -1;
+            logPfd = pfd;
+            return pfd.getFd();
         } catch (Exception e) {
             Log.w(TAG, "log file in the picked folder", e);
             return -1;
@@ -1414,6 +1446,16 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             root.dir = true;
             find(tree, root, 0);
             if (exefs == null || (romfs == null && romfsImage == null)) {
+                // (#712: a folder that had worked said "no game files" - what the file provider showed goes to the log)
+                StringBuilder seen = new StringBuilder();
+                int shown = 0;
+                for (Doc k : children(tree, root.id)) {
+                    if (shown++ == 12) { seen.append(", ..."); break; }
+                    seen.append(shown > 1 ? ", " : "").append(k.name).append(k.dir ? "/" : "");
+                }
+                nativeImportDetail("exefs " + (exefs != null ? "found" : "not found") + ", romfs " +
+                        (romfs != null || romfsImage != null ? "found" : "not found") + "; " + searched +
+                        " folders looked at; the folder holds: " + (shown == 0 ? "(nothing listed)" : seen.toString()));
                 nativeImportDone(packages ? 3 : 2);
                 return;
             }
@@ -2100,15 +2142,25 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         return null;
     }
 
-    // the folder holding romfs/ or exefs/ (code mods: runtime/codemods.h): dir itself or one below it (3 levels at most)
+    // the folder holding romfs/ or exefs/ (code mods: runtime/codemods.h): dir itself or one below it (6 levels at most:
+    // a zip with both versions, "Mod/Switch/atmosphere/contents/01007EF00011E000/romfs" next to "Mod/WiiU/content", is
+    // the Switch one - #724; at 3 levels only the Wii U's content/ was found). The Wii U's game files (content/, aoc/)
+    // aren't searched, and 400 folders at most are looked into (a big folder picked by mistake).
     private Doc modFolder(Uri tree, Doc dir, int depth) {
+        return modFolder(tree, dir, depth, new int[] {400});
+    }
+
+    private Doc modFolder(Uri tree, Doc dir, int depth, int[] left) {
+        if (--left[0] < 0) return null;
         List<Doc> kids = children(tree, dir.id);
         Doc r = named(kids, "romfs"), x = named(kids, "exefs");
         if ((r != null && r.dir) || (x != null && x.dir)) return dir;
-        if (depth >= 3) return null;
+        if (depth >= 5) return null;
         for (Doc k : kids) {
-            if (!k.dir) continue;
-            Doc f = modFolder(tree, k, depth + 1);
+            if (!k.dir || k.name == null) continue;
+            String n = k.name.toLowerCase(java.util.Locale.ROOT);
+            if (n.equals("content") || n.equals("aoc")) continue;
+            Doc f = modFolder(tree, k, depth + 1, left);
             if (f != null) return f;
         }
         return null;
@@ -2166,7 +2218,9 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
                         : "0|No romfs or exefs folder in the selected folder.");
                 return;
             }
-            String name = mod.name == null ? "mod" : mod.name.replaceAll("[^A-Za-z0-9 ._()\\-]", "_").trim();
+            String mn = mod.name;  // (atmosphere/contents/01007EF00011E000: the picked folder's name, not the title ID's)
+            if (mn != null && mn.matches("[0-9A-Fa-f]{16}") && root.name != null) mn = root.name;
+            String name = mn == null ? "mod" : mn.replaceAll("[^A-Za-z0-9 ._()\\-]", "_").trim();
             if (name.isEmpty() || name.startsWith(".")) name = "mod";
             if (name.length() > 80) name = name.substring(0, 80);
             File mods = new File(modsDir != null ? modsDir : new File(getExternalFilesDir(null), "mods").getPath());

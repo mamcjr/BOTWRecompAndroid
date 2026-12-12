@@ -176,7 +176,15 @@ static void json_passport(FILE *f) {
         for (struct dirent *e; d && (e = readdir(d));) spirv += e->d_name[0] != '.';
         if (d) closedir(d);
         struct stat sb;
-        pipelines = stat("cache/vk_pipelines.bin", &sb) ? 0 : (long)sb.st_size;
+        {
+#ifdef __ANDROID__
+            extern const char *vk_pipeline_cache_file(void);  // (one file per driver: device.c)
+            const char *pf = vk_pipeline_cache_file();
+#else
+            const char *pf = "cache/vk_pipelines.bin";
+#endif
+            pipelines = stat(pf, &sb) ? 0 : (long)sb.st_size;
+        }
     }
     fprintf(f, "\"passport\":{");
     json_str(f, "gpu", vk_gpu_desc(), ",");

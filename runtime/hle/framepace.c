@@ -138,7 +138,9 @@ const char *framepace_event_name(void) {
 // ahead at 1.0 or more (throttling ahead) -> 30 fps; back after 30 readings in a row below both (status under SEVERE,
 // headroom under 0.9), a gap of over 2 s between readings starting the count again. Only 60, 120 and 40 / 45 fps modes:
 // the others are 30 or less already, or the game's own choice. LARECOMP_THERMAL_CAP=1 / 0 over the setting.
-static volatile int g_thermal_hot;  // (1: capped now)
+// (2026-12-11) At 120 fps the step is two: 60 first, then 30 if the phone is still too hot a minute (60 readings) later -
+// 120 straight to 30 was a jump from the smoothest mode to the plainest for a phone a little hot.
+static volatile int g_thermal_hot;  // (1: capped now - 120 fps: to 60; 2: to 30)
 static int thermal_cap_on(void) {
     static int env = -2;
     if (env == -2) env = getenv("LARECOMP_THERMAL_CAP") ? atoi(getenv("LARECOMP_THERMAL_CAP")) != 0 : -1;
@@ -147,6 +149,7 @@ static int thermal_cap_on(void) {
 void framepace_thermal_sample(int thermal, float headroom) {
     static uint64_t last_ns;
     static int cool;  // readings in a row below both lines
+    static int still;  // hot readings in a row once capped (120 fps: 60 -> 30)
     uint64_t now = plat_now_ns();
     bool gap = last_ns && now - last_ns > 2000000000ull;
     last_ns = now;
@@ -165,16 +168,20 @@ void framepace_thermal_sample(int thermal, float headroom) {
     }
     bool hot = thermal >= 3 || headroom >= 1.0f;
     bool cold = thermal >= 0 && thermal < 3 && (headroom < 0 || headroom < 0.9f);
-    if (gap) cool = 0;
+    if (gap) cool = 0, still = 0;
     if (hot) {
         cool = 0;
         if (!g_thermal_hot) {
-            g_thermal_hot = 1;
-            LOG("[framepace] the phone is too hot (thermal status %d, headroom %.2f): 30 fps until it cools%s\n", thermal,
-                headroom, thermal_cap_on() ? "" : " (cap off in the settings: not applied)");
+            g_thermal_hot = 1, still = 0;
+            LOG("[framepace] the phone is too hot (thermal status %d, headroom %.2f): %d fps until it cools%s\n", thermal,
+                headroom, g_settings.fps_mode == 5 ? 60 : 30, thermal_cap_on() ? "" : " (cap off in the settings: not applied)");
+        } else if (g_thermal_hot == 1 && ++still >= 60) {
+            g_thermal_hot = 2;
+            if (g_settings.fps_mode == 5)
+                LOG("[framepace] still too hot at 60 (thermal status %d, headroom %.2f): 30 fps until it cools\n", thermal, headroom);
         }
     } else if (cold && g_thermal_hot && ++cool >= 30) {
-        g_thermal_hot = 0, cool = 0;
+        g_thermal_hot = 0, cool = 0, still = 0;
         LOG("[framepace] the phone has cooled (thermal status %d, headroom %.2f): the chosen frame rate again\n", thermal, headroom);
     }
 }
@@ -206,7 +213,7 @@ bool framepace_120_ok(void) {
 int fps_mode_now(void) {
     int m = g_settings.fps_mode;
     if (m == 5 && !framepace_120_ok()) m = 2;
-    if (g_thermal_hot && (m == 2 || m == 4 || m == 5) && thermal_cap_on()) return 1;
+    if (g_thermal_hot && (m == 2 || m == 4 || m == 5) && thermal_cap_on()) return m == 5 && g_thermal_hot == 1 ? 2 : 1;
     return m;
 }
 int fps_mode_fps(void) {
@@ -444,6 +451,21 @@ void rt_vfr_update(uint64_t vfr) {
             LOG("[framepace] 20 fps for %.0f s, work %.1f ms%s: trying 30 again\n", (now - at3_since) / 1e9, w, clk);
             iv = 2, slow = 1.0f, tried_at = now, at3_since = 0;
         }
+    }
+    {   // (2026-12-12, #678) No change of interval inside an event (1.8.2 / 1.9.0): two players' game stopped in Master
+        // Kohga's dialogue with the interval going 2 -> 3 -> 2 dozens of times (20 fps, a try at 30, back to 20); a third
+        // went through on the AnTuTu-named APK, faster, with two changes. The event keeps the interval it began with
+        // (frames slower than it: slow motion there, as at a fixed 30). LARECOMP_EVENT_INTERVAL_FREE=1: as before.
+        static int free_iv = -1;
+        static bool told;
+        if (free_iv < 0) free_iv = env_int("LARECOMP_EVENT_INTERVAL_FREE", 0);
+        bool ev = !free_iv && g_game_version >= 182 && fps_mode_now() != 4 && g_vfr_iv && in_event();
+        if (ev && iv != g_vfr_iv) {
+            if (!told) LOG("[framepace] in an event: the interval stays %u (not %u) until it ends\n", g_vfr_iv, iv);
+            told = true;
+            iv = g_vfr_iv;
+        }
+        if (!ev) told = false;
     }
     VF(float, vfr, VFR_RATIO) = ratio;
     VF(float, vfr, VFR_NEW_RATIO) = ratio;

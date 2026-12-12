@@ -205,6 +205,41 @@ static void coop_overlay_prepare(int fd) {
     coop_on = true;
 }
 
+// (2026-12-11) BCML mods (.bnp) merge their ActorInfo and ResourceSizeTable into copies that are served before the
+// co-op overlay's (the merged file has the game's compressed name, the overlay's the plain one). Merged from the game's
+// own, those copies had no Dm_CoopLinkE and no sizes for its resources: with any BCML mod on, the game crashed when the
+// other player's avatar was created (main+14ab9b8). With co-op on, the merge starts from the overlay's two files instead.
+static bool bnp_from_overlay(const char *path, char *plain, size_t cap) {
+    static const char *const k[] = {"Actor/ActorInfo.product.sbyml", "System/Resource/ResourceSizeTable.product.srsizetable"};
+    if (!coop_on) return false;
+    for (int i = 0; i < 2; i++) {
+        if (strcmp(path, k[i])) continue;
+        const char *dot = strrchr(path, '.');
+        snprintf(plain, cap, "%s/romfs/%.*s.%s", COOP_OVERLAY_DIR, (int)(dot - path), path, dot + 2);
+        struct stat sb;
+        return stat(plain, &sb) == 0 && S_ISREG(sb.st_mode);
+    }
+    return false;
+}
+static uint8_t *bnp_base_read(void *ud, const char *path, size_t *n) {
+    char plain[1024];
+    if (!ud && bnp_from_overlay(path, plain, sizeof plain)) {  // (ud: the DLC's image, which has neither)
+        FILE *f = fopen(plain, "rb");
+        uint8_t *d = NULL;
+        if (f && !fseek(f, 0, SEEK_END)) {
+            long len = ftell(f);
+            if (len > 0 && !fseek(f, 0, SEEK_SET) && (d = malloc((size_t)len)) && fread(d, 1, (size_t)len, f) == (size_t)len)
+                *n = (size_t)len;
+            else
+                free(d), d = NULL;
+        }
+        if (f) fclose(f);
+        if (d) return d;
+        LOG("[mods] BCML: cannot read the co-op overlay's %s: the game's is merged\n", plain);
+    }
+    return coop_rom_read(NULL, path, n);
+}
+
 static int rom_cmp(const void *a, const void *b) {
     const RomFile *x = a, *y = b;
     return x->off < y->off ? -1 : x->off > y->off;
@@ -474,10 +509,13 @@ static void rom_index(int fd) {
     // point them at data appended past the end of the image; reads there go to host files.
     if (!R->dlc) coop_overlay_prepare(fd);
     {   // BCML mods (.bnp): their files merged with this image's own (runtime/mods.h mods_bnp_prepare), before the scan
-        char game_id[64];
-        snprintf(game_id, sizeof game_id, "v%d-%d-%llu", rt_game_version(), rom_nfiles, (unsigned long long)img_size(fd));
+        char game_id[128], coop_rstb[1024];
+        int gl = snprintf(game_id, sizeof game_id, "v%d-%d-%llu", rt_game_version(), rom_nfiles, (unsigned long long)img_size(fd));
+        struct stat cs;  // (the merge's cache is redone when co-op is turned on or off, or its overlay rebuilt)
+        if (!R->dlc && bnp_from_overlay("System/Resource/ResourceSizeTable.product.srsizetable", coop_rstb, sizeof coop_rstb) && !stat(coop_rstb, &cs))
+            snprintf(game_id + gl, sizeof game_id - (size_t)gl, " coop %lld-%lld", (long long)cs.st_size, (long long)cs.st_mtime);
         rom_index_fd = fd;
-        mods_bnp_prepare(R->dlc, coop_rom_read, NULL, game_id);
+        mods_bnp_prepare(R->dlc, bnp_base_read, R->dlc ? (void *)1 : NULL, game_id);
         rom_index_fd = -1;
     }
     mods_scan();
@@ -508,6 +546,15 @@ static void rom_index(int fd) {
             ov_end = (img_size(fd) + 0xF) & ~0xFull;
         }
         uint64_t rel = ov_end - rom_data_off, size = raw ? yaz0_size(raw) : (uint64_t)sb.st_size;
+        {   // (#703: a mod of 4 files crashed the game at boot, the log said only "4 romfs files replaced" - each one named,
+            //  with the game's size: a file bigger than the game's may outgrow its ResourceSizeTable entry)
+            uint64_t was;
+            memcpy(&was, fmeta + rom_files[i].meta + 0x10, 8);
+            static int nlog;
+            if (nlog++ < 40)
+                LOG("[fs] mods: %s replaced (%llu bytes, the game's %llu%s)\n", rom_files[i].path, (unsigned long long)size,
+                    (unsigned long long)was, size > was ? ": bigger" : "");
+        }
         memcpy(ov_meta + rom_files[i].meta + 8, &rel, 8);
         memcpy(ov_meta + rom_files[i].meta + 0x10, &size, 8);
         if (ov_n == ov_cap) { ov_cap = ov_cap ? ov_cap * 2 : 256; ov = realloc(ov, sizeof *ov * ov_cap); }

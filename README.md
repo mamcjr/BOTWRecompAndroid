@@ -14,7 +14,7 @@ It is built on the engine of **[LAS Recomp](https://github.com/peiikai/LASRecomp
 > [!WARNING]
 > **Beta.** Tested primarily on one phone (POCO F7 Ultra, Adreno 830, Mesa Turnip driver). Performance and compatibility
 > vary by device; expect bugs, especially on GPUs that have not been tested on physical hardware. See the
-> [0.6.5-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.6.5-beta) and the
+> [0.7.0-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.7.0-beta) and the
 > [development notes](docs/BOTW-PORT.md) (in Portuguese).
 
 ## Supported platform
@@ -140,6 +140,13 @@ Windows, Linux or macOS may still be used as development hosts with the Android 
   Video > Color (saturation, contrast, brightness) (#694). Saves survive a crash in the middle of saving (#697).
   Stick anti dead zone, and controllers SDL doesn't map (#698, #370). 1.6.0 fills wide screens with Free aspect
   (#702). The overlay names a driver you chose (#710). Each release also ships an AnTuTu-named APK (#696, #684).
+- **0.7.0:** Video > Frame rate 120 on 120 Hz screens (1.8.2 / 1.9.0); too hot, it steps to 60 first. Co-op with a
+  PC uses Savage Wind Co-op 0.6 (#726), and co-op no longer crashes with a BCML mod on. The game's data folder shows
+  up in Android's Files app (#711, #600, #589). The pipeline cache is one file per driver, shaders are compiled in the
+  system's floating-point mode, and Qualcomm 891.x driver packages load on Android 15. Mali: 32 learned memory
+  windows (#674, #607) and screen-linear varyings on the G1-Ultra (#706); Maleoon: vertex bindings without gaps
+  (#643, #636). Overlay styles (frame rate only, background, colors), keyboard bindings for controllers in keyboard
+  mode (#675), the log written on HarmonyOS (#634). Cutscenes and talks keep one frame interval to the end (#678).
 - **Known issues:** short grass appears only up close; water reflections can move with the camera; the pause menu
   background can be black on Qualcomm's stock driver; Link may flicker on the first hit in Native Mode; rain falls
   slower than on the console.
@@ -199,7 +206,7 @@ icons read from your game files. The game's menus keep the classic buttons.
    and choose **Choose driver** before launching the game.
 
 If you update from a version before 0.6.0-beta, the start screen asks you to build the game code again once.
-Updating to 0.6.5-beta builds the game code again once in Recompiled mode (Native mode doesn't need it). Shaders compile again once,
+Updating from 0.6.5-beta to 0.7.0-beta doesn't build the game code again. Shaders compile again once (the cache is now one per driver),
 so the first minutes may stutter. To report a problem, open an [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) with
 your phone, GPU, driver, game version and a log from **Settings > Files > Save a log file**.
 
@@ -243,8 +250,8 @@ and weather, blood moon, horses, runes, arrows, fire and grass, townspeople, the
 mazes and lightning.
 
 **With a PC:** up to four players on the same Wi-Fi, using game version 1.9.0 on every device. On PC, use
-[Savage Wind](https://github.com/Revivedx/SavageWindRecomp) 0.7.0-beta.1 with
-[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.3.5 (0.3.0 and 0.3.4 no longer connect).
+[Savage Wind](https://github.com/Revivedx/SavageWindRecomp) 0.7.1-beta.1 with
+[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.6.2 (0.6.0 and 0.6.1 also connect; 0.5.8.2 and older no longer do).
 
 1. **Phone hosts:** load a save, go to **Settings > Multiplayer > Create room**, then enter the displayed address and
    room code in the PC's Co-op menu. Leave the field blank to generate a code. Phones can join from the room list or

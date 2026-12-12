@@ -21,7 +21,8 @@
 #define MW_META_VERSION 3u
 
 _Static_assert(sizeof(bool) == 1 && sizeof(ShaderKey) == 88 &&
-               offsetof(ShaderKey, soft_linear) == offsetof(ShaderKey, pad_) + sizeof(((ShaderKey *)0)->pad_),
+               offsetof(ShaderKey, linear_output_mask) == offsetof(ShaderKey, pad_) + sizeof(((ShaderKey *)0)->pad_) &&
+               offsetof(ShaderKey, soft_linear) == offsetof(ShaderKey, linear_output_mask) + sizeof(uint32_t),
                "ShaderKey layout changed; keep explicit padding zeroed and packed");
 
 enum {

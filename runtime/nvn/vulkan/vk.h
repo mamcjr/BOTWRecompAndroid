@@ -57,6 +57,7 @@ typedef struct {
     bool eds2;                    // extended dynamic state 2 in use; without it, depth bias and primitive restart are
                                   // pipeline state (exec.c PipeKey.prim_restart)
     bool dyn_vi;                  // VK_EXT_vertex_input_dynamic_state in use: vertex attributes/bindings set dynamically
+    bool vb_compact;              // (not dyn_vi) vertex bindings numbered without gaps (exec.c vb_slot): Huawei Maleoon
 #ifdef __ANDROID__
     bool pipe_cache_ctrl;         // Vulkan 1.3 pipelineCreationCacheControl enabled for inline warm pipeline hits
     bool map_placed;              // VK_EXT_map_memory_placed: the guest heap mapped as GPU memory (exec.c vk_heap_place)
@@ -216,4 +217,12 @@ static inline uint16_t vk_depth16_in(uint32_t u, VkFormat f) {  // the wide texe
     return (uint16_t)(d * 65535.0f + 0.5f);
 }
 bool vk_slot_async_default(void);
+#endif
+
+#ifdef __ANDROID__
+// (device.c) FPCR 0 for the driver's compiler: vk_fp_host returns the caller's (0: nothing to put back), vk_fp_put puts
+// it back; vk_fp_thread at the start of a host thread made from a game thread (it inherited the game's flush-to-zero)
+uint64_t vk_fp_host(const char *where);
+void vk_fp_put(uint64_t v);
+void vk_fp_thread(const char *name);
 #endif

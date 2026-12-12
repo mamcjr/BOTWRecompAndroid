@@ -173,11 +173,12 @@ typedef int CoopSocket;
                         // 100: (public 0.1.0, security review 3) the room-code key is stretched (2^20 SipHash rounds): a
                         //      captured datagram no longer lets someone guess the 8-letter code offline in hours;
                         //      same datagram sizes (a 99 peer just looks like a wrong code)
-// (BOTWRecompAndroid, 2026-12-04) PC compatibility mode: this build talks to a PC running Savage Wind Co-op 0.3.5, whose
-// protocol 111 is not ours (101..103 mean other things there). The version on the wire is then 111 and the datagrams are
-// translated at the edges (pc_out / pc_in / pc_event_*, below): everything above them stays in our own format.
-// Co-op 0.3.0 (protocol 105) is no longer spoken: a 0.3.5 PC does not connect to it either.
-#define COOP_VERSION_PC 111
+// (BOTWRecompAndroid, 2026-12-04; 2026-12-11) PC compatibility mode: this build talks to a PC running Savage Wind Co-op
+// 0.6.x, whose protocol 125 is not ours (101..103 mean other things there). The version on the wire is then 125 and the
+// datagrams are translated at the edges (pc_out / pc_in / pc_event_*, below): everything above them stays in our own format.
+// 0.3.5 (protocol 111) is no longer spoken: a 0.6 PC does not connect to it either (its wire structs are the same sizes;
+// what 112..125 added is listed at "the differences" below).
+#define COOP_VERSION_PC 125
 static bool pc_mode;    // Joining a PC, or emulating the PC in the test bot.
 static bool pc_wanted;  // coop_net_set_pc_mode
 static bool pc_quirks;  // SAVAGEWIND_COOP_PC_QUIRKS=1 (tools/coop_bot -P, tests): send what a PC sends that we never would
@@ -795,10 +796,20 @@ static CoopSocket sock = COOP_BAD_SOCKET;
 //    42 SHAREDINV_DISH and 43 KOROK are features we do not have (shared progression / inventory, rest vote, Koroks);
 //  - CoopDrop (event 10) is 112 bytes: no yaw but an orientation quaternion rot[4] (x, y, z, w; all 0 = unknown), then the
 //    speed vel[3] (m/s, finite, |x| <= 60), the spin angvel[3] (int16, rad/s * 256, |x| <= 32512) and pad2 (0).
+// What 0.4.0 .. 0.6.2 (protocols 112..125) added, all optional for a peer that never sends it:
+//  - the state packet's aim_flags bit 8 (123 BOLTWARN: a storm warns the sender's gear): cleared here;
+//  - the fire event's flags bit 1 (112: a blue flame, the Hateno lanterns): cleared (ours are lit the usual colour);
+//  - drop flags 4 TREE / 8 LIVE (124: fruit fallen from a tree / still on it): TREE cleared (a normal item), LIVE ignored;
+//  - name packet: share_opts bit 0x80 (118 HOSTSAVE) and host options 2 bits 0x40 LIVEWORLD / 0x80 LWHITS_OFF (117): masks 0xff;
+//  - reliable events 44..54 (bullet time, partners' hearts, "gone" flags, enemy weapons, host save, dropped-item lightning,
+//    map pings, cutscene start, live trees, fruit): acknowledged and ignored;
+//  - "SWCK" chunks (115: a datagram over 1160 B in two parts, only to a peer that seems not to get large ones): joined
+//    here (pc_chunk_in); "SWCD" enemy ragdoll poses (124): not used (no branch takes their size and magic);
+//  - a guest's COOP_EV_LIGHTNING is taken by the host now (GUESTBOLT): sent.
 // Sent: held items as name[24] with no rotation, respawn / share_opts 0 and revive = off as a host (what we do not have),
-// event 39 (ours) and a guest's lightning swallowed, drops with an unknown orientation (rot all 0: the receiver keeps the
+// event 39 (ours) swallowed, drops with an unknown orientation (rot all 0: the receiver keeps the
 // item's own), no speed and no spin. Received: everything above accepted and turned into ours; events 40..43 acknowledged
-// and ignored.
+// and ignored; so are 44..54.
 typedef struct { char name[24]; float pos[3]; int16_t rot[4]; } PcHeldItem;
 _Static_assert(sizeof(PcHeldItem) == sizeof(CoopHeldItem) && sizeof(PcHeldItem) == 44, "PC held item layout");
 typedef struct {
@@ -819,14 +830,22 @@ _Static_assert(sizeof(CoopDrop) == 80 && sizeof(CoopThrowFly) == 92, "event size
 #define PC_ENEMY_HP_MAX 400
 #define PC_RESPAWN_MODES 3
 #define PC_REVIVE_MODES 4
-#define PC_SHARE_OPT_MASK 0x7fu
-#define PC_HOST_OPT2_MASK 0x3fu
+#define PC_SHARE_OPT_MASK 0xffu  // (0.6: 0x80 HOSTSAVE)
+#define PC_HOST_OPT2_MASK 0xffu  // (0.6: 0x40 LIVEWORLD, 0x80 LWHITS_OFF)
 #define PC_HOST_OPT2_ARENA_MASK 0x38u
 #define PC_HOST_OPT2_ARENA_SHIFT 3u
 #define PC_ARENA_LEVELS 4
 // (0.3.5 reliable events with no counterpart here: 40 SHAREDINV, 41 REST, 42 SHAREDINV_DISH, 43 KOROK)
 #define PC_EV_SHAREDINV 40
 #define PC_EV_KOROK 43
+// (0.4 .. 0.6: 44 BULLET, 45 VITALS, 46 GONE, 47 ENEMY_WEAPON, 48 HOSTSAVE, 49 DROPBOLT, 50 PING, 51 STORYREQ, 52 TREE_LIVE,
+// 54 FRUIT: none here either)
+#define PC_EV_NEW_FIRST 44
+#define PC_EV_NEW_LAST 54
+#define PC_AIM_BOLTWARN 8u
+#define PC_FIRE_BLUE 1u
+#define PC_DROP_F_TREE 4u
+#define PC_DROP_F_LIVE 8u
 static CoopPcSeen pc_seen[COOP_MAX_PLAYERS];  // translated traffic, by direct connection
 static int pc_host_hp = -1, pc_host_revive = -1;  // (what a PC host's name packets say; -1 not heard)
 void coop_net_pc_seen(CoopPcSeen *out) {
@@ -840,6 +859,9 @@ void coop_net_pc_seen(CoopPcSeen *out) {
         out->revive_events += pc_seen[g].revive_events;
         out->drops += pc_seen[g].drops;
         out->ignored_events += pc_seen[g].ignored_events;
+        out->boltwarn += pc_seen[g].boltwarn;
+        out->blue_fire += pc_seen[g].blue_fire;
+        out->tree_drops += pc_seen[g].tree_drops;
     }
     pthread_mutex_unlock(&lock);
 }
@@ -928,6 +950,8 @@ static bool pc_in(unsigned char *w, int n, int link, bool host_settings) {
     memcpy(&magic, w, 4);
     if (magic == COOP_MAGIC && n == (int)sizeof(CoopPacket)) {
         CoopPacket *p = (CoopPacket *)w;
+        if (p->aim_flags & PC_AIM_BOLTWARN) seen->boltwarn++;
+        p->aim_flags &= (uint8_t)~PC_AIM_BOLTWARN;  // (123: a storm warns the PC player's gear; we draw no sparks for it)
         for (int i = 0; i < COOP_HELD_ITEMS; i++) {
             PcHeldItem h;
             memcpy(&h, &p->held[i], sizeof h);
@@ -1003,7 +1027,6 @@ static bool pc_arrow_out(int link, int origin, const void **data, int *len, uint
 static bool pc_event_out(int link, int origin, uint16_t type, const void **data, int *len, uint8_t *pad) {
     if (type == COOP_EV_ARROW_FLY) return pc_arrow_out(link, origin, data, len, pad);
     if (type == 39 && *len == (int)sizeof(CoopThrowFly)) return false;  // (ours; the PC's 39 is a 16-byte revive)
-    if (type == COOP_EV_LIGHTNING && !host_mode) return false;         // (a PC host drops a guest's)
     if (type == COOP_EV_DROP && *len == (int)sizeof(CoopDrop)) {
         CoopDrop o;
         PcDrop d;
@@ -1034,9 +1057,20 @@ static bool pc_event_in(int link, CoopEvent *e) {
     uint16_t type = e->type & 0xff;
     if (type == 39) return pc_seen[link].revive_events++, false;  // (COOP_EV_REVIVE: a downed / revive game we do not have)
     if (type >= PC_EV_SHAREDINV && type <= PC_EV_KOROK) return pc_seen[link].ignored_events++, false;  // (40..43: see above)
-    if (type == COOP_EV_DROP && e->len == PC_DROP_BYTES) {
+    if (type >= PC_EV_NEW_FIRST && type <= PC_EV_NEW_LAST) return pc_seen[link].ignored_events++, false;  // (44..54: 0.4 .. 0.6)
+    if (type == COOP_EV_FIRE && e->len == sizeof(CoopFire)) {  // (112: the blue flame of the Hateno lanterns)
+        CoopFire f;
+        memcpy(&f, e->data, sizeof f);
+        if (f.flags & ~PC_FIRE_BLUE) return false;
+        if (f.flags) pc_seen[link].blue_fire++;
+        f.flags = 0;
+        memcpy(e->data, &f, sizeof f);
+    }    if (type == COOP_EV_DROP && e->len == PC_DROP_BYTES) {
         PcDrop d;
         memcpy(&d, e->data, sizeof d);
+        if (d.flags & (PC_DROP_F_TREE | PC_DROP_F_LIVE)) pc_seen[link].tree_drops++;
+        if (d.flags & PC_DROP_F_LIVE) return false;  // (124: fruit still on its tree there: the tree here keeps its own)
+        d.flags &= (uint8_t)~PC_DROP_F_TREE;        // (124: fruit fallen from a tree: an item like any other here)
         if (!pc_drop_ok(&d)) return false;
         CoopDrop o;
         memset(&o, 0, sizeof o);
@@ -3451,10 +3485,74 @@ static bool dialect_allowed(uint8_t version, uint32_t magic, int n, const struct
            (known >= 0 || (magic == COOP_MAGIC && n == (int)sizeof(CoopPacket)));
 }
 
+// (PC 0.6, protocol 115 there) "SWCK": a datagram over 1160 B sent in two halves, each with this header, to a peer that
+// seems not to get large datagrams (a VPN, PPPoE). Joined here, then handled as if it had come whole (SavageWind-Coop
+// 0.6.2 handle_frag_chunk). Only in the PC's dialect: our own builds pack and fragment differently (coop_wire.inc).
+#define PC_FRAG_MAGIC 0x4b435753u  // "SWCK"
+#define PC_FRAG_SLOTS 8
+typedef struct {
+    uint32_t magic;
+    uint8_t version, part_idx, part_cnt, pad;
+    uint32_t msg_id;
+    uint16_t total_len, chunk_len;
+} PcFragHdr;
+_Static_assert(sizeof(PcFragHdr) == 16, "PC chunk header layout");
+static struct {
+    uint32_t ip, msg_id;
+    uint16_t port, total_len;
+    uint8_t mask;
+    uint64_t at_ns;
+    unsigned char buf[MAX_DATAGRAM];
+} pc_frag[PC_FRAG_SLOTS];
+static uint32_t pc_frag_joined;
+static void handle_datagram(const unsigned char *wire, int n, struct sockaddr_in from);
+static bool pc_chunk_in(const unsigned char *wire, int n, struct sockaddr_in from) {  // true: it was a chunk
+    if (n < (int)sizeof(PcFragHdr)) return false;
+    PcFragHdr h;
+    memcpy(&h, wire, sizeof h);
+    if (h.magic != PC_FRAG_MAGIC || h.version != COOP_VERSION_PC) return false;
+    if (!pc_mode && !(host_mode && accept_pc)) return true;
+    if (h.pad || h.part_cnt != 2 || h.part_idx >= 2 || !h.total_len || h.total_len > MAX_DATAGRAM ||
+        h.chunk_len != (uint16_t)(n - (int)sizeof h))
+        return true;
+    int half = ((int)h.total_len + 1) / 2;
+    if ((int)h.chunk_len != (h.part_idx == 0 ? half : (int)h.total_len - half)) return true;
+    uint64_t now = plat_now_ns();
+    int k = -1, oldest = 0;
+    for (int i = 0; i < PC_FRAG_SLOTS; i++) {
+        if (pc_frag[i].mask && pc_frag[i].ip == from.sin_addr.s_addr && pc_frag[i].port == from.sin_port &&
+            pc_frag[i].msg_id == h.msg_id && pc_frag[i].total_len == h.total_len) { k = i; break; }
+        if (pc_frag[i].at_ns < pc_frag[oldest].at_ns) oldest = i;
+    }
+    if (k < 0) {
+        k = oldest;
+        memset(&pc_frag[k], 0, sizeof pc_frag[k]);
+        pc_frag[k].ip = from.sin_addr.s_addr, pc_frag[k].port = from.sin_port;
+        pc_frag[k].msg_id = h.msg_id, pc_frag[k].total_len = h.total_len;
+    }
+    pc_frag[k].at_ns = now;
+    memcpy(pc_frag[k].buf + (h.part_idx == 0 ? 0 : half), wire + sizeof h, (size_t)h.chunk_len);
+    pc_frag[k].mask |= (uint8_t)(1u << h.part_idx);
+    if (pc_frag[k].mask == 3u) {
+        unsigned char full[MAX_DATAGRAM];
+        int total = (int)pc_frag[k].total_len;
+        memcpy(full, pc_frag[k].buf, (size_t)total);
+        pc_frag[k].mask = 0;
+        uint32_t inner = 0;
+        if (total >= 4) memcpy(&inner, full, 4);
+        if (inner != PC_FRAG_MAGIC) {
+            if (!pc_frag_joined++) LOG("[coop] the PC sends large datagrams in two parts (its MTU fallback): joined here\n");
+            handle_datagram(full, total, from);
+        }
+    }
+    return true;
+}
+
 static void handle_datagram(const unsigned char *wire, int n, struct sockaddr_in from) {
     if (n < 5 || n > (int)MAX_DATAGRAM) return;
     uint32_t magic;
     memcpy(&magic, wire, sizeof magic);
+    if (magic == PC_FRAG_MAGIC && pc_chunk_in(wire, n, from)) return;
 #ifdef __ANDROID__
     if (magic == VOICE_MAGIC) {
         voice_rx(wire, n, &from);
@@ -3494,7 +3592,7 @@ static void handle_datagram(const unsigned char *wire, int n, struct sockaddr_in
             said_ns = now;
             LOG("[coop] %s runs co-op protocol %u, this build has %u: %s\n", addr_str(&from), (unsigned)wire[4],
                 (unsigned)COOP_VERSION_OWN,
-                pc_mode ? "PC mode needs Savage Wind Co-op 0.3.5 (protocol 111) on the PC"
+                pc_mode ? "PC mode needs Savage Wind Co-op 0.6 (protocol 125) on the PC"
                         : "both PCs need the same co-op build (send the new SavageWind-Coop.zip and run Co-op Setup.bat again)");
         }
         return;

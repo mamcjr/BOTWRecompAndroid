@@ -706,7 +706,13 @@ static void tab_display(void) {
         m = g_settings.fps_mode;
         if (sixty && (m == 2 || m == 4 || m == 5)) {  // (hle/framepace.c fps_mode_now)
             opt_toggle("30 fps when the phone overheats", &g_settings.thermal_cap, true,
-                       framepace_thermal_capped()
+                       m == 5 ? (framepace_thermal_capped()  // (hle/framepace.c: 120 steps to 60 first)
+                                     ? "On now: Android says the phone is too hot, so the game runs at 60 fps (30 if it stays "
+                                       "too hot a minute more) until it has cooled for 30 seconds, then at 120 again."
+                                     : "While Android says the phone is too hot (its thermal status, or the heat it expects in "
+                                       "the next seconds), 60 fps instead of 120, and 30 if it stays too hot a minute more; "
+                                       "120 again once it has cooled for 30 seconds.")
+                       : framepace_thermal_capped()
                            ? "On now: Android says the phone is too hot, so the game runs at 30 fps until it has cooled for 30 "
                              "seconds, then at the chosen rate again."
                            : "While Android says the phone is too hot (its thermal status, or the heat it expects in the next "
