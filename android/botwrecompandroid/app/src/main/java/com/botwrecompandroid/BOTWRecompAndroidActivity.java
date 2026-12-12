@@ -1437,6 +1437,16 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             root.dir = true;
             find(tree, root, 0);
             if (exefs == null || (romfs == null && romfsImage == null)) {
+                // (#712: a folder that had worked said "no game files" - what the file provider showed goes to the log)
+                StringBuilder seen = new StringBuilder();
+                int shown = 0;
+                for (Doc k : children(tree, root.id)) {
+                    if (shown++ == 12) { seen.append(", ..."); break; }
+                    seen.append(shown > 1 ? ", " : "").append(k.name).append(k.dir ? "/" : "");
+                }
+                nativeImportDetail("exefs " + (exefs != null ? "found" : "not found") + ", romfs " +
+                        (romfs != null || romfsImage != null ? "found" : "not found") + "; " + searched +
+                        " folders looked at; the folder holds: " + (shown == 0 ? "(nothing listed)" : seen.toString()));
                 nativeImportDone(packages ? 3 : 2);
                 return;
             }
