@@ -2970,7 +2970,8 @@ extern "C" void launcher_run(const char *root) {
             ImGui::NewFrame();
 
             ImVec2 ds = io.DisplaySize;
-            float s = ds.y / 720.0f;  // layout scale (fonts are built for ~2x)
+            // layout scale (fonts are built for ~2x); upright with Video > Portrait, fitted to the width too
+            float s = g_settings.portrait ? fminf(ds.y / 720.0f, ds.x / 1280.0f) : ds.y / 720.0f;
             ImGui::GetIO().FontGlobalScale = s * 0.5f;
             ImDrawList *bg = ImGui::GetBackgroundDrawList();
 #ifdef __ANDROID__

@@ -77,7 +77,7 @@ double output_scale_dynamic_factor(void) { return g_dyn; }
 
 void output_scale(double dw, double dh, bool reshape_allowed, double now, double gpu_ms, OutScale *o) {
     if (!(dw > 0 && dh > 0 && isfinite(dw) && isfinite(dh))) {
-        *o = (OutScale){.sx = 0.1, .sy = 0.1, .scene_sx = 0.1, .scene_sy = 0.1, .shape = 1.0};
+        *o = (OutScale){.sx = 0.1, .sy = 0.1, .scene_sx = 0.1, .scene_sy = 0.1, .shape = 1.0, .window_shape = 1.0};
         return;
     }
     double fit = fmin(dw / 1920.0, dh / 1080.0);
@@ -98,9 +98,13 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
     }
     double shape = (dw / dh) / (16.0 / 9.0);
     // Wider than 16:9 widens the view and HUD; narrow landscape (dw >= dh: 16:10, 3:2, 4:3, unfolded Fold) fills
-    // the screen via Vert+ FOV and fitted UI when camera hooks are active. Portrait (dw < dh) and unhooked versions
-    // (1.0.0, 1.6.0: reshape_allowed false) keep a centered 16:9 image with bars.
-    bool reshape = reshape_allowed && (shape > 1.005 || (shape < 0.995 && dw >= dh));
+    // the screen via Vert+ FOV and fitted UI when camera hooks are active. Portrait (dw < dh) does too with Video >
+    // Portrait (g_settings.portrait), its HUD in a 16:9 band; without it, and in unhooked versions (1.0.0, 1.6.0:
+    // reshape_allowed false), a centered 16:9 image with bars. window_shape: the same, for the cameras from the start
+    // (vulkan/device.c widescreen_set_shape), before the hooks are known.
+    bool fills = shape > 1.005 || (shape < 0.995 && (dw >= dh || g_settings.portrait));
+    o->window_shape = fills ? shape : 1.0;
+    bool reshape = reshape_allowed && fills;
     if (!reshape) shape = 1.0;
     // the final image: the window's resolution, in units of the Switch's 1080 lines
     double h = fmax(reshape ? dh / 1080.0 : fit, 0.1);

@@ -32,6 +32,7 @@ const char *settings_file(void) {
 Settings g_settings = {
     .aspect = ASPECT_UNLOCKED,
     .center_world_map = false,
+    .portrait = false,
     .fullscreen = false,
     .color_saturation = 1.0f, .color_contrast = 1.0f, .color_brightness = 1.0f,
     .volume = 1.0f,
@@ -236,6 +237,7 @@ void settings_reset_defaults(void) {
     const Settings *d = &g_defaults;
     g_settings.aspect = d->aspect;
     g_settings.center_world_map = d->center_world_map;
+    g_settings.portrait = d->portrait;
     g_settings.fullscreen = d->fullscreen;
     g_settings.res_mode = d->res_mode;
     g_settings.upscaler = d->upscaler;
@@ -306,6 +308,7 @@ void settings_load(void) {
 #endif
         if (!strcmp(key, "aspect")) g_settings.aspect = !strcmp(val, "original") ? ASPECT_ORIGINAL : ASPECT_UNLOCKED;
         else if (!strcmp(key, "center_world_map")) g_settings.center_world_map = atoi(val) != 0, LOG("[settings] center_world_map = '%s' read\n", val);
+        else if (!strcmp(key, "portrait")) g_settings.portrait = atoi(val) != 0;
         else if (!strcmp(key, "fullscreen")) g_settings.fullscreen = atoi(val) != 0;
         else if (!strcmp(key, "color_saturation")) g_settings.color_saturation = (float)atof(val);
         else if (!strcmp(key, "color_contrast")) g_settings.color_contrast = (float)atof(val);
@@ -467,6 +470,7 @@ static void settings_save_locked(void) {
     fprintf(f, "# BOTWRecompAndroid settings (edited from the in-game menu: F1, Esc, or Minus+Plus on a controller)\n");
     fprintf(f, "aspect = %s\n", g_settings.aspect == ASPECT_ORIGINAL ? "original" : "unlocked");
     fprintf(f, "center_world_map = %d\n", g_settings.center_world_map);
+    fprintf(f, "portrait = %d\n", g_settings.portrait);
     fprintf(f, "fullscreen = %d\n", g_settings.fullscreen);
     fprintf(f, "volume = %.2f\n", g_settings.volume);
     fprintf(f, "music_volume = %d\neffects_volume = %d\n", g_settings.music_volume, g_settings.effects_volume);

@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 PRELUDE = r'''
 #include <assert.h>
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <pthread.h>
@@ -33,7 +34,7 @@ enum { ASPECT_UNLOCKED = 0, ASPECT_ORIGINAL = 1 };
 enum { RES_MATCH = 0, RES_1X = 1, RES_Q75 = 9, RES_Q50 = 10, RES_Q25 = 11, RES_DYNAMIC = 12 };
 enum { OUT_AUTO = 0 };
 
-static struct { int aspect, res_mode, out_lines; bool center_world_map; } g_settings = {ASPECT_UNLOCKED, RES_MATCH, OUT_AUTO, false};
+static struct { int aspect, res_mode, out_lines; bool center_world_map, portrait; } g_settings = {ASPECT_UNLOCKED, RES_MATCH, OUT_AUTO, false, false};
 static int g_game_version = 190;
 static bool title, menu, touch, low_ram_flag;
 static uint64_t frame = 100, scene = 100;
@@ -92,8 +93,8 @@ typedef struct { void *ptr; } VkSpan;
 typedef VkSpan VkDescriptorBufferInfo;
 static VkSpan vk_transient_copy(const void *f, uint64_t size, int align) {
     assert(size <= sizeof copied && align == 256);
-    memset(copied, 0, sizeof copied);
-    memcpy(copied, f, size);
+    memmove(copied, f, size);  // (f may be copied itself: a rebased layout camera, then moved)
+    memset((char *)copied + size, 0, sizeof copied - size);
     return (VkSpan){copied};
 }
 static VkSpan ubo_span(VkSpan c, uint64_t size) {
@@ -161,6 +162,13 @@ int main(int argc, char **argv) {
         eqd(os.shape, want);
         eval_device_shape(2560, 1600);
         eqf(atomic_load_explicit(&g_shape, memory_order_relaxed), (float)want);
+        /* Video > Portrait: a portrait test shape fills too */
+        g_settings.portrait = true;
+        if (isfinite(wt) && wt > 0.0 && wt < 9.0 / 16.0) want = wt;
+        output_scale(2560, 1600, true, 1.0, 10.0, &os);
+        eqd(os.shape, want);
+        eval_device_shape(2560, 1600);
+        eqf(atomic_load_explicit(&g_shape, memory_order_relaxed), (float)want);
         return 0;
     }
 
@@ -192,6 +200,20 @@ int main(int argc, char **argv) {
     eqd(os.shape, 1.0);
     output_scale(900, 1000, true, 1.0, 10.0, &os);
     eqd(os.shape, 1.0);
+    /* Video > Portrait: portrait fills the window (Vert+), still not with Original or near 16:9 */
+    g_settings.portrait = true;
+    output_scale(1080, 2400, true, 1.0, 10.0, &os);
+    eqd(os.shape, 0.253125); eqd(os.vw, 1080.0); eqd(os.vh, 2400.0); eqd(os.vx, 0.0); eqd(os.vy, 0.0);
+    eqd(os.window_shape, 0.253125); eqd(os.sx / os.sy, 0.253125);
+    output_scale(900, 1000, true, 1.0, 10.0, &os);
+    eqd(os.shape, 0.50625);
+    output_scale(1080, 2400, false, 1.0, 10.0, &os);
+    eqd(os.shape, 1.0); eqd(os.vh, 607.5); eqd(os.window_shape, 0.253125);
+    output_scale(1916, 1080, true, 1.0, 10.0, &os);
+    eqd(os.shape, 1.0); eqd(os.window_shape, 1.0);
+    output_scale(3200, 1440, true, 1.0, 10.0, &os);
+    eqd(os.shape, 1.25);
+    g_settings.portrait = false;
     /* Invalid extents (dh == 0, negative dw/dh, NaN) never produce NaN/Inf */
     output_scale(1920, 0, true, 1.0, 10.0, &os);
     assert(isfinite(os.sx) && isfinite(os.sy) && isfinite(os.scene_sx));
@@ -213,6 +235,10 @@ int main(int argc, char **argv) {
     eval_device_shape(1080, 1920); eqf(atomic_load_explicit(&g_shape, memory_order_relaxed), 1.0f);  /* portrait -> 1.0 */
     eval_device_shape(1440, 1440); eqf(atomic_load_explicit(&g_shape, memory_order_relaxed), 0.5625f);
     eval_device_shape(2560, 1600); eqf(atomic_load_explicit(&g_shape, memory_order_relaxed), 0.9f);
+    g_settings.portrait = true;  /* Video > Portrait: the cameras get the portrait shape; the deadband stays */
+    eval_device_shape(1080, 1920); eqf(atomic_load_explicit(&g_shape, memory_order_relaxed), 1080.0f / 1920.0f * 9.0f / 16.0f);
+    eval_device_shape(1916, 1080); eqf(atomic_load_explicit(&g_shape, memory_order_relaxed), 1.0f);
+    g_settings.portrait = false;
 
     /* 2. widescreen.c camera Vert+, Hor-, LRU, resize restoration, rt_persp_aspect, reset */
     float proj[64] = {0};
@@ -335,15 +361,32 @@ int main(int argc, char **argv) {
     eqf(copy_p[fvi], zoom_fovy);
     eqf(copy_p[ti], want_zoom_tan);
 
-    /* Portrait shapes (< 9/16 = 0.5625) never reshape cameras; exact 0.5625 accepted */
-    for (int pi = 0; pi < 3; pi++) {
-        float ps = pi == 0 ? 0.561f : pi == 1 ? 0.54f : 0.506f;
+    /* Portrait shapes (< 9/16 = 0.5625: output_scale.c gives them only with Video > Portrait) are Vert+ too, Hor- or not */
+    for (int pi = 0; pi < 6; pi++) {
+        float ps = pi % 3 == 0 ? 0.561f : pi % 3 == 1 ? 0.54f : 0.506f;
+        if (pi == 3) setenv("LARECOMP_NARROW_HOR_MINUS", "1", 1);
         boot(ps, ASPECT_UNLOCKED);
         proj[fvi] = orig_fovy; proj[ai] = base;
         rt_persp_update((uint64_t)(uintptr_t)proj);
-        eqf(proj[ai], base); eqf(proj[fvi], orig_fovy);
-        eqf(from_bits(rt_persp_aspect((uint64_t)(uintptr_t)proj)), base);
+        eqf(proj[ai], base * ps); eqf(proj[fvi], orig_fovy);
+        eqf(proj[ti], tanf(orig_fovy * 0.5f) / ps);
+        eqf(from_bits(rt_persp_aspect((uint64_t)(uintptr_t)proj)), base * ps);
+        assert(widescreen_narrow_vert_plus());
     }
+    unsetenv("LARECOMP_NARROW_HOR_MINUS");
+    /* A tall phone (0.25): the main camera (far 25000) stops at SCENE_MAX_FOVY_DEG, the layout camera (far 10000) doesn't */
+    boot(0.25f, ASPECT_UNLOCKED);
+    proj[fvi] = orig_fovy; proj[ai] = base;
+    rt_persp_update((uint64_t)(uintptr_t)proj);
+    eqf(proj[ai], base * 0.25f); eqf(proj[fvi], orig_fovy);
+    eqf(proj[ti], tanf(SCENE_MAX_FOVY_DEG * 0.0087266463f));
+    {
+        float lay[64] = {0};
+        lay[ni] = 1.0f; lay[fi] = 10000.0f; lay[fvi] = orig_fovy; lay[ai] = base;
+        rt_persp_update((uint64_t)(uintptr_t)lay);
+        eqf(lay[ai], base * 0.25f); eqf(lay[ti], tanf(orig_fovy * 0.5f) / 0.25f);
+    }
+    proj[fi] = 25000.0f;
     boot(0.5625f, ASPECT_UNLOCKED);
     proj[fvi] = orig_fovy; proj[ai] = base;
     rt_persp_update((uint64_t)(uintptr_t)proj);
@@ -705,6 +748,97 @@ int main(int argc, char **argv) {
     assert(!g_wide_backdrop);
     g_wide_backdrop = false;
 
+    /* 4k. The window changes shape mid-game (a fold, a turn): the layout camera copied at the first shape is rebased in the
+       renderer's copy (widescreen_ui_rebase), never in the game's memory, and back to 16:9 too */
+    target.width = 1920; target.height = 1080;
+    boot(1.25f, ASPECT_UNLOCKED);
+    proj[fvi] = orig_fovy; proj[ai] = base;
+    rt_persp_update((uint64_t)(uintptr_t)proj);
+    menu = false; touch = false; frame += 31; scene = frame;
+    widescreen_set_factor(0.9f); widescreen_set_shape(0.9f);  /* 20:9 phone unfolded to 16:10 */
+    init_f_defaults(f, base * 1.25f); f[19] = 100.0f; f[23] = 100.0f;
+    assert(run_cbuf(f, sizeof f, &target));
+    eqf(copied[5] / copied[0], base * 0.9f); eqf(f[5], base * 1.25f); eqf(f[0], 1.0f);
+    widescreen_set_factor(1.0f); widescreen_set_shape(1.0f);  /* back to exactly 16:9 */
+    assert(run_cbuf(f, sizeof f, &target));
+    eqf(copied[5] / copied[0], base); eqf(copied[19], 100.0f); eqf(copied[23], 100.0f);
+    widescreen_set_factor(1.25f); widescreen_set_shape(1.25f);
+    {   /* every pair of cached and current shapes this boot drew: wide, 16:9, narrow, square */
+        const float shapes[] = {1.25f, 0.9f, 0.75f, 0.5625f};
+        for (int a = 0; a < 4; a++) widescreen_set_factor(shapes[a]);
+        for (int a = 0; a < 4; a++)
+            for (int b = 0; b < 4; b++) {
+                float m[16] = {0};
+                m[0] = 0.5f; m[5] = 0.5f * base * shapes[a]; m[3] = 0.25f; m[7] = -0.25f;
+                widescreen_set_factor(shapes[b]);
+                bool did = widescreen_ui_rebase(m, shapes[b]);
+                assert(did == (a != b));
+                eqf(m[5] / m[0], base * shapes[b]);
+                float again[16];
+                memcpy(again, m, sizeof again);
+                assert(!widescreen_ui_rebase(again, shapes[b]));  /* (applied once: no creep) */
+            }
+        float m[16] = {0};  /* a camera of a shape never drawn (1.5) is the layout's own: left alone */
+        m[0] = 1.0f; m[5] = base * 1.5f;
+        assert(!widescreen_ui_rebase(m, 0.9f)); eqf(m[5], base * 1.5f);
+        m[5] = base;  /* a 16:9 camera in landscape: the wide / narrow paths' own (not rebased) */
+        assert(!widescreen_ui_rebase(m, 0.9f)); assert(!widescreen_ui_rebase(m, 1.25f));
+    }
+    /* Hor- (its fixed 16:9 camera) is not rebased */
+    setenv("LARECOMP_NARROW_HOR_MINUS", "1", 1);
+    widescreen_set_factor(0.9f); widescreen_set_shape(0.9f);
+    init_f_defaults(f, base * 1.25f);
+    run_cbuf(f, sizeof f, &target);
+    assert(isnan(copied[0]) || fabsf(copied[5] / copied[0] - base * 1.25f) < 0.0005f);
+    unsetenv("LARECOMP_NARROW_HOR_MINUS");
+
+    /* 4l. Portrait (Video > Portrait): the HUD stays in the middle 16:9 band - rebased into it from landscape and from
+       16:9, not moved out to the edges - and only the minimap group goes up with the on-screen controls */
+    const float tall_g = 0.25f;
+    boot(1.25f, ASPECT_UNLOCKED);
+    proj[fvi] = orig_fovy; proj[ai] = base;
+    rt_persp_update((uint64_t)(uintptr_t)proj);
+    widescreen_set_factor(tall_g); widescreen_set_shape(tall_g);
+    menu = false; touch = false; frame += 31; scene = frame;
+    assert(widescreen_ui_centred() && widescreen_narrow_vert_plus());
+    eqf(widescreen_hud_anchor(-574, 320), 0.0f); eqf(widescreen_hud_shift(-574, 320), 0.0f);
+    init_f_defaults(f, base * 1.25f); f[19] = -574.0f; f[23] = 320.0f;
+    assert(run_cbuf(f, sizeof f, &target));
+    eqf(copied[5] / copied[0], base * tall_g); eqf(copied[0], 1.25f);  /* (x: from the wide camera back to the 16:9 width) */ eqf(copied[19], -574.0f); eqf(copied[23], 320.0f);
+    init_f_defaults(f, base); f[19] = -574.0f; f[23] = 320.0f;  /* a 16:9 layout camera (loading screen, cursor) */
+    assert(run_cbuf(f, sizeof f, &target));
+    eqf(copied[5] / copied[0], base * tall_g); eqf(copied[19], -574.0f); eqf(copied[23], 320.0f);
+    init_f_defaults(f, base * tall_g); f[19] = 515.0f; f[23] = -245.0f;  /* the minimap, with touch controls up */
+    assert(!run_cbuf(f, sizeof f, &target));
+    touch = true; widescreen_minimap_seen();
+    assert(run_cbuf(f, sizeof f, &target)); eqf(copied[23], -245.0f + 490.0f); eqf(copied[19], 515.0f);
+    init_f_defaults(f, base * tall_g); f[15] = 2.0f;  /* its text: the origin in NDC, a layout unit 1/360 of g */
+    f[3] = 515.0f / 640.0f * 2.0f; f[7] = -245.0f * tall_g / 360.0f * 2.0f;
+    assert(run_cbuf(f, sizeof f, &target));
+    eqf(copied[7] / copied[15] * 360.0f / tall_g, -245.0f + 490.0f); eqf(copied[3], f[3]);
+    touch = false;
+    /* the map stays in the band: not "open" for the spread, not centred, not cropped */
+    menu = true; g_cur_fs_hash = 0xe91b1fb6e1eb920bull; widescreen_map_seen();
+    assert(!widescreen_map_open(tall_g));
+    g_settings.center_world_map = true; assert(!widescreen_cropped()); g_settings.center_world_map = false;
+    g_cur_fs_hash = 0; menu = false; frame += 31; scene = frame;
+    /* title and scope: the 16:9 band with bars, as in narrow landscape (LARECOMP_NO_SCOPE_BARS still turns the scope's off) */
+    title = true; assert(widescreen_cropped());
+    vx = 0; vy = 0; vw = 1080; vh = 1920 * 1.0;
+    widescreen_present_crop(frame, 1080.0 / 1920.0 * 9.0 / 16.0, crop, &vx, &vy, &vw, &vh);
+    eqf(crop[3], 1080.0f / 1920.0f * 9.0f / 16.0f); eqd(vw / vh, base); eqd(2 * vy + vh, 1920.0);
+    title = false; frame += 31; scene = frame;
+    init_f_defaults(f, base * tall_g); f[132] = 1280; f[133] = 608; f[134] = -640; f[135] = 304;
+    f[19] = 0.0f; f[23] = 304.0f; g_cur_fs_hash = 0x3911f651724ed296ull;
+    run_cbuf(f, sizeof f, &target);
+    assert(widescreen_cropped());
+    frame += 4; scene = frame;
+    setenv("LARECOMP_NO_SCOPE_BARS", "1", 1);
+    run_cbuf(f, sizeof f, &target);
+    assert(!widescreen_cropped());
+    unsetenv("LARECOMP_NO_SCOPE_BARS");
+    g_cur_fs_hash = 0; frame += 4; scene = frame;
+
     /* 5. rt_persp_fovy: Vert+ frustum FOV matches mFovyTan without mutating mAngle */
     {
         uint32_t orig_bits = 0;
@@ -742,6 +876,17 @@ int main(int argc, char **argv) {
             fp[ai] = base;
             eqf(from_bits(rt_persp_fovy((uint64_t)(uintptr_t)fp, orig_bits)), want_fovy);
         }
+
+        /* Portrait: the main camera's frustum FOV stops at the same cap, mAngle untouched */
+        boot(0.25f, ASPECT_UNLOCKED);
+        memset(fp, 0, sizeof fp);
+        memcpy(fp, &persp_vt, sizeof persp_vt);
+        fp[ni] = 1.0f; fp[fi] = 25000.0f; fp[fvi] = orig_fovy;
+        fp[si] = sinf(orig_fovy * 0.5f); fp[ci] = cosf(orig_fovy * 0.5f); fp[ti] = tanf(orig_fovy * 0.5f);
+        fp[ai] = base;
+        rt_persp_update((uint64_t)(uintptr_t)fp);
+        eqf(fp[fvi], orig_fovy);
+        eqf(from_bits(rt_persp_fovy((uint64_t)(uintptr_t)fp, orig_bits)), SCENE_MAX_FOVY_DEG * 0.0174532925f);
 
         /* Multiple PerspectiveProjection subclasses recorded simultaneously without clobbering */
         {
@@ -875,18 +1020,19 @@ int main(int argc, char **argv) {
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--wsl', action='store_true')
-    parser.add_argument('--negative-control', choices=['camera', 'ui', 'anchor', 'map', 'center_map', 'crop', 'band', 'crop_title', 'oob_guard', 'tall_ui', 'backdrop', 'fovy'])
+    parser.add_argument('--negative-control', choices=['camera', 'ui', 'anchor', 'map', 'center_map', 'crop', 'band', 'crop_title', 'oob_guard', 'tall_ui', 'backdrop', 'fovy',
+                                                         'portrait_off', 'portrait_cap', 'portrait_hud', 'rebase', 'rebase_16_9'])
     args = parser.parse_args()
 
     out_scale_src = (ROOT / 'runtime/nvn/output_scale.c').read_text(encoding='utf-8')
     out_scale_src = re.sub(r'^#include "[^"]+"\s*$', '', out_scale_src, flags=re.M)
-    out_scale_src = 'typedef struct { double sx, sy, scene_sx, scene_sy, shape, vx, vy, vw, vh; } OutScale;\n' + out_scale_src
+    out_scale_header = (ROOT / 'runtime/nvn/output_scale.h').read_text(encoding='utf-8')
+    out_scale_src = out_scale_header.replace('#pragma once', '') + out_scale_src
 
     dev_src = (ROOT / 'runtime/nvn/vulkan/device.c').read_text(encoding='utf-8')
-    d_start = dev_src.index('        static bool wt_init;')
-    d_end = dev_src.index('        {\n            static double last_dw, last_dh;', d_start)
-    dev_guard = dev_src[d_start:d_end].replace('static bool wt_init;', 'bool wt_init = false;')
-    dev_func = f'static void eval_device_shape(double dw, double dh) {{\n{dev_guard}\n}}\n'
+    dev_guard = next(line for line in dev_src.splitlines() if 'widescreen_set_shape((float)os.' in line)
+    dev_func = (f'static void eval_device_shape(double dw, double dh) {{\n'
+                f'    OutScale os; output_scale(dw, dh, false, 0.0, -1.0, &os);\n{dev_guard}\n}}\n')
 
     ws_src = (ROOT / 'runtime/hle/widescreen.c').read_text(encoding='utf-8')
     ws_src = re.sub(r'^#include\s+[<"].+[>"]\s*$', '', ws_src, flags=re.M)
@@ -909,10 +1055,9 @@ def main():
     vp_end = ex.index('    }\n    {   // camera-attached effects sized for 16:9', vp_start)
     viewport_block = ex[vp_start:vp_end]
 
-    cb_start = ex.index('        if (t0 && vk_texture_scale_group(t0) == RS_OUT && f[12] == 0 && f[13] == 0 && f[14] == -1.0f && f[1] == 0 && f[2] == 0 &&')
+    cb_start = ex.index('        VkSpan ui_copy = {0};')
     cb_end = ex.index('\n    }\n#ifdef __ANDROID__', cb_start)
-    cb_block = ex[cb_start:cb_end]
-    cb_block = cb_block.replace('return ubo_span(c, size);', '{ ubo_span(c, size); return true; }')
+    cb_block = re.sub(r'return ubo_span\((\w+), size\);', r'{ ubo_span(\1, size); return true; }', ex[cb_start:cb_end])
 
     source = (
         PRELUDE
@@ -929,7 +1074,7 @@ def main():
     )
 
     if args.negative_control == 'camera':
-        old = '((shape >= NARROW_MIN && shape < 0.999f) || shape > 1.001f)'
+        old = '((shape > 0.0f && shape < 0.999f) || shape > 1.001f)'
         assert old in source
         source = source.replace(old, '(shape > 1.001f)', 1)
     elif args.negative_control == 'ui':
@@ -976,6 +1121,26 @@ def main():
         old = 'if (!widescreen_allowed() || !shape_vert_plus(shape)) return orig_s0;'
         assert old in source
         source = source.replace(old, 'return orig_s0;', 1)
+    elif args.negative_control == 'portrait_off':
+        old = '(dw >= dh || g_settings.portrait)'
+        assert old in source
+        source = source.replace(old, '(dw >= dh || true)', 1)
+    elif args.negative_control == 'portrait_cap':
+        old = 'SCENE_MAX_FOVY_DEG * (3.141592654f / 360.0f) : 1.49f'
+        assert old in source
+        source = source.replace(old, '1.49f : 1.49f', 1)
+    elif args.negative_control == 'portrait_hud':
+        old = 'bool portrait = centred && widescreen_portrait(g);'
+        assert old in source
+        source = source.replace(old, 'bool portrait = false;', 1)
+    elif args.negative_control == 'rebase':
+        old = '&& widescreen_ui_rebase(m, wg)) {'
+        assert old in source
+        source = source.replace(old, '&& false) {', 1)
+    elif args.negative_control == 'rebase_16_9':
+        old = '        if (!widescreen_portrait(to)) return false;'
+        assert old in source
+        source = source.replace(old, '        (void)0;', 1)
 
     with tempfile.TemporaryDirectory(prefix='fullscreen-narrow-') as directory:
         binary = Path(directory) / 'test'

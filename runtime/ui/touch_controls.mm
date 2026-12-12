@@ -29,6 +29,7 @@
 
 #include "coop_menu.h"
 #include "i18n.h"
+#include "touch_layout.h"
 #include "imgui.h"
 
 extern "C" {
@@ -143,7 +144,7 @@ static bool icons_wanted(void) {
 }
 
 static void default_pos(int k, float *x, float *y) {  // in pixels
-    float w = disp_w, h = disp_h, u = h / 100.0f, gap = 13.0f * u, fx = w - 20 * u, fy = h - 27 * u, sw = 15 * u;
+    float w = disp_w, h = disp_h, u = touch_layout_span(w, h, g_settings.portrait) / 100.0f, gap = 13.0f * u, fx = w - 20 * u, fy = h - 27 * u, sw = 15 * u;
     float dx = 15 * u, dy = h - 58 * u, dg = 7.5f * u;  // the d-pad: above the left stick
     switch (k) {
     case K_A: *x = fx + gap, *y = fy; break;  // face buttons: a diamond, Switch layout (A east)
@@ -178,7 +179,7 @@ static float size_scale(void) { return g_settings.touch_scale > 0.2f ? g_setting
 // each control's own size, times size_scale (a classic layout entry / an icon layout entry)
 static float size_of(int k) { float s = editing ? edit_size[k] : g_settings.touch_size[k]; return s > 0.1f ? s : 1.0f; }
 static float size_of2(int k) { float s = editing ? edit_size2[k] : g_settings.touch_size2[k]; return s > 0.1f ? s : 1.0f; }
-static float stick_radius(void) { return disp_h * 0.13f * size_scale(); }
+static float stick_radius(void) { return touch_layout_span(disp_w, disp_h, g_settings.portrait) * 0.13f * size_scale(); }
 static float stick_r(int s) {  // (a stick's own: the left one's size in either layout, the classic right one's)
     return stick_radius() * (icons_on ? (s ? 1.0f : size_of2(I_MOVE)) : size_of(s ? K_RSTICK : K_STICK));
 }
@@ -188,14 +189,14 @@ static void pos_of2(int k, float *x, float *y) {  // (icon layout) in pixels
     if (p[0] >= 0 && p[1] >= 0) *x = p[0] * disp_w, *y = p[1] * disp_h;
     else *x = IC[k].x * disp_w, *y = IC[k].y * disp_h;
 }
-static float radius2(int k) { return IC[k].r * disp_h * size_scale() * size_of2(k); }
+static float radius2(int k) { return IC[k].r * touch_layout_span(disp_w, disp_h, g_settings.portrait) * size_scale() * size_of2(k); }
 static bool shown2(int k);
 static bool talk_on(void);
 
 enum { C_SMALLER = 106, C_BIGGER = 107 };
 static bool is_bar(int bit) { return (bit >= C_DONE && bit <= C_CANCEL) || bit == C_SMALLER || bit == C_BIGGER; }
 static int edit_bar(Ctl *c) {  // (editing) the bar: save, defaults, cancel - and with a control selected, - / + its size
-    float u = disp_h / 100.0f, bw = 16 * u, bh = 8 * u, y = 30 * u;
+    float u = touch_layout_span(disp_w, disp_h, g_settings.portrait) / 100.0f, bw = 16 * u, bh = 8 * u, y = 30 * u;
     c[0] = (Ctl){disp_w / 2 - 18 * u, y, 0, C_DONE, "Done", true, bw, bh, -1};
     c[1] = (Ctl){disp_w / 2, y, 0, C_RESET, "Default", true, bw, bh, -1};
     c[2] = (Ctl){disp_w / 2 + 18 * u, y, 0, C_CANCEL, "Cancel", true, bw, bh, -1};
@@ -206,7 +207,7 @@ static int edit_bar(Ctl *c) {  // (editing) the bar: save, defaults, cancel - an
 }
 
 static int layout(Ctl *c) {  // in pixels of the window (landscape)
-    float u = disp_h / 100.0f, z0 = size_scale();
+    float u = touch_layout_span(disp_w, disp_h, g_settings.portrait) / 100.0f, z0 = size_scale();
     static const struct { int k, bit; const char *label; int shape; } T[] = {
         {K_A, TB_A, "A", 0}, {K_B, TB_B, "B", 0}, {K_X, TB_X, "X", 0}, {K_Y, TB_Y, "Y", 0},
         {K_L, TB_L, "L", 1}, {K_ZL, TB_ZL, "ZL", 1}, {K_R, TB_R, "R", 1}, {K_ZR, TB_ZR, "ZR", 1},
@@ -226,7 +227,7 @@ static int layout(Ctl *c) {  // in pixels of the window (landscape)
 }
 
 static bool in_ctl(const Ctl *c, float x, float y) {
-    float u = disp_h / 100.0f;
+    float u = touch_layout_span(disp_w, disp_h, g_settings.portrait) / 100.0f;
     if (c->rect) return fabsf(x - c->x) <= c->w / 2 + u && fabsf(y - c->y) <= c->h / 2 + u;
     float dx = x - c->x, dy = y - c->y, r = c->r * 1.25f;  // (a bit larger than drawn: thumbs)
     return dx * dx + dy * dy <= r * r;
@@ -333,7 +334,7 @@ static void drag_frame(void) {  // (t_lock held) once a presented frame
     if (!drag_camera() || !stick[1].on) { drag_vx = drag_vy = drag_dx = drag_dy = 0; return; }
     if (dt <= 0 || dt > 0.25) dt = 1.0 / 30;
     float sens = g_settings.touch_drag_sens > 0.1f ? g_settings.touch_drag_sens : 1.0f;
-    float full = disp_h * 0.8f / sens;  // (pixels a second for a full tilt)
+    float full = touch_layout_span(disp_w, disp_h, g_settings.portrait) * 0.8f / sens;  // (pixels a second for a full tilt)
     float vx = (float)(drag_dx / dt) / full, vy = (float)(-drag_dy / dt) / full;
     drag_dx = drag_dy = 0;
     drag_vx = 0.5f * drag_vx + 0.5f * vx, drag_vy = 0.5f * drag_vy + 0.5f * vy;
@@ -1137,7 +1138,9 @@ static void draw_icons(ImDrawList *dl, ImFont *font, float alpha, float op, ImU3
 
 // Drawn with the in-game overlay (ui/menu.mm menu_render), between ImGui's NewFrame and Render.
 extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
+    bool resized = disp_w != display.x || disp_h != display.y;
     disp_w = display.x, disp_h = display.y;
+    if (resized) release_all();  // (a fold / rotation must not leave a floating stick or a button held at its old place)
     last_draw_ms = SDL_GetTicks();
     mode_check();
     pthread_mutex_lock(&t_lock);
@@ -1151,7 +1154,7 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
     Ctl c[32];
     int n = icons_on ? (editing ? edit_bar(c) : 0) : layout(c);  // (the icon layout's controls: draw_icons)
     uint64_t held = g_touch_buttons;
-    float u = disp_h / 100.0f;
+    float u = touch_layout_span(disp_w, disp_h, g_settings.portrait) / 100.0f;
     float op = g_settings.touch_opacity > 0.05f ? g_settings.touch_opacity : 1.0f;
     float alpha = (used || editing ? 1.0f : 0.6f) * op;
     // Alpha values and idle fading are unchanged from the original touch controls.

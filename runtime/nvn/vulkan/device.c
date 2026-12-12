@@ -1915,18 +1915,6 @@ void backend_present(NvnTexture *t) {
         OutScale os;
         extern double vk_frame_gpu_ms(void);
         extern void widescreen_set_shape(float f);  // (the window's: the game's cameras reshape from the start)
-        static bool wt_init;
-        static double wide_test;
-        if (!wt_init) {
-            wt_init = true;
-            wide_test = getenv("LARECOMP_WIDE_TEST") ? atof(getenv("LARECOMP_WIDE_TEST")) : 0;
-            if (!isfinite(wide_test) || wide_test <= 0 || wide_test > 16.0) wide_test = 0;
-        }
-        double eff_shape = wide_test > 0 ? wide_test : (dw > 0 && dh > 0 ? (dw / dh) / (16.0 / 9.0) : 1.0);
-        bool reshape_shape = isfinite(eff_shape) &&
-                             (eff_shape > 1.005 || (eff_shape < 0.995 && (wide_test > 0 ? eff_shape >= 9.0 / 16.0 : dw >= dh)));
-        if (!reshape_shape) eff_shape = 1.0;
-        widescreen_set_shape((float)eff_shape);
         {
             static double last_dw, last_dh;
             if (dw != last_dw || dh != last_dh)
@@ -1934,6 +1922,7 @@ void backend_present(NvnTexture *t) {
             last_dw = dw, last_dh = dh;
         }
         output_scale(dw, dh, widescreen_allowed(), SDL_GetTicksNS() / 1e9, vk_frame_gpu_ms(), &os);
+        widescreen_set_shape((float)os.window_shape);  // (output_scale.c: LARECOMP_WIDE_TEST included)
 #ifdef __ANDROID__
         static int matrix_trace = -1;
         static uint64_t matrix_last;
@@ -2468,6 +2457,9 @@ void ui_window_init(void) {
                                             getenv("LARECOMP_HOST_INPUT") || getenv("LARECOMP_BIND_TEST"));
         if (scripted) SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
     }
+#ifdef __ANDROID__
+    { extern void plat_portrait_follow(void); plat_portrait_follow(); }  // (Video > Portrait: the orientations SDL asks for)
+#endif
     window = SDL_CreateWindow("BOTWRecompAndroid", win_w, win_h, wflags);
 #ifdef __ANDROID__
     // opened with the screen locked / off: no surface to make the window on yet - it comes once the activity shows.

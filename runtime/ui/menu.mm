@@ -28,6 +28,9 @@ extern "C" void coop_draw_overlay(void);
 extern "C" bool vk_imgui_backend_init(void);  // runtime/nvn/vulkan/imgui_glue.cpp
 extern "C" bool vk_rendering_active(void);    // runtime/nvn/vulkan/rpcompat.c
 extern "C" bool vk_driver_is_turnip(void);   // runtime/nvn/vulkan/device.c (the GPU clock floor row)
+#ifdef __ANDROID__
+extern "C" void plat_portrait_follow(void);  // runtime/platform/android.c (Video > Portrait: the orientations asked for)
+#endif
 extern "C" bool vk_low_ram(void);                // runtime/nvn/vulkan/exec.c: RAM saving as the app started
 extern "C" bool vk_low_ram_auto(long *total_mb); // (what Automatic picks on this device)
 #endif
@@ -595,9 +598,13 @@ static void tab_display(void) {
                "edges (menus stay in the middle). Game versions 1.8.2 and 1.9.0 (1.0.0 and 1.6.0 keep 16:9 with bars); a change applies "
                "when the game starts again (Quit -> Return to start, then Play). Original 16:9: the game's own framing, "
                "with bars.");
-    if (g_settings.aspect == ASPECT_UNLOCKED)
+    if (g_settings.aspect == ASPECT_UNLOCKED) {
         opt_toggle("Center world map at 16:9", &g_settings.center_world_map, false,
                    "Show the map with its original 16:9 proportions: bars at the sides on wide screens, above and below on narrow ones.");
+        opt_toggle("Portrait", &g_settings.portrait, false,
+                   "Play upright too: turn the phone and the game turns with it (when auto-rotate is on). The view gets taller "
+                   "and the HUD stays in a 16:9 band across the middle. Off: always landscape.");
+    }
 #ifndef __ANDROID__  // (Android: always the whole screen)
     bool fs = g_settings.fullscreen;
     if (opt_toggle("Fullscreen", &fs, false, "Fills the screen. Also: F11, Alt+Enter or Cmd+Ctrl+F.")) {
@@ -1602,6 +1609,9 @@ void menu_tabs_draw(float scale, ImFont *font, ImFont *font_big, bool in_game, v
     style_init();
     ImGui::GetStyle().ScaleAllSizes(scale);
     tabs_body(scale, in_game, prelaunch);
+#ifdef __ANDROID__
+    plat_portrait_follow();  // (Video > Portrait changed: turn or stop)
+#endif
     ImGui::GetStyle() = saved;
     g_font = f0, g_font_big = f1;
 }
@@ -1642,8 +1652,9 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     io.DeltaTime = last > 0 && now > last ? (float)(now - last) : 1.0f / 60;
     last = now;
     drain_events(io);
-    // fonts are built at 34/56 px for a ~1080 px tall output; scale to the window
-    float scale = (float)(th / 1080.0);
+    // fonts are built at 34/56 px for a ~1080 px tall output; scale to the window (upright with Video > Portrait: its
+    // width limits the menu, not its height)
+    float scale = (float)((g_settings.portrait ? fmin(tw, th) : th) / 1080.0);
     if (scale < 0.45f) scale = 0.45f;
     io.FontGlobalScale = scale;
 
