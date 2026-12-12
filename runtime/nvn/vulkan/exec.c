@@ -4280,6 +4280,7 @@ typedef struct {
     uint64_t seq;        // and that submission (pipe_evict)
     bool evicted;        // its VkPipeline destroyed by pipe_evict: built again at its next use
     uint32_t retry_s;    // (failed for lack of memory) built again at its first use from then on (g_exec_s), 0: never
+    uint8_t oom_tries;   // how often it failed so, one after the other
 #ifdef __ANDROID__
     bool prewarmed;
 #endif
@@ -4288,6 +4289,11 @@ typedef struct {
 // pipe_keep says. Before, the failure was for good - its draws dropped for the rest of the session: 15 failed with
 // VK_ERROR_OUT_OF_DEVICE_MEMORY and ~25k draws skipped every 2 s until the game crashed a few seconds later (#520).
 static _Atomic int pipe_oom;
+// The vertex binding of a stream in a pipeline that reads the streams `used`: its number, or its place among them where
+// the driver wants no gaps (g_vk.vb_compact).
+static inline uint32_t vb_slot(uint32_t used, uint32_t s) {
+    return g_vk.vb_compact ? (uint32_t)__builtin_popcount(used & ((1u << s) - 1)) : s;
+}
 static VkObjectCache pipe_cache;
 static _Atomic size_t pipeline_keys;
 static Pipe *last_pipeline;  // (draw_'s: the previous draw's, reused when nothing changed)
@@ -4498,12 +4504,13 @@ static bool build_pipeline_ex(Pipe *pp, bool cache_only) {
     if (!g_vk.dyn_vi) {
         uint32_t na = 0, nb = 0, nd = 0;
         for (int i = 0; i < 32; i++)
-            if (k->attr_mask & (1u << i)) va[na++] = (VkVertexInputAttributeDescription){(uint32_t)i, k->attr_bind[i], k->attr_fmt[i], k->attr_off[i]};
+            if (k->attr_mask & (1u << i)) va[na++] = (VkVertexInputAttributeDescription){(uint32_t)i, vb_slot(k->used_streams, k->attr_bind[i]), k->attr_fmt[i], k->attr_off[i]};
         for (uint32_t s = 0; s < 17; s++) {
             if (!(k->used_streams & (1u << s))) continue;
             bool inst = k->divisor[s] != 0;
-            vb[nb++] = (VkVertexInputBindingDescription){s, k->stride[s], inst ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
-            if (inst && k->divisor[s] > 1 && g_vk.divisor) vd[nd++] = (VkVertexInputBindingDivisorDescriptionEXT){s, k->divisor[s]};
+            uint32_t slot = vb_slot(k->used_streams, s);
+            vb[nb++] = (VkVertexInputBindingDescription){slot, k->stride[s], inst ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
+            if (inst && k->divisor[s] > 1 && g_vk.divisor) vd[nd++] = (VkVertexInputBindingDivisorDescriptionEXT){slot, k->divisor[s]};
         }
         dvi.vertexBindingDivisorCount = nd;
         dvi.pVertexBindingDivisors = vd;
@@ -4652,17 +4659,25 @@ static bool build_pipeline_ex(Pipe *pp, bool cache_only) {
     }
 #endif
     atomic_fetch_add(&stat_compiles, 1);
-    if (r == VK_SUCCESS) atomic_fetch_add(&live_gpipes, 1);
+    if (r == VK_SUCCESS) {
+        atomic_fetch_add(&live_gpipes, 1);
+        pp->oom_tries = 0;
+    }
     if (r != VK_SUCCESS) {  // (each failing key once: its draws are dropped - for lack of memory, until a retry)
         static int n;
-        bool mem = r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY;
+        // Out of host memory again after the unused pipelines were freed: some drivers say it of a pipeline they can't
+        // build at all (Maleoon, #636). It is tried again later and later, and frees nothing more.
+        bool host = r == VK_ERROR_OUT_OF_HOST_MEMORY, mem = host || r == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        if (mem && pp->oom_tries < 8) pp->oom_tries++;
+        uint32_t wait = host ? 5u << (pp->oom_tries - 1) : 5;  // (s: 5, 10 ... 640)
+        bool free_unused = mem && !(host && pp->oom_tries > 1);
+        char what[96] = "";
+        if (mem) snprintf(what, sizeof what, " - out of memory%s, built again in %u s",
+                          free_unused ? ": unused pipelines freed" : "", wait);
         if (n++ < 20) LOG("[vk] graphics pipeline failed (%d): vs %llx fs %llx%s\n", (int)r,
-                          (unsigned long long)k->prog->code[0], (unsigned long long)k->prog->code[1],
-                          mem ? " - out of memory: unused pipelines freed, built again in 5 s" : "");
-        if (mem) {
-            pp->retry_s = g_exec_s + 5;
-            atomic_store(&pipe_oom, 1);
-        }
+                          (unsigned long long)k->prog->code[0], (unsigned long long)k->prog->code[1], what);
+        if (mem) pp->retry_s = g_exec_s + wait;
+        if (free_unused) atomic_store(&pipe_oom, 1);
     }
     signal_build_done(&pp->state, r == VK_SUCCESS ? 1 : 2);
     return r == VK_SUCCESS;
@@ -9593,6 +9608,7 @@ static void draw_(CmdRec *r, bool indexed) {
     const uint32_t *vi_divisors = g_vk.dyn_vi ? cur_vi.divisor : pp->k.divisor;
     for (int s = 0; s < 17; s++) {
         if (!(used_streams & (1u << s))) continue;
+        uint32_t slot = vb_slot(used_streams, (uint32_t)s);
         VkSpan sp;
         if (s == ZERO_BINDING) {
             static const float zero[4] = {0, 0, 0, 1};
@@ -9613,16 +9629,16 @@ static void draw_(CmdRec *r, bool indexed) {
                 memcpy(sp.ptr, (const void *)(uintptr_t)v.addr, v.size);
                 memset((uint8_t *)sp.ptr + v.size, 0, reach - v.size);
                 VkDeviceSize zoff = sp.off;
-                if (!(ss_on && (ss.vb_known >> s & 1) && ss.vb[s] == sp.buf && ss.vo[s] == zoff)) {
-                    ss.vb[s] = sp.buf; ss.vo[s] = zoff; ss.vb_known |= 1u << s;
-                    vkCmdBindVertexBuffers(cb, (uint32_t)s, 1, &sp.buf, &zoff);
+                if (!(ss_on && (ss.vb_known >> slot & 1) && ss.vb[slot] == sp.buf && ss.vo[slot] == zoff)) {
+                    ss.vb[slot] = sp.buf; ss.vo[slot] = zoff; ss.vb_known |= 1u << slot;
+                    vkCmdBindVertexBuffers(cb, slot, 1, &sp.buf, &zoff);
                 }
                 continue;
             }
             if (v.addr && v.size && guest_direct(v.addr, v.size, &dbuf, &doff)) {
-                if (ss_on && (ss.vb_known >> s & 1) && ss.vb[s] == dbuf && ss.vo[s] == doff) continue;
-                ss.vb[s] = dbuf; ss.vo[s] = doff; ss.vb_known |= 1u << s;
-                vkCmdBindVertexBuffers(cb, (uint32_t)s, 1, &dbuf, &doff);
+                if (ss_on && (ss.vb_known >> slot & 1) && ss.vb[slot] == dbuf && ss.vo[slot] == doff) continue;
+                ss.vb[slot] = dbuf; ss.vo[slot] = doff; ss.vb_known |= 1u << slot;
+                vkCmdBindVertexBuffers(cb, slot, 1, &dbuf, &doff);
                 continue;
             }
             if (scan_src) {  // copying after all: the index scan bounds the copy
@@ -9641,9 +9657,9 @@ static void draw_(CmdRec *r, bool indexed) {
             else sp = guest_copy(v.addr, need ? need : 16);
         }
         VkDeviceSize off = sp.off;
-        if (ss_on && (ss.vb_known >> s & 1) && ss.vb[s] == sp.buf && ss.vo[s] == off) continue;
-        ss.vb[s] = sp.buf; ss.vo[s] = off; ss.vb_known |= 1u << s;
-        vkCmdBindVertexBuffers(cb, (uint32_t)s, 1, &sp.buf, &off);
+        if (ss_on && (ss.vb_known >> slot & 1) && ss.vb[slot] == sp.buf && ss.vo[slot] == off) continue;
+        ss.vb[slot] = sp.buf; ss.vo[slot] = off; ss.vb_known |= 1u << slot;
+        vkCmdBindVertexBuffers(cb, slot, 1, &sp.buf, &off);
     }
 
     if (prof) prof_vtx += SDL_GetTicksNS() - prof_t2_;

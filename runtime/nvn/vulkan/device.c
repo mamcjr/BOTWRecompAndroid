@@ -954,6 +954,12 @@ static void create_device(void) {
         : g_vk.props.limits.maxVertexInputBindings <= 16 ? "maxVertexInputBindings <= 16"
         : (dvi && *dvi) ? "LARECOMP_DYN_VI" : "driver default";
     LOG("[vk-cap] dynamic vertex input: %s (%s)\n", g_vk.dyn_vi ? "on" : "off", dvi_why);
+    // Huawei's Maleoon 910 fails the pipelines whose vertex binding numbers have gaps ("Vertex buffer binding is not
+    // continuous", VK_ERROR_OUT_OF_HOST_MEMORY), and the characters' parts drawn with them were missing (#636).
+    // LARECOMP_VB_COMPACT=1/0 overrides.
+    const char *vbc = getenv("LARECOMP_VB_COMPACT");
+    g_vk.vb_compact = !g_vk.dyn_vi && (vbc && *vbc ? atoi(vbc) != 0 : g_vk.props.vendorID == 0x19e5);
+    if (g_vk.vb_compact) LOG("[vk-cap] vertex bindings without gaps (%s)\n", vbc && *vbc ? "LARECOMP_VB_COMPACT" : "Maleoon");
     VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vids = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT,
         .vertexInputDynamicState = VK_TRUE};
