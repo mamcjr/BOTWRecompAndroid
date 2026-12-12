@@ -82,5 +82,16 @@
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="A running game kept in memory while the player is in another app" />
         </service>
+        <!-- The files app's view of the game data (#711, #600, #589); the authority follows the applicationId (spoof APK) -->
+        <provider
+            android:name=".DataDocumentsProvider"
+            android:authorities="${applicationId}.documents"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
     </application>
 </manifest>
