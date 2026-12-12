@@ -212,6 +212,7 @@ static struct {
     _Atomic uint64_t since;  // (0: idle)
     void *_Atomic fn;
     _Atomic int tid, logged;
+    _Atomic uint64_t what;  // (vk_wd_job_note: what the job compiles, for exec.c vk_job_stuck)
     pthread_t self;
     const char *name;
 } jobs[JOB_SLOTS];
@@ -229,6 +230,9 @@ void vk_wd_job_begin(int s, void *fn) {
     atomic_store_explicit(&jobs[s].fn, fn, memory_order_relaxed);
     atomic_store_explicit(&jobs[s].logged, 0, memory_order_relaxed);
     atomic_store_explicit(&jobs[s].since, plat_now_ns(), memory_order_release);
+}
+void vk_wd_job_note(int s, uint64_t what) {
+    if (s >= 0 && s < JOB_SLOTS) atomic_store_explicit(&jobs[s].what, what, memory_order_release);
 }
 void vk_wd_job_end(int s) {
     if (s >= 0) atomic_store_explicit(&jobs[s].since, 0, memory_order_release);
@@ -311,6 +315,11 @@ static void check_jobs(uint64_t now) {
         LOG("[watchdog] %s thread %d: one job for %.0f s (%s), state %s%s%s\n", jobs[s].name, tid, secs, fn,
             stat[0] ? stat : "?", wchan[0] && strcmp(wchan, "0") ? ", in " : "", wchan[0] && strcmp(wchan, "0") ? wchan : "");
         log_job_frames(s);
+        uint64_t what = atomic_load_explicit(&jobs[s].what, memory_order_acquire);
+        if (logged == 0 && what) {
+            extern void vk_job_stuck(uint64_t what);
+            vk_job_stuck(what);
+        }
         fflush(stderr);
     }
 }

@@ -1606,12 +1606,15 @@ static void finish_active_job(pthread_mutex_t *lock, Job **head, int *active) {
 extern int vk_wd_job_slot(const char *name);
 extern void vk_wd_job_begin(int s, void *fn);
 extern void vk_wd_job_end(int s);
+extern void vk_wd_job_note(int s, uint64_t what);
+static _Thread_local int t_wd_slot = -1;  // (this shader thread's watchdog slot)
 #endif
 static void *worker(void *a) {
     (void)a;
 #ifdef __ANDROID__
     vk_fp_thread("vk-compile");  // (made from a game thread: its FPCR - device.c vk_fp_host)
     int wd_slot = vk_wd_job_slot("vk-compile");  // (watchdog.c: a job over 10 s is logged)
+    t_wd_slot = wd_slot;
 #endif
     for (;;) {
         Job *j = mw_job_pop_active(&jobs_lock, &jobs_cond, &jobs_head, &jobs_tail, &jobs_active);
@@ -1650,6 +1653,7 @@ static void *translator(void *a) {
 #ifdef __ANDROID__
     vk_fp_thread("vk-translate");  // (made from a game thread: its FPCR - device.c vk_fp_host)
     int wd_slot = vk_wd_job_slot("vk-translate");  // (watchdog.c: a job over 10 s is logged)
+    t_wd_slot = wd_slot;
 #endif
     for (;;) {
         Job *j = mw_job_pop_active(&tjobs_lock, &tjobs_cond, &tjobs_head, &tjobs_tail, &tjobs_active);
@@ -1681,6 +1685,7 @@ static void *warm_lane(void *a) {
 #ifdef __ANDROID__
     vk_fp_thread("vk-warm");  // (made from a game thread: its FPCR - device.c vk_fp_host)
     int wd_slot = vk_wd_job_slot("vk-warm");  // (watchdog.c: a job over 10 s is logged)
+    t_wd_slot = wd_slot;
 #endif
     pthread_setname_np(pthread_self(), "vk-warm");
     setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
@@ -8140,6 +8145,74 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
 // ================================================================== compute
 typedef struct { Prog p; ShaderInfo *si; VkPipeline pipe; uint32_t local[3]; uint64_t code_addr; bool warmed, warm_seen; } CsProg;
 
+#ifdef __ANDROID__
+// PanVK (faux123 v1.1.8, Mesa 26.3, Mali-G68, 2026-12-12): Bifrost's compiler never returns for some of the game's
+// compute shaders - bi_find_loop_blocks spins, called from the register allocator (SSA or not: BIFROST_MESA_DEBUG=nossara
+// the same), on the translator's switch in a loop. Each took a compile worker for good; ~105 s in all four were gone,
+// every shader after that stayed unbuilt and the world black. The watchdog (watchdog.c) reports a compile over 10 s: a
+// compute one is written to cache/panvk_cs_hangs.txt (its SPIR-V's hash), a new worker replaces the stuck one, and that
+// shader isn't compiled again under PanVK - its dispatches are skipped. LARECOMP_PANVK_CS_HANGS=0: off.
+#define CS_HANG_FILE "cache/panvk_cs_hangs.txt"
+static pthread_mutex_t cs_hang_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t cs_hang[512];
+static int cs_hang_n = -1;
+static bool cs_hang_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        extern bool vk_driver_is_panvk(void);
+        const char *e = getenv("LARECOMP_PANVK_CS_HANGS");
+        on = (e ? atoi(e) != 0 : 1) && vk_driver_is_panvk();
+    }
+    return on;
+}
+static void cs_hang_load_locked(void) {
+    if (cs_hang_n >= 0) return;
+    cs_hang_n = 0;
+    FILE *f = fopen(CS_HANG_FILE, "r");
+    if (!f) return;
+    char line[64];
+    while (cs_hang_n < 512 && fgets(line, sizeof line, f)) {
+        uint64_t h = strtoull(line, NULL, 16);
+        if (h) cs_hang[cs_hang_n++] = h;
+    }
+    fclose(f);
+    if (cs_hang_n) LOG("[compute] PanVK: %d compute shader%s not compiled (they never finished before: %s)\n", cs_hang_n,
+                       cs_hang_n == 1 ? "" : "s", CS_HANG_FILE);
+}
+static bool cs_hang_known(uint64_t h) {
+    bool hit = false;
+    pthread_mutex_lock(&cs_hang_lock);
+    cs_hang_load_locked();
+    for (int i = 0; i < cs_hang_n && !hit; i++) hit = cs_hang[i] == h;
+    pthread_mutex_unlock(&cs_hang_lock);
+    return hit;
+}
+static void *worker(void *a);
+// (watchdog.c, its thread) a compile job noted with vk_wd_job_note has run for 10 s
+void vk_job_stuck(uint64_t what) {
+    if (!what || !cs_hang_on()) return;
+    pthread_mutex_lock(&cs_hang_lock);
+    cs_hang_load_locked();
+    bool known = false;
+    for (int i = 0; i < cs_hang_n && !known; i++) known = cs_hang[i] == what;
+    if (!known && cs_hang_n < 512) {
+        cs_hang[cs_hang_n++] = what;
+        FILE *f = fopen(CS_HANG_FILE, "a");
+        if (f) { fprintf(f, "%016llx\n", (unsigned long long)what); fclose(f); }
+    }
+    pthread_mutex_unlock(&cs_hang_lock);
+    LOG("[compute] PanVK: compute shader %016llx never finished compiling (Bifrost's loop finder): not compiled from now "
+        "on (%s); a new compile worker takes the stuck one's place\n", (unsigned long long)what, CS_HANG_FILE);
+    pthread_t t;
+    if (pthread_create(&t, NULL, worker, NULL) == 0) {
+        pthread_detach(t);
+        pthread_mutex_lock(&jobs_lock);
+        jobs_workers++;
+        pthread_mutex_unlock(&jobs_lock);
+    }
+}
+#endif
+
 static void build_compute(void *arg) {
     CsProg *cp = arg;
     if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) {
@@ -8152,6 +8225,18 @@ static void build_compute(void *arg) {
     uint32_t *spv = vk_glsl_to_spirv(cp->si->msl, STAGE_COMPUTE, "cs", &n);
     free(cp->si->msl); cp->si->msl = NULL;
     if (!spv) { signal_build_done(&cp->p.state, 2); return; }
+#ifdef __ANDROID__
+    uint64_t hang_h = 0;
+    if (cs_hang_on()) {
+        hang_h = hash_words(0xcbf29ce484222325ull, spv, n * sizeof *spv);
+        if (!hang_h) hang_h = 1;
+        if (cs_hang_known(hang_h)) {
+            free(spv);
+            signal_build_done(&cp->p.state, 2);
+            return;
+        }
+    }
+#endif
     cp->p.nbinds = vk_reflect(spv, n, cp->p.binds, MAX_BIND);
     VkShaderModule m = vk_module(spv, n);
     if (!m) {
@@ -8168,7 +8253,13 @@ static void build_compute(void *arg) {
                                                 .pSpecializationInfo = &spec},
                                       .layout = cp->p.layout};
     long long mg0 = vk_mnow();
+#ifdef __ANDROID__
+    if (hang_h) vk_wd_job_note(t_wd_slot, hang_h);  // (a compile that doesn't come back: vk_job_stuck)
+#endif
     VkResult r = vkCreateComputePipelines(g_vk.dev, g_vk.pcache, 1, &ci, NULL, &cp->pipe);
+#ifdef __ANDROID__
+    if (hang_h) vk_wd_job_note(t_wd_slot, 0);
+#endif
     vk_mgrow_add(MG_CPIPE, mg0);
     atomic_fetch_add(&stat_compiles, 1);
     if (r == VK_SUCCESS) atomic_fetch_add(&live_cpipes, 1);
