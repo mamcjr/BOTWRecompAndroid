@@ -31,6 +31,26 @@
 static size_t g_pcache_loaded_bytes;  // (the pipeline cache file read at start: the autosave's first size to grow from)
 
 VkG g_vk;
+#ifdef __ANDROID__
+// (2026-12-11, from LASRecompAndroid 94a33fe8 / Swap2-Native) The pipeline cache, one file per driver:
+// cache/vk_pipelines-<driverVersion>-<cache UUID>.bin. One file for all threw the whole cache away each time the player
+// switched between a driver of their own (Settings > Video > Driver) and the system's: the other driver's file was
+// read, refused, then overwritten. "-fp0": compiled with the host's FPCR (vk_fp_host below); the old single file may hold
+// pipelines compiled with the game's flush-to-zero, so it is not read, only removed after this driver's first save.
+static char pcache_path[96];
+static const char *pcache_file(void) {
+    if (!pcache_path[0]) {
+        const uint8_t *u = g_vk.props.pipelineCacheUUID;
+        snprintf(pcache_path, sizeof pcache_path, "cache/vk_pipelines-%08x-%02x%02x%02x%02x%02x%02x%02x%02x-fp0.bin",
+                 g_vk.props.driverVersion, u[0], u[1], u[2], u[3], u[12], u[13], u[14], u[15]);
+    }
+    return pcache_path;
+}
+const char *vk_pipeline_cache_file(void) { return pcache_file(); }
+#define PCACHE_FILE pcache_file()
+#else
+#define PCACHE_FILE "cache/vk_pipelines.bin"
+#endif
 static SDL_Window *window;
 static atomic_bool ui_ready;
 static VkDebugUtilsMessengerEXT messenger;
@@ -292,6 +312,69 @@ static VKAPI_ATTR void VKAPI_CALL eds_stencil_op(VkCommandBuffer cb, VkStencilFa
                                                  VkStencilOp c, VkCompareOp d) {
     (void)cb, (void)f, (void)a, (void)b, (void)c, (void)d;
 }
+
+#ifdef __ANDROID__
+// ================================================================== the host's FPCR on Vulkan's side
+// (2026-12-11, from LASRecompAndroid 2d4996cf / Swap2-Native) The game's code sets FPCR itself (MSR FPCR is lifted to
+// rt_set_fpcr: its SDK's threads run with flush-to-zero), it stays set through the NVN calls the game makes on its
+// threads, and Linux copies it to a thread created there. So the driver's shader compiler (in this process) ran with the
+// game's flush-to-zero: on Qualcomm's driver (891.11) pipelines compiled so give other results than the same SPIR-V
+// compiled with FPCR 0 (a lit scene ~2^12 too bright at a bloom pass, Swap2-Native). Here every pipeline and shader
+// module creation (wrapped in volk's table), vkCreateDevice, shaderc and the host threads that compile or translate run
+// with FPCR 0 and put the caller's back. LARECOMP_VK_GUEST_FPCR=1 (diagnostic): the inherited FPCR kept.
+static inline uint64_t fp_get(void) { uint64_t v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return v; }
+static inline void fp_set(uint64_t v) { __asm__ volatile("msr fpcr, %0" :: "r"(v)); }
+static bool fp_guest_kept(void) {
+    static int kept = -1;
+    if (kept < 0) { const char *e = getenv("LARECOMP_VK_GUEST_FPCR"); kept = e && atoi(e) != 0; }
+    return kept;
+}
+uint64_t vk_fp_host(const char *where) {
+    uint64_t v = fp_get();
+    if (!v) return 0;
+    static atomic_int logged;
+    if (!atomic_exchange(&logged, 1))
+        LOG("[vk] %s: started with the game's FPCR 0x%llx, %s\n", where, (unsigned long long)v,
+            fp_guest_kept() ? "kept (LARECOMP_VK_GUEST_FPCR)" : "the host's (0) set");
+    if (fp_guest_kept()) return 0;
+    fp_set(0);
+    return v;
+}
+void vk_fp_put(uint64_t v) { if (v) fp_set(v); }
+void vk_fp_thread(const char *name) { (void)vk_fp_host(name); }
+
+static PFN_vkCreateGraphicsPipelines real_create_graphics;
+static PFN_vkCreateComputePipelines real_create_compute;
+static PFN_vkCreateShaderModule real_create_module;
+static VKAPI_ATTR VkResult VKAPI_CALL fp_create_graphics(VkDevice d, VkPipelineCache c, uint32_t n,
+                                                          const VkGraphicsPipelineCreateInfo *ci,
+                                                          const VkAllocationCallbacks *a, VkPipeline *p) {
+    uint64_t f = vk_fp_host("a pipeline");
+    VkResult r = real_create_graphics(d, c, n, ci, a, p);
+    vk_fp_put(f);
+    return r;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL fp_create_compute(VkDevice d, VkPipelineCache c, uint32_t n,
+                                                         const VkComputePipelineCreateInfo *ci,
+                                                         const VkAllocationCallbacks *a, VkPipeline *p) {
+    uint64_t f = vk_fp_host("a pipeline");
+    VkResult r = real_create_compute(d, c, n, ci, a, p);
+    vk_fp_put(f);
+    return r;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL fp_create_module(VkDevice d, const VkShaderModuleCreateInfo *ci,
+                                                        const VkAllocationCallbacks *a, VkShaderModule *m) {
+    uint64_t f = vk_fp_host("a shader module");
+    VkResult r = real_create_module(d, ci, a, m);
+    vk_fp_put(f);
+    return r;
+}
+static void fp_wrap_compiles(void) {  // (after volkLoadDevice: every caller goes through volk's pointers)
+    real_create_graphics = vkCreateGraphicsPipelines, vkCreateGraphicsPipelines = fp_create_graphics;
+    real_create_compute = vkCreateComputePipelines, vkCreateComputePipelines = fp_create_compute;
+    real_create_module = vkCreateShaderModule, vkCreateShaderModule = fp_create_module;
+}
+#endif
 
 static void compat_aliases(void) {  // (after volkLoadDevice)
     if (g_vk.api < VK_API_VERSION_1_3) {
@@ -991,11 +1074,16 @@ static void create_device(void) {
     extern void vk_gpu_floor_before(bool turnip), vk_gpu_floor_after(void);  // (gpu_floor.c: Turnip's kernel contexts)
     vk_gpu_floor_before(driver.driverID == VK_DRIVER_ID_MESA_TURNIP);
 #endif
+#ifdef __ANDROID__
+    uint64_t fpcr = vk_fp_host("vkCreateDevice");  // (the driver's threads made here inherit the FPCR)
+#endif
     VK_CHECK(vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.dev));
 #ifdef __ANDROID__
+    vk_fp_put(fpcr);
     vk_gpu_floor_after();
     volkLoadDevice(g_vk.dev);
     compat_aliases();
+    fp_wrap_compiles();
     if (g_vk.dyn_vi && !vkCmdSetVertexInputEXT) {
         g_vk.dyn_vi = false;
         LOG("[vk-cap] dynamic vertex input disabled: vkCmdSetVertexInputEXT missing from driver\n");
@@ -1033,10 +1121,10 @@ static void create_device(void) {
         LOG("[vk-cache] disabled: no in-memory or disk pipeline cache\n");
         return;
     }
-    // pipeline cache: cache/vk_pipelines.bin (written by vk_pipeline_cache_save)
+    // pipeline cache: cache/vk_pipelines.bin (written by vk_pipeline_cache_save); Android: one file per driver
     size_t sz = 0;
     void *data = NULL;
-    FILE *fp = fopen("cache/vk_pipelines.bin", "rb");
+    FILE *fp = fopen(PCACHE_FILE, "rb");
     if (fp) {
 #ifdef __ANDROID__  // (a size cap and the public header checked: a file from another driver or a cut-off write)
         long length = -1;
@@ -1068,6 +1156,9 @@ static void create_device(void) {
         VK_CHECK(vkCreatePipelineCache(g_vk.dev, &pc, NULL, &g_vk.pcache));
     }
     g_pcache_loaded_bytes = sz;
+#ifdef __ANDROID__
+    LOG("[vk-cache] %s: %zu KB\n", PCACHE_FILE, sz >> 10);
+#endif
     free(data);
 }
 
@@ -1088,11 +1179,19 @@ void vk_pipeline_cache_save(void) {
     }
     if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data) == VK_SUCCESS) {
         mkdir("cache", 0755);
-        FILE *f = fopen("cache/vk_pipelines.bin.tmp", "wb");
+        char tmp[128];
+        snprintf(tmp, sizeof tmp, "%s.tmp", PCACHE_FILE);
+        FILE *f = fopen(tmp, "wb");
         if (f) {
             bool ok = fwrite(data, 1, sz, f) == sz;
             fclose(f);
-            if (ok) { remove("cache/vk_pipelines.bin"); rename("cache/vk_pipelines.bin.tmp", "cache/vk_pipelines.bin"); }
+            if (ok) {
+                remove(PCACHE_FILE);
+                rename(tmp, PCACHE_FILE);
+#ifdef __ANDROID__
+                remove("cache/vk_pipelines.bin");  // (the old single file: this driver's own is written now)
+#endif
+            }
         }
     }
     free(data);
