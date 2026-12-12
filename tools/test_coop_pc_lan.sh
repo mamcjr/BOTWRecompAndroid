@@ -25,7 +25,7 @@ sleep 2
 SAVAGEWIND_COOP_PC=1 "$BOT" 127.0.0.1:$PORT -c $CODE -n Phone -a /tmp/pc_phone.rec -t 12 >/tmp/pc_phone.log 2>&1
 kill $HP 2>/dev/null; wait 2>/dev/null
 has /tmp/pc_phone.log "we are player 1" && check "phone joined a PC host as player 1" ok || check "phone joined a PC host as player 1" no
-has /tmp/pc_phone.log "copying player 0: state" && check "phone hears the PC host's state packets (held rotation, version 111)" ok || check "phone hears the PC host's state packets" no
+has /tmp/pc_phone.log "copying player 0: state" && check "phone hears the PC host's state packets (held rotation, version 125)" ok || check "phone hears the PC host's state packets" no
 has /tmp/pc_phone.log "PC: pc mode 1, names: 0=PcHost" && check "phone has the PC host's name (name packet with look index, respawn, share options and pad2)" ok || check "phone has the PC host's name" no
 atleast1 "$(num /tmp/pc_phone.log 'look bits')" && check "look index seen and stripped" ok || check "look bit seen and stripped" no
 atleast1 "$(num /tmp/pc_phone.log 'held rotations')" && check "held-item rotation seen and converted" ok || check "held-item rotation seen and converted" no
@@ -64,5 +64,5 @@ HP=$!
 sleep 2
 "$BOT" 127.0.0.1:$PORT -c $CODE -n Phone -t 6 >/tmp/pc3_phone.log 2>&1
 kill $HP 2>/dev/null; wait 2>/dev/null
-has /tmp/pc3_phone.log "we are player -1" && ! has /tmp/pc3_phone.log "we are player 1" && check "without PC mode the phone does not hear a PC (protocol 111 != 103)" ok || check "without PC mode the phone does not hear a PC" no
+has /tmp/pc3_phone.log "we are player -1" && ! has /tmp/pc3_phone.log "we are player 1" && check "without PC mode the phone does not hear a PC (protocol 125 != 103)" ok || check "without PC mode the phone does not hear a PC" no
 exit $fail

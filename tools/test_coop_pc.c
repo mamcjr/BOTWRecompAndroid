@@ -1,5 +1,6 @@
 // Unit tests of the PC compatibility mode inside runtime/coop_net.c (included, like test_coop_net_units.c): packets built the way
-// Savage Wind Co-op 0.3.5 (protocol 111) builds them are accepted in PC mode and turned into ours; ours, sent in PC mode, pass the
+// Savage Wind Co-op 0.3.5 builds them are accepted in PC mode and turned into ours (0.6.2, protocol 125: the same structs, the
+// additions in test_v125); ours, sent in PC mode, pass the
 // PC's validators (copied below from SavageWind-Coop 0.3.5, runtime/coop_net.c / coop_net.h, git 980c6a2); and with
 // PC mode off nothing changes. Run under sanitizers (tools/test_coop_pc.sh).
 #include "../runtime/coop_net.c"
@@ -45,8 +46,8 @@ typedef struct {
     CoopNameEntry e[COOP_MAX_PLAYERS];
 } PcNamePacket;
 _Static_assert(sizeof(PcNamePacket) == sizeof(CoopNamePacket), "PC name packet size");
-#define PEER_SHARE_OPT_MASK 0x7fu
-#define PEER_HOST_OPT2_MASK 0x3fu
+#define PEER_SHARE_OPT_MASK 0xffu  // (0.6.2: 0x80 HOSTSAVE)
+#define PEER_HOST_OPT2_MASK 0xffu  // (0.6.2: 0x40 LIVEWORLD, 0x80 LWHITS_OFF)
 #define PEER_REVIVE_MODES 4
 #define PEER_RESPAWN_MODES 3
 
@@ -149,7 +150,7 @@ static void test_version(void) {
     pc_mode = false;
     CHECK(COOP_VERSION_OWN == 103);
     pc_mode = true;
-    CHECK(COOP_VERSION_PC == 111);
+    CHECK(COOP_VERSION_PC == 125);
     pc_mode = false;
 }
 
@@ -192,7 +193,7 @@ static void test_held(void) {
     // the other way: a PC's state packet with real rotations, a dye on an armor piece
     CoopPacket pcp;
     memset(&pcp, 0, sizeof pcp);
-    pcp.magic = COOP_MAGIC, pcp.version = 111, pcp.session = 9, pcp.area = 1, pcp.flags = COOP_FLAG_IN_WORLD;
+    pcp.magic = COOP_MAGIC, pcp.version = COOP_VERSION_PC, pcp.session = 9, pcp.area = 1, pcp.flags = COOP_FLAG_IN_WORLD;
     PcHeldItem a, b;
     memset(&a, 0, sizeof a), memset(&b, 0, sizeof b);
     snprintf(a.name, sizeof a.name, "Item_Fruit_A");
@@ -256,7 +257,7 @@ static void test_names(void) {
         PcNamePacket pn;
         memcpy(&pn, o, sizeof pn);
         pn.version = COOP_VERSION_PC;
-        CHECK(pc_name_packet_ok(&pn, 111));
+        CHECK(pc_name_packet_ok(&pn, COOP_VERSION_PC));
         CHECK(host ? pn.enemy_hp == 1 && pn.revive == 1 : !pn.enemy_hp && !pn.revive);
         CHECK(!pn.respawn && !pn.share_opts);
         CHECK(pn.e[0].tint == COOP_TINT_BLUE && !strcmp(pn.e[0].name, n.e[0].name));
@@ -269,7 +270,7 @@ static void test_names(void) {
         PcNamePacket pn;
         memcpy(&pn, o, sizeof pn);
         pn.version = COOP_VERSION_PC;
-        CHECK(pc_name_packet_ok(&pn, 111) && pn.enemy_hp == 51 && (pn.revive & 0xff) == 4 && (pn.revive >> 8) == 0x1f);
+        CHECK(pc_name_packet_ok(&pn, COOP_VERSION_PC) && pn.enemy_hp == 51 && (pn.revive & 0xff) == 4 && (pn.revive >> 8) == 0x1f);
         CHECK(pn.respawn == 3 && pn.share_opts == 0x77);
         CHECK((pn.e[0].tint & 0x0f) == COOP_TINT_BLUE && (pn.e[0].tint >> 4) == 1 && (pn.e[1].tint & 0x0f) == COOP_TINT_RED && (pn.e[1].tint >> 4) == 2);
         // ours, as it is, drops every such packet (pad != 0, tint >= COOP_TINT_COUNT); after the translation it is taken
@@ -290,37 +291,40 @@ static void test_names(void) {
         // the PC's limits: enemy_hp <= 401, revive <= 4, respawn <= 3, share_opts bit 7 never, options 2 bits 6..7 never, Lynel level <= 4
         PcNamePacket pn2 = pn;
         pn2.enemy_hp = 402;
-        CHECK(!pc_name_packet_ok(&pn2, 111));
+        CHECK(!pc_name_packet_ok(&pn2, COOP_VERSION_PC));
         memcpy(w, &pn2, sizeof w);
         CHECK(!pc_in(w, (int)sizeof w, 0, true));
         pn2 = pn, pn2.revive = (uint16_t)((pn.revive & 0xff00) | 5);
-        CHECK(!pc_name_packet_ok(&pn2, 111));
+        CHECK(!pc_name_packet_ok(&pn2, COOP_VERSION_PC));
         memcpy(w, &pn2, sizeof w);
         CHECK(!pc_in(w, (int)sizeof w, 0, true));
         pn2 = pn, pn2.revive = (uint16_t)((pn.revive & 0xff00) | 4), pn2.enemy_hp = 401;
-        CHECK(pc_name_packet_ok(&pn2, 111));
+        CHECK(pc_name_packet_ok(&pn2, COOP_VERSION_PC));
         memcpy(w, &pn2, sizeof w);
         CHECK(pc_in(w, (int)sizeof w, 0, true));
         pn2 = pn, pn2.respawn = 4;
-        CHECK(!pc_name_packet_ok(&pn2, 111));
+        CHECK(!pc_name_packet_ok(&pn2, COOP_VERSION_PC));
         memcpy(w, &pn2, sizeof w);
         CHECK(!pc_in(w, (int)sizeof w, 0, true));
+        // (0.6: share_opts bit 7 HOSTSAVE and options 2 bits 6..7 LIVEWORLD / LWHITS_OFF are the PC's now: taken, then cleared)
         pn2 = pn, pn2.share_opts |= 0x80;
-        CHECK(!pc_name_packet_ok(&pn2, 111));
+        CHECK(pc_name_packet_ok(&pn2, COOP_VERSION_PC));
         memcpy(w, &pn2, sizeof w);
-        CHECK(!pc_in(w, (int)sizeof w, 0, true));
-        pn2 = pn, pn2.revive = (uint16_t)((pn.revive & 0xff) | (0x40u << 8));
-        CHECK(!pc_name_packet_ok(&pn2, 111));
+        CHECK(pc_in(w, (int)sizeof w, 0, true));
+        memcpy(&got, w, sizeof got);
+        CHECK(!got.pad[0] && !got.pad[1] && !got.pad2);
+        pn2 = pn, pn2.revive = (uint16_t)((pn.revive & 0xff) | (0xc0u << 8));
+        CHECK(pc_name_packet_ok(&pn2, COOP_VERSION_PC));
         memcpy(w, &pn2, sizeof w);
-        CHECK(!pc_in(w, (int)sizeof w, 0, true));
+        CHECK(pc_in(w, (int)sizeof w, 0, true));
         pn2 = pn, pn2.revive = (uint16_t)((pn.revive & 0xff) | (0x28u << 8));  // (Lynel level 5)
-        CHECK(!pc_name_packet_ok(&pn2, 111));
+        CHECK(!pc_name_packet_ok(&pn2, COOP_VERSION_PC));
         memcpy(w, &pn2, sizeof w);
         CHECK(!pc_in(w, (int)sizeof w, 0, true));
         // every look index 0..15 is the PC's and is stripped; a colour above ours is refused after the mask, as the PC does
         for (int look = 0; look < 16; look++) {
             pn2 = pn, pn2.e[0].tint = (uint8_t)((look << 4) | COOP_TINT_GREEN);
-            CHECK(pc_name_packet_ok(&pn2, 111));
+            CHECK(pc_name_packet_ok(&pn2, COOP_VERSION_PC));
             memcpy(w, &pn2, sizeof w);
             CHECK(pc_in(w, (int)sizeof w, 0, true));
             memcpy(&got, w, sizeof got);
@@ -329,7 +333,7 @@ static void test_names(void) {
         }
         pn2 = pn, pn2.e[0].tint = 0x10 | 9;
         memcpy(w, &pn2, sizeof w);
-        CHECK(!pc_name_packet_ok(&pn2, 111) && pc_in(w, (int)sizeof w, 0, true));
+        CHECK(!pc_name_packet_ok(&pn2, COOP_VERSION_PC) && pc_in(w, (int)sizeof w, 0, true));
         memcpy(&got, w, sizeof got);
         CHECK(!coop_name_packet_ok(&got));
     }
@@ -364,11 +368,11 @@ static void test_events(void) {
     CHECK(pc_revive_ok(&rv));
     data = &rv, len = (int)sizeof rv;
     CHECK(pc_event_out(0, 0, 39, &data, &len, pad) && data == &rv && len == 16);
-    // a guest's lightning is not for a PC host; the host's is
+    // lightning: a 0.6 PC host takes a guest's too (GUESTBOLT), and the host's as before
     CoopLightning lt = {1, 1, {0, 0, 0}};
     data = &lt, len = (int)sizeof lt;
     host_mode = false;
-    CHECK(!pc_event_out(0, 0, COOP_EV_LIGHTNING, &data, &len, pad));
+    CHECK(pc_event_out(0, 0, COOP_EV_LIGHTNING, &data, &len, pad) && len == (int)sizeof lt);
     host_mode = true;
     CHECK(pc_event_out(0, 0, COOP_EV_LIGHTNING, &data, &len, pad) && len == (int)sizeof lt);
     host_mode = false;
@@ -484,9 +488,14 @@ static void test_events(void) {
         e2 = e, e2.type = 38, e2.len = 16;
         CoopEvent keep38 = e2;
         CHECK(pc_event_in(0, &e2) && !memcmp(&e2, &keep38, sizeof e2));
-        e2 = e, e2.type = 44, e2.len = 16;
-        CoopEvent keep44 = e2;
-        CHECK(pc_event_in(0, &e2) && !memcmp(&e2, &keep44, sizeof e2));
+        // (0.4 .. 0.6: 44..54 are the PC's, ignored; 55 is nobody's yet and passes unchanged)
+        for (int t = 44; t <= 54; t++) {
+            e2 = e, e2.type = (uint16_t)t, e2.len = 16;
+            CHECK(!pc_event_in(0, &e2));
+        }
+        e2 = e, e2.type = 55, e2.len = 16;
+        CoopEvent keep55 = e2;
+        CHECK(pc_event_in(0, &e2) && !memcmp(&e2, &keep55, sizeof e2));
     }
     // an ordinary event (a map mark) passes unchanged
     e2 = e, e2.type = COOP_EV_MAPMARK, e2.len = 24;
@@ -500,7 +509,7 @@ static void test_passthrough_and_voice(void) {
     pc_mode = true;
     CoopEnemyPacket ep;
     memset(&ep, 0, sizeof ep);
-    ep.magic = COOP_ENEMY_MAGIC, ep.version = 111, ep.count = 1, ep.session = 5, ep.echo = 6, ep.hour = 13.5f;
+    ep.magic = COOP_ENEMY_MAGIC, ep.version = COOP_VERSION_PC, ep.count = 1, ep.session = 5, ep.echo = 6, ep.hour = 13.5f;
     ep.e[0].hash = 0xBEEF, ep.e[0].damage = 5, ep.e[0].flags = COOP_ENEMY_POS | COOP_ENEMY_LOADED, ep.e[0].rot[3] = 1;
     unsigned char w[sizeof ep];
     memcpy(w, &ep, sizeof w);
@@ -509,7 +518,7 @@ static void test_passthrough_and_voice(void) {
     CHECK(pc_out(&ep, (int)sizeof ep, scratch) == &ep);
     CoopObjPacket op;
     memset(&op, 0, sizeof op);
-    op.magic = COOP_OBJ_MAGIC, op.version = 111;
+    op.magic = COOP_OBJ_MAGIC, op.version = COOP_VERSION_PC;
     CHECK(pc_out(&op, (int)sizeof op, scratch) == &op);
     // SWCS: 192 B, a size no other kind has; handle_datagram drops it silently (no state, no counters)
     CHECK(sizeof(PcVoicePacket) != sizeof(CoopObjPacket) && sizeof(PcVoicePacket) != sizeof(CoopEventPacket) &&
@@ -520,7 +529,7 @@ static void test_passthrough_and_voice(void) {
           sizeof(PcVoicePacket) != sizeof(CoopBeacon));
     PcVoicePacket v;
     memset(&v, 0, sizeof v);
-    v.magic = 0x53435753u, v.version = 111, v.len = 20, v.seq = 1, v.session = 7, v.echo = 8;
+    v.magic = 0x53435753u, v.version = COOP_VERSION_PC, v.len = 20, v.seq = 1, v.session = 7, v.echo = 8;
     memset(v.data, 0x5a, v.len);
     struct sockaddr_in from = {0};
     from.sin_family = AF_INET, from.sin_port = htons(47000);
@@ -560,7 +569,7 @@ static void test_wire_bytes(void) {
         if (!pc) {
             CHECK(!memcmp(&got, &p, sizeof p) && got.version == 103);  // (byte for byte what it was)
         } else {
-            CHECK(got.version == 111 && n == 1464 + 8);  // (the unpacked 1472-byte datagram)
+            CHECK(got.version == COOP_VERSION_PC && n == 1464 + 8);  // (the unpacked 1472-byte datagram)
             PcHeldItem h;
             memcpy(&h, &got.held[0], sizeof h);
             CHECK(t_pc_held_ok(&h) && !strcmp(h.name, "Item_Fruit_A"));
@@ -573,7 +582,7 @@ static void test_wire_bytes(void) {
         CoopNamePacket gn;
         memcpy(&gn, w, sizeof gn);
         if (!pc) CHECK(!memcmp(&gn, &nm, sizeof nm) && coop_name_packet_ok(&gn));
-        else CHECK(gn.version == 111 && gn.pad2 == (1u | (1u << 16)) && !gn.pad[0] && !gn.pad[1]);
+        else CHECK(gn.version == COOP_VERSION_PC && gn.pad2 == (1u | (1u << 16)) && !gn.pad[0] && !gn.pad[1]);
         host_mode = false;
     }
     coop_close(a), coop_close(b);
@@ -646,7 +655,7 @@ static void test_host_settings(void) {
     CoopNamePacket n = our_names(true);
     PcNamePacket pn;
     memcpy(&pn, &n, sizeof pn);
-    pn.version = 111, pn.enemy_hp = 51, pn.revive = 3;  // (value + 1: +50 %, shared fate 2)
+    pn.version = COOP_VERSION_PC, pn.enemy_hp = 51, pn.revive = 3;  // (value + 1: +50 %, shared fate 2)
     unsigned char w[2048];
     memcpy(w, &pn, sizeof pn);
     CHECK(pc_in(w, (int)sizeof pn, 0, true));
@@ -656,7 +665,7 @@ static void test_host_settings(void) {
     memcpy(&got, w, sizeof got);
     CHECK(got.pad2 == 0 && !got.pad[0] && !got.pad[1]);  // (still not applied to our packet)
     pn.enemy_hp = 11, pn.revive = (uint16_t)(4 | (0x0b << 8)), pn.respawn = 2, pn.share_opts = 0x03;  // (0.3.5: the solo window = 3; options 2 known, story off; respawn at the save; shared progression)
-    CHECK(pc_name_packet_ok(&pn, 111));
+    CHECK(pc_name_packet_ok(&pn, COOP_VERSION_PC));
     memcpy(w, &pn, sizeof pn);
     CHECK(pc_in(w, (int)sizeof pn, 0, true));
     coop_net_pc_host_settings(&hp, &rv);
@@ -682,8 +691,8 @@ static void test_version_order(void) {
     pc_mode = true;
     CoopNamePacket n = our_names(true);
     unsigned char w[2048];
-    for (int v = 99; v <= 112; v++) {
-        if (v == 111) continue;
+    for (int v = 99; v <= 127; v++) {
+        if (v == COOP_VERSION_PC) continue;
         PcNamePacket pn;
         memcpy(&pn, &n, sizeof pn);
         pn.version = (uint16_t)v, pn.enemy_hp = 51, pn.revive = 2;
@@ -735,15 +744,15 @@ static void test_mixed_events(void) {
     accept_pc = true;
     struct sockaddr_in from = {.sin_family = AF_INET};
     CHECK(dialect_allowed(103, COOP_MAGIC, sizeof(CoopPacket), &from, -1));
-    CHECK(dialect_allowed(111, COOP_MAGIC, sizeof(CoopPacket), &from, -1));
-    CHECK(!dialect_allowed(111, COOP_NAME_MAGIC, sizeof(CoopNamePacket), &from, -1));
+    CHECK(dialect_allowed(COOP_VERSION_PC, COOP_MAGIC, sizeof(CoopPacket), &from, -1));
+    CHECK(!dialect_allowed(COOP_VERSION_PC, COOP_NAME_MAGIC, sizeof(CoopNamePacket), &from, -1));
     CHECK(!dialect_allowed(101, COOP_MAGIC, sizeof(CoopPacket), &from, -1));
     CHECK(!dialect_allowed(102, COOP_MAGIC, sizeof(CoopPacket), &from, -1));
-    CHECK(!dialect_allowed(111, COOP_MAGIC, sizeof(CoopPacket), &from, 1));
+    CHECK(!dialect_allowed(COOP_VERSION_PC, COOP_MAGIC, sizeof(CoopPacket), &from, 1));
     CHECK(!dialect_allowed(103, COOP_MAGIC, sizeof(CoopPacket), &from, 2));
-    CHECK(dialect_allowed(111, COOP_NAME_MAGIC, sizeof(CoopNamePacket), &from, 2));
+    CHECK(dialect_allowed(COOP_VERSION_PC, COOP_NAME_MAGIC, sizeof(CoopNamePacket), &from, 2));
     accept_pc = false;
-    CHECK(!dialect_allowed(111, COOP_MAGIC, sizeof(CoopPacket), &from, -1));
+    CHECK(!dialect_allowed(COOP_VERSION_PC, COOP_MAGIC, sizeof(CoopPacket), &from, -1));
     memset(wl, 0, sizeof wl);
     memset(pc_arrows, 0, sizeof pc_arrows);
 
@@ -770,6 +779,78 @@ static void test_mixed_events(void) {
     host_mode = false;
 }
 
+// (2026-12-11) What Savage Wind Co-op 0.4 .. 0.6.2 (protocols 112..125) added: optional fields taken and cleared, the
+// two-part datagrams joined
+static void test_v125(void) {
+    pc_mode = true, host_mode = false;
+    CoopPcSeen n0, n1;
+    coop_net_pc_seen(&n0);
+    // a state packet with BOLTWARN (aim_flags 8): taken, the bit cleared
+    CoopPacket pcp;
+    memset(&pcp, 0, sizeof pcp);
+    pcp.magic = COOP_MAGIC, pcp.version = COOP_VERSION_PC, pcp.session = 9, pcp.area = 1, pcp.flags = COOP_FLAG_IN_WORLD;
+    pcp.aim_flags = COOP_AIM_ON | 8;
+    unsigned char w[sizeof(CoopPacket)];
+    memcpy(w, &pcp, sizeof w);
+    CHECK(pc_in(w, (int)sizeof w, 0, true));
+    CoopPacket got;
+    memcpy(&got, w, sizeof got);
+    got.version = COOP_VERSION_OWN;
+    CHECK(got.aim_flags == COOP_AIM_ON && packet_valid(&got));
+    // a blue fire (112): the flag cleared; another flag bit: refused, as the PC does
+    CoopEvent e;
+    memset(&e, 0, sizeof e);
+    e.id = 1, e.type = COOP_EV_FIRE, e.len = sizeof(CoopFire);
+    CoopFire f = {0, 7, {1, 2, 3}, 1, 1, {0, 0}};
+    memcpy(e.data, &f, sizeof f);
+    CHECK(pc_event_in(0, &e));
+    CoopFire fo;
+    memcpy(&fo, e.data, sizeof fo);
+    CHECK(fo.flags == 0 && fo.on == 1 && coop_fire_ok(&fo));
+    f.flags = 2;
+    memcpy(e.data, &f, sizeof f);
+    CHECK(!pc_event_in(0, &e));
+    // drops (124): TREE alone is an ordinary item here; LIVE (still on its tree) is ignored
+    PeerDrop pd;
+    memset(&pd, 0, sizeof pd);
+    pd.id = 0x80000005u, pd.area = 1, pd.pos[1] = 2, pd.life = -1, pd.flags = 4;
+    snprintf(pd.name, sizeof pd.name, "Item_Fruit_A");
+    memset(&e, 0, sizeof e);
+    e.id = 2, e.type = COOP_EV_DROP, e.len = 112;
+    memcpy(e.data, &pd, sizeof pd);
+    CHECK(pc_event_in(0, &e) && e.len == sizeof(CoopDrop));
+    CoopDrop od;
+    memcpy(&od, e.data, sizeof od);
+    CHECK(od.flags == 0 && coop_drop_ok(&od));
+    pd.flags = 4 | 8;
+    memcpy(e.data, &pd, sizeof pd);
+    e.len = 112;
+    CHECK(!pc_event_in(0, &e));
+    coop_net_pc_seen(&n1);
+    CHECK(n1.boltwarn == n0.boltwarn + 1 && n1.blue_fire == n0.blue_fire + 1 && n1.tree_drops == n0.tree_drops + 2);
+    // "SWCK": a datagram in two halves is joined; a bad header or another version is swallowed / left alone
+    unsigned char big[1300], c0[16 + 650], c1[16 + 650];
+    for (int i = 0; i < (int)sizeof big; i++) big[i] = (unsigned char)i;
+    memcpy(big, "XXXX", 4);  // (no kind of ours: handled, then dropped)
+    PcFragHdr h = {PC_FRAG_MAGIC, COOP_VERSION_PC, 0, 2, 0, 77, sizeof big, 650};
+    memcpy(c0, &h, 16), memcpy(c0 + 16, big, 650);
+    h.part_idx = 1;
+    memcpy(c1, &h, 16), memcpy(c1 + 16, big + 650, 650);
+    struct sockaddr_in from;
+    memset(&from, 0, sizeof from);
+    from.sin_family = AF_INET, from.sin_addr.s_addr = htonl(0x0a000002), from.sin_port = htons(47000);
+    uint32_t j0 = pc_frag_joined;
+    CHECK(pc_chunk_in(c1, sizeof c1, from) && pc_frag_joined == j0);
+    CHECK(pc_chunk_in(c0, sizeof c0, from) && pc_frag_joined == j0 + 1);
+    h.part_idx = 0, h.chunk_len = 649;  // (a half of the wrong length: swallowed, nothing joined)
+    memcpy(c0, &h, 16);
+    CHECK(pc_chunk_in(c0, sizeof c0, from) && pc_frag_joined == j0 + 1);
+    h.version = 111, h.chunk_len = 650;
+    memcpy(c0, &h, 16);
+    CHECK(!pc_chunk_in(c0, sizeof c0, from));
+    pc_mode = false;
+}
+
 int main(void) {
     test_version();
     test_held();
@@ -784,6 +865,7 @@ int main(void) {
     test_version_order();
     test_struct_sizes();
     test_mixed_events();
+    test_v125();
     printf("%d checks, %d failed\n", checks, fails);
     printf(fails ? "FAIL\n" : "PASS\n");
     return fails ? 1 : 0;
