@@ -243,8 +243,8 @@ and weather, blood moon, horses, runes, arrows, fire and grass, townspeople, the
 mazes and lightning.
 
 **With a PC:** up to four players on the same Wi-Fi, using game version 1.9.0 on every device. On PC, use
-[Savage Wind](https://github.com/Revivedx/SavageWindRecomp) 0.7.0-beta.1 with
-[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.3.5 (0.3.0 and 0.3.4 no longer connect).
+[Savage Wind](https://github.com/Revivedx/SavageWindRecomp) 0.7.1-beta.1 with
+[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.6.2 (0.6.0 and 0.6.1 also connect; 0.5.8.2 and older no longer do).
 
 1. **Phone hosts:** load a save, go to **Settings > Multiplayer > Create room**, then enter the displayed address and
    room code in the PC's Co-op menu. Leave the field blank to generate a code. Phones can join from the room list or

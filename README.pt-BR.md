@@ -253,8 +253,8 @@ clima, lua de sangue, cavalos, runas, flechas, fogo e grama, NPCs, as Feras Divi
 giroscópio e raios.
 
 **Com um PC:** até quatro jogadores no mesmo Wi-Fi com a versão 1.9.0 do jogo em todos os aparelhos.
-No PC, use [Savage Wind](https://github.com/Revivedx/SavageWindRecomp) 0.7.0-beta.1 com
-[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.3.5 (a 0.3.0 e a 0.3.4 não conectam mais).
+No PC, use [Savage Wind](https://github.com/Revivedx/SavageWindRecomp) 0.7.1-beta.1 com
+[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.6.2 (a 0.6.0 e a 0.6.1 também conectam; a 0.5.8.2 e as anteriores não conectam mais).
 
 1. **Celular hospeda:** carregue um save, abra **Configurações > Multijogador > Criar sala** e use o endereço e o código
    exibidos para entrar pelo menu Co-op do PC. Se deixar o campo vazio, o app gera um código. Celulares entram pela
