@@ -929,6 +929,8 @@ int main(int argc, char **argv) {
     }
     setenv("SAVAGEWIND_COOP_CODE", code, 1);
     mixed_fixture = getenv("COOP_BOT_MIXED_FIXTURE") != NULL;
+    // (ENEMYHP) COOP_BOT_ENEMYHP=N: as a host, N % more enemy life per extra player in its name packets (the phone guests apply it)
+    if (getenv("COOP_BOT_ENEMYHP")) coop_net_set_enemy_hp(atoi(getenv("COOP_BOT_ENEMYHP")));
     if (pc_bot) setenv("SAVAGEWIND_COOP_PC", "1", 1), setenv("SAVAGEWIND_COOP_PC_QUIRKS", "1", 1);
     setenv("SAVAGEWIND_COOP_NAME", name, 1);
     if (room) setenv("SAVAGEWIND_COOP_ROOM", room, 1);

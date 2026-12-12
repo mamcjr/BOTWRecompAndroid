@@ -148,7 +148,7 @@ static CoopNamePacket our_names(bool host) {
 
 static void test_version(void) {
     pc_mode = false;
-    CHECK(COOP_VERSION_OWN == 103);
+    CHECK(COOP_VERSION_OWN == 104);
     pc_mode = true;
     CHECK(COOP_VERSION_PC == 125);
     pc_mode = false;
@@ -262,6 +262,29 @@ static void test_names(void) {
         CHECK(!pn.respawn && !pn.share_opts);
         CHECK(pn.e[0].tint == COOP_TINT_BLUE && !strcmp(pn.e[0].name, n.e[0].name));
     }
+    // (ENEMYHP) a host's enemy life setting reaches the PC in the field its 0.6 build reads (+75 %: 76); a guest's never
+    coop_net_set_enemy_hp(75);
+    for (int host = 0; host < 2; host++) {
+        host_mode = host;
+        CoopNamePacket n = our_names(host);
+        const CoopNamePacket *o = pc_out(&n, (int)sizeof n, scratch);
+        PcNamePacket pn;
+        memcpy(&pn, o, sizeof pn);
+        pn.version = COOP_VERSION_PC;
+        CHECK(pc_name_packet_ok(&pn, COOP_VERSION_PC));
+        CHECK(host ? pn.enemy_hp == 76 && pn.revive == 1 : !pn.enemy_hp && !pn.revive);
+    }
+    coop_net_set_enemy_hp(COOP_ENEMY_HP_MAX + 50);  // (clamped to what the PC accepts)
+    {
+        host_mode = true;
+        CoopNamePacket n = our_names(true);
+        const CoopNamePacket *o = pc_out(&n, (int)sizeof n, scratch);
+        PcNamePacket pn;
+        memcpy(&pn, o, sizeof pn);
+        pn.version = COOP_VERSION_PC;
+        CHECK(pn.enemy_hp == COOP_ENEMY_HP_MAX + 1 && pc_name_packet_ok(&pn, COOP_VERSION_PC));
+    }
+    coop_net_set_enemy_hp(0);
     // quirks: a real PC's settings (0.3.5: respawn, share options, options 2, the solo window) and look indexes in the high nibble
     pc_quirks = true, host_mode = true;
     {
@@ -286,7 +309,7 @@ static void test_names(void) {
         CoopNamePacket got;
         memcpy(&got, w, sizeof got);
         got.version = COOP_VERSION_OWN;
-        CHECK(coop_name_packet_ok(&got) && got.pad2 == 0 && !got.pad[0] && !got.pad[1] && got.e[0].tint == COOP_TINT_BLUE && got.e[1].tint == COOP_TINT_RED);
+        CHECK(coop_name_packet_ok(&got) && got.pad2 == pn.enemy_hp && !got.pad[0] && !got.pad[1] && got.e[0].tint == COOP_TINT_BLUE && got.e[1].tint == COOP_TINT_RED);
         CHECK(after.looks == before.looks + 2 && after.settings == before.settings + 1);
         // the PC's limits: enemy_hp <= 401, revive <= 4, respawn <= 3, share_opts bit 7 never, options 2 bits 6..7 never, Lynel level <= 4
         PcNamePacket pn2 = pn;
@@ -312,7 +335,7 @@ static void test_names(void) {
         memcpy(w, &pn2, sizeof w);
         CHECK(pc_in(w, (int)sizeof w, 0, true));
         memcpy(&got, w, sizeof got);
-        CHECK(!got.pad[0] && !got.pad[1] && !got.pad2);
+        CHECK(!got.pad[0] && !got.pad[1] && got.pad2 == pn.enemy_hp);  // (only the enemy life is kept)
         pn2 = pn, pn2.revive = (uint16_t)((pn.revive & 0xff) | (0xc0u << 8));
         CHECK(pc_name_packet_ok(&pn2, COOP_VERSION_PC));
         memcpy(w, &pn2, sizeof w);
@@ -567,7 +590,7 @@ static void test_wire_bytes(void) {
         CoopPacket got;
         memcpy(&got, w, sizeof got);
         if (!pc) {
-            CHECK(!memcmp(&got, &p, sizeof p) && got.version == 103);  // (byte for byte what it was)
+            CHECK(!memcmp(&got, &p, sizeof p) && got.version == COOP_VERSION_OWN);  // (byte for byte what it was)
         } else {
             CHECK(got.version == COOP_VERSION_PC && n == 1464 + 8);  // (the unpacked 1472-byte datagram)
             PcHeldItem h;
@@ -646,6 +669,77 @@ static void test_arrows(void) {
     }
     pc_mode = false;
 }
+// (ENEMYHP, protocol 104) our own name packet: pad2 low 16 bits = the host's enemy life percent + 1; a guest takes it from
+// its host only; anything above COOP_ENEMY_HP_MAX + 1 or in the high 16 bits is refused
+static void test_enemy_hp_native(void) {
+    pc_mode = false;
+    CoopNamePacket n = our_names(true);
+    CHECK(coop_name_packet_ok(&n));
+    n.pad2 = 51;
+    CHECK(coop_name_packet_ok(&n));
+    n.pad2 = COOP_ENEMY_HP_MAX + 1;
+    CHECK(coop_name_packet_ok(&n));
+    n.pad2 = COOP_ENEMY_HP_MAX + 2;
+    CHECK(!coop_name_packet_ok(&n));
+    n.pad2 = 51u | (4u << 16);  // (the host's player count for it: 1..COOP_MAX_PLAYERS in bits 16..23)
+    CHECK(coop_name_packet_ok(&n));
+    n.pad2 = 51u | ((unsigned)(COOP_MAX_PLAYERS + 1) << 16);
+    CHECK(!coop_name_packet_ok(&n));
+    n.pad2 = 51u | (1u << 24);
+    CHECK(!coop_name_packet_ok(&n));
+    // a guest: running, its host's name packet sets the one in force
+    bool was_running = running, was_peer = have_peer;
+    struct sockaddr_in was_addr = peer;
+    uint64_t was_session = peer_session, was_local = local_session;
+    running = true, host_mode = false, have_peer = true;
+    memset(&peer, 0, sizeof peer);
+    peer.sin_family = AF_INET, peer.sin_port = htons(47000), peer.sin_addr.s_addr = htonl(0x7f000001);
+    peer_session = 5, local_session = 9;
+    host_enemy_hp = -1;
+    coop_net_set_enemy_hp(25);
+    CHECK(coop_net_enemy_hp() == -1);  // (not heard yet: ours does not count)
+    n = our_names(true);
+    n.echo = local_session, n.pad2 = 51;
+    uint32_t serial0 = coop_net_room_serial();
+    take_names(&n, &peer);
+    CHECK(coop_net_enemy_hp() == 50 && coop_net_enemy_hp_players() == 0);  // (no count said: the guest counts itself)
+    n.pad2 = 51u | (3u << 16);
+    take_names(&n, &peer);
+    CHECK(coop_net_enemy_hp() == 50 && coop_net_enemy_hp_players() == 3);
+    n.pad2 = 51u;  // (a packet without it keeps the count heard)
+    take_names(&n, &peer);
+    CHECK(coop_net_enemy_hp_players() == 3 && coop_net_room_serial() == serial0);
+    n.pad2 = 0;  // (an older host's packet says nothing: kept)
+    take_names(&n, &peer);
+    CHECK(coop_net_enemy_hp() == 50);
+    n.pad2 = 1;  // (the host turned it off)
+    take_names(&n, &peer);
+    CHECK(coop_net_enemy_hp() == 0);
+    struct sockaddr_in other = peer;
+    other.sin_port = htons(47001);
+    n.pad2 = 101;  // (not from our host: ignored)
+    take_names(&n, &other);
+    CHECK(coop_net_enemy_hp() == 0);
+    // a host: ours, sent in its name packets with its count
+    host_mode = true;
+    CHECK(coop_net_enemy_hp() == 25 && coop_net_enemy_hp_players() == 0);
+    coop_net_set_enemy_hp_players(3);
+    {
+        uint64_t scratch[(MAX_DATAGRAM + 7) / 8];
+        pc_mode = true;  // (to a PC: only its enemy_hp, the count bits are its revive field: 1 = off)
+        CoopNamePacket h = our_names(true);
+        h.pad2 = (uint32_t)(local_enemy_hp + 1) | (local_ehp_players << 16);
+        const CoopNamePacket *o = pc_out(&h, (int)sizeof h, scratch);
+        PcNamePacket pn;
+        memcpy(&pn, o, sizeof pn);
+        CHECK(pn.enemy_hp == 26 && pn.revive == 1);
+        pc_mode = false;
+    }
+    coop_net_set_enemy_hp_players(1), host_ehp_players = 0;
+    running = was_running, have_peer = was_peer, peer = was_addr, peer_session = was_session, local_session = was_local;
+    host_enemy_hp = -1, host_mode = false;
+    coop_net_set_enemy_hp(0);
+}
 static void test_host_settings(void) {
     pc_mode = true, host_mode = false;
     int hp, rv;
@@ -663,7 +757,8 @@ static void test_host_settings(void) {
     CHECK(hp == 50 && rv == 2);
     CoopNamePacket got;
     memcpy(&got, w, sizeof got);
-    CHECK(got.pad2 == 0 && !got.pad[0] && !got.pad[1]);  // (still not applied to our packet)
+    got.version = COOP_VERSION_OWN;  // (as the receiver does after pc_in)
+    CHECK(got.pad2 == 51 && !got.pad[0] && !got.pad[1] && coop_name_packet_ok(&got));  // (the enemy life kept for take_names)
     pn.enemy_hp = 11, pn.revive = (uint16_t)(4 | (0x0b << 8)), pn.respawn = 2, pn.share_opts = 0x03;  // (0.3.5: the solo window = 3; options 2 known, story off; respawn at the save; shared progression)
     CHECK(pc_name_packet_ok(&pn, COOP_VERSION_PC));
     memcpy(w, &pn, sizeof pn);
@@ -671,7 +766,12 @@ static void test_host_settings(void) {
     coop_net_pc_host_settings(&hp, &rv);
     CHECK(hp == 10 && rv == 3);
     memcpy(&got, w, sizeof got);
-    CHECK(got.pad2 == 0 && !got.pad[0] && !got.pad[1]);
+    got.version = COOP_VERSION_OWN;
+    CHECK(got.pad2 == 11 && !got.pad[0] && !got.pad[1] && coop_name_packet_ok(&got));
+    memcpy(w, &pn, sizeof pn);  // (not from our host: nothing kept)
+    CHECK(pc_in(w, (int)sizeof pn, 0, false));
+    memcpy(&got, w, sizeof got);
+    CHECK(got.pad2 == 0);
     pn.respawn = 0, pn.share_opts = 0;
     pn.enemy_hp = 1, pn.revive = 1, pn.respawn = pn.share_opts = 0;  // (a default PC host: 0 %, off)
     memcpy(w, &pn, sizeof pn);
@@ -743,7 +843,7 @@ static void test_mixed_events(void) {
     conn[2].pc = conn[3].pc = true;
     accept_pc = true;
     struct sockaddr_in from = {.sin_family = AF_INET};
-    CHECK(dialect_allowed(103, COOP_MAGIC, sizeof(CoopPacket), &from, -1));
+    CHECK(dialect_allowed(COOP_VERSION_OWN, COOP_MAGIC, sizeof(CoopPacket), &from, -1));
     CHECK(dialect_allowed(COOP_VERSION_PC, COOP_MAGIC, sizeof(CoopPacket), &from, -1));
     CHECK(!dialect_allowed(COOP_VERSION_PC, COOP_NAME_MAGIC, sizeof(CoopNamePacket), &from, -1));
     CHECK(!dialect_allowed(101, COOP_MAGIC, sizeof(CoopPacket), &from, -1));
@@ -862,6 +962,7 @@ int main(void) {
     test_rules();
     test_arrows();
     test_host_settings();
+    test_enemy_hp_native();
     test_version_order();
     test_struct_sizes();
     test_mixed_events();

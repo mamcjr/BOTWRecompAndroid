@@ -64,5 +64,5 @@ HP=$!
 sleep 2
 "$BOT" 127.0.0.1:$PORT -c $CODE -n Phone -t 6 >/tmp/pc3_phone.log 2>&1
 kill $HP 2>/dev/null; wait 2>/dev/null
-has /tmp/pc3_phone.log "we are player -1" && ! has /tmp/pc3_phone.log "we are player 1" && check "without PC mode the phone does not hear a PC (protocol 125 != 103)" ok || check "without PC mode the phone does not hear a PC" no
+has /tmp/pc3_phone.log "we are player -1" && ! has /tmp/pc3_phone.log "we are player 1" && check "without PC mode the phone does not hear a PC (protocol 125 != 104)" ok || check "without PC mode the phone does not hear a PC" no
 exit $fail
