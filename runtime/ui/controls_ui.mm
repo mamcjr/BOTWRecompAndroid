@@ -76,7 +76,7 @@ static void controller_search_draw(void) {
     opt_group_end();
 }
 
-// No controller: the on-screen controls' layout instead of bindings (Android has no keyboard to bind, as a rule)
+// No controller: the on-screen controls' layout instead of the controller's bindings (the keyboard's: key_rows_draw)
 static void touch_layout_draw(void) {
     opt_section("Touch layout");
     bool can = touch_edit_available();
@@ -152,11 +152,82 @@ static void touch_layout_draw(void) {
 }
 #endif
 
+// The last capture's outcome, once it's done (and larecomp.ini kept current): "" when there's nothing to say
+static const char *capture_message(int fam) {
+    static int seen_serial = -1;
+    static char msg[200];
+    int rdev, rslot, rother, serial;
+    int kind = bind_last_result(&rdev, &rslot, &rother, &serial);
+    if (seen_serial < 0) seen_serial = serial;
+    if (serial != seen_serial) {
+        seen_serial = serial;
+        const char *now = rslot < 0 ? "" : rdev == BIND_DEV_PAD ? bind_pad_label(g_bind_pad[rslot], fam) : bind_key_label(g_bind_key[rslot]);
+        if (kind == 5) snprintf(msg, sizeof msg, tr("%s bindings reset to the defaults."), tr(rdev == BIND_DEV_PAD ? "Controller" : "Keyboard"));
+        else if (kind == 1) snprintf(msg, sizeof msg, tr("%s is now %s."), bind_input_name(rslot), now);
+        else if (kind == 2)
+            snprintf(msg, sizeof msg, tr("%s is now %s; %s moved to %s (swapped)."), bind_input_name(rslot), now,
+                     bind_input_name(rother), rdev == BIND_DEV_PAD ? bind_pad_label(g_bind_pad[rother], fam) : bind_key_label(g_bind_key[rother]));
+        else if (kind == 3) snprintf(msg, sizeof msg, tr("Cancelled: %s unchanged."), bind_input_name(rslot));
+        else if (kind == 4) snprintf(msg, sizeof msg, tr("Nothing pressed: %s unchanged."), bind_input_name(rslot));
+        if (kind == 1 || kind == 2 || kind == 5) settings_save();
+    }
+    return msg;
+}
+
+// in the order a player thinks of them: face buttons, shoulders, Plus / Minus, d-pad, sticks
+static const int order[] = {BIND_A, BIND_B, BIND_X, BIND_Y, BIND_L, BIND_R, BIND_ZL, BIND_ZR, BIND_PLUS,
+                            BIND_MINUS, BIND_UP, BIND_DOWN, BIND_LEFT, BIND_RIGHT, BIND_LSTICK, BIND_RSTICK,
+                            BIND_LS_UP, BIND_LS_DOWN, BIND_LS_LEFT, BIND_LS_RIGHT, BIND_RS_UP, BIND_RS_DOWN,
+                            BIND_RS_LEFT, BIND_RS_RIGHT};
+
+#ifdef __ANDROID__
+// No gamepad (#675, from angel1205200422-collab's patch): a controller paired in keyboard mode shows up as a keyboard
+// ("GamepadPlus V3 Keyboard"), not a gamepad - its buttons send keys, which the game reads through the keyboard's
+// bindings. Hidden until asked for: most players here have only the touch controls.
+static void key_rows_draw(void) {
+    int fam = bind_label_family();
+    int cd, cs, ms;
+    bool capturing = bind_capture_active(&cd, &cs, &ms);
+    const char *msg = capture_message(fam);
+    static bool open;
+    opt_section("Keyboard bindings (for controllers in keyboard mode)");
+    if (opt_action("Keyboard", open ? "Hide" : "Show",
+                   "Some controllers pair with the phone as a keyboard (Search for controller then names a keyboard): "
+                   "their buttons send keys. Bind those keys to the game's buttons and stick directions here.", false)) {
+        open = !open;
+        if (capturing) bind_capture_cancel();
+    }
+    if (open) {
+        if (msg[0]) ui::notice(msg);
+        for (int slot : order) {
+            char val[96];
+            bool waiting = cd == BIND_DEV_KEY && cs == slot;
+            if (waiting) snprintf(val, sizeof val, tr("Press %s...  %d"), tr("a key"), (ms + 999) / 1000);
+            else snprintf(val, sizeof val, "%s%s", bind_key_label(g_bind_key[slot]), bind_is_default_slot(BIND_DEV_KEY, slot) ? "" : " *");
+            if (opt_action(bind_input_name(slot), val, NULL, false)) {
+                if (waiting) bind_capture_cancel();
+                else bind_capture_begin(BIND_DEV_KEY, slot);
+            }
+        }
+        if (bind_is_default(BIND_DEV_KEY)) opt_disable_next();
+        if (opt_button("Reset keyboard to defaults", NULL, "Reset")) {
+            bind_capture_cancel();
+            bind_reset(BIND_DEV_KEY);
+        }
+    }
+    opt_group_end();
+}
+#endif
+
 extern "C" void controls_bindings_draw(float scale) {
     (void)scale;
 #ifdef __ANDROID__
     controller_search_draw();
-    if (!input_pad_present()) { touch_layout_draw(); return; }
+    if (!input_pad_present()) {
+        touch_layout_draw();
+        key_rows_draw();
+        return;
+    }
     const bool keys = false;  // (bindings: the controller's only)
 #else
     const bool keys = true;
@@ -177,24 +248,7 @@ extern "C" void controls_bindings_draw(float scale) {
 
     int cd, cs, ms;
     bind_capture_active(&cd, &cs, &ms);
-    // a finished capture: say what happened, keep larecomp.ini current
-    static int seen_serial = -1;
-    static char msg[200];
-    int rdev, rslot, rother, serial;
-    int kind = bind_last_result(&rdev, &rslot, &rother, &serial);
-    if (seen_serial < 0) seen_serial = serial;
-    if (serial != seen_serial) {
-        seen_serial = serial;
-        const char *now = rslot < 0 ? "" : rdev == BIND_DEV_PAD ? bind_pad_label(g_bind_pad[rslot], fam) : bind_key_label(g_bind_key[rslot]);
-        if (kind == 5) snprintf(msg, sizeof msg, tr("%s bindings reset to the defaults."), tr(rdev == BIND_DEV_PAD ? "Controller" : "Keyboard"));
-        else if (kind == 1) snprintf(msg, sizeof msg, tr("%s is now %s."), bind_input_name(rslot), now);
-        else if (kind == 2)
-            snprintf(msg, sizeof msg, tr("%s is now %s; %s moved to %s (swapped)."), bind_input_name(rslot), now,
-                     bind_input_name(rother), rdev == BIND_DEV_PAD ? bind_pad_label(g_bind_pad[rother], fam) : bind_key_label(g_bind_key[rother]));
-        else if (kind == 3) snprintf(msg, sizeof msg, tr("Cancelled: %s unchanged."), bind_input_name(rslot));
-        else if (kind == 4) snprintf(msg, sizeof msg, tr("Nothing pressed: %s unchanged."), bind_input_name(rslot));
-        if (kind == 1 || kind == 2 || kind == 5) settings_save();
-    }
+    const char *msg = capture_message(fam);
     {   // the sticks' dead zone (hle/input.c): for worn sticks that drift
         int dz = (int)roundf(g_settings.stick_deadzone * 100);
         if (opt_int("Stick dead zone", &dz, 0, 40, 1, 0, "%d%%",
@@ -209,11 +263,6 @@ extern "C" void controls_bindings_draw(float scale) {
                     "at this much of its travel instead of at nothing. Off: the stick reads as it is. Not used by the touch stick.", "Off"))
             g_settings.stick_anti_deadzone = adz / 100.0f;
     }
-    // in the order a player thinks of them: face buttons, shoulders, Plus / Minus, d-pad, sticks
-    static const int order[] = {BIND_A, BIND_B, BIND_X, BIND_Y, BIND_L, BIND_R, BIND_ZL, BIND_ZR, BIND_PLUS,
-                                BIND_MINUS, BIND_UP, BIND_DOWN, BIND_LEFT, BIND_RIGHT, BIND_LSTICK, BIND_RSTICK,
-                                BIND_LS_UP, BIND_LS_DOWN, BIND_LS_LEFT, BIND_LS_RIGHT, BIND_RS_UP, BIND_RS_DOWN,
-                                BIND_RS_LEFT, BIND_RS_RIGHT};
     if (!keys) {  // (a row each: the Switch input, the button bound to it; a tap waits for the new button)
         opt_group_end();
         if (msg[0]) ui::notice(msg);
@@ -267,7 +316,7 @@ extern "C" void controls_bindings_draw(float scale) {
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::BeginDisabled(bind_is_default(BIND_DEV_KEY));
-    if (ImGui::Button("Reset keyboard to defaults")) { bind_capture_cancel(); bind_reset(BIND_DEV_KEY); }
+    if (ImGui::Button(tr("Reset keyboard to defaults"))) { bind_capture_cancel(); bind_reset(BIND_DEV_KEY); }
     ImGui::EndDisabled();
     ImGui::PushTextWrapPos(0);
     ImGui::TextDisabled("Bindings apply to the game only. Menus keep the fixed layout (right face button / Enter "
