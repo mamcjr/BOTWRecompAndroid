@@ -2133,15 +2133,25 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         return null;
     }
 
-    // the folder holding romfs/ or exefs/ (code mods: runtime/codemods.h): dir itself or one below it (3 levels at most)
+    // the folder holding romfs/ or exefs/ (code mods: runtime/codemods.h): dir itself or one below it (6 levels at most:
+    // a zip with both versions, "Mod/Switch/atmosphere/contents/01007EF00011E000/romfs" next to "Mod/WiiU/content", is
+    // the Switch one - #724; at 3 levels only the Wii U's content/ was found). The Wii U's game files (content/, aoc/)
+    // aren't searched, and 400 folders at most are looked into (a big folder picked by mistake).
     private Doc modFolder(Uri tree, Doc dir, int depth) {
+        return modFolder(tree, dir, depth, new int[] {400});
+    }
+
+    private Doc modFolder(Uri tree, Doc dir, int depth, int[] left) {
+        if (--left[0] < 0) return null;
         List<Doc> kids = children(tree, dir.id);
         Doc r = named(kids, "romfs"), x = named(kids, "exefs");
         if ((r != null && r.dir) || (x != null && x.dir)) return dir;
-        if (depth >= 3) return null;
+        if (depth >= 5) return null;
         for (Doc k : kids) {
-            if (!k.dir) continue;
-            Doc f = modFolder(tree, k, depth + 1);
+            if (!k.dir || k.name == null) continue;
+            String n = k.name.toLowerCase(java.util.Locale.ROOT);
+            if (n.equals("content") || n.equals("aoc")) continue;
+            Doc f = modFolder(tree, k, depth + 1, left);
             if (f != null) return f;
         }
         return null;
