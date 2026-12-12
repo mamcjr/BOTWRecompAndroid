@@ -1602,14 +1602,26 @@ static void finish_active_job(pthread_mutex_t *lock, Job **head, int *active) {
     }
 }
 
+#ifdef __ANDROID__
+extern int vk_wd_job_slot(const char *name);
+extern void vk_wd_job_begin(int s, void *fn);
+extern void vk_wd_job_end(int s);
+#endif
 static void *worker(void *a) {
     (void)a;
 #ifdef __ANDROID__
     vk_fp_thread("vk-compile");  // (made from a game thread: its FPCR - device.c vk_fp_host)
+    int wd_slot = vk_wd_job_slot("vk-compile");  // (watchdog.c: a job over 10 s is logged)
 #endif
     for (;;) {
         Job *j = mw_job_pop_active(&jobs_lock, &jobs_cond, &jobs_head, &jobs_tail, &jobs_active);
+#ifdef __ANDROID__
+        vk_wd_job_begin(wd_slot, (void *)j->fn);
+#endif
         j->fn(j->arg);
+#ifdef __ANDROID__
+        vk_wd_job_end(wd_slot);
+#endif
         free(j);
         finish_active_job(&jobs_lock, &jobs_head, &jobs_active);
     }
@@ -1637,10 +1649,17 @@ static void *translator(void *a) {
     (void)a;
 #ifdef __ANDROID__
     vk_fp_thread("vk-translate");  // (made from a game thread: its FPCR - device.c vk_fp_host)
+    int wd_slot = vk_wd_job_slot("vk-translate");  // (watchdog.c: a job over 10 s is logged)
 #endif
     for (;;) {
         Job *j = mw_job_pop_active(&tjobs_lock, &tjobs_cond, &tjobs_head, &tjobs_tail, &tjobs_active);
+#ifdef __ANDROID__
+        vk_wd_job_begin(wd_slot, (void *)j->fn);
+#endif
         j->fn(j->arg);
+#ifdef __ANDROID__
+        vk_wd_job_end(wd_slot);
+#endif
         free(j);
         finish_active_job(&tjobs_lock, &tjobs_head, &tjobs_active);
     }
@@ -1661,12 +1680,19 @@ static void *warm_lane(void *a) {
     (void)a;
 #ifdef __ANDROID__
     vk_fp_thread("vk-warm");  // (made from a game thread: its FPCR - device.c vk_fp_host)
+    int wd_slot = vk_wd_job_slot("vk-warm");  // (watchdog.c: a job over 10 s is logged)
 #endif
     pthread_setname_np(pthread_self(), "vk-warm");
     setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
     for (;;) {
         Job *j = mw_job_pop_active(&wjobs_lock, &wjobs_cond, &wjobs_head, &wjobs_tail, &wjobs_active);
+#ifdef __ANDROID__
+        vk_wd_job_begin(wd_slot, (void *)j->fn);
+#endif
         j->fn(j->arg);
+#ifdef __ANDROID__
+        vk_wd_job_end(wd_slot);
+#endif
         free(j);
         finish_active_job(&wjobs_lock, &wjobs_head, &wjobs_active);
     }
