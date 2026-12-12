@@ -452,6 +452,21 @@ void rt_vfr_update(uint64_t vfr) {
             iv = 2, slow = 1.0f, tried_at = now, at3_since = 0;
         }
     }
+    {   // (2026-12-12, #678) No change of interval inside an event (1.8.2 / 1.9.0): two players' game stopped in Master
+        // Kohga's dialogue with the interval going 2 -> 3 -> 2 dozens of times (20 fps, a try at 30, back to 20); a third
+        // went through on the AnTuTu-named APK, faster, with two changes. The event keeps the interval it began with
+        // (frames slower than it: slow motion there, as at a fixed 30). LARECOMP_EVENT_INTERVAL_FREE=1: as before.
+        static int free_iv = -1;
+        static bool told;
+        if (free_iv < 0) free_iv = env_int("LARECOMP_EVENT_INTERVAL_FREE", 0);
+        bool ev = !free_iv && g_game_version >= 182 && fps_mode_now() != 4 && g_vfr_iv && in_event();
+        if (ev && iv != g_vfr_iv) {
+            if (!told) LOG("[framepace] in an event: the interval stays %u (not %u) until it ends\n", g_vfr_iv, iv);
+            told = true;
+            iv = g_vfr_iv;
+        }
+        if (!ev) told = false;
+    }
     VF(float, vfr, VFR_RATIO) = ratio;
     VF(float, vfr, VFR_NEW_RATIO) = ratio;
     touch_cam_frame(ratio);
