@@ -3709,6 +3709,12 @@ static void translate_program(void *arg) {
         p->fkey.vs_out_mask = p->vi->out_mask;
         p->fi = maxwell_translate_bounded((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1], p->const_bytes[1], STAGE_FRAGMENT, &p->fkey);
         p->fs_out_mask = p->fi ? p->fi->out_mask : 0;
+        if (p->fi && p->fi->msl && p->fi->linear_input_mask) {
+            p->vkey.linear_output_mask = p->fi->linear_input_mask;
+            maxwell_free(p->vi);
+            p->vi = maxwell_translate_bounded((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0],
+                                              p->const_bytes[0], STAGE_VERTEX, &p->vkey);
+        }
     }
     pthread_mutex_unlock(&translate_lock);
     if (!p->vi->msl) {
@@ -3789,7 +3795,7 @@ static void translate_program(void *arg) {
     p->fs_gather = gather_slot >= 0 && gather_slot < p->fi->ntex && gather_slot < 64 ? (uint8_t)(2 + gather_slot) : 1;
     save_glsl(p->vi->msl, p->code[0], "vs");
     save_glsl(p->fi->msl, p->code[1], "fs");
-    if (meta_cache_on()) {
+    if (meta_cache_on() && !p->fkey.emulate_linear_inputs) {
         p->meta_key_ok[0] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], p->const_bytes[0],
                                           STAGE_VERTEX, &p->vkey, vs_tf,
                                           HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &p->meta_h1[0], &p->meta_h2[0]);
@@ -3939,7 +3945,16 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
     }
     p->vkey = *vkey;
     p->fkey = *fkey;
-    if (meta_cache_on()) {
+#ifdef __ANDROID__
+    // Proprietary Mali G1-Ultra r54p1: native noperspective corrupted the UI color
+    // interpolation in 64-pixel regions. Use the equivalent weighted varying for every
+    // affected graphics program, comparing exact translated GLSL in the SPIR-V cache.
+    p->fkey.emulate_linear_inputs = vk_driver_is_mali() && strstr(g_vk.props.deviceName, "Mali-G1-Ultra") &&
+            maxwell_screen_linear_mask((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1]);
+#endif
+    // For these pairs the emitted vertex code depends on the translated fragment inputs,
+    // so a metadata cache keyed by either stage alone cannot serve the unweighted vertex.
+    if (meta_cache_on() && !p->fkey.emulate_linear_inputs) {
         p->meta_key_ok[0] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], p->const_bytes[0],
                                           STAGE_VERTEX, &p->vkey, current_trans_flags(STAGE_VERTEX),
                                           HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &p->meta_h1[0], &p->meta_h2[0]);

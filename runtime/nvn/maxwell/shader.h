@@ -50,7 +50,9 @@ typedef struct {
     uint32_t vs_out_mask;   // fragment: varyings the vertex shader provides
     uint8_t glsl;           // emit Vulkan GLSL (see the contract above) instead of MSL
     bool gmem_linear_lookup;  // Qualcomm compute: cached linear GMap lookup avoids its compiler's binary-search failure
-    uint8_t pad_[6];
+    bool emulate_linear_inputs;  // fragment GLSL: use perspective hardware for screen-linear varyings
+    uint8_t pad_[1];
+    uint32_t linear_output_mask;  // vertex GLSL: preweight these outputs by clip W
     uint64_t soft_linear;        // bitmask of texture slots i needing software linear filtering (format lacks HW linear filter)
     uint64_t soft_linear_mip;    // subset of soft_linear using mipmapped min_filter (select LOD when >= 2)
     uint64_t soft_linear_rep_u;  // subset of soft_linear using REPEAT wrap on U (wrap[0] == 1; else CLAMP_TO_EDGE)
@@ -75,6 +77,7 @@ typedef struct {
     ShaderTexture tex[64];
     uint32_t attr_mask;     // vertex: input attributes; fragment: input varyings
     uint32_t out_mask;      // vertex: output varyings; fragment: render targets written
+    uint32_t linear_input_mask;  // the fragment GLSL actually emulates these non-flat inputs
     bool writes_depth, uses_discard, writes_point_size;
     bool uses_gmem;         // global memory access: bind the guest heap at GMEM_BUFFER_INDEX
     bool uses_gmem_map;     // (GLSL compute only) gmem loads look their address up in GMap (uniform, binding
@@ -150,6 +153,8 @@ extern const uint8_t *maxwell_dbg_vs;
 
 // code: shader binary (with the 0x50-byte SPH header for graphics stages)
 ShaderInfo *maxwell_translate(const uint8_t *code, size_t max_size, int stage, const ShaderKey *key);
+// Screen-linear locations requested by a graphics SPH, before removing unused or flat inputs.
+uint32_t maxwell_screen_linear_mask(const uint8_t *blob, size_t max_size);
 // Constants immediately following code, with their actual readable byte count (zero disables table inspection).
 ShaderInfo *maxwell_translate_bounded(const uint8_t *code, size_t max_size, size_t const_size, int stage, const ShaderKey *key);
 void maxwell_free(ShaderInfo *s);
