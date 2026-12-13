@@ -2374,10 +2374,12 @@ const char *vk_gpu_name(void) { return g_vk.props.deviceName; }
 // resumes, before it blocks: a watch sees them even then): the game stops at its next present meanwhile
 // (nvn/objects.c nvn_background)
 void nvn_background(bool on);
+void audio_on_background(bool on);
+void audio_on_device_removed(void);
 static bool SDLCALL background_watch(void *user, SDL_Event *e) {
     (void)user;
-    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) nvn_background(true);
-    else if (e->type == SDL_EVENT_WILL_ENTER_FOREGROUND) nvn_background(false);
+    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) { nvn_background(true); audio_on_background(true); }
+    else if (e->type == SDL_EVENT_WILL_ENTER_FOREGROUND) { nvn_background(false); audio_on_background(false); }
     return true;
 }
 #endif
@@ -2797,6 +2799,7 @@ int ui_run(void) {
                 vk_prewarm_flush_now();
                 vk_pipeline_cache_save();  // (may not come back)
             }
+            if (e.type == SDL_EVENT_AUDIO_DEVICE_REMOVED) audio_on_device_removed();
 #endif
             if (e.type == SDL_EVENT_QUIT) {
                 LOG("window closed\n");
