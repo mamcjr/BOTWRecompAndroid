@@ -10,6 +10,7 @@
 #include "../hle.h"
 #include "../settings.h"
 #include "../ipc.h"
+#include "../platform/thread_name.h"
 
 // ------------------------------------------------------------------ audren: a CPU mixer modelled on
 // Ryujinx's AudioRenderer (VoiceState / DataSourceHelper / StateUpdater, copies in notes/ryujinx_audio).
@@ -1008,6 +1009,7 @@ static void wav_header(FILE *f, uint32_t bytes) {
 }
 
 static void *renderer_tick(void *arg) {
+    plat_set_thread_name("audren");
 #ifdef __ANDROID__
     plat_thread_unpin();  // (not the presenting thread's fast cores: platform.h)
 #endif
@@ -1570,6 +1572,7 @@ RT_ON_RESET(audio_reset) { audio_stop(); }
 // Buffers are copied into an SDL stream and released once the stream has drained below its target, so the
 // stream plays the role of the hardware queue. Without a device, buffers are released in real time.
 static void *audout_thread(void *arg) {
+    plat_set_thread_name("aud-out");
 #ifdef __ANDROID__
     plat_thread_unpin();  // (not the presenting thread's fast cores: platform.h)
 #endif

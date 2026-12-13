@@ -6,6 +6,7 @@
 
 #include "hle.h"
 #include "kernel.h"
+#include "platform/thread_name.h"
 
 // ------------------------------------------------------------------ results
 #undef R_OK
@@ -71,7 +72,11 @@ static void wake(KThread *t) { pthread_cond_signal(&t->cond); }
 void kernel_signal(KObject *o) {
     // caller holds g_klock
     o->signaled = true;
-    for (KThread *t = g_syncwaiters; t; t = t->snext) wake(t);
+    for (KThread *t = g_syncwaiters; t; t = t->snext) {
+        if (t->sync_overflow) { wake(t); continue; }
+        for (int i = 0; i < t->sync_nobjs; i++)
+            if (t->sync_objs[i] == o) { wake(t); break; }
+    }
 }
 
 // ------------------------------------------------------------------ time
@@ -241,7 +246,10 @@ static struct { KThread *head, *tail, *holder; uint64_t since; } cq[4];  // (c0_
 #define c0_holder cq[0].holder  // (c0_m) the thread that has core 0, since c0_since
 #define c0_since cq[0].since
 static int c0_on = -1;
+static bool c0_ready;
 static unsigned core_locks = 1;  // the cores whose threads take turns (bit n: core n)
+bool g_core_turns_past0;
+static int cq_nwaiters[4];
 
 // Telemetry (c0_m; issue #41: how much of a frame goes to waiting for core 0, against a slow clock): every 30 s one log
 // line - how often core 0 changed hands, the waits for it (total, longest) and how much of the time it was held.
@@ -303,6 +311,8 @@ static void core0_init(void) {
         pthread_create(&th, NULL, core0_slicer, NULL);
         pthread_detach(th);
     }
+    __atomic_store_n(&g_core_turns_past0, c0_on && (core_locks & ~1u) != 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&c0_ready, true, __ATOMIC_RELEASE);
 }
 // Give up the turn t holds (caller holds c0_m)
 static void core_drop(KThread *t) {
@@ -313,11 +323,16 @@ static void core_drop(KThread *t) {
         if (!k) c0_held_until(plat_now_ns());
         cq[k].holder = NULL;
     }
-    pthread_cond_broadcast(&c0_cv);
+    if (cq[k].head) pthread_cond_broadcast(&c0_cv);
 }
 static void core0_acquire(KThread *t) {
-    pthread_once(&c0_once, core0_init);
-    if (!t || !c0_on) return;
+    if (!t) return;
+    if (!__atomic_load_n(&c0_ready, __ATOMIC_ACQUIRE)) pthread_once(&c0_once, core0_init);
+    if (!c0_on) return;
+    int core0 = __atomic_load_n(&t->core, __ATOMIC_ACQUIRE);
+    if (!t->core0_held && !__atomic_load_n(&t->core0_evicted, __ATOMIC_ACQUIRE) &&
+        (core0 < 0 || core0 > 3 || !(core_locks & (1u << core0))))
+        return;
     pthread_mutex_lock(&c0_m);
     if (t->core0_evicted) {
         __atomic_store_n(&t->core0_evicted, false, __ATOMIC_RELEASE);
@@ -334,12 +349,25 @@ static void core0_acquire(KThread *t) {
             if (t->lock_core == core) break;
             core_drop(t);  // (moved to another core: that core's turn now)
         }
+        if (!cq[core].holder && !cq[core].head && !g_rt_unwind) {
+            uint64_t now = plat_now_ns();
+            if (!core) {
+                c0_stat.takes++;
+                c0_stat_log(now);
+            }
+            t->core0_held = true;
+            t->lock_core = core;
+            cq[core].holder = t;
+            cq[core].since = now;
+            break;
+        }
         // A removable queue lets SetThreadCoreMask move a waiter to another core without waiting for the current
         // owner to yield (that owner may itself be spinning for this worker).
         t->core0_next = NULL;
         if (cq[core].tail) cq[core].tail->core0_next = t;
         else cq[core].head = t;
         cq[core].tail = t;
+        __atomic_fetch_add(&cq_nwaiters[core], 1, __ATOMIC_RELEASE);
         uint64_t t0 = plat_now_ns();
         while ((cq[core].holder || cq[core].head != t) && __atomic_load_n(&t->core, __ATOMIC_ACQUIRE) == core &&
                !g_rt_unwind)
@@ -356,6 +384,7 @@ static void core0_acquire(KThread *t) {
         *p = t->core0_next;
         if (cq[core].tail == t) cq[core].tail = prev;
         t->core0_next = NULL;
+        __atomic_fetch_sub(&cq_nwaiters[core], 1, __ATOMIC_RELEASE);
         if (g_rt_unwind) {
             pthread_cond_broadcast(&c0_cv);
             break;
@@ -381,6 +410,7 @@ void kernel_preempt_point(void) {
 
 static void core0_release(KThread *t) {
     if (!t) return;
+    if (!t->core0_held && !__atomic_load_n(&t->core0_evicted, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&c0_m);
     if (t->core0_evicted) {
         __atomic_store_n(&t->core0_evicted, false, __ATOMIC_RELEASE);
@@ -402,8 +432,8 @@ static bool svc_blocks(uint32_t imm) {
 // (the wait counts as blocked, as a kernel wait: the frame pacer measures the presenting thread's own work)
 // Nested pairs count: only the outermost hands core 0 on and takes it back (vulkan/async.c's waits run inside
 // objects.c's GPU waits - taking core 0 back at the inner end would hold it through the rest of the outer wait).
-static __thread uint64_t blocking_t0;
-static __thread int blocking_depth;
+static __thread uint64_t g_tls_blocking_t0;
+static __thread int g_tls_blocking_depth;
 // With LARECOMP_CORE_LOCKS past core 0, a wait that ends inside a host function (native.c native_hle_c) takes the
 // core's turn back only when that function returns to the game's code: the host code may still hold its own locks
 // there (the first try, 2026-11-20: a core-1 thread back from push's queue-full wait waited for core 1's turn while
@@ -414,28 +444,39 @@ static __thread int blocking_depth;
 // Both are in the KThread (Cpu.thread), not in TLS: native_hle_c runs them for every call into the runtime, and a
 // __thread access in a dlopened library goes through the dynamic TLS resolver - three a call, ~6-8% of the game's
 // threads (simpleperf, POCO F7 Ultra, 1.9.0, 2026-11-30). A thread without a KThread has no turn to take back.
-bool kernel_turns_past_core0(void) { return (core_locks & ~1u) != 0; }
+bool kernel_turns_past_core0(void) {
+    if (!__atomic_load_n(&c0_ready, __ATOMIC_ACQUIRE)) pthread_once(&c0_once, core0_init);
+    return __atomic_load_n(&g_core_turns_past0, __ATOMIC_RELAXED);
+}
 __attribute__((visibility("hidden"))) void kernel_hle_enter(Cpu *c) {
-    KThread *t = c->thread;
+    if (!__atomic_load_n(&g_core_turns_past0, __ATOMIC_RELAXED)) return;
+    KThread *t = c ? c->thread : t_cur;
     if (t) t->hle_depth++;
 }
 __attribute__((visibility("hidden"))) void kernel_hle_leave(Cpu *c) {
-    KThread *t = c->thread;
+    if (!__atomic_load_n(&g_core_turns_past0, __ATOMIC_RELAXED)) return;
+    KThread *t = c ? c->thread : t_cur;
     if (!t || --t->hle_depth > 0 || !t->turn_owed) return;
     t->turn_owed = false;
     core0_acquire(t);
 }
 void kernel_blocking_begin(void) {
-    if (blocking_depth++) return;
-    blocking_t0 = plat_now_ns();
-    core0_release(t_cur);
+    KThread *t = t_cur;
+    int *bd = t ? &t->blocking_depth : &g_tls_blocking_depth;
+    if ((*bd)++) return;
+    uint64_t *bt0 = t ? &t->blocking_t0 : &g_tls_blocking_t0;
+    *bt0 = plat_now_ns();
+    core0_release(t);
 }
 void kernel_blocking_end(void) {
-    if (blocking_depth <= 0 || --blocking_depth) return;
-    if (t_cur && t_cur->hle_depth > 0 && (core_locks & ~1u)) t_cur->turn_owed = true;
-    else core0_acquire(t_cur);
-    if (blocking_t0) g_blocked_ns += plat_now_ns() - blocking_t0;
-    blocking_t0 = 0;
+    KThread *t = t_cur;
+    int *bd = t ? &t->blocking_depth : &g_tls_blocking_depth;
+    if (*bd <= 0 || --(*bd)) return;
+    if (t && t->hle_depth > 0 && __atomic_load_n(&g_core_turns_past0, __ATOMIC_RELAXED)) t->turn_owed = true;
+    else core0_acquire(t);
+    uint64_t *bt0 = t ? &t->blocking_t0 : &g_tls_blocking_t0;
+    if (*bt0) g_blocked_ns += plat_now_ns() - *bt0;
+    *bt0 = 0;
 }
 
 // ---- for the freeze watchdog (vulkan/watchdog.c): who has core 0, and where it is.
@@ -541,9 +582,14 @@ static bool thread_where(KThread *h, uint64_t *pc, uint64_t *lr, uint64_t *frame
 }
 #endif
 
+static KThread *g_main_thread;
+
 static void *thread_main(void *arg) {
     KThread *t = arg;
     t_cur = t;
+    KThread *main_t = __atomic_load_n(&g_main_thread, __ATOMIC_ACQUIRE);
+    if (t == main_t) plat_set_thread_name("hos-main");
+    else plat_set_thread_name_fmt("hos-c%d-t%llu", __atomic_load_n(&t->core, __ATOMIC_RELAXED), (unsigned long long)t->id);
 #ifdef __ANDROID__
     plat_thread_unpin();  // (not the presenting thread's fast cores: platform.h)
 #endif
@@ -638,6 +684,7 @@ KThread *kernel_create_main_thread(uint64_t entry, uint64_t stack_size, int prio
 }
 
 void kernel_run_main(KThread *t, uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3, uint64_t x4) {
+    __atomic_store_n(&g_main_thread, t, __ATOMIC_RELEASE);
     t->cpu.x[0] = x0; t->cpu.x[1] = x1; t->cpu.x[2] = x2; t->cpu.x[3] = x3; t->cpu.x[4] = x4;
     thread_start(t);  // the host main thread goes on to run the window event loop
 }
@@ -941,6 +988,9 @@ static uint32_t svc_wait_synchronization(uint64_t handles_ptr, int32_t count, in
         if (t->cancel) { t->cancel = false; r = R_CANCELLED; goto out; }
         if (g_rt_unwind) { r = R_CANCELLED; goto out; }
         if (timeout == 0) { r = R_TIMEOUT; goto out; }
+        t->sync_nobjs = count > 0 ? (count < 8 ? count : 8) : 0;
+        t->sync_overflow = count > 8;
+        for (int i = 0; i < t->sync_nobjs; i++) t->sync_objs[i] = handle_get(hs[i]);
         t->in_sync_wait = true;
         t->snext = g_syncwaiters;
         g_syncwaiters = t;
@@ -948,6 +998,8 @@ static uint32_t svc_wait_synchronization(uint64_t handles_ptr, int32_t count, in
         for (KThread **p = &g_syncwaiters; *p; p = &(*p)->snext)
             if (*p == t) { *p = t->snext; break; }
         t->in_sync_wait = false;
+        t->sync_nobjs = 0;
+        t->sync_overflow = false;
         if (!ok) { r = R_TIMEOUT; goto out; }
     }
 out:
@@ -986,7 +1038,7 @@ void kernel_log_threads(uint64_t svc_ns) {
 #else
         const char *c0 = "";
 #endif
-        if (n && now - t->svc_since > svc_ns)
+        if (n && t->svc_since && now - t->svc_since > svc_ns)
             LOG("[watchdog]  t%llu prio %d core %d: svc %02x for %.1f s (%llx, %llx, %llx, %llx) from %llx; wait kind %d addr %llx%s\n",
                 (unsigned long long)t->id, t->prio, __atomic_load_n(&t->core, __ATOMIC_RELAXED), n - 1,
                 (now - t->svc_since) / 1e9, (unsigned long long)t->svc_args[0], (unsigned long long)t->svc_args[1],
@@ -1037,24 +1089,81 @@ static void test_crash(void) {
     *(volatile uint32_t *)(uintptr_t)0 = 0;
 }
 
+#ifdef __ANDROID__
+static int svc_ab_yield(void) {
+    extern __attribute__((weak)) int vk_ab(const char *what);
+    return vk_ab ? vk_ab("yield") : -1;
+}
+
+static bool svc_host_yield_skipped(bool c0) {
+    static int host_yield = -1;
+    int hy = __atomic_load_n(&host_yield, __ATOMIC_RELAXED);
+    if (hy < 0) {
+        const char *e = getenv("LARECOMP_HOST_YIELD");
+        hy = e ? atoi(e) : 0;
+        __atomic_store_n(&host_yield, hy, __ATOMIC_RELAXED);
+    }
+    int ab = svc_ab_yield();
+    return ab >= 0 ? ab == 1 : hy == 0 || (hy == 2 && !c0);
+}
+#endif
+
 void rt_svc(Cpu *c, uint32_t imm, uint64_t pc) {
     rt_unwind_point();
     test_crash();
-    KThread *me = t_cur;
+    KThread *me = (c && c->thread) ? (KThread *)c->thread : t_cur;
+#ifdef __ANDROID__
+    if (imm == 0x0B && (int64_t)c->x[0] <= 0 && me) {
+        int psvc = __atomic_load_n(&prof_svc, __ATOMIC_RELAXED);
+        if (psvc < 0) {
+            psvc = ENV("LARECOMP_PROF_SVC") != NULL;
+            __atomic_store_n(&prof_svc, psvc, __ATOMIC_RELAXED);
+        }
+        int tsvc = __atomic_load_n(&trace_svc, __ATOMIC_RELAXED);
+        if (tsvc < 0) {
+            tsvc = getenv("LARECOMP_TRACE_SVC") != NULL;
+            __atomic_store_n(&trace_svc, tsvc, __ATOMIC_RELAXED);
+        }
+        static int no_fast_yield = -1;
+        int nfy = __atomic_load_n(&no_fast_yield, __ATOMIC_RELAXED);
+        if (nfy < 0) {
+            nfy = ENV("LARECOMP_NO_FAST_YIELD") != NULL;
+            __atomic_store_n(&no_fast_yield, nfy, __ATOMIC_RELAXED);
+        }
+        if (!psvc && !tsvc && !nfy &&
+            __atomic_load_n(&c0_ready, __ATOMIC_ACQUIRE) && !g_rt_unwind) {
+            int k = __atomic_load_n(&me->core, __ATOMIC_ACQUIRE);
+            if (!__atomic_load_n(&me->core0_evicted, __ATOMIC_ACQUIRE) &&
+                svc_host_yield_skipped(k == 0)) {
+                bool locked = c0_on && k >= 0 && k <= 3 && (core_locks & (1u << k));
+                if (locked
+                        ? (me->core0_held && me->lock_core == k &&
+                           __atomic_load_n(&cq_nwaiters[k], __ATOMIC_ACQUIRE) == 0)
+                        : !me->core0_held) {
+                    return;
+                }
+            }
+        }
+    }
+    bool blocks = svc_blocks(imm);
+    if (me) {
+        me->svc_since = blocks ? plat_now_ns() : 0;
+        for (int i = 0; i < 4; i++) me->svc_args[i] = c->x[i];
+        me->svc_lr = c->x[30];
+        me->svc_now = imm + 1;
+    }
+    kernel_preempt_point();
+    if (blocks) core0_release(me);
+    svc_entry(c, imm, pc);
+    if (blocks) core0_acquire(me);
+    kernel_preempt_point();
+#else
     if (me) {
         me->svc_since = plat_now_ns();
         for (int i = 0; i < 4; i++) me->svc_args[i] = c->x[i];
         me->svc_lr = c->x[30];
         me->svc_now = imm + 1;
     }
-#ifdef __ANDROID__
-    kernel_preempt_point();
-    bool blocks = svc_blocks(imm);
-    if (blocks) core0_release(t_cur);
-    svc_entry(c, imm, pc);
-    if (blocks) core0_acquire(t_cur);
-    kernel_preempt_point();
-#else
     svc_entry(c, imm, pc);
 #endif
     if (me) me->svc_now = 0;
@@ -1062,8 +1171,12 @@ void rt_svc(Cpu *c, uint32_t imm, uint64_t pc) {
 }
 
 static void svc_entry(Cpu *c, uint32_t imm, uint64_t pc) {
-    if (prof_svc < 0) prof_svc = ENV("LARECOMP_PROF_SVC") != NULL;
-    if (prof_svc && imm < 0x80) {
+    int psvc = __atomic_load_n(&prof_svc, __ATOMIC_RELAXED);
+    if (psvc < 0) {
+        psvc = ENV("LARECOMP_PROF_SVC") != NULL;
+        __atomic_store_n(&prof_svc, psvc, __ATOMIC_RELAXED);
+    }
+    if (psvc && imm < 0x80) {
         uint64_t a0 = c->x[0], a1 = c->x[1], a2 = c->x[2], a3 = c->x[3], lr = c->x[30];
         uint32_t h0 = imm == 0x18 && a2 ? *(uint32_t *)(uintptr_t)a1 : 0;
         uint64_t t0 = plat_now_ns();
@@ -1114,8 +1227,12 @@ static void svc_entry(Cpu *c, uint32_t imm, uint64_t pc) {
         }
         return;
     }
-    if (trace_svc < 0) trace_svc = getenv("LARECOMP_TRACE_SVC") != NULL;
-    if (!trace_svc) return svc_impl(c, imm, pc);
+    int tsvc = __atomic_load_n(&trace_svc, __ATOMIC_RELAXED);
+    if (tsvc < 0) {
+        tsvc = getenv("LARECOMP_TRACE_SVC") != NULL;
+        __atomic_store_n(&trace_svc, tsvc, __ATOMIC_RELAXED);
+    }
+    if (!tsvc) return svc_impl(c, imm, pc);
     uint64_t in[4] = {c->x[0], c->x[1], c->x[2], c->x[3]};
     svc_impl(c, imm, pc);
     LOG("[svc] %02x(%llx, %llx, %llx, %llx) -> %llx %llx %llx  @%llx\n", imm, in[0], in[1], in[2], in[3], c->x[0],
@@ -1204,12 +1321,8 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
             // +14% with core 0's too, whose yield still hands the core on: its queue, svc_blocks).
             // LARECOMP_HOST_YIELD=1: the host's yield as before; =2: skipped off core 0 only. LARECOMP_AB=<n>:yield.
 #ifdef __ANDROID__
-            static int host_yield = -1;
-            if (host_yield < 0) host_yield = getenv("LARECOMP_HOST_YIELD") ? atoi(getenv("LARECOMP_HOST_YIELD")) : 0;
-            extern int vk_ab(const char *what);
-            int ab = vk_ab("yield");
             bool c0 = t_cur && __atomic_load_n(&t_cur->core, __ATOMIC_ACQUIRE) == 0;
-            if (ab >= 0 ? ab == 1 : host_yield == 0 || (host_yield == 2 && !c0)) break;
+            if (svc_host_yield_skipped(c0)) break;
 #endif
             sched_yield();
             break;
@@ -1487,6 +1600,7 @@ void kernel_reset(void) {
 #ifdef __ANDROID__
     pthread_mutex_lock(&c0_m);
     memset(cq, 0, sizeof cq);
+    for (int i = 0; i < 4; i++) __atomic_store_n(&cq_nwaiters[i], 0, __ATOMIC_RELAXED);
     c0_nevicted = 0;
     __atomic_fetch_and(&g_fnprof, ~2, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&c0_m);
@@ -1514,6 +1628,7 @@ void kernel_reset(void) {
 void kernel_init(void) {
     watchdog_start();
 #ifdef __ANDROID__
+    pthread_once(&c0_once, core0_init);
     tls_next = TLS_BASE;
 #endif
     // Reserve the heap, alias, stack, and TLS regions.

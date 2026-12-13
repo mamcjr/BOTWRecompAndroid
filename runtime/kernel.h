@@ -38,6 +38,9 @@ struct KThread {
     uint32_t wait_tag, wait_result;
     KThread *wnext;
     KThread *snext;        // in WaitSynchronization (g_syncwaiters)
+    KObject *sync_objs[8]; // handles this thread waits on (g_klock; avoids wake-all thundering herd)
+    int sync_nobjs;
+    bool sync_overflow;
     pthread_cond_t cond;   // each thread sleeps on its own condition; wakers signal it directly
     // in-place reboot (kernel_stop_threads): thread_main's setjmp point, where the thread unwinds to and ends
     jmp_buf unwind;
@@ -54,6 +57,8 @@ struct KThread {
     KThread *core0_next;   // a core's runnable queue (c0_m)
     int hle_depth;         // kernel.c kernel_hle_enter: host functions the game has called and not returned from
     bool turn_owed;        // ... and a wait ended inside one: its core's turn is taken back on the way out
+    int blocking_depth;    // nested kernel_blocking_begin/end depth (avoids TLS lookups on hot path)
+    uint64_t blocking_t0;
 #endif
 };
 
@@ -80,3 +85,6 @@ void kernel_signal(KObject *o);  // caller holds g_klock
 KEvent *kernel_create_event_pair(uint32_t *writable, uint32_t *readable);
 KThread *kernel_current_thread(void);
 uint64_t kernel_heap_size(void);  // bytes from HEAP_BASE set by SetHeapSize
+#ifdef __ANDROID__
+extern bool g_core_turns_past0;
+#endif
