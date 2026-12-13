@@ -22,6 +22,8 @@
 #include <errno.h>
 #include <dirent.h>
 #include <math.h>
+#include <pthread.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -502,7 +504,24 @@ static float pos0[3];
 static double y_settle;
 static Power power_start;
 
+// Sample the render thread's scheduled CPU time at the two window edges. Its existing per-frame
+// wall time includes blocking and descheduling. Leave the frame pacer and ADPF hints untouched.
+static uint64_t render_cpu_start;
+static uint64_t render_cpu_ns(void) {
+    extern pthread_t g_vk_render_thread;
+    extern bool g_vk_render_started;
+    clockid_t id;
+    struct timespec ts;
+    if (!g_vk_render_started || pthread_getcpuclockid(g_vk_render_thread, &id) || clock_gettime(id, &ts)) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
+
 static void set_step(const char *step) {
+    if (!strcmp(step, "drain") && render_cpu_start && win_n > 0) {
+        uint64_t stop = render_cpu_ns();
+        if (stop > render_cpu_start)
+            LOG("[benchmark] render thread CPU %llu ns over %d frames\n", (unsigned long long)(stop - render_cpu_start), win_n);
+    }
     cur_step = step;
     write_report("running");
 }
@@ -826,6 +845,7 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
             skipped_t0 = vk_skipped_total(), compiles_t0 = vk_compiles_total();
             building_t0 = vk_skipped_building_total();
             if (!strcmp(cache_at_start, "unknown")) cache_at_start = vk_spirv_misses() ? "cold" : "warm";
+            render_cpu_start = render_cpu_ns();
             win_n = 0, win_on = true;
             phase_t = plat_now_ns();
             state = S_WINDOW;
