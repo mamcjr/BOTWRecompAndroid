@@ -281,7 +281,20 @@ bool coop_net_world_locked_by_pc(void);
 bool coop_net_pc_mode(void);  // the running (or last) network is in PC mode
 typedef struct { uint32_t looks, held_rot, dye, settings, revive_events, drops, ignored_events, boltwarn, blue_fire, tree_drops; } CoopPcSeen;  // (tests, tools/coop_bot) PC-only fields received
 void coop_net_pc_seen(CoopPcSeen *out);
-void coop_net_pc_host_settings(int *enemy_hp, int *revive);  // a PC host's enemy life percent per extra player and death mode (COOP_REVIVE_*): -1 not heard. Not applied here
+void coop_net_pc_host_settings(int *enemy_hp, int *revive);  // a PC host's enemy life percent per extra player and death mode (COOP_REVIVE_*): -1 not heard. The death mode is not applied here
+// (ENEMYHP, protocol 104; the PC's 101) Shared enemies' life percent added per extra player (0 off, max COOP_ENEMY_HP_MAX).
+// The host decides: set ours (the menu / settings, every frame); read the one in force: ours when hosting or solo, the
+// host's as a guest (-1 until heard). It travels in the name packet's pad2 (low 16 bits: percent + 1, 0 = not said), the
+// same place a PC's 0.6 name packet has its enemy_hp.
+#define COOP_ENEMY_HP_MAX 400
+void coop_net_set_enemy_hp(int per);
+int coop_net_enemy_hp(void);
+// The player count it goes by, the same in every phone of the room: the host's (the most players it heard at once in this
+// room) travels in pad2 bits 16..23 (0: not said). Ours is set every frame; a guest reads the host's (0: not heard, or a
+// host / no network). The room serial changes with every room (a start, a guest's new host session): the count starts again.
+void coop_net_set_enemy_hp_players(unsigned n);
+unsigned coop_net_enemy_hp_players(void);
+uint32_t coop_net_room_serial(void);
 // The co-op menu (title button, Options > Co-op): on unless SAVAGEWIND_COOP_MENU=0
 bool coop_menu_on(void);
 

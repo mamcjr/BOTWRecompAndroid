@@ -14,7 +14,7 @@ O projeto parte do motor do **[LAS Recomp](https://github.com/peiikai/LASRecomp)
 > [!WARNING]
 > **Beta.** Testado principalmente em um celular (POCO F7 Ultra, Adreno 830, driver Mesa Turnip). O desempenho e a
 > compatibilidade variam entre aparelhos; espere bugs, sobretudo em GPUs ainda não testadas fisicamente. Veja as
-> [notas da 0.7.0-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.7.0-beta) e as
+> [notas da 0.7.1-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.7.1-beta) e as
 > [notas de desenvolvimento](docs/BOTW-PORT.md).
 
 ## Plataforma suportada
@@ -155,6 +155,10 @@ Windows, Linux e macOS podem continuar sendo usados como ambientes de desenvolvi
   Maleoon: vertex bindings sem buracos (#643, #636). Estilos do overlay (só a taxa, fundo, cores), teclas para
   controles em modo teclado (#675), o log gravado no HarmonyOS (#634). Cenas e conversas mantêm um só intervalo de
   quadros até o fim (#678).
+- **0.7.1:** no co-op, os inimigos ganham mais vida quanto mais jogadores houver na sala (**Configurações >
+  Multijogador > Vida dos inimigos**, +50% por jogador extra no padrão, escolha do anfitrião; a mesma regra do Savage
+  Wind Co-op 0.6, então a escolha de um anfitrião no PC agora vale também no celular) (#733). Os celulares de uma sala
+  precisam da 0.7.1: um celular com a 0.7.0 não entra numa sala da 0.7.1.
 - **Problemas conhecidos:** a grama baixa só aparece de perto; reflexos da água podem acompanhar a câmera; o fundo
   do menu de pausa pode ficar preto no driver padrão da Qualcomm; Link pode piscar no primeiro golpe no modo nativo;
   a chuva cai mais devagar que no console.
@@ -215,15 +219,15 @@ Desde a **0.2.12-beta**, enquanto você joga no mundo, os controles de toque mos
    segure o ícone do app e escolha **Escolher driver** antes de iniciar o jogo.
 
 Ao atualizar de uma versão anterior à 0.6.0-beta, a tela inicial pede para compilar o código do jogo de novo uma vez.
-Atualizar da 0.6.5-beta para a 0.7.0-beta não compila o código do jogo de novo. Os shaders são compilados novamente uma vez (o cache agora é
-um por driver), então os primeiros minutos podem ter travadinhas. Para relatar um problema, abra uma
+Atualizar da 0.6.5-beta ou da 0.7.0-beta para a 0.7.1-beta não compila o código do jogo de novo. Vindo da 0.6.5-beta, os shaders são
+compilados novamente uma vez (o cache agora é um por driver), então os primeiros minutos podem ter travadinhas. Para relatar um problema, abra uma
 [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) com celular, GPU, driver, versão do jogo e um log de
 **Configurações > Arquivos > Salvar um arquivo de log**.
 
 ## Co-op (experimental)
 
 Até 4 celulares na mesma Hyrule, sem servidor nosso: os celulares conversam direto entre si. **Só na versão 1.9.0 do
-jogo**, e os celulares podem usar a versão 0.6.0-beta ou mais recente. É um port do lado do jogo do
+jogo**, e todos os celulares de uma sala precisam da versão 0.7.1-beta ou mais recente. É um port do lado do jogo do
 [SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop). Pode haver dessincronias.
 
 **Em cada celular, uma vez:**
@@ -259,6 +263,11 @@ save do convidado nunca é alterado enquanto ele está no mundo do anfitrião.
 **Compartilhado:** os outros Links com equipamento e animações, inimigos (dano exato), baús, itens e progresso, hora e
 clima, lua de sangue, cavalos, runas, flechas, fogo e grama, NPCs, as Feras Divinas e o castelo, labirintos de
 giroscópio e raios.
+
+**Vida dos inimigos:** os inimigos compartilhados ganham mais vida para cada jogador além do primeiro. O anfitrião
+escolhe quanto em **Configurações > Multijogador > Vida dos inimigos** (Desligado, de +25% a +200%; +50% no padrão:
+2 jogadores 1,5x, 4 jogadores 2,5x), e vale para todos na sala, PCs incluídos. A vida sobe quando alguém entra,
+mantendo o dano já feito, e só volta a descer quando a sala acaba.
 
 **Com um PC:** até quatro jogadores no mesmo Wi-Fi com a versão 1.9.0 do jogo em todos os aparelhos.
 No PC, use [Savage Wind](https://github.com/Revivedx/SavageWindRecomp) 0.7.1-beta.1 com

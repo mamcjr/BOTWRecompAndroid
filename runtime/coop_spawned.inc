@@ -182,7 +182,7 @@ static void spawned_seen(uint64_t a, const char *name, int32_t life) {
     e->spawned = e->native = e->mine = true;
     e->actor = a, e->unit = LD64(a + PROC_UNIT), e->unit_id = LD32(a + PROC_ID), e->vtable = LD64(a);
     e->seen_ns = e->born_ns = plat_now_ns();
-    e->base = e->last = life;
+    e->base = e->last = e->raw = life, e->hp_pct = 0;  // (ENEMYHP: raised in enemies_frame)
     LOG("[coop] run-time enemy %s attached as %08x: life %d, pool=%d, mapobj %llx\n", e->name, id, life, pool,
         (unsigned long long)LD64(a + ACTOR_MAPOBJ));
 }
@@ -518,7 +518,8 @@ static void spawned_frame(Cpu *c, uint64_t now, const float me[3]) {
         e->guest_runs = false, e->wake_ns = 0, e->own_as[0] = 0, e->look_obj = 0, e->rise_n = 0, e->rise_ns = 0;
         int32_t life = (int32_t)LD32(a + ENEMY_LIFE);
         if (life > e->base && life <= 100000) e->base = life;
-        e->last = life;
+        if (life > e->raw && life <= 100000) e->raw = life;
+        e->last = life, e->hp_pct = 0;  // (ENEMYHP) a new actor: raised once it has settled
         LOG("[coop] run-time enemy %s %08x: copy created at %.1f %.1f %.1f (life %d, their damage %u)\n", name, r->hash, at[0],
             at[1], at[2], life, coop_net_remote_damage(r->hash));
     }
