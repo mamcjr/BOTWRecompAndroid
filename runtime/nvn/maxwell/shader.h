@@ -152,6 +152,9 @@ extern bool maxwell_cb1_opaque;
 extern bool maxwell_fast_minmax;
 // A vertex position with a NaN or an infinity in it moved out of the view before it is drawn (LARECOMP_FINITE_POSITION=1).
 extern bool maxwell_finite_position;
+// (GLSL vertex) cbuf 3 read at a register is declared and uploaded only as far as the reads can reach, when a walk of the
+// program proves it (cbuf_reach.inc; LARECOMP_CB_REACH=1).
+extern bool maxwell_cb_reach;
 // Debug: when translating the shader whose code starts at maxwell_dbg_code, output register
 // maxwell_dbg_reg as captured after the instruction at maxwell_dbg_pc (greyscale, all targets).
 extern const uint8_t *maxwell_dbg_code;
