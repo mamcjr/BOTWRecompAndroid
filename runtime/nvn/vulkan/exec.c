@@ -1021,7 +1021,7 @@ bool g_gpuprof_frame;
 static VkQueryPool gp_qp;
 static int gp_n;
 #ifdef __ANDROID__
-#define GP_MAX 8192  // (LARECOMP_GPUPROF_DRAWS=1: a mark after every draw too - its shaders, size and GPU time; ~2,700 a 1.8.2 frame)
+#define GP_MAX 8192  // (LARECOMP_GPUPROF_DRAWS=1: a mark before every draw too - its shaders, size and GPU time; ~2,700 a 1.8.2 frame)
 #else
 #define GP_MAX 512
 #endif
@@ -9803,6 +9803,21 @@ static void draw_(CmdRec *r, bool indexed) {
     }
 
     if (prof) prof_vtx += SDL_GetTicksNS() - prof_t2_;
+    if (g_gpuprof_frame && gp_n) {
+#ifdef __ANDROID__
+        static int per_draw = -1;
+        if (per_draw < 0) per_draw = getenv("LARECOMP_GPUPROF_DRAWS") != NULL;
+        // Each row spans its mark to the next one. Mark before the draw so its time, count and shader stay together.
+        if (per_draw)
+            gp_mark(cb, "draw vs %llx fs %llx n %u inst %u%s", (unsigned long long)pr->code[0], (unsigned long long)pr->code[1],
+                    use_index ? icount : count, inst, use_index ? " idx" : "");
+#endif
+        if (!gp_draws[gp_n - 1]) {  // first draw of the row: its fragment shader hash
+            size_t l = strlen(gp_label[gp_n - 1]);
+            snprintf(gp_label[gp_n - 1] + l, sizeof gp_label[0] - l, ", first fs %016llx", (unsigned long long)g_cur_fs_hash);
+        }
+        gp_draws[gp_n - 1]++;
+    }
     // ---- draw
     if (!use_index) vkCmdDraw(cb, count, inst, first, base_inst);
     else vkCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
@@ -9813,20 +9828,6 @@ static void draw_(CmdRec *r, bool indexed) {
     pass_written |= draw_w;
     stat_draws++;
     cum_draws++;
-    if (g_gpuprof_frame && gp_n) {
-        if (!gp_draws[gp_n - 1]) {  // first draw of the row: its fragment shader hash
-            size_t l = strlen(gp_label[gp_n - 1]);
-            snprintf(gp_label[gp_n - 1] + l, sizeof gp_label[0] - l, ", first fs %016llx", (unsigned long long)g_cur_fs_hash);
-        }
-        gp_draws[gp_n - 1]++;
-#ifdef __ANDROID__
-        static int per_draw = -1;
-        if (per_draw < 0) per_draw = getenv("LARECOMP_GPUPROF_DRAWS") != NULL;
-        if (per_draw)
-            gp_mark(cb, "draw vs %llx fs %llx n %u inst %u%s", (unsigned long long)pr->code[0], (unsigned long long)pr->code[1],
-                    use_index ? icount : count, inst, use_index ? " idx" : "");
-#endif
-    }
 }
 
 static void debug_draw(Prog *pr, CmdRec *r, bool indexed) {
