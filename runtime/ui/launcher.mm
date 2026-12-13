@@ -1943,8 +1943,7 @@ static void version_rows(bool busy, bool focus) {
                                         "1.6.0, 1.8.2 and 1.9.0 start from a copy of 1.0.0's saves and settings. Choosing another "
                                         "one starts BOTWRecompAndroid again with it.");
         if (busy || g_switching_to || (!set_up && v != cur)) opt_disable_next();
-        if (opt_radio(label.c_str(), v == cur, desc.c_str()) && v != cur && set_up) switch_to_version(v);
-        if (focus && v == cur) ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
+        if (opt_radio(label.c_str(), v == cur, desc.c_str(), focus && v == cur) && v != cur && set_up) switch_to_version(v);
     }
 }
 
