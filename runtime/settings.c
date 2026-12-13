@@ -43,6 +43,7 @@ Settings g_settings = {
     .pad_gyro_axes_rev = PAD_GYRO_AXES_REV,
     .shadows = true,
     .coop_port = 47000,
+    .coop_enemyhp = 50,
 #ifdef __ANDROID__
     .show_fps = true,  // (the performance overlay, ui/perf_overlay.mm: on until turned off in the menu)
     .touch_controls = true,
@@ -434,6 +435,7 @@ void settings_load(void) {
         else if (!strcmp(key, "coop_enabled")) g_settings.coop_enabled = atoi(val) != 0;
         else if (!strcmp(key, "coop_pc")) g_settings.coop_pc = atoi(val) != 0;
         else if (!strcmp(key, "coop_map_off")) g_settings.coop_map_off = atoi(val) != 0;
+        else if (!strcmp(key, "coop_enemyhp")) g_settings.coop_enemyhp = atoi(val) >= 0 && atoi(val) <= 400 ? atoi(val) : 50;
         else if (!strcmp(key, "coop_tint")) g_settings.coop_tint = atoi(val) >= 0 && atoi(val) < 8 ? atoi(val) : 0;
         else if (!strcmp(key, "coop_port")) g_settings.coop_port = atoi(val) >= 1 && atoi(val) <= 65535 ? atoi(val) : 47000;
         else if (!strcmp(key, "coop_name")) snprintf(g_settings.coop_name, sizeof g_settings.coop_name, "%s", val);
@@ -556,6 +558,7 @@ static void settings_save_locked(void) {
             g_settings.coop_enabled, g_settings.coop_pc, g_settings.coop_tint, g_settings.coop_port, g_settings.coop_name, g_settings.coop_room,
             g_settings.coop_addr);
     fprintf(f, "coop_map_off = %d\n", g_settings.coop_map_off);
+    fprintf(f, "coop_enemyhp = %d\n", g_settings.coop_enemyhp);
     fprintf(f, "mods_code = %s\n", g_settings.mods_code);
     fprintf(f, "mods_order = %s\n", g_settings.mods_order);
     bind_settings_save(f);

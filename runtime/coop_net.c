@@ -51,7 +51,7 @@ typedef int CoopSocket;
 #include "rt.h"
 
 #define COOP_MAGIC 0x4f435753u  // "SWCO"
-#define COOP_VERSION_OWN 103 // 103: COOP_EV_LIGHTNING from every player, gear pad[1] (the sparks before lightning); 102: reliable event COOP_EV_THROW_FLY 39 (thrown weapons and sword beams in flight), arrow STOP reasons, gear pad[0] (weapon glow); 101: held items' scale (in the name's last 4 bytes); 4: session identity and reciprocal acknowledgement; 5: enemy positions; 6: enemy AS; 7: body pos+rot;
+#define COOP_VERSION_OWN 104 // 104: the host's enemy life percent per extra player in the name packet's pad2 (ENEMYHP); 103: COOP_EV_LIGHTNING from every player, gear pad[1] (the sparks before lightning); 102: reliable event COOP_EV_THROW_FLY 39 (thrown weapons and sword beams in flight), arrow STOP reasons, gear pad[0] (weapon glow); 101: held items' scale (in the name's last 4 bytes); 4: session identity and reciprocal acknowledgement; 5: enemy positions; 6: enemy AS; 7: body pos+rot;
                         // 8: sword attack anims; 9: enemy ownership flags; 10: hour of day;
                         // 11: weapon name in the state packet; 12: run-time enemies (names), reliable events;
                         // 13: world events carry their area; 14: shared physics objects (branch coop) / the avatar's
@@ -848,6 +848,12 @@ _Static_assert(sizeof(CoopDrop) == 80 && sizeof(CoopThrowFly) == 92, "event size
 #define PC_DROP_F_LIVE 8u
 static CoopPcSeen pc_seen[COOP_MAX_PLAYERS];  // translated traffic, by direct connection
 static int pc_host_hp = -1, pc_host_revive = -1;  // (what a PC host's name packets say; -1 not heard)
+// (104, ENEMYHP) enemy life percent per extra player: ours (a host sends it), the host's (a guest; -1 not heard yet)
+static int local_enemy_hp = 0, host_enemy_hp = -1;
+// (104) the room's player count for it: ours (the most heard at once in this room, a host sends it), the host's (a guest; 0
+// not heard). Every room (a start, a guest's new host session) has a new serial: the count starts again there.
+static unsigned local_ehp_players = 1, host_ehp_players;
+static uint32_t room_serial;
 void coop_net_pc_seen(CoopPcSeen *out) {
     pthread_mutex_lock(&lock);
     *out = (CoopPcSeen){0};
@@ -869,6 +875,34 @@ void coop_net_pc_host_settings(int *enemy_hp, int *revive) {
     pthread_mutex_lock(&lock);
     *enemy_hp = pc_host_hp, *revive = pc_host_revive;
     pthread_mutex_unlock(&lock);
+}
+void coop_net_set_enemy_hp(int per) {
+    pthread_mutex_lock(&lock);
+    local_enemy_hp = per < 0 ? 0 : per > COOP_ENEMY_HP_MAX ? COOP_ENEMY_HP_MAX : per;
+    pthread_mutex_unlock(&lock);
+}
+int coop_net_enemy_hp(void) {
+    pthread_mutex_lock(&lock);
+    int v = running && !host_mode ? host_enemy_hp : local_enemy_hp;
+    pthread_mutex_unlock(&lock);
+    return v;
+}
+void coop_net_set_enemy_hp_players(unsigned n) {
+    pthread_mutex_lock(&lock);
+    local_ehp_players = n < 1 ? 1 : n > COOP_MAX_PLAYERS ? COOP_MAX_PLAYERS : n;
+    pthread_mutex_unlock(&lock);
+}
+unsigned coop_net_enemy_hp_players(void) {
+    pthread_mutex_lock(&lock);
+    unsigned v = running && !host_mode ? host_ehp_players : 0;
+    pthread_mutex_unlock(&lock);
+    return v;
+}
+uint32_t coop_net_room_serial(void) {
+    pthread_mutex_lock(&lock);
+    uint32_t v = room_serial;
+    pthread_mutex_unlock(&lock);
+    return v;
 }
 void coop_net_set_pc_mode(bool on) { pc_wanted = on; }
 bool coop_net_pc_mode(void) { return pc_mode; }
@@ -929,7 +963,7 @@ static const void *pc_out(const void *buf, int len, void *scratch) {
         // (enemy_hp u16, revive u16: percent / mode + 1, 1 = off; a guest sends 0, "not set". respawn / share_opts 0: not known,
         // the PC keeps its own; the revive high byte 0: the host options 2 are not known either)
         p->pad[0] = p->pad[1] = 0;
-        p->pad2 = host_mode ? (pc_quirks ? 51u | (4u << 16) : 1u | (1u << 16)) : 0;
+        p->pad2 = host_mode ? (pc_quirks ? 51u | (4u << 16) : (uint32_t)(local_enemy_hp + 1) | (1u << 16)) : 0;
         if (pc_quirks && host_mode) {  // (a 0.3.5 PC host: respawn 2, shared progression / inventory / rupees, voice range 2,
                                        // rest mode host only; story and PvP off, Lynel level 3, revive window solo)
             p->pad[0] = 3, p->pad[1] = 0x01 | 0x02 | 0x04 | (2 << 3) | 0x20 | 0x40;
@@ -977,15 +1011,15 @@ static bool pc_in(unsigned char *w, int n, int link, bool host_settings) {
         if (hp > 1 || revive > 1 || p->pad[0] || p->pad[1] || opt2) seen->settings++;
         if (host_settings && hp && (int)hp - 1 != pc_host_hp) {
             pc_host_hp = (int)hp - 1;
-            if (pc_host_hp > 0) LOG("[coop] PC host: enemy life +%d%% per extra player - not applied on this device (shared enemies may die earlier there)\n", pc_host_hp);
+            if (pc_host_hp > 0) LOG("[coop] PC host: enemy life +%d%% per extra player\n", pc_host_hp);
         }
         if (host_settings && revive && (int)revive - 1 != pc_host_revive) {
             pc_host_revive = (int)revive - 1;
             if (pc_host_revive > 0) LOG("[coop] PC host: when a player dies = %d (0 off, 1 revive window, 2 shared fate, 3 solo window) - downed / revive is not supported on this device\n", pc_host_revive);
         }
-        // (the host's enemy life, death mode, respawn, shared progression / inventory, voice range, rest mode and options 2:
-        // not ours; our own name packet check wants these bytes 0)
-        p->pad2 = 0, p->pad[0] = p->pad[1] = 0;
+        // (the host's death mode, respawn, shared progression / inventory, voice range, rest mode and options 2: not ours;
+        // our own name packet check wants these bytes 0. Its enemy life stays where ours has it too: take_names)
+        p->pad2 = host_settings ? hp : 0, p->pad[0] = p->pad[1] = 0;
         for (int i = 0; i < p->count && i < COOP_MAX_PLAYERS; i++) {
             if (p->e[i].tint >> PC_LOOK_SHIFT) seen->looks++;  // (a look: only the PC's overlay draws it)
             p->e[i].tint &= 0x0fu;
@@ -3211,7 +3245,8 @@ void coop_name_clean(const char *name, char out[COOP_NAME_LEN]) {
 static bool name_text_ok(const char *s) { return coop_name_ok(s); }
 static bool coop_name_packet_ok(const CoopNamePacket *p) {
     if (p->magic != COOP_NAME_MAGIC || p->version != COOP_VERSION_OWN || p->count > COOP_MAX_PLAYERS || !p->session ||
-        p->pad[0] || p->pad[1] || p->pad2)
+        p->pad[0] || p->pad[1] || (p->pad2 >> 24) || ((p->pad2 >> 16) & 0xffu) > COOP_MAX_PLAYERS ||
+        (p->pad2 & 0xffffu) > COOP_ENEMY_HP_MAX + 1)
         return false;
     for (int i = 0; i < p->count; i++) {
         const CoopNameEntry *e = &p->e[i];
@@ -3353,6 +3388,15 @@ static void take_names(const CoopNamePacket *p, const struct sockaddr_in *from) 
     int r = rtt_ms(p, now);
     if (r >= 0) pings[0] = r;
     name_t[0] = p->t_ns, name_t_at[0] = now;
+    if ((p->pad2 & 0xffffu) && host_enemy_hp != (int)(p->pad2 & 0xffffu) - 1) {  // (ENEMYHP: 0 = not said, keep ours)
+        host_enemy_hp = (int)(p->pad2 & 0xffffu) - 1;
+        LOG("[coop] the host's enemy life: +%d%% per extra player\n", host_enemy_hp);
+    }
+    unsigned hn = (p->pad2 >> 16) & 0xffu;  // (the host's count for it: 0 not said - a PC host, or an older build)
+    if (hn && hn != host_ehp_players) {
+        host_ehp_players = hn;
+        LOG("[coop] the host's player count for enemy life: %u\n", hn);
+    }
     for (int i = 0; i < p->count; i++) {
         const CoopNameEntry *e = &p->e[i];
         if (e->pid >= COOP_MAX_PLAYERS || e->pid == my_id) continue;
@@ -3375,6 +3419,7 @@ static void send_names(uint64_t now) {
     b.magic = COOP_NAME_MAGIC, b.version = COOP_VERSION_OWN, b.session = local_session, b.t_ns = now;
     if (host_mode) {
         mixed = world_locked_by_pc(now);
+        b.pad2 = (uint32_t)(local_enemy_hp + 1) | (local_ehp_players << 16);  // (ENEMYHP: percent + 1, the player count)
         b.e[b.count].pid = 0, b.e[b.count].ping_ms = 0, b.e[b.count].tint = local_tint;
         memcpy(b.e[b.count].name, local_name, COOP_NAME_LEN), b.count++;
         for (int g = 1; g < COOP_MAX_PLAYERS; g++)
@@ -3765,7 +3810,7 @@ static void handle_datagram(const unsigned char *wire, int n, struct sockaddr_in
                 my_id = -1, players_mask = 0;
                 guest_mixed = false, guest_room_status_seq = 0;
                 memset(&pc_arrows[0], 0, sizeof pc_arrows[0]);
-                pc_host_hp = pc_host_revive = -1;
+                pc_host_hp = pc_host_revive = -1, host_enemy_hp = -1, host_ehp_players = 0, room_serial++;
                 LOG("[coop] peer %s new session\n", addr_str(&from));
             }
             if (p.session == peer_session) {
@@ -4133,7 +4178,8 @@ bool coop_net_start(const CoopNetConfig *cfg) {
         const char *pc = getenv("SAVAGEWIND_COOP_PC"), *q = getenv("SAVAGEWIND_COOP_PC_QUIRKS");
         pc_mode = pc_wanted || (pc && !strcmp(pc, "1"));
         pc_quirks = pc_mode && q && !strcmp(q, "1");
-        memset(pc_arrows, 0, sizeof pc_arrows), pc_host_hp = pc_host_revive = -1;
+        memset(pc_arrows, 0, sizeof pc_arrows), pc_host_hp = pc_host_revive = -1, host_enemy_hp = -1;
+        host_ehp_players = 0, local_ehp_players = 1, room_serial++;
         memset(pc_seen, 0, sizeof pc_seen);
     }
     if (!cfg || (cfg->mode != COOP_MODE_HOST && cfg->mode != COOP_MODE_JOIN)) {

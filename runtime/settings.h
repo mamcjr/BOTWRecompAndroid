@@ -136,6 +136,7 @@ typedef struct {
     bool coop_enabled;
     bool coop_pc;  // PC compatibility mode: play with a PC running Savage Wind Co-op 0.6 (coop_net_set_pc_mode)
     bool coop_map_off;  // Options > Co-op "Players on the map" turned off (stored inverted: on by default; coop_map.inc)
+    int coop_enemyhp;   // (ENEMYHP, coop_enemies.inc) host: shared enemies' life percent added per extra player (0 off, max 400)
     int coop_tint, coop_port;
     char coop_name[24];
     char coop_room[24];

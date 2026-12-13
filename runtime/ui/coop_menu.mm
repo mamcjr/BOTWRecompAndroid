@@ -923,8 +923,9 @@ void room_section(void) {
     if (pc && !host) {
         int hp = -1, rv = -1;
         coop_net_pc_host_settings(&hp, &rv);
-        if (hp > 0 || rv > 0)
-            ui::notice("The PC host changed enemy life or what happens when a player dies. This phone does not support that, so shared enemies may die sooner and nobody can be revived.", true);
+        (void)hp;  // (its enemy life is applied here too: coop_enemies.inc ENEMYHP)
+        if (rv > 0)
+            ui::notice("The PC host changed what happens when a player dies. This phone does not support that, so nobody can be revived.", true);
     }
     ui::actions_begin();
     if (!mixed && !host && g_just_connect) {
@@ -1043,6 +1044,22 @@ void coop_menu_draw(float scale, bool in_game) {
                    "kept in the game's map data, so a save made then holds it; it is removed at the next co-op session.")) {
         g_settings.coop_map_off = !map_players;
         settings_save();
+    }
+    {   // (ENEMYHP, coop_enemies.inc) the host's choice; a guest sees the host's and can't change it
+        static const int pcts[] = {0, 25, 50, 75, 100, 150, 200};
+        static const char *const names[] = {"Off", "+25%", "+50%", "+75%", "+100%", "+150%", "+200%"};
+        const int n = (int)(sizeof pcts / sizeof *pcts);
+        bool guest = coop_net_on() && !coop_net_is_host();
+        int shown = guest && coop_net_enemy_hp() >= 0 ? coop_net_enemy_hp() : g_settings.coop_enemyhp, idx = 0;
+        for (int i = 1; i < n; i++)
+            if (abs(pcts[i] - shown) < abs(pcts[idx] - shown)) idx = i;
+        if (guest) opt_disable_next();
+        if (opt_choice("Enemy life", &idx, names, n, 2,
+                       "Shared enemies get this much more life for each player after the first (+50%: 2 players 1.5x, 4 "
+                       "players 2.5x). The host's choice is used by everyone in the room.", false) && !guest) {
+            g_settings.coop_enemyhp = pcts[idx];
+            settings_save();
+        }
     }
     opt_group_end();
 
