@@ -12,6 +12,7 @@
 // the shadow of that piece is reused too. A list never crosses a shadow page in one piece: a jump continues it.
 // A command handle is the (host) address of a list's first record.
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -20,6 +21,7 @@
 #define SHADOW_K 8                                                  // shadow bytes per byte of the game's memory
 #define SHADOW_PAGE 0x10000ull                                      // (game bytes)
 #define JUMP_RESERVE ((sizeof(CmdRec) + SHADOW_K - 1) / SHADOW_K)  // (game bytes) the chaining jump at a chunk's end
+_Static_assert(SHADOW_K == 8, "copy_lists bulk copy assumes SHADOW_K == 8");
 
 static NvnCmdBuf *cb_of(uint64_t guest) { return HOST(NvnCmdBuf, guest); }
 
@@ -165,10 +167,9 @@ static void add_host_memory(NvnCmdBuf *cb, uint32_t need) {
     set_chunk(cb, 0, (uint64_t)(uintptr_t)mem, size);
 }
 
-// Reserve a record. May call back into the guest for more memory, so callers snapshot their
-// arguments first.
-static CmdRec *rec(Cpu *c, NvnCmdBuf *cb, uint32_t op, uint32_t extra) {
-    uint32_t real = (uint32_t)((sizeof(CmdRec) + extra + 7) & ~7u);
+// Reserve space for a `real`-byte (8-byte aligned) record without zeroing it. May call back into the guest for
+// more memory, so callers must snapshot their arguments first.
+static CmdRec *rec_reserve(Cpu *c, NvnCmdBuf *cb, uint32_t real) {
     uint32_t size = (real + SHADOW_K - 1) / SHADOW_K;  // (game bytes)
     for (int tries = 0; (!cb->gmem && !cb->mem) || cb->used + size + JUMP_RESERVE > cb->size; tries++) {
         if (!cb->callback || tries == 2) {
@@ -196,9 +197,15 @@ static CmdRec *rec(Cpu *c, NvnCmdBuf *cb, uint32_t op, uint32_t extra) {
             }
         }
     }
-    CmdRec *r = raw_rec(write_at(cb), op, real);
+    CmdRec *r = (CmdRec *)(uintptr_t)write_at(cb);
     cb->used += size;
     return r;
+}
+
+static CmdRec *rec(Cpu *c, NvnCmdBuf *cb, uint32_t op, uint32_t extra) {
+    uint32_t real = (uint32_t)((sizeof(CmdRec) + extra + 7) & ~7u);
+    CmdRec *r = rec_reserve(c, cb, real);
+    return raw_rec((uint64_t)(uintptr_t)r, op, real);
 }
 
 NVN(nvnCommandBufferBeginRecording) {
@@ -726,14 +733,102 @@ void nvn_check_list(uint64_t h, int depth) {
     }
 }
 
+static void copy_snapshot_to_cb(Cpu *c, NvnCmdBuf *cb, const uint8_t *snapshot, size_t used) {
+    static _Atomic int no_bulk = -1;
+    int nb = atomic_load_explicit(&no_bulk, memory_order_relaxed);
+    if (nb < 0) {
+        const char *e = getenv("LARECOMP_NO_CMDBUF_BULK");
+        nb = e && atoi(e) != 0;
+        atomic_store_explicit(&no_bulk, nb, memory_order_relaxed);
+    }
+    if (!nb) {
+        for (size_t offset = 0; offset < used;) {
+            if ((cb->gmem || cb->mem) && cb->size > JUMP_RESERVE && cb->used < cb->size - JUMP_RESERVE) {
+                uint64_t avail = cb->size - cb->used - JUMP_RESERVE;
+                if (cb->gmem) {
+                    uint64_t in_page = (cb->gmem + cb->used) % SHADOW_PAGE;
+                    uint64_t page_avail = SHADOW_PAGE > in_page + JUMP_RESERVE ? SHADOW_PAGE - in_page - JUMP_RESERVE : 0;
+                    if (page_avail < avail) avail = page_avail;
+                }
+                if (avail > 0) {
+                    size_t rem = used - offset;
+                    size_t max_bytes = avail <= SIZE_MAX / SHADOW_K ? (size_t)(avail * SHADOW_K) : SIZE_MAX;
+                    if (rem <= max_bytes) {
+                        memcpy((void *)(uintptr_t)write_at(cb), snapshot + offset, rem);
+                        cb->used += (uint32_t)(rem / SHADOW_K);
+                        break;
+                    }
+                    size_t chunk = 0;
+                    while (offset + chunk < used) {
+                        uint32_t rsz = ((const CmdRec *)(snapshot + offset + chunk))->size;
+                        if (chunk + rsz > max_bytes) break;
+                        chunk += rsz;
+                    }
+                    if (chunk > 0) {
+                        memcpy((void *)(uintptr_t)write_at(cb), snapshot + offset, chunk);
+                        cb->used += (uint32_t)(chunk / SHADOW_K);
+                        offset += chunk;
+                        continue;
+                    }
+                }
+            }
+            const CmdRec *r = (const CmdRec *)(snapshot + offset);
+            uint32_t size = r->size;
+            CmdRec *d = rec_reserve(c, cb, size);
+            memcpy(d, r, size);
+            offset += size;
+        }
+    } else {
+        for (size_t offset = 0; offset < used;) {
+            const CmdRec *r = (const CmdRec *)(snapshot + offset);
+            uint32_t size = r->size;
+            CmdRec *d = rec(c, cb, r->op, size - (uint32_t)sizeof(CmdRec));
+            memcpy(d, r, size);
+            offset += size;
+        }
+    }
+}
+
 // CopyCommands copies the lists' commands into this one: the game may reuse their memory right away (BOTW does).
 // (CallCommands above only refers to them.) The lists' leading barrier (nvnCommandBufferBeginRecording) is left out.
+typedef struct {
+    uint8_t *buf;
+    size_t cap;
+    bool busy;
+} CopyScratch;
+static pthread_key_t g_copy_scratch_key;
+static pthread_once_t g_copy_scratch_once = PTHREAD_ONCE_INIT;
+static bool g_copy_scratch_ready;
+static void copy_scratch_dtor(void *p) {
+    CopyScratch *s = (CopyScratch *)p;
+    if (s) {
+        free(s->buf);
+        free(s);
+    }
+}
+static void copy_scratch_init(void) { g_copy_scratch_ready = pthread_key_create(&g_copy_scratch_key, copy_scratch_dtor) == 0; }
 static void copy_lists(Cpu *c, NvnCmdBuf *cb, int n, const uint64_t *handles) {
     // rec() may invoke guest allocation callbacks. Snapshot ALL input lists before
     // the first callback can recycle their control memory, including later handles.
+    enum { CMDBUF_SNAP_REUSE_MAX = 8 * 1024 * 1024 };
+    static _Atomic int no_scratch = -1;
+    int ns = atomic_load_explicit(&no_scratch, memory_order_relaxed);
+    if (ns < 0) {
+        const char *e = getenv("LARECOMP_NO_CMDBUF_SCRATCH");
+        ns = e && atoi(e) != 0;
+        atomic_store_explicit(&no_scratch, ns, memory_order_relaxed);
+    }
+    CopyScratch *sc = NULL;
+    if (!ns) {
+        pthread_once(&g_copy_scratch_once, copy_scratch_init);
+        if (g_copy_scratch_ready) sc = (CopyScratch *)pthread_getspecific(g_copy_scratch_key);
+    }
     uint64_t local[128];
-    uint8_t *snapshot = (uint8_t *)local;
-    size_t used = 0, capacity = sizeof local;
+    // rec() callbacks happen in loop 2 while reading snapshot, so sc->busy guards both loops.
+    bool use_tl = !ns && g_copy_scratch_ready && (!sc || !sc->busy);
+    if (use_tl && sc) sc->busy = true;
+    uint8_t *snapshot = (use_tl && sc && sc->buf) ? sc->buf : (uint8_t *)local;
+    size_t used = 0, capacity = (use_tl && sc && sc->buf) ? sc->cap : sizeof local;
     for (int list = 0; list < n; list++) {
         uint64_t p = handles[list];
         struct { uint64_t at; uint32_t op, size; } previous[8] = {0};
@@ -765,12 +860,23 @@ static void copy_lists(Cpu *c, NvnCmdBuf *cb, int n, const uint64_t *handles) {
                 if (used > SIZE_MAX - size) FATAL("nvn: copied command size overflow\n");
                 size_t needed = used + size;
                 if (needed > capacity) {
+                    if (use_tl && !sc) {
+                        sc = calloc(1, sizeof *sc);
+                        if (!sc || pthread_setspecific(g_copy_scratch_key, sc) != 0) {
+                            free(sc);
+                            sc = NULL;
+                            use_tl = false;
+                        } else {
+                            sc->busy = true;
+                        }
+                    }
                     size_t next = capacity <= SIZE_MAX / 2 ? capacity * 2 : needed;
                     if (next < needed) next = needed;
                     uint8_t *mem = snapshot == (uint8_t *)local ? malloc(next) : realloc(snapshot, next);
                     if (!mem) FATAL("nvn: no memory for copied commands (%zu bytes)\n", next);
                     if (snapshot == (uint8_t *)local) memcpy(mem, local, used);
                     snapshot = mem; capacity = next;
+                    if (use_tl) { sc->buf = mem; sc->cap = next; }
                 }
                 memcpy(snapshot + used, r, size);
                 used = needed;
@@ -780,14 +886,22 @@ static void copy_lists(Cpu *c, NvnCmdBuf *cb, int n, const uint64_t *handles) {
         }
         if (guard == 10000000) FATAL("nvn: copied command list contains a cycle\n");
     }
-    for (size_t offset = 0; offset < used;) {
-        const CmdRec *r = (const CmdRec *)(snapshot + offset);
-        uint32_t size = r->size;
-        CmdRec *d = rec(c, cb, r->op, size - (uint32_t)sizeof(CmdRec));
-        memcpy(d, r, size);
-        offset += size;
+    copy_snapshot_to_cb(c, cb, snapshot, used);
+    if (use_tl && sc) {
+        if (snapshot != (uint8_t *)local) {
+            if (capacity <= CMDBUF_SNAP_REUSE_MAX) {
+                sc->buf = snapshot;
+                sc->cap = capacity;
+            } else {
+                free(snapshot);
+                sc->buf = NULL;
+                sc->cap = 0;
+            }
+        }
+        sc->busy = false;
+    } else if (snapshot != (uint8_t *)local) {
+        free(snapshot);
     }
-    if (snapshot != (uint8_t *)local) free(snapshot);
 }
 // CallCommands too: the lists it calls live in control memory, which NVN reads as this is recorded; BOTW records
 // over them before this list is submitted. (LARECOMP_CALL_REFS=1: refer to them, as before)

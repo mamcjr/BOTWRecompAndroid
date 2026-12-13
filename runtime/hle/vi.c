@@ -4,6 +4,7 @@
 
 #include "../hle.h"
 #include "../kernel.h"
+#include "../platform/thread_name.h"
 
 static uint32_t vsync_r, vsync_w;
 static KEvent *vsync_event;
@@ -12,6 +13,7 @@ volatile uint64_t g_vsync_count;  // vsyncs signalled so far (runtime/hle/framep
 uint64_t g_native_window;
 
 static void *vsync_thread(void *arg) {
+    plat_set_thread_name("vi-vsync");
 #ifdef __ANDROID__
     plat_thread_unpin();  // (not the presenting thread's fast cores: platform.h)
 #endif
