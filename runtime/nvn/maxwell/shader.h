@@ -34,6 +34,10 @@
 enum { STAGE_VERTEX = 0, STAGE_FRAGMENT = 1, STAGE_GEOMETRY = 2, STAGE_TESS_CTRL = 3, STAGE_TESS_EVAL = 4,
        STAGE_COMPUTE = 5 };
 
+static inline bool mw_cb_reach_on(int stage, const char *v) {
+    return stage == STAGE_VERTEX && v && v[0] == '1' && !v[1];
+}
+
 enum { TEXTYPE_1D, TEXTYPE_2D, TEXTYPE_3D, TEXTYPE_CUBE, TEXTYPE_2D_ARRAY, TEXTYPE_CUBE_ARRAY, TEXTYPE_1D_ARRAY,
        TEXTYPE_BUFFER, TEXTYPE_2D_MS };
 
