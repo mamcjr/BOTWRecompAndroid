@@ -4,8 +4,11 @@
 #include <stdio.h>
 #include <math.h>
 #include <time.h>
+#include <stdatomic.h>
 
 #include <SDL3/SDL.h>
+
+#include "audio_recovery.h"
 
 #include "../hle.h"
 #include "../settings.h"
@@ -999,6 +1002,108 @@ static void apply_gain(SDL_AudioStream *st) {
     if (st && SDL_GetAudioStreamGain(st) != g) SDL_SetAudioStreamGain(st, g);
 }
 
+#ifdef __ANDROID__
+static AudioRecoverySignals g_audio_sig;
+static pthread_mutex_t g_audio_sdl_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int g_audio_rec_off = -1;
+
+void audio_on_background(bool on) { audio_recovery_signal_background(&g_audio_sig, on); }
+void audio_on_device_removed(void) { audio_recovery_signal_device_removed(&g_audio_sig); }
+
+static bool audio_recovery_off(void) {
+    int v = atomic_load_explicit(&g_audio_rec_off, memory_order_relaxed);
+    if (__builtin_expect(v < 0, 0)) {
+        v = audio_recovery_env_disabled(getenv("LARECOMP_NO_AUDIO"), getenv("LARECOMP_AUDIO_RECOVERY")) ? 1 : 0;
+        atomic_store_explicit(&g_audio_rec_off, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+static int audio_target_bytes(SDL_AudioStream *st, int chans, uint32_t rate, uint32_t sample_count, bool is_audren,
+                              int frame_bytes) {
+    if (!st) return is_audren ? 4 * frame_bytes : 0;
+    SDL_AudioSpec dev;
+    int dev_frames = 0;
+    if (!SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(st), &dev, &dev_frames) || dev_frames <= 0) {
+        if (!is_audren) dev_frames = 1024;
+        else return 4 * frame_bytes;
+    }
+    if (is_audren) {
+        int t = (2 * dev_frames * (int)rate / (dev.freq ? dev.freq : 48000) + (int)sample_count) * 2 * (int)sizeof(float);
+        return t > 4 * frame_bytes ? t : 4 * frame_bytes;
+    }
+    return 2 * dev_frames * 2 * chans;
+}
+
+static bool audio_reopen_stream(SDL_AudioStream **pst, SDL_AudioFormat fmt, int chans, uint32_t rate,
+                                uint32_t sample_count, bool is_audren, int *target_out, int frame_bytes,
+                                const char *who, const char *reason) {
+    if (audio_recovery_off()) return false;
+    pthread_mutex_lock(&g_audio_sdl_lock);
+    if (*pst) {
+        SDL_DestroyAudioStream(*pst);
+        *pst = NULL;
+    }
+    if (!SDL_WasInit(SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+        pthread_mutex_unlock(&g_audio_sdl_lock);
+        LOG("[%s] audio reopen failed on SDL init (%s): %s\n", who, reason, SDL_GetError());
+        return false;
+    }
+    uint32_t r = rate ? rate : 48000;
+    SDL_AudioSpec spec = {fmt, chans, (int)r};
+    SDL_AudioStream *st = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+    if (!st) {
+        pthread_mutex_unlock(&g_audio_sdl_lock);
+        LOG("[%s] audio reopen failed (%s): %s\n", who, reason, SDL_GetError());
+        return false;
+    }
+    apply_gain(st);
+    SDL_ResumeAudioStreamDevice(st);
+    *pst = st;
+    if (target_out) *target_out = audio_target_bytes(st, chans, r, sample_count, is_audren, frame_bytes);
+    pthread_mutex_unlock(&g_audio_sdl_lock);
+    LOG("[%s] reopened audio stream (%s)\n", who, reason);
+    return true;
+}
+
+static void audio_recovery_step(AudioRecovery *ar, Drain *d, SDL_AudioStream **pst, SDL_AudioFormat fmt, int chans,
+                                uint32_t rate, uint32_t sample_count, bool is_audren, int *target_out,
+                                int frame_bytes, const char *who) {
+    if (!ar->want_stream || audio_recovery_off()) return;
+    bool in_bg = false;
+    uint32_t rgen = 0, dgen = 0;
+    audio_recovery_load_signals(&g_audio_sig, &in_bg, &rgen, &dgen);
+    // Avoid even a clock_gettime VDSO call during healthy steady-state playback.
+    if (!in_bg && rgen == ar->seen_resume_gen && dgen == ar->seen_removed_gen && *pst && !d->stalled) {
+        ar->stall_since_ns = 0;
+        ar->tried_resume_kick = false;
+        return;
+    }
+    AudioRecoveryInput in = {
+        .in_bg = in_bg,
+        .has_stream = *pst != NULL,
+        .stalled = d->stalled,
+        .disabled = false,
+        .resume_gen = rgen,
+        .removed_gen = dgen,
+        .now_ns = mono_ns(),
+    };
+    AudioRecoveryDecision dec = audio_recovery_eval(ar, &in);
+    if (dec.kick_on_resume && *pst) SDL_ResumeAudioStreamDevice(*pst);
+    if (dec.action == AUDIO_RECOVERY_RESUME_KICK) {
+        if (*pst) SDL_ResumeAudioStreamDevice(*pst);
+    } else if (dec.action == AUDIO_RECOVERY_REOPEN) {
+        ar->reopen_pending = !audio_reopen_stream(pst, fmt, chans, rate, sample_count, is_audren, target_out,
+                                                  frame_bytes, who, dec.reason ? dec.reason : "recover");
+    }
+    if (dec.reset_drain) {
+        d->stalled = false;
+        d->next = 0;
+        d->last = 0;
+    }
+}
+#endif
+
 static void wav_header(FILE *f, uint32_t bytes) {
     uint32_t h[11] = {0x46464952, 36 + bytes, 0x45564157, 0x20746d66, 16, 0x00020003, 48000, 48000 * 8,
                       0x00200008, 0x61746164, bytes};
@@ -1029,7 +1134,15 @@ static void *renderer_tick(void *arg) {
         }
     }
     Drain drain = {0};
+#ifdef __ANDROID__
+    AudioRecovery rec;
+    audio_recovery_state_init(&rec, &g_audio_sig, r->stream != NULL && !audio_recovery_off());
+#endif
     while (!r->quit) {
+#ifdef __ANDROID__
+        audio_recovery_step(&rec, &drain, &r->stream, SDL_AUDIO_F32, 2, r->sample_rate, N, true, &target,
+                            frame_bytes, "audren");
+#endif
         if (r->stream) {
             drain_wait(&drain, r->stream, target, (uint64_t)N * 1000000000ull / r->sample_rate, frame_bytes, &r->quit, "audren");
         } else {
@@ -1371,12 +1484,30 @@ static void renderer_open_output(Renderer *r) {
         if (r->wav) wav_header(r->wav, 0);
     }
     if (getenv("LARECOMP_NO_AUDIO") && strcmp(getenv("LARECOMP_NO_AUDIO"), "0")) return;
-    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) { LOG("[audren] SDL audio init failed: %s\n", SDL_GetError()); return; }
+#ifdef __ANDROID__
+    pthread_mutex_lock(&g_audio_sdl_lock);
+#endif
+    if (!SDL_WasInit(SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+#ifdef __ANDROID__
+        pthread_mutex_unlock(&g_audio_sdl_lock);
+#endif
+        LOG("[audren] SDL audio init failed: %s\n", SDL_GetError());
+        return;
+    }
     SDL_AudioSpec spec = {SDL_AUDIO_F32, 2, (int)r->sample_rate};
     r->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
-    if (!r->stream) { LOG("[audren] SDL audio open failed: %s\n", SDL_GetError()); return; }
+    if (!r->stream) {
+#ifdef __ANDROID__
+        pthread_mutex_unlock(&g_audio_sdl_lock);
+#endif
+        LOG("[audren] SDL audio open failed: %s\n", SDL_GetError());
+        return;
+    }
     if (getenv("LARECOMP_AUDIO_GAIN")) SDL_SetAudioStreamGain(r->stream, (float)atof(getenv("LARECOMP_AUDIO_GAIN")));
     SDL_ResumeAudioStreamDevice(r->stream);
+#ifdef __ANDROID__
+    pthread_mutex_unlock(&g_audio_sdl_lock);
+#endif
 }
 
 static void audio_renderer(Service *s, IpcReq *req, IpcResp *resp) {
@@ -1563,6 +1694,9 @@ void audio_stop(void) {
         }
         if (g_outs[i]) { audout_free(g_outs[i]); g_outs[i] = NULL; n++; }
     }
+#ifdef __ANDROID__
+    audio_recovery_signals_reset(&g_audio_sig);
+#endif
     if (n) LOG("[audio] reboot: %d outputs closed\n", n);
 }
 RT_ON_RESET(audio_reset) { audio_stop(); }
@@ -1584,7 +1718,15 @@ static void *audout_thread(void *arg) {
         target = 2 * dev_frames * 2 * (int)ch;  // bytes of s16 at the source rate (close enough at 48 kHz)
     }
     Drain drain = {0};
+#ifdef __ANDROID__
+    AudioRecovery rec;
+    audio_recovery_state_init(&rec, &g_audio_sig, a->stream != NULL && !audio_recovery_off());
+#endif
     while (!a->quit) {
+#ifdef __ANDROID__
+        audio_recovery_step(&rec, &drain, &a->stream, SDL_AUDIO_S16, (int)ch, a->rate ? a->rate : 48000, 0, false,
+                            &target, 0, "audout");
+#endif
         pthread_mutex_lock(&a->lock);
         uint64_t size = 0, tag = 0, data = 0;
         if (a->state == 0 && a->queued) { size = a->sizes[0]; tag = a->tags[0]; data = a->datas[0]; }
@@ -1697,13 +1839,21 @@ SERVICE("audout:u", audout_u) {
         pthread_mutex_init(&a->lock, NULL);
         a->event = kernel_create_event_pair(&a->ev_w, &a->ev_r);
         if (getenv("LARECOMP_AUDOUT_WAV")) a->wav = fopen(getenv("LARECOMP_AUDOUT_WAV"), "wb");
-        if (!(getenv("LARECOMP_NO_AUDIO") && strcmp(getenv("LARECOMP_NO_AUDIO"), "0")) && SDL_InitSubSystem(SDL_INIT_AUDIO)) {
-            SDL_AudioSpec spec = {SDL_AUDIO_S16, (int)a->channels, (int)a->rate};
-            a->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
-            if (a->stream) {
-                if (getenv("LARECOMP_AUDIO_GAIN")) SDL_SetAudioStreamGain(a->stream, (float)atof(getenv("LARECOMP_AUDIO_GAIN")));
-                SDL_ResumeAudioStreamDevice(a->stream);
+        if (!(getenv("LARECOMP_NO_AUDIO") && strcmp(getenv("LARECOMP_NO_AUDIO"), "0"))) {
+#ifdef __ANDROID__
+            pthread_mutex_lock(&g_audio_sdl_lock);
+#endif
+            if (SDL_WasInit(SDL_INIT_AUDIO) || SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+                SDL_AudioSpec spec = {SDL_AUDIO_S16, (int)a->channels, (int)a->rate};
+                a->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+                if (a->stream) {
+                    if (getenv("LARECOMP_AUDIO_GAIN")) SDL_SetAudioStreamGain(a->stream, (float)atof(getenv("LARECOMP_AUDIO_GAIN")));
+                    SDL_ResumeAudioStreamDevice(a->stream);
+                }
             }
+#ifdef __ANDROID__
+            pthread_mutex_unlock(&g_audio_sdl_lock);
+#endif
         }
         pthread_create(&a->thread, NULL, audout_thread, a);
         audio_track(NULL, a);
