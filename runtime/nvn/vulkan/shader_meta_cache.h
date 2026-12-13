@@ -18,11 +18,13 @@
 #include "../maxwell/shader.h"
 
 #define MW_META_MAGIC   "MWSMET01"
-#define MW_META_VERSION 3u
+#define MW_META_VERSION 4u
 
-_Static_assert(sizeof(bool) == 1 && sizeof(ShaderKey) == 88 &&
+_Static_assert(sizeof(bool) == 1 && sizeof(ShaderKey) == 96 &&
                offsetof(ShaderKey, linear_output_mask) == offsetof(ShaderKey, pad_) + sizeof(((ShaderKey *)0)->pad_) &&
-               offsetof(ShaderKey, soft_linear) == offsetof(ShaderKey, linear_output_mask) + sizeof(uint32_t),
+               offsetof(ShaderKey, soft_linear) == offsetof(ShaderKey, linear_output_mask) + sizeof(uint32_t) &&
+               offsetof(ShaderKey, tex_uint) == offsetof(ShaderKey, soft_linear_rep_v) + sizeof(uint64_t) &&
+               offsetof(ShaderKey, tex_sint) == offsetof(ShaderKey, tex_uint) + sizeof(uint32_t),
                "ShaderKey layout changed; keep explicit padding zeroed and packed");
 
 enum {
@@ -164,7 +166,7 @@ static inline bool mw_stage_key(const uint8_t *blob, uint64_t cmax, size_t const
     mw_mix_u64(&h1, &h2, gmem_base);
     mw_mix_u64(&h1, &h2, gmem_size);
 
-    // Hash the entire 88-byte ShaderKey after zeroing pad_ and normalizing bools / opposite-stage fields so any future field is covered.
+    // Hash the entire 96-byte ShaderKey after zeroing pad_ and normalizing bools / opposite-stage fields so any future field is covered.
     ShaderKey k = *key;
     memset(k.pad_, 0, sizeof k.pad_);
     k.depth_minus_one = !!k.depth_minus_one;
@@ -172,6 +174,7 @@ static inline bool mw_stage_key(const uint8_t *blob, uint64_t cmax, size_t const
     k.flip_x = !!k.flip_x;
     k.no_ds_write = !!k.no_ds_write;
     k.gmem_linear_lookup = !!k.gmem_linear_lookup;
+    k.emulate_linear_inputs = !!k.emulate_linear_inputs;
     k.glsl = !!k.glsl;
     if (stage == STAGE_VERTEX) {
         memset(k.rt_kind, 0, sizeof k.rt_kind);

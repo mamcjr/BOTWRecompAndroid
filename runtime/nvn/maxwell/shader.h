@@ -13,7 +13,8 @@
 //  - rscale table -> binding 18: `uniform RScale { vec4 rscale[65]; };` (std140, the MSL buffer 18 contents).
 //  - per-draw tint -> binding 19: `uniform Tint { vec4 ltint[2]; };` (fragment, when uses_tint).
 //  - texture slot i (ShaderInfo.tex[i]) -> binding 32 + i, a combined image sampler: sampler1D/2D/3D/Cube/
-//    1DArray/2DArray/CubeArray, or its *Shadow variant when tex[i].shadow.
+//    1DArray/2DArray/CubeArray, or its *Shadow variant when tex[i].shadow; usampler* / isampler* when bit i of
+//    key->tex_uint / tex_sint is set (the bound view's format is an integer one).
 //  - vertex inputs `layout(location=i) in vec4|ivec4|uvec4 a<i>;` (key->attr_kind); varyings: location i =
 //    generic attribute i, `vec4 v<i>` (fragment side flat / noperspective as in MSL); `invariant gl_Position`;
 //    gl_PointSize when writes_point_size. Fragment outputs `layout(location=rt) out vec4|ivec4|uvec4 c<rt>;`,
@@ -57,6 +58,8 @@ typedef struct {
     uint64_t soft_linear_mip;    // subset of soft_linear using mipmapped min_filter (select LOD when >= 2)
     uint64_t soft_linear_rep_u;  // subset of soft_linear using REPEAT wrap on U (wrap[0] == 1; else CLAMP_TO_EDGE)
     uint64_t soft_linear_rep_v;  // subset of soft_linear using REPEAT wrap on V (wrap[1] == 1; else CLAMP_TO_EDGE)
+    uint32_t tex_uint, tex_sint; // (GLSL) texture slots (ShaderInfo.tex) bound to unsigned / signed integer formats:
+                                 // usampler* / isampler*, results kept as their bits (0 for each: GLSL as before)
 } ShaderKey;
 
 typedef struct {

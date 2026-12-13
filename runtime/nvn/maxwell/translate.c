@@ -559,10 +559,18 @@ static const char *tex_type_name(int t) {
     }
 }
 
+// (GLSL) "u" / "i" when texture slot `slot` is bound to an unsigned / signed integer format (ShaderKey.tex_uint /
+// tex_sint): its sampler type takes that prefix and its results come back as their bits. Shadow lookups stay float.
+static const char *glsl_tex_kind(const Ctx *c, int slot) {
+    if (!c->glsl || !c->key || slot < 0 || slot >= 32 || c->info->tex[slot].shadow) return "";
+    return (c->key->tex_uint >> slot) & 1 ? "u" : (c->key->tex_sint >> slot) & 1 ? "i" : "";
+}
+
 // Write texture results: component mask selects which of r,g,b,a go to consecutive registers.
 static void write_tex_result(Ctx *c, int slot, const char *call, uint32_t mask, int d0, int d1, bool texs, bool f16) {
-    sp(&c->body, "    { float4 t = %s;\n", call);
-    (void)slot;
+    const char *kind = glsl_tex_kind(c, slot);
+    if (*kind) sp(&c->body, "    { float4 t = %sBitsToFloat(%s);\n", *kind == 'u' ? "uint" : "int", call);
+    else sp(&c->body, "    { float4 t = %s;\n", call);
     if (f16) {
         // TEXS/TLDS .F16: components (in mask order) packed as half pairs into d0 (lo, hi) and d1 (lo, hi)
         int comps[4], n = 0;
@@ -2950,7 +2958,7 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     }
     for (int i = 0; i < info->ntex; i++) {
         ShaderTexture *t = &info->tex[i];
-        sp(&s, "layout(set = %d, binding = %d) uniform %s t%d;\n", set, 32 + i, glsl_sampler_type(t), i);
+        sp(&s, "layout(set = %d, binding = %d) uniform %s%s t%d;\n", set, 32 + i, glsl_tex_kind(c, i), glsl_sampler_type(t), i);
         // size of level l as (width, height, depth or layers)
         switch (t->type) {
         case TEXTYPE_1D: sp(&s, "ivec3 tsize%d(int l) { return ivec3(textureSize(t%d, l), 1, 1); }\n", i, i); break;
