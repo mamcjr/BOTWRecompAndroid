@@ -1046,6 +1046,18 @@ void vk_devlost_dump(void) {
     LOG("[vk] last GPU operations before the device loss (oldest first):\n");
     for (unsigned i = dl_n > 64 ? dl_n - 64 : 0; i < dl_n; i++) LOG("[vk]   %s\n", dl_ring[i & 63]);
 }
+#ifdef __ANDROID__
+// Describe the boundary after the existing GPU mark. Adding a timestamp here would change the interval.
+enum GpSplit { GP_FIRST_PART = 1, GP_PASS_CHUNK, GP_LONG_PASS };
+static uint8_t gp_split[GP_MAX];
+static bool gp_log_submits;
+static void gp_report_splits(void) {
+    if (!gp_log_submits) return;
+    static const char *const names[] = {NULL, "first-part", "pass-chunk", "long-pass"};
+    for (int i = 0; i < gp_n; i++)
+        if (gp_split[i]) LOG("[gp-submit] after=%d reason=%s\n", i, names[gp_split[i]]);
+}
+#endif
 static void gp_mark(VkCommandBuffer cb, const char *fmt, ...) {
     if (!g_gpuprof_frame || gp_n >= GP_MAX - 1) return;
     if (!gp_qp) {
@@ -1059,6 +1071,13 @@ static void gp_mark(VkCommandBuffer cb, const char *fmt, ...) {
     vsnprintf(gp_label[gp_n], sizeof gp_label[0], fmt, ap);
     va_end(ap);
     gp_draws[gp_n] = 0;
+#ifdef __ANDROID__
+    if (!gp_n) {
+        const char *e = getenv("LARECOMP_GPUPROF_SUBMITS");
+        gp_log_submits = e && !strcmp(e, "1");
+    }
+    if (gp_log_submits) gp_split[gp_n] = 0;
+#endif
     gp_n++;
 }
 void vk_gp_note(VkCommandBuffer cb, const char *what) { gp_mark(cb, "%s", what); }  // (device.c: the present's steps)
@@ -1070,6 +1089,9 @@ void vk_gpuprof_report(void) {
     if (vkGetQueryPoolResults(g_vk.dev, gp_qp, 0, (uint32_t)gp_n, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
         double per = g_vk.props.limits.timestampPeriod / 1e6, total = (t[gp_n - 1] - t[0]) * per;
         LOG("[gpuprof] %d marks, %.2f ms first to last (rows: the work after each mark, until the next)\n", gp_n, total);
+#ifdef __ANDROID__
+        gp_report_splits();
+#endif
         for (int i = 0; i + 1 < gp_n; i++) {
             double ms = (t[i + 1] - t[i]) * per;
             LOG("[gpuprof] %6.3f ms %5.1f%%  %s%s", ms, 100 * ms / (total > 0 ? total : 1), gp_label[i], gp_draws[i] ? "" : "\n");
@@ -1190,6 +1212,21 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
 }
 
 void renderer_submit(void) { vk_submit_extra(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE); }
+
+#ifdef __ANDROID__
+static void submit_profiled_split(enum GpSplit reason) {
+    if (!g_gpuprof_frame || !gp_log_submits || !gp_n || gp_n >= GP_MAX - 1) {
+        renderer_submit();
+        return;
+    }
+    int mark = gp_n - 1;
+    uint64_t before = submit_seq;
+    renderer_submit();
+    // An empty submit does not advance the sequence. Never tag an ambiguous or truncated interval.
+    if (g_gpuprof_frame && gp_n == mark + 1 && submit_seq == before + 1)
+        gp_split[mark] = (uint8_t)reason;
+}
+#endif
 
 void renderer_flush(void) {
     renderer_submit();
@@ -2825,12 +2862,12 @@ static void begin_pass(void) {
                 static int logged;
                 if (!logged++) LOG("[vk] first part: submitted after %u draws (LARECOMP_VK_FIRST_PART=%ld)\n", frame_draws, f);
                 frame_part_done = true;
-                renderer_submit();
+                submit_profiled_split(GP_FIRST_PART);
                 ch = 0;
             }
         }
         if (ch > 0 && vk_async_on() && last_submit_ns && SDL_GetTicksNS() - last_submit_ns > (uint64_t)ch * 1000 && !no_chunks_now())
-            renderer_submit();
+            submit_profiled_split(GP_PASS_CHUNK);
     }
 #endif
     if (dl_on == 2) renderer_flush();  // (LARECOMP_VK_DEVLOST_TRACE=2: each pass its own submission)
@@ -10820,7 +10857,7 @@ static void split_long_pass(void) {
         atomic_fetch_add_explicit(&mali_tiles.timed_splits, 1, memory_order_relaxed);
         if (mali_mrt_pass) atomic_fetch_add_explicit(&mali_tiles.mrt_splits, 1, memory_order_relaxed);
     }
-    renderer_submit();
+    submit_profiled_split(GP_LONG_PASS);
 #endif
 }
 
