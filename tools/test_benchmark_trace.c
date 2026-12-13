@@ -28,7 +28,7 @@ int main(void) {
     f = (TraceFrame){.ms = {50}, .c = {[BP_BUILDS] = 2}}; assert(cause(&f, 0) == 6);
     f.c[BP_EVICT_NS] = 10000000; assert(cause(&f, 0) == 5);
     f.ms[0] = 1000.0/30; assert(cause(&f, 0) == -1);
-    bench_trace_begin();
+    bench_trace_begin(30);
     bench_handoff(100); bench_add(BP_FILE_BYTES, 999); bench_trace_frame("warmup", false, 50, 10, 10, 8, 25);
     bench_handoff(200); bench_add(BP_BUILDS, 2); bench_trace_frame("window", true, 50, 36, 36, 10, 35);
     bench_handoff(300); bench_trace_frame("window", true, 40, 10, 10, 8, -1);
@@ -45,10 +45,10 @@ int main(void) {
     assert(s.headroom.samples == 2 && s.missing_display == 0 && isnan(trace[3].display));
     char path[256]; snprintf(path, sizeof path, "%s/frames.csv", dir); unlink(path); rmdir(dir);
     // A new boot must discard previous presentation IDs and never reuse stale actual timestamps.
-    bench_trace_begin(); bench_handoff(500); bench_trace_frame("window", true, 40, 10, 10, 8, 25);
+    bench_trace_begin(30); bench_handoff(500); bench_trace_frame("window", true, 40, 10, 10, 8, 25);
     bench_present_actual(11, 1200000000); assert(!trace[0].actual);
     // Synchronous rendering can deliver feedback before the game records its frame.
-    bench_trace_begin();
+    bench_trace_begin(30);
     bench_present_queue(21, 600); bench_present_actual(21, 2000000000);
     bench_handoff(600); bench_trace_frame("window", true, 40, 10, 10, 8, 25);
     assert(trace[0].actual == 2000000000 && trace[0].present_id == 21);
@@ -57,6 +57,23 @@ int main(void) {
     bench_handoff(700); bench_trace_frame("window", true, 40, 10, 10, 8, 25);
     assert(!trace[1].actual);
     bench_present_actual(277, 2040000000); assert(trace[1].actual == 2040000000);
+    // The same 10 ms period fits at 60 fps and misses at 120, on both timelines.
+    for (int fps = 60; fps <= 120; fps *= 2) {
+        bench_trace_begin(fps);
+        for (int i = 0; i < 2; i++) {
+            bench_handoff(800 + i);
+            bench_trace_frame("window", true, 10, 8, 8, 6, 9);
+            bench_present_queue(30 + i, 800 + i);
+            bench_present_actual(30 + i, 2000000000ull + i * 10000000ull);
+        }
+        char tmp[] = "/data/local/tmp/bench-rate-XXXXXX"; assert(mkdtemp(tmp));
+        bench_trace_finish(tmp, "rate", 0, &s);
+        assert(fabs(s.budget_ms - 1000.0 / fps) < 1e-9);
+        assert(s.long_frames == (fps == 120 ? 2 : 0));
+        assert(s.display_over_budget == (fps == 120 ? 1 : 0));
+        assert(fabs(s.headroom.p50 - (s.budget_ms - 9)) < 1e-9);
+        snprintf(path, sizeof path, "%s/frames.csv", tmp); unlink(path); rmdir(tmp);
+    }
     puts("benchmark trace PASS");
     return 0;
 }
