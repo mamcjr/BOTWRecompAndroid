@@ -52,6 +52,13 @@ void bench_trace_frame(const char *phase, bool window, double period, double cpu
 void bench_trace_finish(const char *dir, const char *scene, int repeat, BenchStats *stats);
 void bench_trace_json(FILE *f, const BenchStats *s);
 void bench_handoff(uint64_t asked);
+void bench_present_enqueued(uint64_t asked, uint64_t enqueued);
+// Monotonic host timestamps for the real presentation mapped to an Android display ID.
+typedef struct {
+    uint64_t render, slot, slot_ready, acquire, acquired, submit, submitted, present, returned;
+} BenchPresentStages;
+bool bench_present_stages_on(void);
+void bench_present_queue_stages(uint32_t id, uint64_t asked, const BenchPresentStages *stages);
 void bench_present_queue(uint32_t id, uint64_t asked);
 void bench_present_actual(uint32_t id, uint64_t actual);
 #else
