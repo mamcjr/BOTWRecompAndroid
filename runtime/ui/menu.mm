@@ -912,15 +912,19 @@ static void tab_display(void) {
         for (int i = 0; i < NFILTER; i++) if (filter_id[i] == g_settings.scale_filter) fi = i;
         const char *fd = "How the GPU resizes the final image - the 3D scene and the HUD - to the screen when Output "
                          "resolution has fewer lines than it. Bilinear: smooth, the default. Bicubic: sharper edges and "
-                         "text, more GPU work: about 0.4 ms a frame on a Snapdragon 8 Elite at 2560 x 1440, but about 8 ms "
-                         "on a Mali-G68 at 1920 x 1080 (12.3 to 11.3 fps). Nearest neighbor: no smoothing, hard pixels, "
-                         "uneven at most sizes. AMD FSR 1: AMD FidelityFX's edge-aware upscaling and sharpening, the "
-                         "sharpest, two more passes over the whole screen: about 2 ms on a Snapdragon 8 Elite at 2560 x "
-                         "1440, but about 14 ms on a Mali-G68 at 1920 x 1080, where it lowers the frame rate (12.4 to 10.5 "
-                         "fps). The 3D scene's own upscale is the Upscaler's.";
+                         "text, more GPU work: about 0.5 ms a frame on a Snapdragon 8 Elite at 2560 x 1440 from 720p, "
+                         "about 1 ms from 1080p (its Auto), but about 8 ms on a Mali-G68 at 1920 x 1080 (12.3 to 11.3 fps). "
+                         "Nearest neighbor: no smoothing, hard pixels, uneven at most sizes. AMD FSR 1: AMD FidelityFX's "
+                         "edge-aware upscaling and sharpening, the sharpest, two more passes over the whole screen: about 2 "
+                         "ms on a Snapdragon 8 Elite at 2560 x 1440 from 720p, about 4 ms from 1080p (its Auto), but about "
+                         "14 ms on a Mali-G68 at 1920 x 1080, where it lowers the frame rate (12.4 to 10.5 fps). The 3D "
+                         "scene's own upscale is the Upscaler's.";
         // (BOTW 1.9.0, Native, Great Plateau, A/B in one run, 13/12: POCO F7 Ultra, Turnip, 720p output - the final
         // draw 0.10 ms bilinear / 0.48 bicubic, EASU + RCAS 1.7 ms, 59 fps either way; Redmi Note 12 Pro+, Mali-G68
-        // r32p1, 720p output: bicubic +7.8 ms, FSR 1 +14 ms, nearest and bilinear within noise)
+        // r32p1, 720p output: bicubic +7.8 ms, FSR 1 +14 ms, nearest and bilinear within noise. 14/12, POCO, Output
+        // Auto = 1080p: bicubic ~1.1 ms (2400 x 1080 -> 3200 x 1440 unlocked: ~1.4), EASU + RCAS ~3.8 ms (5.5-6.4),
+        // GPU profile of single frames; the whole frame's GPU time in the A/B rose less (bicubic +0.04-0.23 ms, FSR 1
+        // +0.3-1.3 ms); 57-59 fps either way, CPU-bound. With frame generation each game frame is drawn twice.)
         char fdm[2048];
         if (!vk_present_scaled()) {  // (drawn 1:1: the present's bilinear, the choice kept)
             snprintf(fdm, sizeof fdm, "%s\n\n%s", tr(fd), tr("Not used now: the final image already has your screen's resolution."));
