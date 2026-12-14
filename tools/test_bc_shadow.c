@@ -34,6 +34,10 @@ void renderer_flush(void) {}
 uint64_t vk_pending_seq(void) { return 1; }
 uint64_t vk_frame_counter(void) { return 1; }
 void vk_rp_forget_view(VkImageView v) { (void)v; }
+#ifdef __ANDROID__
+void vk_mali_rp_forget_image(VkImage img) { (void)img; }
+void vk_mali_rp_flush_clears_for(VkImage img) { (void)img; }
+#endif
 static int bc3_transcodes, bc5_transcodes;
 static VkComponentMapping last_view_swizzle;
 static VkFormat last_view_fmt;
@@ -43,6 +47,7 @@ void bc5_unorm_to_astc_la(const uint8_t *bc5, uint8_t *astc, uint64_t n) { (void
 static const FormatInfo bc4 = {.bw = 4, .bh = 4, .bpb = 8}, texel8 = {.bw = 1, .bh = 1, .bpb = 8}, texel16 = {.bw = 1, .bh = 1, .bpb = 16};
 void vk_dl_note_upload(void *img, uint32_t w, uint32_t h, uint32_t lv) { (void)img, (void)w, (void)h, (void)lv; }
 bool vk_driver_is_qualcomm(void) { return false; }
+bool vk_driver_is_panvk(void) { return false; }
 uint64_t SDL_GetTicksNS(void) { return 0; }
 uint64_t prof_views_created;
 const FormatInfo *nvn_format_info(uint32_t f) { return f == 0x49 ? &bc4 : f == 0x2F ? &texel16 : &texel8; }
