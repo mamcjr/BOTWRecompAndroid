@@ -6,6 +6,12 @@ Report format 2 adds a bounded cooling gate at the title before every scene/repe
 
 Link's height is checked against the scene's `pos` Y (tolerance 2 units) after the settle and at the measured window's start and end; outside it the repeat is `harness_error` at `position` (fallen, swimming, standing on a roof). `report.json` and `report.csv` record `y_settle`, `y_window_start` and `y_window_end`.
 
+Link's place is checked against the scene's `pos` after the settle, on every frame of the camera turn and the warm-up, and at the window's start and end: taken more than 3 units away in X/Z (an event, or the game's own warp) is `harness_error` at `position` with where he went. The camera turn's 30 s count only in the world: the short event after a load, and a load, stop the clock (an event over 30 s is `harness_error` at `camera`). When the camera is set, the time of day must be the scene's (within 0.5 of 360); otherwise `harness_error` at `hold_time`.
+
+Slots from before the paraglider (`IsGet_PlayerStole2` false) are left out of the scratch copy: in them the game takes Link back to the Great Plateau and keeps its own time. A save with no other slot is `harness_error` at `save`. The player's save is never changed.
+
+`LARECOMP_LOG_BENCHMARK=1` logs a `[benchmark] trace` line (step, Link's position, the time, the camera's angles and error) every second from the arrival to the window, and every frame of the camera turn.
+
 Between scenes, a 60-second watchdog bounds the wait for guest threads to stop during reboot. A timeout writes `harness_error` at `reboot` and exits the run; it cannot safely reset guest memory while an old thread is still alive.
 
 `frames.csv` includes title, arrival, camera, warmup and measured-window frames; `window=1` selects the latter. Cold-start activity is therefore retained without weakening the warmup. Every row has the 30 fps budget comparison and raw counter deltas. `report.json` aggregates measured-window rows only. `game_period_ms` (also the legacy `frame_ms`) is the game's present-to-present wall period, not a scanout interval. CPU work uses the existing pacer signal: game wall time minus kernel blocking, maxed with render work; it is not pure scheduled CPU time. GPU busy samples use the existing cumulative timestamp queries and are asynchronous estimates; a >100 ms hitch and its next frame have unknown GPU samples. Headroom is budget minus max(CPU,GPU); unknown input yields an empty CSV cell / no percentile sample, never zero.
