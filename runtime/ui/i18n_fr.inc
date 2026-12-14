@@ -759,6 +759,8 @@
  "Mémoire"},
 {"The game's memory (and its chart) and the phone's free memory.",
  "La mémoire du jeu (et son graphique) et la mémoire libre du téléphone."},
+{"The frame rate of the slowest 1% of the game's frames over the last 10 s: it drops with the stutters a steady average hides. Shows -- until 100 frames; starts over after the menu, the background or a restart.",
+ "La fréquence du 1 % d'images les plus lentes du jeu sur les 10 dernières s : elle baisse avec les saccades qu'une moyenne stable cache. Affiche -- jusqu'à 100 images ; repart de zéro après le menu, l'arrière-plan ou un redémarrage."},
 {"Vibration",
  "Vibration"},
 {"The game's rumble on a controller's motors, when it has them. Off: none.",

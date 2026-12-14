@@ -12,6 +12,10 @@
 // item switched off reads "--", as there; on the compact line it's left out and the line is shorter. The readings: runtime/platform/android.c plat_device_stats (the battery and
 // thermal state from the activity, reportDeviceStats), the CPU caps from cpufreq (each cluster's scaling_max_freq),
 // frame generation from vulkan/lsfg/lsfg_present.c.
+// The 1% low (its own switch, off by default: OVERLAY_LOW1; compact and detailed): the slowest 1% of the game's frames
+// over the last 10 s (ui/low1.h), timed here from one game frame's overlay to the next. Each generated frame draws the
+// overlay too (vulkan/device.c vk_present_generated): those draws are skipped, so they don't hide a stutter.
+// LARECOMP_LOW1_LOG=1: its value in the log each second.
 // The driver's badge (orange, TURNIP's since the start): only when a driver the user chose runs, not the system's -
 // TURNIP, PANVK, RADV, ADRENO, MALI... (vulkan/device.c vk_driver_badge).
 #ifdef __ANDROID__
@@ -35,7 +39,12 @@ uint64_t renderer_present_count(void);  // vulkan/device.c: the game's frames
 int vk_fg_status(const char **why);     // vulkan/lsfg/lsfg_present.c: 1 generating, 2 on and waiting, 0 off, -1 unavailable
 bool framepace_on(void);                // hle/framepace.c: the frame pacer runs the game (else its own 30)
 int framepace_target(void);             // hle/framepace.c: the frame rate aimed at now (0: no limit)
+uint64_t vk_frame_counter(void);        // vulkan/device.c: the window's presents of game frames
+bool vk_present_generated(void);        // vulkan/device.c: a generated frame's overlay is being drawn
+unsigned vk_background_count(void);     // vulkan/device.c: the times the app went to the background
+unsigned rt_reboot_count(void);         // main.c: the game's restarts and returns to the start screen
 }
+#include "low1.h"
 
 extern ImFont *g_overlay_font;  // ui/menu.mm: Android's Roboto (Swap2-Native's draws with Android's sans-serif)
 extern float g_screen_dp;       // ui/menu.mm: the screen's px a dp, and its height in pixels
@@ -164,7 +173,47 @@ static void chart(int metric, float y, uint32_t color, const char *label) {
     text(label, 17, y + 11, 8, 0xFFAFC0D6);
 }
 
-void perf_overlay_draw(ImVec2 display, float scale) {
+// The 1% low (ui/low1.h): each game frame's time, from the overlay's last draw for a game frame to this one. Only frames
+// that follow on from each other count: the window starts over after a frame the overlay missed (Show FPS off a while,
+// no window image), a time in the background, a restart of the game or a return to the start screen, the menu (it
+// covers the game: none of its frames count) and frame generation switched on or off. The time up to the draw after
+// the one that started it over is not a frame either: it can hold what caused it (the pause in the background, a
+// restart's teardown). Its value once a second.
+static Low1 low1;
+static float low1_update(uint64_t now, bool menu_open) {
+    static uint64_t last_ns, last_frame, next_ns;
+    static unsigned last_bg, last_reboots;
+    static int last_gen = -1;
+    static bool skip;
+    static float value = NAN;
+    static int log_on = -1;
+    if (log_on < 0) log_on = getenv("LARECOMP_LOW1_LOG") && atoi(getenv("LARECOMP_LOW1_LOG"));
+    if (vk_present_generated()) return value;  // (a generated frame: the game's frame comes after it, and counts)
+    uint64_t frame = vk_frame_counter();
+    unsigned bg = vk_background_count(), reboots = rt_reboot_count();
+    int gen = vk_fg_status(NULL) >= 1;
+    bool follows = !menu_open && frame == last_frame + 1 && bg == last_bg && reboots == last_reboots && gen == last_gen;
+    if (!follows) {
+        if (log_on && low1.count)
+            fprintf(stderr, "[low1] window starts over (%s)\n", menu_open ? "menu" : bg != last_bg ? "background"
+                    : reboots != last_reboots ? "restart" : gen != last_gen ? "frame generation" : "frames missed");
+        low1_reset(&low1);
+        value = NAN, next_ns = now + 1000000000ull, skip = true;
+    } else if (skip || !last_ns)
+        skip = false;  // (timing starts again from this draw)
+    else
+        low1_add(&low1, now, (float)((now - last_ns) / 1e6));
+    last_ns = menu_open ? 0 : now, last_frame = frame, last_bg = bg, last_reboots = reboots, last_gen = gen;
+    if (now >= next_ns) {
+        value = low1_fps(&low1, now);
+        next_ns = now + 1000000000ull;
+        if (log_on) fprintf(stderr, "[low1] %.1f fps (%d frames kept)\n", value, low1.count);
+    }
+    return value;
+}
+
+// Called each frame the overlay is on (ui/menu.mm), the menu open or not: hidden under it (#142), but the 1% low sees it
+void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
     // the readings, twice a second (Swap2's samples)
     static uint64_t next_ns, t0, game0, last_sample;
     static int frames;
@@ -173,6 +222,9 @@ void perf_overlay_draw(ImVec2 display, float scale) {
     static PlatDeviceStats ds;
     uint64_t now = SDL_GetTicksNS();
     int items = g_settings.overlay_items;
+    // (switched off, it keeps nothing: switched on again, the frames missed meanwhile start it over)
+    float low1v = items & OVERLAY_LOW1 ? low1_update(now, menu_open) : NAN;
+    if (menu_open) return;
     frames++;
     if (now >= next_ns) {
         uint64_t g = renderer_present_count();
@@ -254,21 +306,25 @@ void perf_overlay_draw(ImVec2 display, float scale) {
     font = g_overlay_font ? g_overlay_font : ImGui::GetFont();
     uint32_t fcol = fps_color(fps, 0xFF6DE6EF);
     // compact: Swap2's items, each as wide as its widest reading (so the panel keeps its size) and a gap apart; the
-    // ones switched off left out
+    // ones switched off left out; the 1% low after the frame time
     static const float CGAP = 14;
-    char cs[5][48];
-    float cw[5], csz[5] = {15, 13, 13, 13, 13};
-    const uint32_t ccol[5] = {fcol, 0xFFFFFFFF, 0xFFE3EAF5, 0xFFFFD477, 0xFFFFD477};
-    const int cbit[5] = {OVERLAY_FPS, OVERLAY_FPS, OVERLAY_MEMORY, OVERLAY_BATTERY, OVERLAY_BATTERY};
-    const char *widest[5] = {gen ? "88.8 > 88.8 FPS" : "88.8 FPS", "888.8 ms", "RAM 8888 MB", "SoC 88.8\xc2\xb0", "BAT 88.8\xc2\xb0"};
+    char cs[6][48];
+    float cw[6], csz[6] = {15, 13, 13, 13, 13, 13};
+    const uint32_t ccol[6] = {fcol, 0xFFFFFFFF, 0xFFFFCE78, 0xFFE3EAF5, 0xFFFFD477, 0xFFFFD477};
+    const int cbit[6] = {OVERLAY_FPS, OVERLAY_FPS, OVERLAY_LOW1, OVERLAY_MEMORY, OVERLAY_BATTERY, OVERLAY_BATTERY};
+    const char *widest[6] = {gen ? "88.8 > 88.8 FPS" : "88.8 FPS", "888.8 ms", "1% LOW 88.8", "RAM 8888 MB", "SoC 88.8\xc2\xb0",
+                             "BAT 88.8\xc2\xb0"};
+    char low1s[24];
+    snprintf(low1s, sizeof low1s, "1%% LOW %s", number(a, low1v));
     snprintf(cs[0], sizeof cs[0], "%s", f);
     snprintf(cs[1], sizeof cs[1], "%s ms", number(a, ms));
-    snprintf(cs[2], sizeof cs[2], "RAM %s", ram);
-    snprintf(cs[3], sizeof cs[3], "SoC %s\xc2\xb0", number(a, soc));
-    snprintf(cs[4], sizeof cs[4], "BAT %s\xc2\xb0", number(a, bat));
+    snprintf(cs[2], sizeof cs[2], "%s", low1s);
+    snprintf(cs[3], sizeof cs[3], "RAM %s", ram);
+    snprintf(cs[4], sizeof cs[4], "SoC %s\xc2\xb0", number(a, soc));
+    snprintf(cs[5], sizeof cs[5], "BAT %s\xc2\xb0", number(a, bat));
     float cx = 12;
     int shown_items = 0;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
         cw[i] = 0;
         if (!(items & cbit[i])) continue;
         cw[i] = fmaxf(text_w(cs[i], csz[i]), text_w(widest[i], csz[i]));
@@ -305,7 +361,7 @@ void perf_overlay_draw(ImVec2 display, float scale) {
         text(f, 10, 21, FSZ, fcol);
     } else if (!detail) {
         float x = 12;
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < 6; i++) {
             if (!(items & cbit[i])) continue;
             text(cs[i], x, 23, csz[i], ccol[i]);
             x += cw[i] + CGAP;
@@ -330,6 +386,7 @@ void perf_overlay_draw(ImVec2 display, float scale) {
         snprintf(s, sizeof s, "%s ms", number(a, ms));
         text(s, 175, 72, 15, 0xFFFFFFFF);
         chart(0, 82, 0xFF50DBEB, "FPS");
+        if (items & OVERLAY_LOW1) text(low1s, 253 - text_w(low1s, 9), 82 + 11, 9, 0xFFFFCE78);  // (the FPS chart's top right)
         chart(1, 123, 0xFFFFCE78, "ms");
         chart(2, 164, 0xFFA699FF, "RAM MB");
         snprintf(s, sizeof s, "GPU %s ms  |  RAM %s", number(a, gms), ram);

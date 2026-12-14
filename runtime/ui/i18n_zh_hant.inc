@@ -759,6 +759,8 @@
  "記憶體"},
 {"The game's memory (and its chart) and the phone's free memory.",
  "遊戲的記憶體（及其圖表）和手機的可用記憶體。"},
+{"The frame rate of the slowest 1% of the game's frames over the last 10 s: it drops with the stutters a steady average hides. Shows -- until 100 frames; starts over after the menu, the background or a restart.",
+ "最近 10 秒內遊戲最慢的 1% 幀的幀率：平穩的平均值所掩蓋的卡頓會讓它下降。滿 100 幀前顯示 --；開啟選單、切到背景或重新啟動後重新開始。"},
 {"Vibration",
  "震動"},
 {"The game's rumble on a controller's motors, when it has them. Off: none.",

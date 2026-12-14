@@ -759,6 +759,8 @@
  "メモリ"},
 {"The game's memory (and its chart) and the phone's free memory.",
  "ゲームのメモリ (とそのグラフ) と端末の空きメモリ。"},
+{"The frame rate of the slowest 1% of the game's frames over the last 10 s: it drops with the stutters a steady average hides. Shows -- until 100 frames; starts over after the menu, the background or a restart.",
+ "直近 10 秒でゲームの最も遅い 1% のフレームのレート。安定した平均では隠れるカクつきで下がります。100 フレームまでは -- を表示し、メニュー、バックグラウンド、再起動の後はやり直します。"},
 {"Vibration",
  "振動"},
 {"The game's rumble on a controller's motors, when it has them. Off: none.",

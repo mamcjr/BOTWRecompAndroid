@@ -759,6 +759,8 @@
  "Geheugen"},
 {"The game's memory (and its chart) and the phone's free memory.",
  "Het geheugen van het spel (en de grafiek) en het vrije geheugen van de telefoon."},
+{"The frame rate of the slowest 1% of the game's frames over the last 10 s: it drops with the stutters a steady average hides. Shows -- until 100 frames; starts over after the menu, the background or a restart.",
+ "De rate van de traagste 1% van de frames van het spel in de laatste 10 s: die zakt bij haperingen die een stabiel gemiddelde verbergt. Toont -- tot 100 frames; begint opnieuw na het menu, de achtergrond of een herstart."},
 {"Vibration",
  "Trillen"},
 {"The game's rumble on a controller's motors, when it has them. Off: none.",

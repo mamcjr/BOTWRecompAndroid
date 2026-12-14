@@ -656,6 +656,15 @@ static void tab_display(void) {
                 if (opt_toggle(it.label, &on, true, it.desc))
                     g_settings.overlay_items = on ? g_settings.overlay_items | it.bit : g_settings.overlay_items & ~it.bit;
             }
+        if (g_settings.overlay_style != 2) {  // (detailed and compact - the line shows it after the frame time - and off
+                                              // by default: settings.h)
+            bool on = (g_settings.overlay_items & OVERLAY_LOW1) != 0;
+            if (opt_toggle("1% Low", &on, false,
+                           "The frame rate of the slowest 1% of the game's frames over the last 10 s: it drops with the "
+                           "stutters a steady average hides. Shows -- until 100 frames; starts over after the menu, the "
+                           "background or a restart."))
+                g_settings.overlay_items = on ? g_settings.overlay_items | OVERLAY_LOW1 : g_settings.overlay_items & ~OVERLAY_LOW1;
+        }
     }
     if (g_settings.show_fps) opt_indent(-1);
 #else
@@ -1671,10 +1680,10 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
 
 #ifdef __ANDROID__
     // (the full performance overlay: ui/perf_overlay.mm - hidden while the menu is open, as the touch controls: through
-    // the menu's translucent panel it showed behind the options, #142)
-    if (g_settings.show_fps && !g_open.load()) {
-        extern void perf_overlay_draw(ImVec2 display, float scale);
-        perf_overlay_draw(io.DisplaySize, scale);
+    // the menu's translucent panel it showed behind the options, #142 - it still hears of the menu: its 1% low starts over)
+    if (g_settings.show_fps) {
+        extern void perf_overlay_draw(ImVec2 display, float scale, bool menu_open);
+        perf_overlay_draw(io.DisplaySize, scale, g_open.load());
     }
 #else
     if (g_settings.show_fps) {
