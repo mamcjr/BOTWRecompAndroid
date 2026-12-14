@@ -126,6 +126,9 @@ void rt_request_reboot(int kind) {
     g_reboot = kind;
 }
 int rt_reboot_requested(void) { return g_reboot; }
+// (the reboots carried out, restarts and returns to the start screen: the performance overlay's 1% low starts over)
+static _Atomic unsigned g_reboots;
+unsigned rt_reboot_count(void) { return g_reboots; }
 
 // LARECOMP_REBOOT_AT=<frame>:<game | title>[,...] (test): at that presented frame, restart the game in place, or go
 // back to the start screen (with LARECOMP_LAUNCHER_AUTOPLAY it plays again).
@@ -275,6 +278,7 @@ int main(int argc, char **argv) {
 #endif
         boot(root);
         int kind = ui_run();  // window and input on the main thread; returns when a reboot is requested
+        g_reboots++;
         teardown();
 #ifdef __ANDROID__
         { extern void plat_game_running(bool on); plat_game_running(false); }

@@ -1,8 +1,9 @@
 // User settings (botwrecompandroid.ini next to the executable's working directory), edited from the in-game menu.
 #pragma once
-// the performance overlay's items (Settings.overlay_items, ui/perf_overlay.mm)
+// the performance overlay's items (Settings.overlay_items, ui/perf_overlay.mm). OVERLAY_LOW1 (the 1% low) is off by
+// default: outside OVERLAY_ALL, so a saved overlay_items = 63 keeps it off too
 enum { OVERLAY_FPS = 1, OVERLAY_THROTTLE = 2, OVERLAY_GPU = 4, OVERLAY_CPU = 8, OVERLAY_BATTERY = 16, OVERLAY_MEMORY = 32,
-       OVERLAY_ALL = 63 };
+       OVERLAY_ALL = 63, OVERLAY_LOW1 = 64 };
 #include <stdbool.h>
 
 enum { ASPECT_UNLOCKED = 0, ASPECT_ORIGINAL = 1 };

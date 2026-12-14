@@ -1812,6 +1812,10 @@ uint64_t renderer_present_count(void) { return total_frames; }
 #endif
 uint64_t vk_frame_counter(void) { return g_frame_counter; }
 #ifdef __ANDROID__
+// A generated frame's overlay is being drawn (frame generation, below; the present's thread alone asks): the
+// performance overlay's 1% low counts the game's frames alone (ui/perf_overlay.mm)
+static bool g_drawing_generated;
+bool vk_present_generated(void) { return g_drawing_generated; }
 // For the freeze watchdog (watchdog.c): the render thread's and the game's counts of presents, plain reads
 uint64_t vk_wd_frames_done(void) { return __atomic_load_n(&total_frames, __ATOMIC_RELAXED); }
 uint64_t vk_wd_frames_asked(void) { return __atomic_load_n(&g_game_frames, __ATOMIC_RELAXED); }
@@ -1890,7 +1894,9 @@ void backend_present(NvnTexture *t) {
             if (!vk_frame_begin(black)) { ng = g; break; }
             VkCommandBuffer cb = vk_cmd();
             vk_present_draw(cb, gen[g], fg_place.vx, fg_place.vy, fg_place.vw, fg_place.vh, fg_place.pv);
+            g_drawing_generated = true;
             menu_render((void *)cb, g_vk.sc_extent.width, g_vk.sc_extent.height);
+            g_drawing_generated = false;
             g_present_at = g ? base + (uint64_t)g * hold : 0;
             vk_frame_end(NULL);
         }
@@ -2374,10 +2380,15 @@ const char *vk_gpu_name(void) { return g_vk.props.deviceName; }
 // resumes, before it blocks: a watch sees them even then): the game stops at its next present meanwhile
 // (nvn/objects.c nvn_background)
 void nvn_background(bool on);
+// (the times the app went to the background and came back: ui/perf_overlay.mm starts its 1% low over after each -
+// even with LARECOMP_BG_PAUSE=0, which keeps nvn_background from stopping the game. Counted on the way back too,
+// before the game goes on, so the time away is never one of its frames)
+static _Atomic unsigned g_background_count;
+unsigned vk_background_count(void) { return g_background_count; }
 static bool SDLCALL background_watch(void *user, SDL_Event *e) {
     (void)user;
-    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) nvn_background(true);
-    else if (e->type == SDL_EVENT_WILL_ENTER_FOREGROUND) nvn_background(false);
+    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) g_background_count++, nvn_background(true);
+    else if (e->type == SDL_EVENT_WILL_ENTER_FOREGROUND) g_background_count++, nvn_background(false);
     return true;
 }
 #endif
