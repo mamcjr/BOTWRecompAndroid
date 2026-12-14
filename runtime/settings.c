@@ -42,6 +42,11 @@ Settings g_settings = {
     .motion = true,
     .pad_gyro_axes_rev = PAD_GYRO_AXES_REV,
     .shadows = true,
+    .bloom = true,
+    .depth_of_field = true,
+    .ambient_occlusion = true,
+    .local_lights = true,
+    .light_shafts = true,
     .coop_port = 47000,
     .coop_enemyhp = 50,
 #ifdef __ANDROID__
@@ -248,6 +253,11 @@ void settings_reset_defaults(void) {
     g_settings.color_contrast = d->color_contrast;
     g_settings.color_brightness = d->color_brightness;
     g_settings.shadows = d->shadows;
+    g_settings.bloom = d->bloom;
+    g_settings.depth_of_field = d->depth_of_field;
+    g_settings.ambient_occlusion = d->ambient_occlusion;
+    g_settings.local_lights = d->local_lights;
+    g_settings.light_shafts = d->light_shafts;
     g_settings.volume = d->volume;
     g_settings.music_volume = d->music_volume;
     g_settings.effects_volume = d->effects_volume;
@@ -429,6 +439,11 @@ void settings_load(void) {
         }
         else if (!strcmp(key, "antialias")) g_settings.antialias = !strcmp(val, "off") ? AA_OFF : !strcmp(val, "fxaa") ? AA_FXAA : AA_SMAA;
         else if (!strcmp(key, "shadows")) g_settings.shadows = atoi(val) != 0;
+        else if (!strcmp(key, "bloom")) g_settings.bloom = atoi(val) != 0;
+        else if (!strcmp(key, "depth_of_field")) g_settings.depth_of_field = atoi(val) != 0;
+        else if (!strcmp(key, "ambient_occlusion")) g_settings.ambient_occlusion = atoi(val) != 0;
+        else if (!strcmp(key, "local_lights")) g_settings.local_lights = atoi(val) != 0;
+        else if (!strcmp(key, "light_shafts")) g_settings.light_shafts = atoi(val) != 0;
         else if (!strcmp(key, "language")) {  // ("auto" or one of the game's codes; anything else: auto)
             g_settings.language = LANG_AUTO;
             const char *v = !strcmp(val, "zh-CN") ? "zh-Hans" : !strcmp(val, "zh-TW") ? "zh-Hant" : val;  // (saved before #15)
@@ -553,6 +568,9 @@ static void settings_save_locked(void) {
     fprintf(f, "color_saturation = %.2f\ncolor_contrast = %.2f\ncolor_brightness = %.2f\n", g_settings.color_saturation, g_settings.color_contrast, g_settings.color_brightness);
     fprintf(f, "antialias = %s\n", g_settings.antialias == AA_SMAA ? "smaa" : g_settings.antialias == AA_FXAA ? "fxaa" : "off");
     fprintf(f, "shadows = %d\n", g_settings.shadows ? 1 : 0);
+    fprintf(f, "bloom = %d\ndepth_of_field = %d\nambient_occlusion = %d\nlocal_lights = %d\nlight_shafts = %d\n",
+            g_settings.bloom, g_settings.depth_of_field, g_settings.ambient_occlusion, g_settings.local_lights,
+            g_settings.light_shafts);
     if (g_settings.res_mode == RES_DYNAMIC) fprintf(f, "resolution = dynamic\n");
     else if (g_settings.res_mode == RES_Q75) fprintf(f, "resolution = 75%%\n");
     else if (g_settings.res_mode == RES_Q25) fprintf(f, "resolution = 25%%\n");

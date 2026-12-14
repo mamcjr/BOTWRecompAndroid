@@ -747,6 +747,29 @@ static void tab_display(void) {
                "The game's shadows: of the sun, of Link and of everything around. Off: none are drawn - the picture is "
                "flatter and evenly lit, for a little less GPU work each frame; only worth it on a phone at its limit. "
                "Applies at once.");
+    {   // Effects (settings.h; vulkan/effects.h): the game's post effects, each one drawn or left out. Folded by default
+        static bool fx_open;
+        opt_indent(1);
+        if (opt_action("Effects", fx_open ? "Hide" : "Show",
+                       "The game's light and blur effects, each one on or off: turned off, it isn't drawn - a plainer "
+                       "picture for less GPU work. For phones that can't keep up, Mali ones above all. Applies at once."))
+            fx_open = !fx_open;
+        if (fx_open) {
+            opt_toggle("Bloom", &g_settings.bloom, true,
+                       "The glow around bright things: the sun, fire, glowing eyes and lit Sheikah blue. Off: no glow.");
+            opt_toggle("Depth of field", &g_settings.depth_of_field, true,
+                       "The blur over faraway places. Off: the distance is as sharp as what's near.");
+            opt_toggle("Ambient occlusion", &g_settings.ambient_occlusion, true,
+                       "The soft darkening in corners, under rocks and where things meet the ground. Off: flatter, a "
+                       "little brighter.");
+            opt_toggle("Lamp and torch light", &g_settings.local_lights, true,
+                       "The light that lamps, torches and fires cast on what's around them. Off: the flames still glow, "
+                       "but don't light their surroundings.");
+            opt_toggle("Light shafts", &g_settings.light_shafts, true,
+                       "The beams of light through trees, clouds and openings.");
+        }
+        opt_indent(-1);
+    }
     {   // Frame generation (vulkan/lsfg/lsfg_present.c): Lossless Scaling's LSFG with the player's own Lossless.dll
         const char *why = "";
         int st = vk_fg_status(&why);
