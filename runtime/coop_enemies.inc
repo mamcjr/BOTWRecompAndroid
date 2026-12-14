@@ -139,6 +139,9 @@ typedef struct Enemy {
     int rise_n;
     uint64_t look_obj;   // follower: its look-at object, and whether the runner's looks at a player
     bool look_req;
+    uint8_t hk_kind, hk_pow;          // (HITKIND) the last hit our player left in a copy's receiver (the other game runs it)
+    uint64_t hk_seen_ns, hk_send_ns;  // ... when it was seen / when it raised our damage total (sent for 0.6 s)
+    uint32_t inj_kind;   // the kind of our last injected hit (enemy_inject_withdraw)
     char name[48];
 } Enemy;
 static void spawned_seen(uint64_t a, const char *name, int32_t life);  // (coop_spawned.inc)
@@ -670,6 +673,17 @@ static bool inject_on(void) {
     return !env_off_once("LARECOMP_COOP_NO_INJECT", &off);
 }
 static const uint16_t hit_rec[8] = {0x44, 0x48, 0x50, 0x54, 0x5c, 0x6c, 0x7c, 0x8c};
+// (HITKIND, Savage Wind Co-op 0.6.3, GitHub #111 there: the partner's spin or jump attack only made the enemy flinch in the
+// game that runs it) The copy of an enemy the other game runs keeps the hit our player's attack leaves in its receiver
+// (the kind at +0x54 and the power at +0x7c, there for the frame the game takes it); when that hit raises our damage
+// total, the kind and power go out with it for 0.6 s (enemy_entry, flags COOP_ENEMY_HITKIND). The game that runs the
+// enemy injects the other player's damage as that kind of hit, not the flinch kind 15: a knock-down hit knocks it down
+// there too, and so on every screen (the copies play the runner's AS). Taken over right after our hit, the enemy's
+// wake-up hit is that one (enemy_kick). LARECOMP_COOP_NO_HITKIND=1: off (the flinch hit as before; nothing sent).
+static bool hitkind_on(void) {
+    static int off = -1;
+    return !env_off_once("LARECOMP_COOP_NO_HITKIND", &off);
+}
 static void enemy_inject(Enemy *e, int damage, int kind) {
     uint64_t r = LD64(e->actor + ENEMY_RECEIVER);
     if (!in_window(r)) return;
@@ -685,12 +699,29 @@ static void enemy_inject(Enemy *e, int damage, int kind) {
     ST32(r + 0x6c, 0);
     ST32(r + 0x7c, 2);
     ST32(r + 0x8c, 0x10);
+    e->inj_kind = (uint32_t)kind;
+}
+// The same with a given power (HITKIND: the other game's hit as its game took it)
+static void enemy_inject_as(Enemy *e, int damage, int kind, int power) {
+    enemy_inject(e, damage, kind);
+    uint64_t r = LD64(e->actor + ENEMY_RECEIVER);
+    if (in_window(r)) ST32(r + 0x7c, (uint32_t)power);
+}
+// The other game's hit on enemy e in the last second (HITKIND): its kind and power. false: none (the flinch hit).
+static bool enemy_their_hit(const Enemy *e, int *kind, int *power) {
+    uint32_t f = 0;
+    double age = 9;
+    if (!hitkind_on() || !coop_net_remote_enemy_flags(e->hash, &f, &age) || !(f & COOP_ENEMY_HITKIND) || age > 1.0)
+        return false;
+    *kind = (int)((f & COOP_ENEMY_HIT_KIND_MASK) >> COOP_ENEMY_HIT_KIND_SHIFT);
+    *power = (int)((f & COOP_ENEMY_HIT_POW_MASK) >> COOP_ENEMY_HIT_POW_SHIFT);
+    return true;
 }
 // Not taken by the game (an enemy far away, whose receiver does not run: POCO, 2026-11-30, the record stood for minutes):
 // the hit is taken back, or it would come off as our player's damage whenever the enemy gets near.
 static void enemy_inject_withdraw(Enemy *e) {
     uint64_t r = LD64(e->actor + ENEMY_RECEIVER);
-    if (e->rec_kept && in_window(r) && LD32(r + 0x54) == 15 && LD32(r + 0x5c) == 2 && LD32(r + 0x44) <= 1)
+    if (e->rec_kept && in_window(r) && LD32(r + 0x54) == e->inj_kind && LD32(r + 0x5c) == 2 && LD32(r + 0x44) <= 1)
         for (int i = 0; i < 8; i++) ST32(r + hit_rec[i], e->rec[i]);
     e->rec_kept = false;
 }
@@ -808,6 +839,9 @@ static void enemy_entry(Cpu *c, Enemy *e, CoopEnemyDamage *o) {
         if (pid > 0) o->flags |= ((uint32_t)pid << COOP_ENEMY_OWNER_SHIFT) & COOP_ENEMY_OWNER_MASK;
     }
     if (!coop_net_is_host() && e->spawned && e->native && e->guest_runs) o->flags |= COOP_ENEMY_GUEST_RUNS;  // (the host runs ours)
+    if (e->hk_send_ns && plat_now_ns() - e->hk_send_ns < 600000000ull)  // (HITKIND)
+        o->flags |= COOP_ENEMY_HITKIND | ((uint32_t)e->hk_kind << COOP_ENEMY_HIT_KIND_SHIFT) |
+                    ((uint32_t)e->hk_pow << COOP_ENEMY_HIT_POW_SHIFT);
     if (e->mine) {
         uint64_t body = enemy_body(e->actor);
         if (body) {
@@ -1094,6 +1128,14 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
         }
         // (ENEMYHP) more life with more players (enemy_hp_scale); not while a new copy of a run-time enemy settles
         if (!(e->spawned && !e->native && now - e->born_ns < 1500000000ull)) enemy_hp_scale(e, &life);
+        if (!e->mine && hitkind_on()) {  // (HITKIND) a hit in the receiver of a copy the other game runs: kept
+            uint64_t hr = LD64(e->actor + ENEMY_RECEIVER);
+            if (in_window(hr) && (int32_t)LD32(hr + 0x44) > 0 && LD32(hr + 0x54) < 32) {
+                uint32_t pw = LD32(hr + 0x7c);
+                e->hk_kind = (uint8_t)LD32(hr + 0x54), e->hk_pow = (uint8_t)(pw > 31 ? 31 : pw);
+                e->hk_seen_ns = now;
+            }
+        }
         if (life < e->last) {  // (a drop: first the point of the injected hit, the rest is our player's damage)
             int32_t drop = e->last - life, theirs = drop < e->pend ? drop : e->pend;
             e->pend -= theirs, drop -= theirs;
@@ -1108,6 +1150,11 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
                 }
                 LOG("[coop] enemy %s %u hit here: life %d -> %d (own damage %u%s)\n", e->name, e->hash, e->last, life, e->own,
                     theirs ? ", the other player's hit in the same frame" : "");
+                if (!e->mine && e->hk_seen_ns && now - e->hk_seen_ns < 150000000ull && hitkind_on()) {
+                    e->hk_send_ns = now;
+                    LOG("[coop] enemy %s %u: our hit was kind %u power %u: sent (HITKIND)\n", e->name, e->hash, e->hk_kind,
+                        e->hk_pow);
+                }
             }
         }
         e->last = life;
@@ -1147,12 +1194,17 @@ static void enemies_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
             // and lost, or counted twice; now only that one point is ever in doubt (pend). Not applied after 0.3 s (a
             // state that ignores hits): the point is written too. The follower's copy has no AI to react.
             if (life - e->pend > target && e->mine && remote > e->applied_remote && inject_on()) {
+                int hk_kind = 15, hk_pow = 2;
+                bool hk = enemy_their_hit(e, &hk_kind, &hk_pow);
                 ST32(e->actor + ENEMY_LIFE, (uint32_t)(target + 1));
-                enemy_inject(e, 1, 15);
+                if (hk) enemy_inject_as(e, 1, hk_kind, hk_pow);
+                else enemy_inject(e, 1, 15);
                 e->inject_ns = now, e->pend = 1;
                 e->last = (int32_t)target + 1;
                 LOG("[coop] enemy %s %u hit by the other player: life %d -> %lld as a hit (their damage %u)\n", e->name,
                     e->hash, life, (long long)target, remote);
+                if (hk) LOG("[coop] enemy %s %u: their hit replayed as kind %d power %d (HITKIND)\n", e->name, e->hash, hk_kind,
+                            hk_pow);
             } else if (e->pend && life == target + 1 && now - e->inject_ns < 300000000ull) {
                 // (waiting for the game to apply the hit)
             } else {

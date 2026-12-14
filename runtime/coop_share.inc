@@ -1213,7 +1213,7 @@ static void share_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
             if (getenv("LARECOMP_COOP_EVLOG")) LOG("[coop] share: event type %u len %d from player %d\n", type, len, origin);
             share_event(c, type, data, len, origin);
             drops_event(c, type, data, len), story_event(c, type, data, len, origin);
-            fauna_event(c, type, data, len, origin);
+            fauna_event(c, type, data, len, origin), eweapon_event(type, data, len);
             trees_event(c, type, data, len, origin), cfire_event(c, type, data, len, origin), gusts_event(c, type, data, len, origin);
             beast_event(type, data, len), lightning_event(c, type, data, len), dish_event(type, data, len, origin);
             if (type == COOP_EV_GYRO) gyro_ev(data, len, origin);
