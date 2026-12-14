@@ -14,7 +14,7 @@ It is built on the engine of **[LAS Recomp](https://github.com/peiikai/LASRecomp
 > [!WARNING]
 > **Beta.** Tested primarily on one phone (POCO F7 Ultra, Adreno 830, Mesa Turnip driver). Performance and compatibility
 > vary by device; expect bugs, especially on GPUs that have not been tested on physical hardware. See the
-> [0.7.1-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.7.1-beta) and the
+> [0.8.0-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.8.0-beta) and the
 > [development notes](docs/BOTW-PORT.md) (in Portuguese).
 
 ## Supported platform
@@ -150,6 +150,13 @@ Windows, Linux or macOS may still be used as development hosts with the Android 
 - **0.7.1:** co-op enemies get more life the more players are in the room (**Settings > Multiplayer > Enemy life**,
   +50% per extra player by default, the host's choice; same rule as Savage Wind Co-op 0.6, so a PC host's setting now
   applies on the phone too) (#733). Phones in a room need 0.7.1: a 0.7.0 phone can't join a 0.7.1 room.
+- **0.8.0:** Video > Scaling filter for the final image (Nearest neighbor, Bilinear, Bicubic, AMD FSR 1) and Video >
+  Effects (bloom, depth of field, ambient occlusion, lamp and torch light, light shafts, each one on or off); 1% Low in
+  the performance overlay. SavageWind's game-logic fixes for high frame rates (1.8.2 / 1.9.0) and its Yaz0 decoder,
+  fewer CPU hitches (Zora's Domain). Mali: MaliSX2's stretched geometry, and a black scene after shrines (#607).
+  Co-op: Savage Wind Co-op 0.6.3 / 0.6.4 with a PC (hit kind, enemy weapons), the Divine Beast catch-up and avatar
+  fixes of 0.6.4. **Import cheat file** in the Cheats tab (#735), folder mods with bigger files (#725), a game folder
+  without System/Version.txt (#712), a Discord button. Recompiled mode builds the game code again once.
 - **Known issues:** short grass appears only up close; water reflections can move with the camera; the pause menu
   background can be black on Qualcomm's stock driver; Link may flicker on the first hit in Native Mode; rain falls
   slower than on the console.
@@ -209,8 +216,8 @@ icons read from your game files. The game's menus keep the classic buttons.
    and choose **Choose driver** before launching the game.
 
 If you update from a version before 0.6.0-beta, the start screen asks you to build the game code again once.
-Updating from 0.6.5-beta or 0.7.0-beta to 0.7.1-beta doesn't build the game code again. Coming from 0.6.5-beta, shaders compile
-again once (the cache is now one per driver), so the first minutes may stutter. To report a problem, open an [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) with
+Updating to 0.8.0-beta in Recompiled mode asks to build the game code again once (new game-logic fixes); Native mode
+doesn't need it. Coming from 0.6.5-beta, shaders compile again once (the cache is now one per driver), so the first minutes may stutter. To report a problem, open an [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) with
 your phone, GPU, driver, game version and a log from **Settings > Files > Save a log file**.
 
 ## Co-op (experimental)
@@ -259,7 +266,7 @@ back down until the room ends.
 
 **With a PC:** up to four players on the same Wi-Fi, using game version 1.9.0 on every device. On PC, use
 [Savage Wind](https://github.com/Revivedx/SavageWindRecomp) 0.7.1-beta.1 with
-[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.6.2 (0.6.0 and 0.6.1 also connect; 0.5.8.2 and older no longer do).
+[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.6.4 (0.6.0 to 0.6.3 also connect; 0.5.8.2 and older no longer do).
 
 1. **Phone hosts:** load a save, go to **Settings > Multiplayer > Create room**, then enter the displayed address and
    room code in the PC's Co-op menu. Leave the field blank to generate a code. Phones can join from the room list or

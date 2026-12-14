@@ -151,6 +151,9 @@ static uint64_t push(int type, uint64_t a, void *p) {
         vk_tl(type == REQ_EXEC ? "game: list sent" : type == REQ_PRESENT ? "game: present sent" : "game: fence sent", id, 0);
     }
     q[(id - 1) % QN] = (Req){type, a, p, id};
+    // Capture admission after any queue-full wait. The consumer still needs q_lock to pop it.
+    if (type == REQ_PRESENT && g_benchmark && bench_present_stages_on())
+        bench_present_enqueued(a, plat_now_ns());
     if (type == REQ_PRESENT) q_presents++;
     pthread_cond_signal(&q_more);
     pthread_mutex_unlock(&q_lock);

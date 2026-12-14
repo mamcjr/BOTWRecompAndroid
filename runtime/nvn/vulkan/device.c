@@ -1039,10 +1039,17 @@ static void create_device(void) {
     LOG("[vk-cap] dynamic vertex input: %s (%s)\n", g_vk.dyn_vi ? "on" : "off", dvi_why);
     // Huawei's Maleoon 910 fails the pipelines whose vertex binding numbers have gaps ("Vertex buffer binding is not
     // continuous", VK_ERROR_OUT_OF_HOST_MEMORY), and the characters' parts drawn with them were missing (#636).
-    // LARECOMP_VB_COMPACT=1/0 overrides.
+    // A driver with 16 vertex bindings has no binding 16 (ZERO_BINDING, where unbound attributes read (0, 0, 0, 1)):
+    // MaliSX2 (MALI_MAX_VBS 16) wrote past its binding array in its release builds, and BOTW's skinned meshes came
+    // out stretched across the screen on the Mali-G68. Numbered without gaps, the zero binding takes the first free
+    // slot. LARECOMP_VB_COMPACT=1/0 overrides.
     const char *vbc = getenv("LARECOMP_VB_COMPACT");
-    g_vk.vb_compact = !g_vk.dyn_vi && (vbc && *vbc ? atoi(vbc) != 0 : g_vk.props.vendorID == 0x19e5);
-    if (g_vk.vb_compact) LOG("[vk-cap] vertex bindings without gaps (%s)\n", vbc && *vbc ? "LARECOMP_VB_COMPACT" : "Maleoon");
+    uint32_t max_vb = g_vk.props.limits.maxVertexInputBindings;
+    bool maleoon = g_vk.props.vendorID == 0x19e5, few_vb = max_vb <= ZERO_BINDING;
+    g_vk.vb_compact = !g_vk.dyn_vi && (vbc && *vbc ? atoi(vbc) != 0 : maleoon || few_vb);
+    LOG("[vk-cap] vertex bindings: %u, %s (%s)\n", max_vb, g_vk.vb_compact ? "without gaps" : "by stream",
+        g_vk.dyn_vi ? "dynamic vertex input" : vbc && *vbc ? "LARECOMP_VB_COMPACT" : maleoon ? "Maleoon"
+        : few_vb ? "binding 16 out of range" : "driver default");
     VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vids = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT,
         .vertexInputDynamicState = VK_TRUE};
@@ -1513,14 +1520,27 @@ static void image_barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, V
     vkCmdPipelineBarrier2(cb, &di);
 }
 
-typedef struct { uint32_t image; VkSemaphore acquired; bool ok; } Frame;
+typedef struct {
+    uint32_t image;
+    VkSemaphore acquired;
+    bool ok;
+#ifdef __ANDROID__
+    BenchPresentStages stages;
+#endif
+} Frame;
 static Frame cur_frame;
 void vk_frame_end(const char *shot_path);
 
 // Acquire the next window image and begin rendering into it (cleared to `clear`). Returns false when there is
 // nothing to draw into (minimised window).
-bool vk_frame_begin(const float clear[4]) {
+static bool frame_begin_timed(const float clear[4], uint64_t render_start) {
     cur_frame.ok = false;
+#ifdef __ANDROID__
+    BenchPresentStages *s = &cur_frame.stages;
+    s->render = render_start;
+#else
+    (void)render_start;
+#endif
     int w, h;
     SDL_GetWindowSizeInPixels(window, &w, &h);
     if (!w || !h) return false;  // minimised
@@ -1537,9 +1557,11 @@ bool vk_frame_begin(const float clear[4]) {
 #ifdef __ANDROID__
     bool timing = vk_timing_trace_on();
     uint64_t trace_start = timing ? SDL_GetTicksNS() : 0;
+    if (render_start) s->slot = plat_now_ns();
 #endif
     vk_wait_seq(slot_seq[slot]);
 #ifdef __ANDROID__
+    if (render_start) s->slot_ready = plat_now_ns();
     if (timing) vk_timing_trace_wait(VK_TIMING_SLOT, SDL_GetTicksNS() - trace_start);
     trace_start = timing ? SDL_GetTicksNS() : 0;
 #endif
@@ -1549,9 +1571,11 @@ bool vk_frame_begin(const float clear[4]) {
     const uint64_t acquire_ns = 1000000000ull;
 #ifdef __ANDROID__
     WdMark wd_mark = vk_wd_enter(WD_R_ACQUIRE, 0);  // (freeze watchdog)
+    if (render_start) s->acquire = plat_now_ns();
 #endif
     VkResult r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, acquire_ns, acquire_sem[slot], VK_NULL_HANDLE, &cur_frame.image);
 #ifdef __ANDROID__
+    if (render_start) s->acquired = plat_now_ns();
     vk_wd_leave(wd_mark);
 #endif
     if (r == VK_TIMEOUT || r == VK_NOT_READY) {
@@ -1563,6 +1587,7 @@ bool vk_frame_begin(const float clear[4]) {
         recreate_swapchain();
         if (!g_vk.swapchain) return false;
 #ifdef __ANDROID__
+        s->render = 0;  // A retry would combine multiple acquires with swapchain reconstruction.
         wd_mark = vk_wd_enter(WD_R_ACQUIRE, 1);
 #endif
         r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, acquire_ns, acquire_sem[slot], VK_NULL_HANDLE, &cur_frame.image);
@@ -1587,6 +1612,9 @@ bool vk_frame_begin(const float clear[4]) {
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, g_vk.sc_extent}, .layerCount = 1,
                           .colorAttachmentCount = 1, .pColorAttachments = &ca};
     if (!vk_begin_rendering(cb, &ri, &g_vk.sc_format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) {
+#ifdef __ANDROID__
+        s->render = 0;
+#endif
         cur_frame.ok = true;
         vk_frame_end(NULL);
         return false;
@@ -1597,6 +1625,10 @@ bool vk_frame_begin(const float clear[4]) {
     vkCmdSetScissor(cb, 0, 1, &sc);
     cur_frame.ok = true;
     return true;
+}
+
+bool vk_frame_begin(const float clear[4]) {
+    return frame_begin_timed(clear, 0);
 }
 
 // Passes of their own between vk_frame_begin and vk_frame_end (exec.c post passes): end the window image's
@@ -1726,7 +1758,14 @@ void vk_frame_end(const char *shot_path) {
     uint32_t img = cur_frame.image;
     if (!done_sem[img]) done_sem[img] = binary_semaphore();
     uint64_t seq = vk_pending_seq();
+#ifdef __ANDROID__
+    BenchPresentStages *s = cur_frame.stages.render ? &cur_frame.stages : NULL;
+    if (s) s->submit = plat_now_ns();
+#endif
     vk_submit_extra(cur_frame.acquired, done_sem[img], VK_NULL_HANDLE);
+#ifdef __ANDROID__
+    if (s) s->submitted = plat_now_ns();
+#endif
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &done_sem[img],
                            .swapchainCount = 1, .pSwapchains = &g_vk.swapchain, .pImageIndices = &img};
 #ifdef __ANDROID__
@@ -1748,8 +1787,13 @@ void vk_frame_end(const char *shot_path) {
 #endif
     VkResult r = vkQueuePresentKHR(g_vk.queue, &pi);
 #ifdef __ANDROID__
+    if (s) {
+        s->returned = plat_now_ns();
+        s->present = queued;
+    }
     vk_wd_leave(wd_mark);
-    if (g_benchmark && display_timing && r >= 0) bench_present_queue(when.presentID, present_asked);
+    if (g_benchmark && display_timing && r >= 0)
+        bench_present_queue_stages(when.presentID, present_asked, s);
     if (display_timing && r >= 0) vsync_update(queued);
     if (trace_start) vk_timing_trace_wait(VK_TIMING_PRESENT, SDL_GetTicksNS() - trace_start);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) recreate_swapchain();  // (SUBOPTIMAL: every frame of an unrotated swapchain)
@@ -1812,6 +1856,10 @@ uint64_t renderer_present_count(void) { return total_frames; }
 #endif
 uint64_t vk_frame_counter(void) { return g_frame_counter; }
 #ifdef __ANDROID__
+// A generated frame's overlay is being drawn (frame generation, below; the present's thread alone asks): the
+// performance overlay's 1% low counts the game's frames alone (ui/perf_overlay.mm)
+static bool g_drawing_generated;
+bool vk_present_generated(void) { return g_drawing_generated; }
 // For the freeze watchdog (watchdog.c): the render thread's and the game's counts of presents, plain reads
 uint64_t vk_wd_frames_done(void) { return __atomic_load_n(&total_frames, __ATOMIC_RELAXED); }
 uint64_t vk_wd_frames_asked(void) { return __atomic_load_n(&g_game_frames, __ATOMIC_RELAXED); }
@@ -1864,6 +1912,9 @@ void backend_represent(void) {
 #ifdef __ANDROID__
 void vk_present_now(NvnTexture *t, uint64_t asked) {  // (the window's half of backend_present; asked: when the game's
     present_asked = asked;                              // thread handed it over)
+    // Intermediate generated frames do not have a one-to-one mapping to game handoffs.
+    uint64_t render_start = g_benchmark && display_timing && asked && !g_settings.lsfg && bench_present_stages_on()
+                            ? plat_now_ns() : 0;
 #else
 void backend_present(NvnTexture *t) {
 #endif
@@ -1890,7 +1941,9 @@ void backend_present(NvnTexture *t) {
             if (!vk_frame_begin(black)) { ng = g; break; }
             VkCommandBuffer cb = vk_cmd();
             vk_present_draw(cb, gen[g], fg_place.vx, fg_place.vy, fg_place.vw, fg_place.vh, fg_place.pv);
+            g_drawing_generated = true;
             menu_render((void *)cb, g_vk.sc_extent.width, g_vk.sc_extent.height);
+            g_drawing_generated = false;
             g_present_at = g ? base + (uint64_t)g * hold : 0;
             vk_frame_end(NULL);
         }
@@ -1898,7 +1951,11 @@ void backend_present(NvnTexture *t) {
     }
 #endif
     uint64_t t0 = SDL_GetTicksNS();
+#ifdef __ANDROID__
+    bool have = frame_begin_timed(black, render_start);
+#else
     bool have = vk_frame_begin(black);
+#endif
     uint64_t nd = SDL_GetTicksNS() - t0;
     if (nd > 30000000) {
         static int warned;
@@ -1931,10 +1988,12 @@ void backend_present(NvnTexture *t) {
             uint64_t now = plat_now_ns();
             if (now - matrix_last >= 2000000000ull) {
                 matrix_last = now;
-                LOG("[matrix-scale] monotonic-ns %llu frame %llu res %d upscale %d aa %d aspect %d render %.0fx%.0f dynamic %.2f\n",
+                LOG("[matrix-scale] monotonic-ns %llu frame %llu res %d upscale %d aa %d aspect %d render %.0fx%.0f dynamic %.2f "
+                    "scene %.0fx%.0f shadows %d framegen %d\n",
                     (unsigned long long)now, (unsigned long long)total_frames, g_settings.res_mode,
                     g_settings.upscaler, g_settings.antialias, g_settings.aspect,
-                    os.sx * 1920.0, os.sy * 1080.0, output_scale_dynamic_factor());
+                    os.sx * 1920.0, os.sy * 1080.0, output_scale_dynamic_factor(),
+                    os.scene_sx * 1600.0, os.scene_sy * 900.0, g_settings.shadows, g_settings.lsfg);
             }
         }
 #endif
@@ -2363,10 +2422,15 @@ const char *vk_gpu_name(void) { return g_vk.props.deviceName; }
 // resumes, before it blocks: a watch sees them even then): the game stops at its next present meanwhile
 // (nvn/objects.c nvn_background)
 void nvn_background(bool on);
+// (the times the app went to the background and came back: ui/perf_overlay.mm starts its 1% low over after each -
+// even with LARECOMP_BG_PAUSE=0, which keeps nvn_background from stopping the game. Counted on the way back too,
+// before the game goes on, so the time away is never one of its frames)
+static _Atomic unsigned g_background_count;
+unsigned vk_background_count(void) { return g_background_count; }
 static bool SDLCALL background_watch(void *user, SDL_Event *e) {
     (void)user;
-    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) nvn_background(true);
-    else if (e->type == SDL_EVENT_WILL_ENTER_FOREGROUND) nvn_background(false);
+    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) g_background_count++, nvn_background(true);
+    else if (e->type == SDL_EVENT_WILL_ENTER_FOREGROUND) g_background_count++, nvn_background(false);
     return true;
 }
 #endif

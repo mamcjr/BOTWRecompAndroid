@@ -345,6 +345,64 @@ void focus_ring(ImDrawList *dl, ImVec2 a, ImVec2 b, float r) {
     dl->AddRect(ImVec2(a.x - o, a.y - o), ImVec2(b.x + o, b.y + o), col::focus, r + o, 0, 3 * k);
 }
 
+// ------------------------------------------------------------------ the Discord pill
+// The logo (Discord's mark, its 127 x 96 outline with the arcs as curves), w pixels wide, centred on c; eyes in `eyes`
+static void discord_logo(ImDrawList *dl, ImVec2 c, float w, ImU32 body, ImU32 eyes) {
+    float s = w / 127.14f;
+    ImVec2 o(c.x - 63.57f * s, c.y - 48.18f * s);
+    auto P = [&](float x, float y) { return ImVec2(o.x + x * s, o.y + y * s); };
+    dl->PathLineTo(P(107.7f, 8.07f));
+    dl->PathBezierQuadraticCurveTo(P(95, 3), P(81.47f, 0));
+    dl->PathLineTo(P(78.11f, 6.83f));
+    dl->PathBezierQuadraticCurveTo(P(63.57f, 4.65f), P(49, 6.83f));
+    dl->PathLineTo(P(45.64f, 0));
+    dl->PathBezierQuadraticCurveTo(P(32.2f, 3), P(19.39f, 8.09f));
+    dl->PathBezierCubicCurveTo(P(2.79f, 32.65f), P(-1.71f, 56.6f), P(0.54f, 80.21f));
+    dl->PathBezierQuadraticCurveTo(P(14.5f, 91), P(32.71f, 96.36f));
+    dl->PathLineTo(P(39.6f, 85.25f));
+    dl->PathLineTo(P(28.75f, 80.07f));
+    dl->PathLineTo(P(31.41f, 78.07f));
+    dl->PathBezierQuadraticCurveTo(P(63.57f, 92.4f), P(95.73f, 78.07f));
+    dl->PathLineTo(P(98.39f, 80.07f));
+    dl->PathLineTo(P(87.52f, 85.26f));
+    dl->PathLineTo(P(94.41f, 96.36f));
+    dl->PathBezierQuadraticCurveTo(P(112.6f, 91), P(126.6f, 80.22f));
+    dl->PathBezierCubicCurveTo(P(129.24f, 52.84f), P(122.09f, 29.11f), P(107.7f, 8.07f));
+    dl->_Path.pop_back();  // (back at the start: the outline closes itself)
+    // (traced anticlockwise on screen; ImGui's anti-aliased fill wants clockwise, or the edge comes out hard)
+    for (int i = 0, j = dl->_Path.Size - 1; i < j; i++, j--) ImSwap(dl->_Path[i], dl->_Path[j]);
+    dl->PathFillConcave(body);
+    dl->AddEllipseFilled(P(42.45f, 53), ImVec2(11.4f * s, 12.7f * s), eyes);
+    dl->AddEllipseFilled(P(84.69f, 53), ImVec2(11.4f * s, 12.7f * s), eyes);
+}
+
+static const ImU32 k_blurple = UI_RGBA(0x58, 0x65, 0xF2, 0xFF), k_blurple_hover = UI_RGBA(0x6D, 0x78, 0xF5, 0xFF);
+
+ImVec2 discord_size(float h) {
+    SizeOverride so(15);
+    return ImVec2(h * 0.4f + h * 0.62f + 8 * k + text_size(F_BUTTON, "Discord").x + h * 0.4f, h);
+}
+
+bool discord_button(ImVec2 p, float h) {
+    ImVec2 sz = discord_size(h), b(p.x + sz.x, p.y + h);
+    // (the touch area at least 48 tall, the pill centred in it)
+    float th = fmaxf(h, 48 * k);
+    ImGui::SetCursorScreenPos(ImVec2(p.x, p.y - (th - h) * 0.5f));
+    ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);
+    bool hit = ImGui::InvisibleButton("##discord", ImVec2(sz.x, th), ImGuiButtonFlags_EnableNav);
+    ImGui::PopStyleColor();
+    bool foc = nav_focused(), hov = ImGui::IsItemHovered() || ImGui::IsItemActive();
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    ImU32 fill = hov ? k_blurple_hover : k_blurple;
+    dl->AddRectFilled(p, b, fill, h * 0.5f);
+    float lw = h * 0.62f, cy = p.y + h * 0.5f;
+    discord_logo(dl, ImVec2(p.x + h * 0.4f + lw * 0.5f, cy), lw, IM_COL32_WHITE, fill);
+    SizeOverride so(15);
+    text(dl, F_BUTTON, ImVec2(p.x + h * 0.4f + lw + 8 * k, cy - size(F_BUTTON) * 0.5f), IM_COL32_WHITE, "Discord");
+    if (foc) focus_ring(dl, p, b, h * 0.5f);
+    return hit;
+}
+
 // ------------------------------------------------------------------ buttons
 static const float k_btn_h = 50, k_footer_h = 48;
 

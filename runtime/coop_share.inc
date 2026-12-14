@@ -270,6 +270,11 @@ static void named_story(void) {
         snprintf(s, sizeof s, "Location_MapTower%02d", t), named_add(s, 0, UINT64_MAX);
     }
     for (int b = 0; b < 4; b++) named_add(beasts[b], 0, UINT64_MAX);
+    {   // (Savage Wind Co-op 0.6.4's beast catch-up, coop_beast.inc: all terminals on. Appear_PGanon<Beast>, the boss
+        // fight, is not sent live, as in 0.6.4: only the catch-up sends it; share_flag_ok takes it.)
+        static const char *const bn[] = {"Water", "Fire", "Wind", "Electric"};
+        for (int b = 0; b < 4; b++) snprintf(s, sizeof s, "Access_AllTerminal%s", bn[b]), named_add(s, 0, UINT64_MAX);
+    }
     castle_named(), memories_named();
     for (size_t i = 0; i < sizeof quest_deps / sizeof *quest_deps; i++) named_add(quest_deps[i], 0, UINT64_MAX);
     if (!quests_on()) return;
@@ -891,8 +896,12 @@ static bool share_text_ok(const char *s) {
     return n >= 3;
 }
 // A flag a sender's game can have sent: one we know here, or a placed thing's "<area kind>_..._<its HashId>"
+static void beast_appear_from_partner(const char *flag, uint32_t area, int origin);  // (coop_beast.inc)
 static bool share_flag_ok(const EvWorld *w) {
     if (!share_text_ok(w->flag)) return false;
+    if (!strcmp(w->flag, "Appear_PGanonWater") || !strcmp(w->flag, "Appear_PGanonFire") ||
+        !strcmp(w->flag, "Appear_PGanonWind") || !strcmp(w->flag, "Appear_PGanonElectric"))
+        return true;  // (the beast catch-up's boss fight: never set raw, share_event starts our own)
     uint32_t crc = crc_of(w->flag);
     for (int k = 0; k < named_n; k++)
         if (named[k].crc == crc) return true;
@@ -934,6 +943,11 @@ static void share_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int
             if (!isfinite(w.pos[i]) || fabsf(w.pos[i]) > 100000.0f) { peer_w[origin].taken = false; return; }
         if (!strncmp(w.flag, "Open_Dungeon", 12) || !strncmp(w.flag, "Enter_Dungeon", 13)) {  // (shrine entrance: later slice)
             peer_w[origin].taken = false;
+            return;
+        }
+        if (!strncmp(w.flag, "Appear_PGanon", 13)) {  // (never set raw: it starts our own boss fight, coop_beast.inc)
+            peer_w[origin].taken = false;
+            if (w.area && share_in_world()) beast_appear_from_partner(w.flag, w.area, origin);
             return;
         }
         if (!w.area) {  // (the host's journal)
@@ -1213,7 +1227,7 @@ static void share_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
             if (getenv("LARECOMP_COOP_EVLOG")) LOG("[coop] share: event type %u len %d from player %d\n", type, len, origin);
             share_event(c, type, data, len, origin);
             drops_event(c, type, data, len), story_event(c, type, data, len, origin);
-            fauna_event(c, type, data, len, origin);
+            fauna_event(c, type, data, len, origin), eweapon_event(type, data, len);
             trees_event(c, type, data, len, origin), cfire_event(c, type, data, len, origin), gusts_event(c, type, data, len, origin);
             beast_event(type, data, len), lightning_event(c, type, data, len), dish_event(type, data, len, origin);
             if (type == COOP_EV_GYRO) gyro_ev(data, len, origin);

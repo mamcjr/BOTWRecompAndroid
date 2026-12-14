@@ -621,7 +621,7 @@ void do_join_pc(void) {
 }
 
 void pc_section(void) {
-    opt_section("Play with a PC (Savage Wind Co-op 0.6)");  // (protocol 125: a 0.5.8.2 or older PC does not connect)
+    opt_section("Play with a PC (Savage Wind Co-op 0.6)");  // (protocol 125 or 126: a 0.5.8.2 or older PC does not connect)
     opt_text("PC address", g_pc_join, sizeof g_pc_join, "192.168.1.20:47000",
              "The IP address and port of the PC that hosts, as its Co-op menu shows them.");
     opt_text("Room code", g_pc_join_code, sizeof g_pc_join_code, "ABCDEFGH",
@@ -798,7 +798,7 @@ void room_section(void) {
     int n = coop_net_lobby(lobby, COOP_MAX_PLAYERS);
     if (n < 0) n = 0;
     bool host = coop_net_is_host();
-    bool pc = coop_net_pc_mode();  // the host uses protocol 125
+    bool pc = coop_net_pc_mode();  // the host uses protocol 125 / 126 (the PC's)
     bool mixed = coop_net_world_locked_by_pc();
     bool in_world = ses.state == COOP_SES_IN || ses.state == COOP_SES_LEAVING;
     if (in_world) session_banner(ses);

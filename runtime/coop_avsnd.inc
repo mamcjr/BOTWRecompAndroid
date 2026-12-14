@@ -98,7 +98,13 @@ static void as_grip_frame(Cpu *c, int f, uint64_t pinfo, AsFig *a, const CoopSta
             a->g_have_q = true;
         }
     }
-    a->gw += want && a->g_have_q ? dt / AS_GRIP_IN_S : -dt / AS_GRIP_OUT_S;
+    // (GRIPSNAP, Savage Wind Co-op 0.6.4: at a draw the big sword first showed off the hand) A weapon that has just come into
+    // the hand (nothing turned yet) gets the whole turn at once: the 0.15 s blend-in showed the sword crossing the fist while
+    // the wrist caught up. Blending out (and a change while held) stay smooth. SAVAGEWIND_COOP_GRIPSNAP=0: blend in as before.
+    static int snap = -1;
+    if (snap < 0) snap = avx_sw("SAVAGEWIND_COOP_GRIPSNAP", &snap);
+    if (snap && want && a->g_have_q && a->gw <= 0) a->gw = 1;
+    else a->gw += want && a->g_have_q ? dt / AS_GRIP_IN_S : -dt / AS_GRIP_OUT_S;
     a->gw = a->gw > 1 ? 1 : a->gw < 0 ? 0 : a->gw;
     if (a->gw <= 0) {
         if (a->g_have_d) as_grip_unlink(c, f, pinfo, a), a->g_have_d = false, a->g_have_q = false;  // (back to the animation)

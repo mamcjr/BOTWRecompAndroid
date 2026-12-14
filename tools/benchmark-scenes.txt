@@ -5,6 +5,8 @@
 # settle, at the window's start and end), else harness_error at "position". time: 0..360 (180 noon). weather: 0 clear. yaw, pitch: the camera, degrees.
 format = 1
 repeats = 3
+# Optional target in fps. Choose 30 (default), 60 or 120.
+# target_fps = 120
 warmup_s = 20
 calm_s = 20
 warmup_max_s = 180

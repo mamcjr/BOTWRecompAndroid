@@ -45,10 +45,11 @@ static void bt_check(uint64_t a, uint64_t lr, uint64_t x0) {
         }
 }
 
-// (g_fnprof bit 0: profiling; bit 1: a thread of core 0 was preempted - runtime/kernel.c)
+// (g_fnprof bit 0: profiling; bit 1: a thread of core 0 was preempted, bit 2: one was asked to give its core's turn to
+// a thread of higher priority - runtime/kernel.c)
 void fnprof_hit(uint64_t a, uint64_t lr, uint64_t x0) {
 #ifdef __ANDROID__
-    if (g_fnprof & 2) { extern void kernel_preempt_point(void); kernel_preempt_point(); }
+    if (g_fnprof & 6) { extern void kernel_preempt_point(void); kernel_preempt_point(); }
 #endif
     if (!(g_fnprof & 1)) return;
     if (bt_n) bt_check(a, lr, x0);

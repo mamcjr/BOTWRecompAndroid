@@ -223,6 +223,110 @@ static void beast_count_frame(Cpu *c, uint64_t now, int b) {
         ok ? "" : " - FAILED");
 }
 
+// ---- the catch-up (Savage Wind Co-op 0.6.4, BEASTCATCHUP, its GitHub #124: a player never saw Waterblight Ganon)
+// The terminals reach the others only when they turn on; a player who comes into the beast later (after a drop, or
+// with a world that never had them) found Counter_Terminal<Beast> > 0 at the control unit: no Appear_PGanon<Beast>, no
+// boss in their world. Now, while another player is in the same beast, each sends the progress it has (the terminals,
+// Access_AllTerminal<Beast>, and Appear_PGanon<Beast> while its fight is on): on arriving together and again twice 10 s
+// apart, and again when one more player arrives. The receivers take the terminals as any flag from the same beast
+// (coop_share.inc's whole_beast) and beast_count_frame fixes their counter. SAVAGEWIND_COOP_BEASTCATCHUP=0: off.
+static bool beast_catchup_on(void) { static int on = -1; return beast_on() && cop_on("SAVAGEWIND_COOP_BEASTCATCHUP", &on); }
+static struct { uint32_t area, with; uint64_t next_ns; int rounds; } beast_cu;
+static void beast_catchup_frame(uint64_t now, uint32_t here, int b) {
+    if (!beast_catchup_on()) return;
+    uint32_t worlds = coop_net_world_players(2.0), with = 0;
+    for (int pid = 0; pid < COOP_MAX_PLAYERS; pid++) {
+        if (!(worlds >> pid & 1)) continue;
+        CoopState rs;
+        double age = 99;
+        coop_net_view(pid);
+        bool got = coop_net_get_remote(&rs, &age);
+        coop_net_view(-1);
+        if (got && age < 2.0 && (rs.flags & COOP_FLAG_IN_WORLD) && rs.area == here) with |= 1u << pid;
+    }
+    if (!with) { beast_cu.area = 0, beast_cu.with = 0, beast_cu.rounds = 0; return; }
+    if (beast_cu.area != here || (with & ~beast_cu.with)) beast_cu.rounds = 0, beast_cu.next_ns = 0;  // (someone new here)
+    beast_cu.area = here, beast_cu.with = with;
+    if (beast_cu.rounds >= 3 || now < beast_cu.next_ns) return;
+    uint64_t pi = story_pinfo();
+    if (!pi) return;
+    beast_cu.next_ns = now + 10000000000ull, beast_cu.rounds++;
+    EvWorld w;
+    int sent = 0;
+    for (int t = 0; t <= 6; t++) {
+        memset(&w, 0, sizeof w);
+        memcpy(w.pos, (const void *)(uintptr_t)(pi + PINFO_POS), 12);
+        w.area = here;
+        if (t < 5) {
+            w.hashid = beast_tab[b].term[t];
+            snprintf(w.flag, sizeof w.flag, "MainFieldDungeon_FldObj_Terminal_A_01_%u", w.hashid);
+        } else if (t == 5) {
+            snprintf(w.flag, sizeof w.flag, "Access_AllTerminal%s", beast_tab[b].name);
+        } else {  // (our fight is on: the others start their own, beast_appear_from_partner)
+            char die[48];
+            snprintf(die, sizeof die, "Die_PGanon%s", beast_tab[b].name);
+            if (gdt_get_bool(die) == 1) continue;
+            snprintf(w.flag, sizeof w.flag, "Appear_PGanon%s", beast_tab[b].name);
+        }
+        if (gdt_get_bool(w.flag) != 1) continue;
+        if (coop_net_send_event(EV_WORLD, &w, sizeof w)) sent++;
+    }
+    LOG("[coop] beast: catch-up %d/3 for the players in the same beast (%s): %d progress flags sent\n", beast_cu.rounds,
+        beast_tab[b].name, sent);
+}
+
+// A player who is in the beast while another's boss fight is on has no boss in their world: Appear_PGanon<Beast> is
+// each game's own, set by its own control unit flow, and set raw it gives no boss (the reference's 2026-11-12 probes). So
+// another player's Appear_PGanon<Beast> (from the catch-up) starts that flow here, Demo044_0 ClearRemains<Beast>,
+// once our counter is 0 and no event runs: it plays the boss's intro and puts the boss in our world; the enemy sync then
+// has it follow theirs. Not told to the others as our cutscene (coop_story.inc: beast_join_quiet). (Savage Wind Co-op 0.6.4)
+static struct { int b; bool pending; uint64_t since, quiet_until, check_at; } beast_join = {-1, false, 0, 0, 0};
+static bool beast_join_quiet(void) { return beast_join.quiet_until && plat_now_ns() < beast_join.quiet_until; }
+static void beast_appear_from_partner(const char *flag, uint32_t area, int origin) {
+    char here_name[96], f[48];
+    uint32_t here = share_area(here_name, sizeof here_name);
+    int b = beast_of(here_name);
+    if (!beast_catchup_on() || b < 0 || area != here || strcmp(flag + 13, beast_tab[b].name)) {
+        LOG("[coop] beast: player %d's %s: not in that beast here\n", origin, flag);
+        return;
+    }
+    snprintf(f, sizeof f, "Die_PGanon%s", beast_tab[b].name);
+    if (gdt_get_bool(flag) == 1 || gdt_get_bool(f) == 1) return;  // (our fight runs or is over)
+    if (!beast_join.pending) {
+        LOG("[coop] beast: player %d's boss fight is on (%s): our own start waits for a calm moment\n", origin, flag);
+        beast_join.since = plat_now_ns();
+    }
+    beast_join.b = b, beast_join.pending = true;
+}
+static void beast_join_frame(Cpu *c, uint64_t now, int b) {
+    if (beast_join.check_at && now > beast_join.check_at) {  // (no event 5 s after asking: refused, share our own again)
+        beast_join.check_at = 0;
+        if (!framepace_in_event() && !story_event_ptr()) {
+            beast_join.quiet_until = 0;
+            LOG("[coop] beast: our own boss start did not come: our cutscenes are shared again\n");
+        }
+    }
+    if (!beast_join.pending) return;
+    if (b != beast_join.b || now - beast_join.since > 60000000000ull) {
+        LOG("[coop] beast: our own boss start dropped (%s)\n", b != beast_join.b ? "left the beast" : "no calm moment in 60 s");
+        beast_join.pending = false;
+        return;
+    }
+    char f[48], cnt[48], entry[48];
+    snprintf(f, sizeof f, "Appear_PGanon%s", beast_tab[b].name);
+    if (gdt_get_bool(f) == 1) { beast_join.pending = false; return; }  // (started here meanwhile)
+    snprintf(cnt, sizeof cnt, "Counter_Terminal%s", beast_tab[b].name);
+    int32_t n = 5;
+    if (framepace_in_event() || story_event_ptr() || !gdt_get_s32(cnt, &n) || n > 0) return;  // (the catch-up fixes it first)
+    uint64_t pi = story_pinfo(), actor = pi ? LD64(pi + PINFO_PLAYER) : 0;
+    if (!in_window(actor)) return;
+    snprintf(entry, sizeof entry, "ClearRemains%s", beast_tab[b].name);
+    beast_join.quiet_until = now + 90000000000ull;
+    story_event_start(c, actor, "Demo044_0", entry);  // (its return says nothing: the event comes a few frames later)
+    beast_join.pending = false, beast_join.check_at = now + 5000000000ull;
+    LOG("[coop] beast: another player's boss fight is on: our own start Demo044_0 / %s asked\n", entry);
+}
+
 static void beast_frame(Cpu *c) {
     if (!beast_on() || !story_world()) return;
     uint64_t now = plat_now_ns();
@@ -231,15 +335,23 @@ static void beast_frame(Cpu *c) {
     int b = beast_of(cop_g.text);
     if (b < 0) {
         beast_rot_n = 0, beast_rot_area = 0, beast_wrong_since = 0;
+        beast_cu.area = 0, beast_cu.with = 0, beast_cu.rounds = 0;
+        beast_join.quiet_until = 0, beast_join.check_at = 0;
+        if (beast_join.pending) beast_join_frame(c, now, b);  // (drops it: left the beast)
         return;
     }
     beast_rot_frame(c, now, here, cop_g.gen, b);
     beast_count_frame(c, now, b);
+    beast_catchup_frame(now, here, b);
+    beast_join_frame(c, now, b);
 }
 static void beast_not_in_world(void) {
     beast_rot_n = 0, beast_rot_area = 0, beast_wrong_since = 0, beast_rot_scan_ns = 0;
+    beast_cu.area = 0, beast_cu.with = 0, beast_cu.rounds = 0;
+    beast_join.quiet_until = 0, beast_join.check_at = 0;
 }
 static void beast_reset(void) {
     beast_not_in_world();
     beast_mem = 0, beast_count_ns = 0;
+    beast_join.pending = false;
 }

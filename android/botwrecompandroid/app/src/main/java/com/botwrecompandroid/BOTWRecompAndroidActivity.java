@@ -212,6 +212,9 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     private static native void nativeModImportDone(String message);
     // A .bnp (BCML mod) unpacked into dir (runtime/bnp.h bnp_unpack): "" done, else why not (English, for the menu)
     private static native String nativeBnpUnpack(String bnp, String dir);
+    // The cheat file import's outcome: "1|" imported, "3|<backup name>" imported over an old file (kept as that backup),
+    // "0|<why>" failed, "2|" cancelled (#735, #728)
+    private static native void nativeCheatImportDone(String message);
     private static native void nativeLogFolderPicked(String name);
     private static native void nativeLogSync();
 
@@ -219,7 +222,8 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     private static native void nativeSaveDone(int result, String detail);
     private static final int REQ_GAME = 0x4c41, REQ_DRIVER = 0x4c42, REQ_MOD = 0x4c46, REQ_LOG = 0x4c47,
             REQ_DRIVER_RECOVER = 0x4c48, REQ_SAVE_IN = 0x4c49, REQ_SAVE_OUT = 0x4c4a, REQ_SAVE_IN_TREE = 0x4c4c,
-            REQ_DLC = 0x4c4d, REQ_LSFG = 0x4c4e, REQ_BNP = 0x4c50;
+            REQ_DLC = 0x4c4d, REQ_LSFG = 0x4c4e, REQ_BNP = 0x4c50,
+            REQ_CHEAT = 0x4c51;
     private static native void nativeLsfgImported(int result, String detail);  // (0 imported, 1 cancelled, 2 failed)
     private native String nativeBuildDlc(String[] paths, long[] sizes);
     private static native void nativeDlcDone(int result, String detail);
@@ -610,6 +614,12 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             Uri f = result == Activity.RESULT_OK && data != null ? data.getData() : null;
             if (f == null) nativeModImportDone("2|");
             else new Thread(() -> importBnpFile(f), "bnp-import").start();
+            return;
+        }
+        if (req == REQ_CHEAT) {
+            Uri f = result == Activity.RESULT_OK && data != null ? data.getData() : null;
+            if (f == null) nativeCheatImportDone("2|");
+            else new Thread(() -> importCheatFile(f), "cheat-import").start();
             return;
         }
         if (req == REQ_DRIVER) {
@@ -1313,7 +1323,10 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         boolean anyRomfs = rc != null && rc.dir;
         if (romfs == null && anyRomfs) {  // (the game's has System/Version.txt; the DLC's, also with Pack, has
             Doc sys = named(kids, "System");  //  AocVersion.txt there instead - taken for the game's: issue #87)
-            if (sys != null && sys.dir && named(children(tree, sys.id), "Version.txt") != null) romfs = dir;
+            List<Doc> sk = sys != null && sys.dir ? children(tree, sys.id) : null;
+            // (#712: a game romfs/ whose System/Version.txt had gone - edited by a tool - was "no game files found";
+            // without AocVersion.txt it is the game's, and the file check after it names what is missing)
+            if (sk != null && (named(sk, "Version.txt") != null || named(sk, "AocVersion.txt") == null)) romfs = dir;
         }
         Doc ri = named(kids, "romfs.bin");
         if (romfsImage == null && ri != null && !ri.dir) {
@@ -2083,6 +2096,84 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
                 nativeModImportDone("0|" + e.getMessage());
             }
         });
+    }
+
+    // A cheat file (Atmosphere's .txt) for the Cheats tab (#735, #728): where the app's folder can't be written to by the
+    // user (HarmonyOS, some phones), the picked file is copied to `target` (<data root>/cheats/<build id>.txt: the file
+    // runtime/cheatvm.c loads). An old file there is kept as <target>.bak. Answers nativeCheatImportDone.
+    private static String cheatTarget;
+
+    public static void importCheat(String target) {
+        cheatTarget = target;
+        self.runOnUiThread(() -> {
+            try {
+                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                // (text/plain first; some providers give a .txt no MIME type or a generic one: the "*/*" fallback lists those)
+                i.putExtra(Intent.EXTRA_MIME_TYPES, new String[] {"text/plain", "*/*"});
+                i.setType("*/*");
+                self.startActivityForResult(i, REQ_CHEAT);
+            } catch (Exception e) {
+                nativeCheatImportDone("0|" + e.getMessage());
+            }
+        });
+    }
+
+    private void importCheatFile(Uri f) {
+        final int max = 1 << 20;
+        File tmp = null;
+        try {
+            if (cheatTarget == null) throw new IOException("Could not open the file picker.");
+            byte[] buf;
+            try (InputStream in = getContentResolver().openInputStream(f)) {
+                if (in == null) throw new IOException("Could not open the file.");
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] chunk = new byte[16384];
+                int n;
+                while ((n = in.read(chunk)) > 0) {
+                    out.write(chunk, 0, n);
+                    if (out.size() > max) {
+                        nativeCheatImportDone("0|The file is bigger than 1 MB: that is not a cheat file.");
+                        return;
+                    }
+                }
+                buf = out.toByteArray();
+            }
+            // lightly checked: a [name] line and lines of 8-digit hex words (Atmosphere's format)
+            boolean header = false, code = false;
+            for (String line : new String(buf, java.nio.charset.StandardCharsets.ISO_8859_1).split("\n")) {
+                String s = line.replace("\r", "").replace("ï»¿", "").trim();
+                if (s.startsWith("[") && s.indexOf(']') > 1) header = true;
+                else if (s.matches("([0-9A-Fa-f]{8}[ \t]*)+")) code = true;
+            }
+            if (!header || !code) {
+                nativeCheatImportDone("0|That is not a cheat file: it needs a [name] line and lines of hex codes.");
+                return;
+            }
+            File dst = new File(cheatTarget), dir = dst.getParentFile();
+            if (dir != null && !dir.isDirectory() && !dir.mkdirs()) throw new IOException("Could not create the cheats folder.");
+            tmp = new File(dir, ".import-cheat.tmp");
+            try (FileOutputStream o = new FileOutputStream(tmp)) {
+                o.write(buf);
+            }
+            File bak = new File(dst.getPath() + ".bak");
+            boolean had = dst.isFile();
+            if (had) {
+                bak.delete();
+                if (!dst.renameTo(bak)) throw new IOException("Could not keep a backup of the old cheat file.");
+            }
+            if (!tmp.renameTo(dst)) {
+                if (had) bak.renameTo(dst);  // (the old file stays)
+                throw new IOException("Could not move the cheat file into place.");
+            }
+            tmp = null;
+            nativeCheatImportDone(had ? "3|" + bak.getName() : "1|");
+        } catch (Exception e) {
+            Log.e(TAG, "cheat import", e);
+            nativeCheatImportDone("0|" + e.getMessage());
+        } finally {
+            if (tmp != null) tmp.delete();
+        }
     }
 
     private void importBnpFile(Uri f) {

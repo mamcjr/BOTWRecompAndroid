@@ -713,6 +713,10 @@ int main(int argc, char **argv) {
     init_f_defaults(f, base * 1.25f); f[19] = -574.0f; f[23] = 320.0f;
     assert(run_cbuf(f, sizeof f, &target));
     eqf(copied[19], -574.0f - 160.0f);
+    /* Y-flipped loading-screen text (f[5] < 0, 16:9 layout camera): x row must narrow by g */
+    init_f_defaults(f, -base); f[15] = 2.0f; f[3] = 0.5f;
+    assert(run_cbuf(f, 64, &target));
+    eqf(copied[0], 1.0f / 1.25f); eqf(copied[3], 0.5f / 1.25f);
     menu = true; widescreen_map_seen();
     assert(!widescreen_cropped());
     target.width = 1920; target.height = 1080; pass_w = 2400; pass_h = 1080; vp_sx = 1.25f; vp_sy = 1.0f; vp_ox = 0; vp_oy = 0;
@@ -1020,7 +1024,7 @@ int main(int argc, char **argv) {
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--wsl', action='store_true')
-    parser.add_argument('--negative-control', choices=['camera', 'ui', 'anchor', 'map', 'center_map', 'crop', 'band', 'crop_title', 'oob_guard', 'tall_ui', 'backdrop', 'fovy',
+    parser.add_argument('--negative-control', choices=['camera', 'ui', 'anchor', 'map', 'center_map', 'crop', 'band', 'crop_title', 'oob_guard', 'tall_ui', 'backdrop', 'fovy', 'loading_yflip',
                                                          'portrait_off', 'portrait_cap', 'portrait_hud', 'rebase', 'rebase_16_9'])
     args = parser.parse_args()
 
@@ -1141,6 +1145,10 @@ def main():
         old = '        if (!widescreen_portrait(to)) return false;'
         assert old in source
         source = source.replace(old, '        (void)0;', 1)
+    elif args.negative_control == 'loading_yflip':
+        old = 'else if (f[15] > 1.0f && g > 1.001f && f[0] > 0 && fabsf(a - 16.0f / 9.0f) < 0.01f)'
+        assert old in source
+        source = source.replace(old, 'else if (f[15] > 1.0f && g > 1.001f && f[0] > 0 && fabsf(f[5] / f[0] - 16.0f / 9.0f) < 0.01f)', 1)
 
     with tempfile.TemporaryDirectory(prefix='fullscreen-narrow-') as directory:
         binary = Path(directory) / 'test'

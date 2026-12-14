@@ -7,6 +7,7 @@
 // The scene file:
 //   format = 1
 //   repeats = 3
+//   target_fps = 30     (optional, 30, 60 or 120)
 //   warmup_s = 20       (at least)
 //   calm_s = 20         (and until this long without a shader compile or a draw skipped for one: past the load's burst,
 //                       whose gaps were up to 12 s; later ones come by ones and twos, a minute or more apart...)
@@ -22,6 +23,8 @@
 #include <errno.h>
 #include <dirent.h>
 #include <math.h>
+#include <pthread.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -65,21 +68,23 @@
 #define H_BDAY 0xcda06bceu    // WM_BloodyDay
 #define H_HART 0xbe9bc993u    // CurrentHart
 #define H_MAXHART 0x2906f327u // MaxHartValue
+#define H_PARAGLIDER 0xfe4d1501u  // IsGet_PlayerStole2
 
 #define MAX_SCENES 16
 #define MAX_REPEATS 10
 #define TIMEOUT_LOAD_S 240
 #define TIMEOUT_ARRIVE_S 15
-#define TIMEOUT_CAMERA_S 30
+#define TIMEOUT_CAMERA_S 30      // (counted in the world, not in an event or a load)
 #define TIMEOUT_EVENT_S 30
 #define SETTLE_S 3             // after the load, before the stick: the camera finishes its own move
 #define ARRIVE_TOLERANCE 1.0   // units in X and Z (the probe's error: 0.02)
 #define MOVE_TOLERANCE 3.0     // in the window: Link stands still
 #define Y_TOLERANCE 2.0        // units: Link at the scene's height (on the ground: not fallen, swimming or on a roof)
 #define CAM_TOLERANCE 0.5      // degrees, the stick stops there
+#define TIME_TOLERANCE 0.5     // of the time (0..360) before the warm-up: the game took the scene's
 #define CAM_DRIFT 2.0          // degrees, the window's end against the target
 #define TIME_DRIFT 0.01        // of the held time, at the window's end
-#define TARGET_FPS 30
+static int target_fps = 30;
 
 bool g_benchmark;
 
@@ -204,7 +209,7 @@ static void json_passport(FILE *f) {
     json_str(f, "shader_cache_at_start", cache_at_start, ",");
     fprintf(f, "\"cache\":{\"spirv_files\":%d,\"pipeline_bytes\":%ld},", spirv, pipelines);
     json_power(f, "power", &power, ",");
-    fprintf(f, "\"pass\":\"cap30\"},\n");
+    fprintf(f, "\"pass\":\"cap%d\"},\n", target_fps);
 }
 
 static void write_report(const char *status) {
@@ -314,6 +319,10 @@ static bool parse_scenes(const char *path, char *err, size_t nerr) {
         for (size_t e = strlen(val); e && val[e - 1] == ' '; e--) val[e - 1] = 0;
         if (!s) {
             if (!strcmp(key, "format")) format = atoi(val);
+            else if (!strcmp(key, "target_fps")) {
+                if (!strcmp(val, "30") || !strcmp(val, "60") || !strcmp(val, "120")) target_fps = atoi(val);
+                else { snprintf(err, nerr, "line %d: target_fps must be 30, 60 or 120", n); ok = false; }
+            }
             else if (!strcmp(key, "repeats")) repeats = atoi(val);
             else if (!strcmp(key, "warmup_s")) warmup_s = atoi(val);
             else if (!strcmp(key, "calm_s")) calm_s = atoi(val);
@@ -386,17 +395,20 @@ static bool get_flag(const uint8_t *d, size_t n, uint32_t hash, uint32_t *v) {
     return false;
 }
 
-// Every slot of the copy gets the scene (the game continues from whichever is the latest); a flag not found: nothing to run
-static bool edit_slot(const char *path, const Scene *s, char *why, size_t nwhy) {
+// Every slot of the copy gets the scene (the game continues from whichever is the latest); a flag not found: nothing to
+// run (0). A slot from before the paraglider (-1) can't hold a scene: the game takes Link back to the Great Plateau
+// and keeps the time it had.
+static int edit_slot(const char *path, const Scene *s, char *why, size_t nwhy) {
     FILE *f = fopen(path, "rb");
-    if (!f) { snprintf(why, nwhy, "can't read the copy of game_data.sav"); return false; }
+    if (!f) { snprintf(why, nwhy, "can't read the copy of game_data.sav"); return 0; }
     fseek(f, 0, SEEK_END);
     long n = ftell(f);
     fseek(f, 0, SEEK_SET);
     uint8_t *d = n > 12 ? malloc((size_t)n) : NULL;
     bool ok = d && fread(d, 1, (size_t)n, f) == (size_t)n;
     fclose(f);
-    uint32_t zero = 0, hart = 0, pos[3], time;
+    uint32_t zero = 0, hart = 0, glider = 0, pos[3], time;
+    if (ok && get_flag(d, (size_t)n, H_PARAGLIDER, &glider) && !glider) { free(d); return -1; }
     memcpy(pos, s->pos, sizeof pos);
     memcpy(&time, &s->time, 4);
     ok = ok && set_flag(d, (size_t)n, H_POS, pos, 3) && set_flag(d, (size_t)n, H_TIME, &time, 1) &&
@@ -423,18 +435,31 @@ static bool prepare_save(const Scene *s, char *why, size_t nwhy) {
     copy_tree(from, path);
     DIR *d = opendir(path);
     if (!d) { snprintf(why, nwhy, "no save_0 in %s", source); return false; }
-    int slots = 0;
+    int slots = 0, early = 0;
+    char gone[16][256];  // (the early slots, out of the copy once the listing is done)
     bool ok = true;
     for (struct dirent *e; ok && (e = readdir(d));) {
         char sav[1600];
         struct stat sb;
         snprintf(sav, sizeof sav, "%s/%s/game_data.sav", path, e->d_name);
         if (e->d_name[0] == '.' || stat(sav, &sb)) continue;
-        ok = edit_slot(sav, s, why, nwhy);
-        slots++;
+        int r = edit_slot(sav, s, why, nwhy);
+        if (r < 0 && early < 16) snprintf(gone[early++], sizeof gone[0], "%s", e->d_name);
+        else if (r < 0) ok = false, snprintf(why, nwhy, "over 16 slots in %s", from);
+        else ok = r, slots++;
     }
     closedir(d);
+    for (int i = 0; ok && i < early; i++) {
+        char slot[1600];
+        snprintf(slot, sizeof slot, "%s/%s", path, gone[i]);
+        plat_remove_tree(slot);
+    }
+    if (ok && !slots && early) {
+        snprintf(why, nwhy, "every slot is from before the paraglider: the game would take Link back to the Great Plateau");
+        return false;
+    }
     if (ok && !slots) { snprintf(why, nwhy, "no game_data.sav in %s", from); return false; }
+    if (ok && early) LOG("[benchmark] %d slot(s) from before the paraglider left out of the copy\n", early);
     return ok;
 }
 
@@ -483,7 +508,7 @@ void benchmark_init(void) {
     char buf[4096];
     for (size_t n; in && (n = fread(buf, 1, sizeof buf, in)) > 0;) fwrite(buf, 1, n, o);
     if (in) fclose(in);
-    fprintf(o, "\nframe_rate = 30\ntouch_controls = 0\nshow_fps = 0\naspect_asked = 1\nmenu_tip_seen = 1\n");  // (later lines win)
+    fprintf(o, "\nframe_rate = %d\ntouch_controls = 0\nshow_fps = 0\naspect_asked = 1\nmenu_tip_seen = 1\n", target_fps);  // (later lines win)
     fclose(o);
     setenv("LARECOMP_SETTINGS", settings, 1);
     setenv("LARECOMP_LAUNCHER_AUTOPLAY", "1", 1);
@@ -502,7 +527,24 @@ static float pos0[3];
 static double y_settle;
 static Power power_start;
 
+// Sample the render thread's scheduled CPU time at the two window edges. Its existing per-frame
+// wall time includes blocking and descheduling. Leave the frame pacer and ADPF hints untouched.
+static uint64_t render_cpu_start;
+static uint64_t render_cpu_ns(void) {
+    extern pthread_t g_vk_render_thread;
+    extern bool g_vk_render_started;
+    clockid_t id;
+    struct timespec ts;
+    if (!g_vk_render_started || pthread_getcpuclockid(g_vk_render_thread, &id) || clock_gettime(id, &ts)) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
+
 static void set_step(const char *step) {
+    if (!strcmp(step, "drain") && render_cpu_start && win_n > 0) {
+        uint64_t stop = render_cpu_ns();
+        if (stop > render_cpu_start)
+            LOG("[benchmark] render thread CPU %llu ns over %d frames\n", (unsigned long long)(stop - render_cpu_start), win_n);
+    }
     cur_step = step;
     write_report("running");
 }
@@ -546,7 +588,7 @@ void benchmark_boot(void) {
         next_or_exit();
     }
     LOG("[benchmark] scene %s, repeat %d: from a scratch copy of %s\n", scenes[cur_scene].name, cur_repeat, source);
-    bench_trace_begin();
+    bench_trace_begin(target_fps);
     previous_long = false;
     cooling_s = 0; cool_poll = 0; thermal_before = thermal_after = -1;
     set_step(thermal_max < 0 ? "title" : "cooling");
@@ -698,10 +740,16 @@ static Result *measure(void) {
     return r;
 }
 
-// Link's height against the scene's: off by more than Y_TOLERANCE, the reason for a harness_error at "position"
-static bool off_height(const char *when, float y, const Scene *s, char *why, size_t n) {
-    if (fabs(y - s->pos[1]) <= Y_TOLERANCE) return false;
-    snprintf(why, n, "Link at height %.2f %s, the scene's %.2f (tolerance %.1f): fell, swimming or on something?", y, when, s->pos[1], Y_TOLERANCE);
+// Link's place against the scene's: taken away (an event or the game's own warp), or off in height by more than
+// Y_TOLERANCE, the reason for a harness_error at "position"
+static bool off_scene(const char *when, const float *p, const Scene *s, char *why, size_t n) {
+    double away = hypot(p[0] - s->pos[0], p[2] - s->pos[2]);
+    if (away > MOVE_TOLERANCE) {
+        snprintf(why, n, "Link taken %.0f units away from the scene %s, to %.1f %.1f %.1f", away, when, p[0], p[1], p[2]);
+        return true;
+    }
+    if (fabs(p[1] - s->pos[1]) <= Y_TOLERANCE) return false;
+    snprintf(why, n, "Link at height %.2f %s, the scene's %.2f (tolerance %.1f): fell, swimming or on something?", p[1], when, s->pos[1], Y_TOLERANCE);
     return true;
 }
 
@@ -721,6 +769,14 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
     double yaw = 0, pitch = 0, ey = 0, ep = 0;
     bool angles = cam_angles(&yaw, &pitch);
     if (angles) ey = wrap180(s->yaw - yaw), ep = s->pitch - pitch;
+    static int trace = -1;
+    if (trace < 0) trace = getenv("LARECOMP_LOG_BENCHMARK") ? 1 : 0;
+    static uint64_t trace_t;
+    if (trace && state >= S_ARRIVE && state <= S_WINDOW && (state == S_CAMERA || t - trace_t >= 1000000000ull)) {
+        trace_t = t;
+        LOG("[benchmark] trace %s %.2f: pos %.2f %.2f %.2f time %.2f yaw %.2f pitch %.2f off %.2f %.2f good %d event %d world %d\n",
+            cur_step, since, pos[0], pos[1], pos[2], time_mgr ? RDF(time_mgr + TM_TIME) : -1.f, yaw, pitch, ey, ep, good, event, world);
+    }
 
     switch (state) {
     case S_COOL: {
@@ -770,13 +826,22 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
         if (since >= SETTLE_S) {
             char why[120];
             y_settle = pos[1];
-            if (off_height("after the settle", pos[1], s, why, sizeof why)) { end_scene(NULL, false, "position", why); break; }
+            if (off_scene("after the settle", pos, s, why, sizeof why)) { end_scene(NULL, false, "position", why); break; }
             phase_t = t;
             state = S_CAMERA;
             set_step("camera");
         }
         break;
-    case S_CAMERA:  // the stick, closer to the angles the smaller; below 11000 the pitch doesn't move (step 11a)
+    case S_CAMERA: {  // the stick, closer to the angles the smaller; below 11000 the pitch doesn't move (step 11a)
+        char why[120];
+        if (off_scene("while turning the camera", pos, s, why, sizeof why)) { end_scene(NULL, false, "position", why); break; }
+        if (event || !world) {  // (the short event after a load, or a load: the stick does nothing, the clock waits)
+            if (!event_t) event_t = t;
+            if ((t - event_t) / 1e9 > TIMEOUT_EVENT_S) end_scene(NULL, false, "camera", event ? "an event didn't end" : "left the world");
+            phase_t = t, good = 0;
+            break;
+        }
+        event_t = 0;
         if (angles) {
             bool py = fabs(ey) < CAM_TOLERANCE, pp = fabs(ep) < CAM_TOLERANCE;
             good = py && pp ? good + 1 : 0;
@@ -784,18 +849,27 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
             *ry = pp ? 0 : (int32_t)copysign(fmin(32767, 11000 + fabs(ep) * 1500), ep);
         }
         if (good >= 10) {
+            float now = RDF(time_mgr + TM_TIME);
+            double off = fabs(now - s->time);
+            if (fmin(off, 360 - off) > TIME_TOLERANCE) {
+                snprintf(why, sizeof why, "the time is %.2f, not the scene's %.2f: the game didn't take it", now, s->time);
+                end_scene(NULL, false, "hold_time", why);
+                break;
+            }
             camera_s = since;
             phase_t = warm_t = calm_t = t;
             warm_dirty = vk_skipped_building_total() + vk_compiles_total();
             state = S_WARMUP;
             set_step("warmup");
         } else if (since > TIMEOUT_CAMERA_S) {
-            char why[120];
             snprintf(why, sizeof why, "off by %.1f, %.1f degrees after %d s (inverted camera in the save's options?)", ey, ep, TIMEOUT_CAMERA_S);
             end_scene(NULL, false, "camera", why);
         }
         break;
-    case S_WARMUP:  // (a short event, about a second, comes 6-7 s after every load: the warm-up counts from its end)
+    }
+    case S_WARMUP: {  // (a short event, about a second, comes 6-7 s after every load: the warm-up counts from its end)
+        char why[120];
+        if (off_scene("in the warm-up", pos, s, why, sizeof why)) { end_scene(NULL, false, "position", why); break; }
         if (!world) { end_scene(NULL, false, "warmup", "left the world"); break; }
         if (event) {
             if (!event_t) event_t = t;
@@ -809,8 +883,7 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
         warm_s = (t - warm_t) / 1e9;
         if ((since >= warmup_s && (t - calm_t) / 1e9 >= calm_s) || warm_s >= warmup_max_s) {
             extern double vk_display_hz(void);
-            char why[120];
-            if (off_height("at the window's start", pos[1], s, why, sizeof why)) { end_scene(NULL, false, "position", why); break; }
+            if (off_scene("at the window's start", pos, s, why, sizeof why)) { end_scene(NULL, false, "position", why); break; }
             int cap = window_s * 130 + 64;  // (more than the panel's 120 Hz could present)
             if (cap > win_cap) {
                 free(win), free(g_sort);
@@ -826,13 +899,23 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
             skipped_t0 = vk_skipped_total(), compiles_t0 = vk_compiles_total();
             building_t0 = vk_skipped_building_total();
             if (!strcmp(cache_at_start, "unknown")) cache_at_start = vk_spirv_misses() ? "cold" : "warm";
+            render_cpu_start = render_cpu_ns();
             win_n = 0, win_on = true;
             phase_t = plat_now_ns();
             state = S_WINDOW;
         }
         break;
+    }
     case S_WINDOW: {
-        const char *bad = event ? "an event started" : !world ? "left the world" : framepace_target() != TARGET_FPS ? "the frame rate target isn't 30" : NULL;
+        const char *bad = event ? "an event started" : !world ? "left the world" : NULL;
+        char mismatch[96];
+        if (!bad) {
+            int current = framepace_target();
+            if (current != target_fps) {
+                snprintf(mismatch, sizeof mismatch, "expected a %d fps target, got %d", target_fps, current);
+                bad = mismatch;
+            }
+        }
         if (bad) end_scene(NULL, false, "window", bad);
         else if (since >= window_s) { win_on = false; state = S_MEASURED; phase_t = t; set_step("drain"); }
         break;
@@ -845,7 +928,7 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
         r->moved = hypot(pos[0] - pos0[0], pos[2] - pos0[2]);
         r->y_settle = y_settle, r->y_start = pos0[1], r->y_end = pos[1];
         char why[120];
-        bool off_y = off_height("at the window's end", pos[1], s, why, sizeof why);
+        bool off_y = off_scene("at the window's end", pos, s, why, sizeof why);
         double drift = fabs(RDF(time_mgr + TM_TIME) - s->time);
         if (!angles) end_scene(r, false, "check", "the camera can't be read");
         else if (off_y) end_scene(r, false, "position", why);

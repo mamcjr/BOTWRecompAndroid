@@ -33,7 +33,7 @@ typedef struct { double p50, p95, p99; int samples; } BenchPct;
 typedef struct {
     uint64_t totals[BP_COUNT];
     int long_frames, causes[BENCH_REASONS], display_frames, missing_display;
-    double display_fps, display_low1, display_low01;
+    double budget_ms, display_fps, display_low1, display_low01;
     int display_over_budget, display_over50;
     BenchPct headroom, display;
 } BenchStats;
@@ -47,11 +47,18 @@ static inline int bench_cooling_check(int limit, int status, double elapsed, int
     if (status <= limit) return 1;
     return elapsed >= timeout ? -2 : 0;
 }
-void bench_trace_begin(void);
+void bench_trace_begin(int target_fps);
 void bench_trace_frame(const char *phase, bool window, double period, double cpu, double game, double render, double gpu);
 void bench_trace_finish(const char *dir, const char *scene, int repeat, BenchStats *stats);
 void bench_trace_json(FILE *f, const BenchStats *s);
 void bench_handoff(uint64_t asked);
+void bench_present_enqueued(uint64_t asked, uint64_t enqueued);
+// Monotonic host timestamps for the real presentation mapped to an Android display ID.
+typedef struct {
+    uint64_t render, slot, slot_ready, acquire, acquired, submit, submitted, present, returned;
+} BenchPresentStages;
+bool bench_present_stages_on(void);
+void bench_present_queue_stages(uint32_t id, uint64_t asked, const BenchPresentStages *stages);
 void bench_present_queue(uint32_t id, uint64_t asked);
 void bench_present_actual(uint32_t id, uint64_t actual);
 #else
