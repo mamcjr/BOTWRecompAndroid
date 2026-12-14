@@ -96,6 +96,7 @@ typedef struct {
     bool glsl;               // emit Vulkan GLSL: dialect-specific constructs here, the rest via glsl_rewrite()
     bool uses_gmem_store;    // STG present: the gmem buffer is not readonly
     bool uses_shared;        // LDS / STS present: workgroup shared memory array
+    struct InsnWrites *writes;  // optional, indexed by instruction PC / 8
     uint32_t cbuf_need[18];  // highest constant vec4 index + 1 per cbuf (array size of the GLSL block)
     bool static_stacks;      // (maxwell_static_stacks) flow_to holds every SYNC / BRK / CONT target
     int32_t *flow_to;        // per instruction index: its resolved target pc (-1: never reached)
@@ -3177,6 +3178,8 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
     return maxwell_translate_bounded(blob, max_size, 0, stage, key);
 }
 
+#include "cbuf_reach.inc"
+
 ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size_t const_size, int stage, const ShaderKey *key) {
     ShaderInfo *info = calloc(1, sizeof *info);
     info->stage = stage;
@@ -3262,6 +3265,8 @@ ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size
         c->flow_to = malloc(end * sizeof *c->flow_to + 4);
         c->static_stacks = c->flow_to && resolve_stacks(c, (const uint64_t *)code, end, c->flow_to);
     }
+    if (c->glsl && end && end <= 8192 && mw_cb_reach_on(stage, getenv("LARECOMP_CB_REACH")))
+        c->writes = calloc(end, sizeof *c->writes);
     uint32_t *us = NULL, *ue = NULL;  // (maxwell_structured) each instruction's text in the body
     if (c->static_stacks && maxwell_structured) {
         us = calloc(end + 1, sizeof *us);
@@ -3273,7 +3278,10 @@ ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size
         if (any_branch && label[i]) sp(&c->body, "  case %uu:\n", pc);
         if (us) us[i] = (uint32_t)c->body.len;
         if (annotate) sp(&c->body, "    // pc %x: %016llx\n", pc, (unsigned long long)((const uint64_t *)code)[i]);
+        size_t from = c->body.len;
         emit_insn(c, ((const uint64_t *)code)[i], pc);
+        if (c->writes && c->body.buf)
+            note_writes(&c->writes[i], c->body.buf, c->body.buf + from, c->body.buf + c->body.len);
         if (dbg && pc == maxwell_dbg_pc) {
             int rr = maxwell_dbg_reg % 1000, half = maxwell_dbg_reg / 1000;  // +1000: low f16, +2000: high f16
             c->reg_used[rr] = 1;
@@ -3283,6 +3291,10 @@ ShaderInfo *maxwell_translate_bounded(const uint8_t *blob, size_t max_size, size
         info->num_insts++;
         if (ue) ue[i] = (uint32_t)c->body.len;
     }
+    if (c->writes && !c->fail && (info->cbuf_dynamic & (1u << 3)))
+        cbuf_reach(c, (const uint64_t *)code, end);
+    free(c->writes);
+    c->writes = NULL;
     if (us && ue && !c->fail && !(maxwell_no_local_struct && c->uses_local))
         c->structured = structure(c, (const uint64_t *)code, end, label, us, ue);
     free(us);

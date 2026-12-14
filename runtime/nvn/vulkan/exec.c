@@ -3575,6 +3575,7 @@ static uint32_t current_trans_flags(int stage) {
     if (!g_vk.shader_int64 || __atomic_load_n(&g_settings.shader_int32, __ATOMIC_RELAXED)) tf |= MW_TF_NO_INT64;
     if (gcopy_mode || gwin_mode) tf |= MW_TF_GMEM_MAP_ALL;
     if (gmem_miss_log_on()) tf |= MW_TF_GMEM_MISS_LOG;
+    if (mw_cb_reach_on(stage, getenv("LARECOMP_CB_REACH"))) tf |= MW_TF_CB_REACH;
     if (structure_on()) tf |= MW_TF_STRUCTURED;
     if (qcom_no_switch()) {
         tf |= MW_TF_NO_SWITCH;

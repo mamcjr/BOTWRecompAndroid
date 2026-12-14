@@ -46,6 +46,7 @@ enum {
     MW_TF_FS_SNAP          = 1u << 17,
     MW_TF_NO_GATHER_SNAP   = 1u << 18,
     MW_TF_NO_BANK2         = 1u << 19,
+    MW_TF_CB_REACH         = 1u << 24,
     MW_TF_NO_DISCARD       = 1u << 20,
     MW_TF_NO_STEP_CLAMP    = 1u << 21,
     MW_TF_NO_UNORM_ROUND   = 1u << 22,

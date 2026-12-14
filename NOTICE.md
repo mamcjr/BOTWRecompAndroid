@@ -28,7 +28,8 @@ Savage Wind Recomp contributors; Copyright (c) 2026 Peiikai): the low bits of 16
 (`rt_kind_key` in `runtime/nvn/vulkan/exec.c` and the narrow outputs in `runtime/nvn/maxwell/translate.c`) follow its
 commit 9950b9e (branch `mali-fixes`, StonedEdge). The touch controls' direct camera (`runtime/hle/touch_cam.c`, the
 `_cam_*` patches in `tools/patches.py` and their counterparts in `runtime/native.c`) is its mouse camera (commit 58b0c1a,
-with Tempus3214).
+with Tempus3214). The optional vertex CB3 bound in `runtime/nvn/maxwell/cbuf_reach.inc` adapts the path walk in its
+`runtime/nvn/maxwell/translate.c` (commit 2e40abc).
 
 **From [SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop)** (MIT, Copyright (c) 2026 Revivedx and the Savage
 Wind Recomp contributors): the co-op (`runtime/coop*.c`, `runtime/coop_*.inc`, `runtime/coop_overlay.c`,
