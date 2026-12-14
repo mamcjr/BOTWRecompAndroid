@@ -705,6 +705,8 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (depthfmt) usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     else if (format_supports(vf, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    // (a draw may sample it while drawing into it, the target in the feedback loop layout: exec.c fbl_setup)
+    if (g_vk.feedback_loop && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
     VkImageCreateFlags flags = 0;
     // Render targets (NVN's COMPRESSIBLE flag) without MUTABLE_FORMAT, but for their sRGB / UNORM twin named in a format
     // list: a Mali driver doesn't compress (AFBC) an image whose views may take any format - each pass's loads and
@@ -753,7 +755,11 @@ static void create_image(NvnTexture *t, TexBackend *b) {
             tw >>= 1, th >>= 1, levels--, b->skip = 1;
         }
     }
-    VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = fixed && twin ? &fl : NULL,
+    // (vk_tex_drop_dcc: sampled in place while drawn into) no compression, at every scale
+    VkImageCompressionControlEXT nocomp = {.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT, .pNext = fixed && twin ? &fl : NULL,
+                                           .flags = VK_IMAGE_COMPRESSION_DISABLED_EXT};
+    bool nodcc = b->nodcc && g_vk.inplace_nodcc && !depthfmt;
+    VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = nodcc ? (void *)&nocomp : fixed && twin ? &fl : NULL,
                             .flags = flags, .imageType = type, .format = vf,
                             .extent = {tw, th, depth}, .mipLevels = levels, .arrayLayers = layers,
                             .samples = (VkSampleCountFlagBits)samples, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage,
@@ -768,7 +774,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         LOG("[vk] image creation failed (%d): nvn fmt %#x %ux%ux%u target %u\n", r, t->format, t->width, t->height, t->depth, t->target);
         ci.format = vf = VK_FORMAT_R8G8B8A8_UNORM;
         ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (g_vk.feedback_loop ? VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT : 0);
         ci.flags &= ~VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
         ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, ci.pNext = NULL, b->fixed_fmt = false;
         VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, NULL));
@@ -783,6 +789,9 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     b->format = vf;
     b->width = tw; b->height = th; b->depth = depth; b->layers = layers; b->levels = levels; b->samples = samples;
     b->aspect = depthfmt ? aspect_of(t->format) : VK_IMAGE_ASPECT_COLOR_BIT;
+    b->fbl = (ci.usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) != 0;
+    // RADV's DCC: on a color target unless its views may take formats it can't name (MUTABLE_FORMAT without a list)
+    b->dcc_maybe = !depthfmt && b->fixed_fmt && ci.pNext != &nocomp && (ci.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
     b->base_type = type == VK_IMAGE_TYPE_1D ? (layers > 1 ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D)
                  : type == VK_IMAGE_TYPE_3D ? VK_IMAGE_VIEW_TYPE_3D
                  : t->target == 8 ? VK_IMAGE_VIEW_TYPE_CUBE : t->target == 9 ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY
@@ -1601,6 +1610,44 @@ bool renderer_is_gpu_owned(NvnTexture *t) { return tex_backend(t)->gpu_owned; }
 
 bool renderer_texture_scalable(NvnTexture *t) { return tex_backend(t)->scalable; }
 uint8_t vk_texture_scale_group(NvnTexture *t) { return tex_backend(t)->rs_group; }
+
+// A color target a draw samples while drawing into it (exec.c resolve_feedback, in place), on RADV without the feedback
+// loop layout (g_vk.inplace_nodcc): its image made again without compression, its contents copied, outside a pass (cb).
+// RADV keeps DCC compressed in GENERAL, and the blocks such a draw sampled came out wrong: dark stains on BOTW's ground
+// at night (Xclipse 960). The feedback loop layout fixed them by decompressing the target at every pass that entered it,
+// ~7 ms of GPU a frame at 3900x1800 there; this costs one copy per target, and the target's DCC. Once per image (a new
+// scale makes it again without DCC too). True if made again: its views are gone (vk_view_gen).
+bool vk_tex_drop_dcc(NvnTexture *t, VkCommandBuffer cb) {
+    TexBackend *b = t->backend;
+    if (!g_vk.inplace_nodcc || !b || b->nodcc) return false;
+    b->nodcc = true;
+    if (!b->dcc_maybe || !b->image) return false;
+    extern void vk_full_barrier(VkCommandBuffer cb);
+    VkImage old = b->image;
+    VmaAllocation old_mem = b->mem;
+    uint32_t w = b->width, h = b->height, d = b->depth, layers = b->layers, levels = b->levels;
+    VkFormat f = b->format;
+    views_forget(b);
+    create_image(t, b);  // (its layout set, and cleared if scaled, in the upload buffer: submitted before cb)
+    if (b->width != w || b->height != h || b->depth != d || b->layers != layers || b->levels != levels || b->format != f) {
+        LOG("[vk] target %ux%u fmt %#x made again without DCC at another size or format: contents dropped\n", t->width,
+            t->height, t->format);
+        defer((Dead){.img = old, .mem = old_mem});
+        return true;
+    }
+    VkImageCopy rg[16];
+    uint32_t n = levels < 16 ? levels : 16;
+    for (uint32_t lv = 0; lv < n; lv++) {
+        uint32_t lw = w >> lv, lh = h >> lv, ld = d >> lv;
+        rg[lv] = (VkImageCopy){.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lv, 0, layers}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lv, 0, layers},
+                               .extent = {lw ? lw : 1, lh ? lh : 1, ld ? ld : 1}};
+    }
+    vk_full_barrier(cb);
+    vkCmdCopyImage(cb, old, VK_IMAGE_LAYOUT_GENERAL, b->image, VK_IMAGE_LAYOUT_GENERAL, n, rg);
+    vk_full_barrier(cb);
+    defer((Dead){.img = old, .mem = old_mem});
+    return true;
+}
 
 // Render at the scale of `like` from now on (another attachment of the same pass): a target drawn into together with
 // scaled ones (its contents so far, kept at the guest size, are dropped: the pass about to run writes it)

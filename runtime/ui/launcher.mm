@@ -737,6 +737,8 @@ extern "C" const char *vk_driver_rejected(void);  // (runtime/nvn/vulkan/android
 extern "C" const char *vk_driver_desc(void);      // (its own name and version: runtime/nvn/vulkan/device.c)
 extern "C" bool vk_driver_is_turnip(void);
 extern "C" bool vk_driver_is_mali(void);
+extern "C" bool vk_xclipse960_radv(void);     // (RADV on the Xclipse 960: runtime/nvn/vulkan/exec.c)
+extern "C" bool vk_xclipse960_inplace(void);  // (and draw-target reads in place on Automatic there)
 extern "C" const char *vk_gpu_desc(void);  // ("Adreno (TM) 830 - Turnip")
 static std::string g_log_folder;  // its name ("Download/BOTWRecomp"), "" with none
 static bool g_log_folder_read;
@@ -2011,6 +2013,9 @@ static void prelaunch_tab(float sc) {
         if (!vk_driver_is_turnip())
             gpu_d += std::string("\n\n") + tr(vk_driver_is_mali()
                 ? "These options are for Turnip: on Mali only draw-target reads in place and dynamic rendering apply."
+                : vk_xclipse960_radv()
+                ? "These options are for Turnip: with RADV on the Xclipse 960 only draw-target reads in place and "
+                  "dynamic rendering apply."
                 : "These options are for Turnip: the driver in use takes the safer paths anyway.");
         opt_info("This GPU", vk_gpu_desc(), gpu_d.c_str());
         std::string heap_d = tr("On: the game's memory is mapped straight into the GPU's, the fastest way. Off: what each "
@@ -2029,10 +2034,12 @@ static void prelaunch_tab(float sc) {
         if (!vk_heap_file_possible())
             file_d += std::string("\n\n") + tr("This driver can't export its memory: the option does nothing here.");
         changed |= opt_toggle("Game memory through a shared file (experimental)", &g_settings.heap_file, false, file_d.c_str());
-        changed |= tri("Draw-target reads in place", &g_settings.inplace_reads, a8 || vk_driver_is_mali(),  // (Mali: #549)
+        changed |= tri("Draw-target reads in place", &g_settings.inplace_reads,
+                       a8 || vk_driver_is_mali() || vk_xclipse960_inplace(),  // (Mali: #549)
                        "On: decals and effects read the image they draw on as it is, the fastest way. Off: a copy "
                        "of it each time, slower (fewer fps) but by the Vulkan rules. Automatic: on for Adreno 8xx "
-                       "and Mali GPUs, off for the others. Applies when the game starts.");
+                       "and Mali GPUs and for RADV on the Xclipse 960, off for the others. Applies when the game "
+                       "starts.");
         changed |= tri("Turnip low-resolution Z (LRZ)", &g_settings.turnip_lrz, a8,
                        "Turnip's early depth test, a little faster. Off can fix missing or broken drawing on "
                        "some Adreno GPUs. Automatic: on for Adreno 8xx GPUs, off for the others. Applies when "

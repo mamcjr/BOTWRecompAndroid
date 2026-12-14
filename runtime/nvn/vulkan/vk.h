@@ -58,6 +58,10 @@ typedef struct {
                                   // pipeline state (exec.c PipeKey.prim_restart)
     bool dyn_vi;                  // VK_EXT_vertex_input_dynamic_state in use: vertex attributes/bindings set dynamically
     bool vb_compact;              // (not dyn_vi) vertex bindings numbered without gaps (exec.c vb_slot): Huawei Maleoon, and drivers with 16 bindings (no ZERO_BINDING)
+    bool feedback_loop;           // VK_EXT_attachment_feedback_loop_layout in use (RADV): a draw samples a target it
+                                  // writes through that layout (exec.c fbl_setup)
+    bool inplace_nodcc;           // VK_EXT_image_compression_control in use (RADV, without feedback_loop): a target a
+                                  // draw samples while writing it is made again without DCC (textures.c vk_tex_drop_dcc)
 #ifdef __ANDROID__
     bool pipe_cache_ctrl;         // Vulkan 1.3 pipelineCreationCacheControl enabled for inline warm pipeline hits
     bool map_placed;              // VK_EXT_map_memory_placed: the guest heap mapped as GPU memory (exec.c vk_heap_place)
@@ -147,8 +151,12 @@ typedef struct TexBackend {
     int tp;              // runtime/nvn/texpatch.c: 0 not checked yet, -1 none, else known UI texture + 1
     uint32_t tp_gen;     // texpatch_generation() it was last uploaded with
     int reg;  // slot in textures.c's live list + 1 (a reboot destroys them all)
+    bool fbl;  // made with VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT (g_vk.feedback_loop: exec.c fbl_setup)
+    bool nodcc;      // sampled in place while drawn into (g_vk.inplace_nodcc): made without compression (vk_tex_drop_dcc)
+    bool dcc_maybe;  // its image may have DCC on RADV: a render target without MUTABLE_FORMAT or with its format list
 } TexBackend;
 
+bool vk_tex_drop_dcc(NvnTexture *t, VkCommandBuffer cb);  // (sampled in place while drawn into: made again without DCC)
 TexBackend *vk_tex(NvnTexture *t, bool for_render);  // backend image (uploads CPU contents unless for_render)
 void vk_tex_upload_for_mips(NvnTexture *t);  // (drawn into at a level past 0: the CPU's contents first, if never uploaded)
 bool vk_tex_upload_for_load(NvnTexture *t);  // (write-back target before gpu_owned LOAD_OP_LOAD: CPU contents synced)
