@@ -14,7 +14,7 @@ O projeto parte do motor do **[LAS Recomp](https://github.com/peiikai/LASRecomp)
 > [!WARNING]
 > **Beta.** Testado principalmente em um celular (POCO F7 Ultra, Adreno 830, driver Mesa Turnip). O desempenho e a
 > compatibilidade variam entre aparelhos; espere bugs, sobretudo em GPUs ainda não testadas fisicamente. Veja as
-> [notas da 0.7.1-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.7.1-beta) e as
+> [notas da 0.8.0-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.8.0-beta) e as
 > [notas de desenvolvimento](docs/BOTW-PORT.md).
 
 ## Plataforma suportada
@@ -159,6 +159,14 @@ Windows, Linux e macOS podem continuar sendo usados como ambientes de desenvolvi
   Multijogador > Vida dos inimigos**, +50% por jogador extra no padrão, escolha do anfitrião; a mesma regra do Savage
   Wind Co-op 0.6, então a escolha de um anfitrião no PC agora vale também no celular) (#733). Os celulares de uma sala
   precisam da 0.7.1: um celular com a 0.7.0 não entra numa sala da 0.7.1.
+- **0.8.0:** Vídeo > Filtro de ampliação da imagem final (Vizinho mais próximo, Bilinear, Bicúbico, AMD FSR 1) e
+  Vídeo > Efeitos (bloom, profundidade de campo, oclusão de ambiente, luz de lampiões e tochas, raios de luz, cada um
+  ligado ou desligado); 1% Low no overlay de desempenho. As correções da lógica do jogo para taxas altas de quadros do
+  SavageWind (1.8.2 / 1.9.0) e o decodificador Yaz0 dele, menos travadinhas de CPU (Domínio Zora). Mali: a geometria
+  esticada do MaliSX2 e a cena preta depois de santuários (#607). Co-op: Savage Wind Co-op 0.6.3 / 0.6.4 com o PC
+  (tipo de golpe, armas dos inimigos), as correções de Feras Divinas e do avatar da 0.6.4. **Importar arquivo de
+  cheats** na aba Cheats (#735), mods de pasta com arquivos maiores (#725), pasta do jogo sem System/Version.txt
+  (#712), um botão do Discord. O modo Recompilado compila o código do jogo de novo uma vez.
 - **Problemas conhecidos:** a grama baixa só aparece de perto; reflexos da água podem acompanhar a câmera; o fundo
   do menu de pausa pode ficar preto no driver padrão da Qualcomm; Link pode piscar no primeiro golpe no modo nativo;
   a chuva cai mais devagar que no console.
@@ -219,7 +227,8 @@ Desde a **0.2.12-beta**, enquanto você joga no mundo, os controles de toque mos
    segure o ícone do app e escolha **Escolher driver** antes de iniciar o jogo.
 
 Ao atualizar de uma versão anterior à 0.6.0-beta, a tela inicial pede para compilar o código do jogo de novo uma vez.
-Atualizar da 0.6.5-beta ou da 0.7.0-beta para a 0.7.1-beta não compila o código do jogo de novo. Vindo da 0.6.5-beta, os shaders são
+Ao atualizar para a 0.8.0-beta no modo Recompilado, o app pede para compilar o código do jogo de novo uma vez (novas correções
+da lógica do jogo); o modo Nativo não precisa. Vindo da 0.6.5-beta, os shaders são
 compilados novamente uma vez (o cache agora é um por driver), então os primeiros minutos podem ter travadinhas. Para relatar um problema, abra uma
 [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) com celular, GPU, driver, versão do jogo e um log de
 **Configurações > Arquivos > Salvar um arquivo de log**.
@@ -271,7 +280,7 @@ mantendo o dano já feito, e só volta a descer quando a sala acaba.
 
 **Com um PC:** até quatro jogadores no mesmo Wi-Fi com a versão 1.9.0 do jogo em todos os aparelhos.
 No PC, use [Savage Wind](https://github.com/Revivedx/SavageWindRecomp) 0.7.1-beta.1 com
-[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.6.2 (a 0.6.0 e a 0.6.1 também conectam; a 0.5.8.2 e as anteriores não conectam mais).
+[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.6.4 (da 0.6.0 à 0.6.3 também conectam; a 0.5.8.2 e as anteriores não conectam mais).
 
 1. **Celular hospeda:** carregue um save, abra **Configurações > Multijogador > Criar sala** e use o endereço e o código
    exibidos para entrar pelo menu Co-op do PC. Se deixar o campo vazio, o app gera um código. Celulares entram pela
