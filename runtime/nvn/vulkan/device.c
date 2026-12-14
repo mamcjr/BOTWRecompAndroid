@@ -1039,10 +1039,17 @@ static void create_device(void) {
     LOG("[vk-cap] dynamic vertex input: %s (%s)\n", g_vk.dyn_vi ? "on" : "off", dvi_why);
     // Huawei's Maleoon 910 fails the pipelines whose vertex binding numbers have gaps ("Vertex buffer binding is not
     // continuous", VK_ERROR_OUT_OF_HOST_MEMORY), and the characters' parts drawn with them were missing (#636).
-    // LARECOMP_VB_COMPACT=1/0 overrides.
+    // A driver with 16 vertex bindings has no binding 16 (ZERO_BINDING, where unbound attributes read (0, 0, 0, 1)):
+    // MaliSX2 (MALI_MAX_VBS 16) wrote past its binding array in its release builds, and BOTW's skinned meshes came
+    // out stretched across the screen on the Mali-G68. Numbered without gaps, the zero binding takes the first free
+    // slot. LARECOMP_VB_COMPACT=1/0 overrides.
     const char *vbc = getenv("LARECOMP_VB_COMPACT");
-    g_vk.vb_compact = !g_vk.dyn_vi && (vbc && *vbc ? atoi(vbc) != 0 : g_vk.props.vendorID == 0x19e5);
-    if (g_vk.vb_compact) LOG("[vk-cap] vertex bindings without gaps (%s)\n", vbc && *vbc ? "LARECOMP_VB_COMPACT" : "Maleoon");
+    uint32_t max_vb = g_vk.props.limits.maxVertexInputBindings;
+    bool maleoon = g_vk.props.vendorID == 0x19e5, few_vb = max_vb <= ZERO_BINDING;
+    g_vk.vb_compact = !g_vk.dyn_vi && (vbc && *vbc ? atoi(vbc) != 0 : maleoon || few_vb);
+    LOG("[vk-cap] vertex bindings: %u, %s (%s)\n", max_vb, g_vk.vb_compact ? "without gaps" : "by stream",
+        g_vk.dyn_vi ? "dynamic vertex input" : vbc && *vbc ? "LARECOMP_VB_COMPACT" : maleoon ? "Maleoon"
+        : few_vb ? "binding 16 out of range" : "driver default");
     VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vids = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT,
         .vertexInputDynamicState = VK_TRUE};
