@@ -327,6 +327,38 @@ static const char *builtin_src(const char *name, int *stage) {
                "layout(location = 0) out vec4 o;\n"
                "void main() { o = texture(t, uv); }\n";
     }
+    // Settings > Video > "Scaling filter: Bicubic" (exec.c vk_present_draw, only when the final image is scaled up):
+    // Catmull-Rom (B = 0, C = 0.5) over the 4x4 texels around uv, in 9 bilinear reads - each pair of middle texels
+    // shares one read placed by their weights, so the sampler blends them (Sigg & Hadwiger, GPU Gems 2 ch. 20; written
+    // from the formula). Its negative lobes overshoot at hard edges (a light rim around the HUD's text): the result is
+    // kept inside the 2x2 texels around uv, so the edge stays steep and no halo is drawn.
+    if (!strcmp(name, "present_bicubic.frag")) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D t;\n"
+               "layout(location = 0) in vec2 uv;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "vec3 rd(float x, float y) { return texture(t, vec2(x, y)).rgb; }\n"
+               "void main() {\n"
+               "  vec2 size = vec2(textureSize(t, 0)), inv = 1.0 / size;\n"
+               "  vec2 p = uv * size - 0.5, c = floor(p), f = p - c;\n"
+               "  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));\n"
+               "  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n"
+               "  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));\n"
+               "  vec2 w3 = f * f * (-0.5 + 0.5 * f);\n"
+               "  vec2 w12 = w1 + w2;\n"  // (1 + f/2 - f^2/2: never 0)
+               "  vec2 a = (c - 0.5) * inv, m = (c + 0.5 + w2 / w12) * inv, b = (c + 2.5) * inv;\n"
+               "  vec3 r = (rd(a.x, a.y) * w0.x + rd(m.x, a.y) * w12.x + rd(b.x, a.y) * w3.x) * w0.y\n"
+               "         + (rd(a.x, m.y) * w0.x + rd(m.x, m.y) * w12.x + rd(b.x, m.y) * w3.x) * w12.y\n"
+               "         + (rd(a.x, b.y) * w0.x + rd(m.x, b.y) * w12.x + rd(b.x, b.y) * w3.x) * w3.y;\n"
+               "  ivec2 i = ivec2(c), hi = ivec2(size) - 1;\n"
+               "  vec3 t00 = texelFetch(t, clamp(i, ivec2(0), hi), 0).rgb;\n"
+               "  vec3 t10 = texelFetch(t, clamp(i + ivec2(1, 0), ivec2(0), hi), 0).rgb;\n"
+               "  vec3 t01 = texelFetch(t, clamp(i + ivec2(0, 1), ivec2(0), hi), 0).rgb;\n"
+               "  vec3 t11 = texelFetch(t, clamp(i + ivec2(1, 1), ivec2(0), hi), 0).rgb;\n"
+               "  o = vec4(clamp(r, min(min(t00, t10), min(t01, t11)), max(max(t00, t10), max(t01, t11))), 1.0);\n"
+               "}\n";
+    }
     // ---- post passes before the present (Video tab "Anti-aliasing" / "Upscaler"): exec.c vk_present_draw.
     // Each draws a fullscreen triangle into an image the size of its output; push constants: two vec4.
     if (!strcmp(name, "post.vert")) {

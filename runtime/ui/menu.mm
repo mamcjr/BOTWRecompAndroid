@@ -583,6 +583,9 @@ extern "C" void renderer_get_scene_scale(float *sx, float *sy);  // (vulkan/text
 extern "C" void renderer_get_scale(float *sx, float *sy);        // (the final image's)
 extern "C" int input_pad_family(void);  // runtime/hle/input.c
 extern "C" double output_scale_dynamic_factor(void);
+#ifdef __ANDROID__
+extern "C" bool vk_present_scaled(void);  // (vulkan/exec.c: the last present scaled the final image up - Scaling filter)
+#endif
 
 static void tab_display(void) {
     float scale = ImGui::GetFontSize() / 34;
@@ -744,6 +747,29 @@ static void tab_display(void) {
                "The game's shadows: of the sun, of Link and of everything around. Off: none are drawn - the picture is "
                "flatter and evenly lit, for a little less GPU work each frame; only worth it on a phone at its limit. "
                "Applies at once.");
+    {   // Effects (settings.h; vulkan/effects.h): the game's post effects, each one drawn or left out. Folded by default
+        static bool fx_open;
+        opt_indent(1);
+        if (opt_action("Effects", fx_open ? "Hide" : "Show",
+                       "The game's light and blur effects, each one on or off: turned off, it isn't drawn - a plainer "
+                       "picture for less GPU work. For phones that can't keep up, Mali ones above all. Applies at once."))
+            fx_open = !fx_open;
+        if (fx_open) {
+            opt_toggle("Bloom", &g_settings.bloom, true,
+                       "The glow around bright things: the sun, fire, glowing eyes and lit Sheikah blue. Off: no glow.");
+            opt_toggle("Depth of field", &g_settings.depth_of_field, true,
+                       "The blur over faraway places. Off: the distance is as sharp as what's near.");
+            opt_toggle("Ambient occlusion", &g_settings.ambient_occlusion, true,
+                       "The soft darkening in corners, under rocks and where things meet the ground. Off: flatter, a "
+                       "little brighter.");
+            opt_toggle("Lamp and torch light", &g_settings.local_lights, true,
+                       "The light that lamps, torches and fires cast on what's around them. Off: the flames still glow, "
+                       "but don't light their surroundings.");
+            opt_toggle("Light shafts", &g_settings.light_shafts, true,
+                       "The beams of light through trees, clouds and openings.");
+        }
+        opt_indent(-1);
+    }
     {   // Frame generation (vulkan/lsfg/lsfg_present.c): Lossless Scaling's LSFG with the player's own Lossless.dll
         const char *why = "";
         int st = vk_fg_status(&why);
@@ -877,6 +903,34 @@ static void tab_display(void) {
 #endif
         if (opt_choice("Output resolution", &oi, outs, 5, OUT_DEFAULT, od, false)) g_settings.out_lines = out_lines[oi];
     }
+#ifdef __ANDROID__
+    {   // the GPU's resize of that image to the screen (nvn/vulkan/exec.c vk_present_draw): the present's own filter
+        static const char *filters[] = {"Nearest neighbor", "Bilinear", "Bicubic", "AMD FSR 1"};
+        static const int filter_id[] = {SCALE_FILTER_NEAREST, SCALE_FILTER_BILINEAR, SCALE_FILTER_BICUBIC, SCALE_FILTER_FSR1};
+        enum { NFILTER = sizeof filter_id / sizeof filter_id[0], FILTER_DEFAULT = 1 };  // (Bilinear: settings.c)
+        int fi = FILTER_DEFAULT;
+        for (int i = 0; i < NFILTER; i++) if (filter_id[i] == g_settings.scale_filter) fi = i;
+        const char *fd = "How the GPU resizes the final image - the 3D scene and the HUD - to the screen when Output "
+                         "resolution has fewer lines than it. Bilinear: smooth, the default. Bicubic: sharper edges and "
+                         "text, more GPU work: about 0.4 ms a frame on a Snapdragon 8 Elite at 2560 x 1440, but about 8 ms "
+                         "on a Mali-G68 at 1920 x 1080 (12.3 to 11.3 fps). Nearest neighbor: no smoothing, hard pixels, "
+                         "uneven at most sizes. AMD FSR 1: AMD FidelityFX's edge-aware upscaling and sharpening, the "
+                         "sharpest, two more passes over the whole screen: about 2 ms on a Snapdragon 8 Elite at 2560 x "
+                         "1440, but about 14 ms on a Mali-G68 at 1920 x 1080, where it lowers the frame rate (12.4 to 10.5 "
+                         "fps). The 3D scene's own upscale is the Upscaler's.";
+        // (BOTW 1.9.0, Native, Great Plateau, A/B in one run, 13/12: POCO F7 Ultra, Turnip, 720p output - the final
+        // draw 0.10 ms bilinear / 0.48 bicubic, EASU + RCAS 1.7 ms, 59 fps either way; Redmi Note 12 Pro+, Mali-G68
+        // r32p1, 720p output: bicubic +7.8 ms, FSR 1 +14 ms, nearest and bilinear within noise)
+        char fdm[2048];
+        if (!vk_present_scaled()) {  // (drawn 1:1: the present's bilinear, the choice kept)
+            snprintf(fdm, sizeof fdm, "%s\n\n%s", tr(fd), tr("Not used now: the final image already has your screen's resolution."));
+            fd = fdm;
+            opt_disable_next();
+        }
+        if (opt_choice("Scaling filter", &fi, filters, NFILTER, FILTER_DEFAULT, fd, false))
+            g_settings.scale_filter = filter_id[fi];
+    }
+#endif
     static const char *aa[] = {"Off", "SMAA", "FXAA"};
     opt_choice("Anti-aliasing", &g_settings.antialias, aa, 3, AA_OFF,
                "Smooths jagged edges of the game image before it is scaled to the window. SMAA: finds the edges and "

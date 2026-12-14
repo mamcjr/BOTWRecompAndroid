@@ -17,6 +17,9 @@ enum { UPSCALE_BILINEAR = 0, UPSCALE_METALFX = 1 /* macOS */, UPSCALE_FSR1 = 2 /
 #else
 #define UPSCALE_SHARP UPSCALE_FSR1
 #endif
+// Settings.scale_filter: how the GPU resizes the final image to the window (nvn/vulkan/exec.c vk_present_draw). The
+// values are stable (the ini keeps their names: settings.c); bilinear, 0, is what the present always did.
+enum { SCALE_FILTER_BILINEAR = 0, SCALE_FILTER_NEAREST = 1, SCALE_FILTER_BICUBIC = 2, SCALE_FILTER_FSR1 = 3 };
 enum { AA_OFF = 0, AA_SMAA = 1, AA_FXAA = 2 };
 // System language served to the game (runtime/services/am.c GetDesiredLanguage, services/hid_set.c GetLanguageCode):
 // the game picks its text language from it, as it would from the Switch's own system setting. LANG_AUTO follows the
@@ -36,10 +39,16 @@ typedef struct {
     int out_lines;       // Output resolution: the final image (scene + HUD) at most this many lines, scaled up to the
                          // screen at the end (0: the screen's own; 1080 / 900 / 720; OUT_AUTO: 1080 on taller
                          // screens, Android's default) - nvn/output_scale.c
+    int scale_filter;    // SCALE_FILTER_*: Android: the GPU's resize of the final image to the window when it is smaller
+                         // (not the 3D scene's upscale: upscaler)
     int antialias;       // AA_*: anti-aliasing of the game image before it is scaled to the window
     float color_saturation, color_contrast, color_brightness;  // Video > Color: a last post pass (1 / 1 / 1: off)
     bool shadows;        // the game's shadows drawn (off: their draws skipped - a flatter picture, a little less GPU
                          // work; vulkan/exec.c)
+    // Video > Effects: the game's post effects, each drawn or left out (vulkan/exec.c, by fragment-shader hash: BOTW
+    // 1.9.0's / 1.8.2's programs, SavageWind's): the bloom's glow, the distance blur, the ambient occlusion, the light
+    // lamps / torches / fires cast around them, the light shafts. Off: less GPU work - for GPU-bound phones (Mali)
+    bool bloom, depth_of_field, ambient_occlusion, local_lights, light_shafts;
     float volume;        // master volume, 1 = 100%
     int music_volume;    // percent of the game's music group volume at boot
     int effects_volume;  // percent of the game's effects group volume at boot

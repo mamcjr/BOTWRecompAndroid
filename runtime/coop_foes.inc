@@ -213,8 +213,16 @@ static void enemy_look_job(Cpu *c, uint64_t a, const FollowPub *p) {
 // ---- after a take-over
 static bool wake_on(void) { static int on = -1; return foes_sw("SAVAGEWIND_COOP_ENEMY_WAKE", &on); }
 static void enemy_kick(Enemy *e, uint64_t now) {
-    (void)now;
     if ((int32_t)LD32(e->actor + ENEMY_LIFE) <= 0 || e->pend || !inject_on()) return;
+    // (HITKIND) taken over right after our player's hit on our copy: that hit, as our game took it (a knock-down hit
+    // knocks it down), not the flinch
+    if (e->hk_seen_ns && now - e->hk_seen_ns < 1500000000ull && hitkind_on()) {
+        enemy_inject_as(e, 0, e->hk_kind, e->hk_pow), e->rec_kept = false;
+        LOG("[coop] enemy %s %u: taken over after our hit: replayed as kind %u power %u (HITKIND)\n", e->name, e->hash,
+            e->hk_kind, e->hk_pow);
+        e->hk_seen_ns = 0;
+        return;
+    }
     enemy_inject(e, 0, 15), e->rec_kept = false;
 }
 static void enemy_woken(Cpu *c, Enemy *e, uint64_t now) {  // (its AI has just been switched on here)
