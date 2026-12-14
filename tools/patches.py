@@ -356,6 +356,44 @@ for _a190, _a182, _f in CAMERA_SITES.values():
     PATCHES_182[_a182] = _f
 
 
+# BOTW's streaming Yaz0 decoder (runtime/hle/yaz0.c rt_yaz0, SavageWindRecomp's, MIT; x0 its state, x1/w2 the input
+# chunk) in native code: the generated loop decoded ~200 MB/s on a POCO F7 Ultra, the C one 1.1-1.7 GB/s. rt_yaz0
+# declines the first call of a stream (the one that reads its header), and the game's code runs then. The return
+# instruction checks the native result against the game's code with LARECOMP_YAZ0=2. Recompiled mode only: Native mode
+# runs the game's own decoder. The function is the same in 1.9.0 and 1.8.2 (SavageWind's tools/game_sites.py patterns).
+def _yaz0_stream(gen, a):
+    assert _w(gen, a) == 0xa9bd7bfd, hex(_w(gen, a))  # stp x29, x30, [sp, #-0x30]!
+    return ('{ extern int rt_yaz0(Cpu *); if (rt_yaz0(c)) return; '
+            'uint64_t ea = c->sp - 0x30; ST64(ea, c->x[29]); ST64(ea + 8, c->x[30]); c->sp = ea; }'
+            f'  /* {a:#x}: stp x29, x30, [sp, #-0x30]! (Yaz0 stream decoder; tools/patches.py) */')
+
+
+def _yaz0_stream_ret(gen, a):
+    assert _w(gen, a) == 0xd65f03c0, hex(_w(gen, a))  # ret
+    return '{ extern void rt_yaz0_done(Cpu *); rt_yaz0_done(c); return; }' + f'  /* {a:#x}: ret (Yaz0 stream decoder) */'
+
+
+PATCHES_190[0x700131d674] = _yaz0_stream
+PATCHES_190[0x700131d7e8] = _yaz0_stream_ret
+PATCHES_182[0x7001209804] = _yaz0_stream
+PATCHES_182[0x7001209978] = _yaz0_stream_ret
+
+
+# The game's job queue: at the back-edge of its lock loop (`cbz w14, <the lock pass>`), the two workers wait for the
+# main thread's item without the lock (runtime/hle/jobq.c rt_jobq_pass; runtime/native.c has the same sites)
+def _jobq_wait(gen, a):
+    w = _w(gen, a)
+    assert w == 0x34fffb6e, hex(w)  # cbz w14, -0x94
+    off = (w >> 5) & 0x7ffff
+    to = a + ((off - (1 << 19) if off & (1 << 18) else off) << 2)
+    return (f'{{ extern void rt_jobq_pass(Cpu *); rt_jobq_pass(c); if ((uint32_t)c->x[14] == 0) goto L_{to:x}; }}'
+            f'  /* {a:#x}: cbz w14 (job queue: the workers wait without the lock; tools/patches.py) */')
+
+
+PATCHES_190[0x7000ef63e8] = _jobq_wait
+PATCHES_182[0x7000de2d98] = _jobq_wait
+
+
 # The game's code above 30 fps (runtime/hle/framepace.c, "the game's code above 30 fps"; SavageWindRecomp's, MIT:
 # its tools/patches.py and its tools/game_sites.py patterns, each unique in 1.9.0 and in 1.8.2 - 1.8.2's demo move
 # by a longer pattern of the same code). Each replaces one instruction with a call that scales a per-update step to the

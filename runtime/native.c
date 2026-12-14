@@ -313,6 +313,13 @@ static int fix_cam_pitch_item(Cpu *c) { return cam_pitch_scale(c, 0x2c0); }
 // At the `tbz w0, #0, <not inverted>` after the option's getter (the alt address: where that goes)
 static int fix_cam_reverse_x(Cpu *c) { rt_cam_reverse(0, c->x[0] & 1); return c->x[0] & 1 ? 3 : 1; }
 static int fix_cam_reverse_y(Cpu *c) { rt_cam_reverse(1, c->x[0] & 1); return c->x[0] & 1 ? 3 : 1; }
+
+// The game's job queue: its two workers wait for the main thread's item without the lock (hle/jobq.c, where the
+// measurements are). At the loop's back-edge `cbz w14, <the lock pass>` (the alt address).
+int rt_jobq_mode(void);
+void rt_jobq_pass(Cpu *c);
+static int fix_jobq_wait(Cpu *c) { rt_jobq_pass(c); return (uint32_t)c->x[14] ? 3 : 1; }
+
 // The game's code above 30 fps (hle/framepace.c; tools/patches.py HIGH_FPS_SITES, the same sites and the same answers):
 // per-update steps scaled to the frame's length. Each takes the instruction's place (3: on after it), or goes to its
 // branch's target (1, the alt address).
@@ -687,6 +694,7 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {182, 0x7000adf55c, 0, 0xbd400101, fix_cam_pitch_item, "camera pitch: a held item"},
     {182, 0x7000c03d98, 0x7000c03da8, 0x36000080, fix_cam_reverse_x, "camera X-axis option"},
     {182, 0x7000c03db0, 0x7000c03dc0, 0x36000080, fix_cam_reverse_y, "camera Y-axis option"},
+    {182, 0x7000de2d98, 0x7000de2d04, 0x34fffb6e, fix_jobq_wait, "job queue: the workers wait without the lock"},
     {182, 0x70004db204, 0, 0xbd410a81, fix_arrow_gravity, "high fps: arrow gravity"},
     {182, 0x7000b72fe0, 0, 0x1e213800, fix_glide_dec, "high fps: glide OverSpeedDec (+0x181c)"},
     {182, 0x7000b730a4, 0, 0x1e213800, fix_glide_dec, "high fps: glide OverSpeedDec (+0x1824)"},
@@ -730,6 +738,7 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {190, 0x7000bf2c0c, 0, 0xbd400101, fix_cam_pitch_item, "camera pitch: a held item"},
     {190, 0x7000d17028, 0x7000d17038, 0x36000080, fix_cam_reverse_x, "camera X-axis option"},
     {190, 0x7000d17040, 0x7000d17050, 0x36000080, fix_cam_reverse_y, "camera Y-axis option"},
+    {190, 0x7000ef63e8, 0x7000ef6354, 0x34fffb6e, fix_jobq_wait, "job queue: the workers wait without the lock"},
     {190, 0x70005ee734, 0, 0xbd410a81, fix_arrow_gravity, "high fps: arrow gravity"},
     {190, 0x7000c866f0, 0, 0x1e213800, fix_glide_dec, "high fps: glide OverSpeedDec (+0x181c)"},
     {190, 0x7000c867b4, 0, 0x1e213800, fix_glide_dec, "high fps: glide OverSpeedDec (+0x1824)"},
@@ -870,6 +879,7 @@ static void prepare_module(Module *m) {
         if ((fixes[f].fn == trace_virtual160_create || fixes[f].fn == trace_virtual160_start ||
              fixes[f].fn == trace_virtual160_drop || fixes[f].fn == trace_virtual160_update) &&
             !ENV("LARECOMP_TRACE_VIRTUAL160")) continue;
+        if (fixes[f].fn == fix_jobq_wait && !rt_jobq_mode()) continue;
         uint64_t site = MAIN_BASE + (fixes[f].addr - 0x7000000000ull);
         uint64_t alt = fixes[f].alt ? MAIN_BASE + (fixes[f].alt - 0x7000000000ull) : 0;
         uint32_t *w = (uint32_t *)(uintptr_t)site;
