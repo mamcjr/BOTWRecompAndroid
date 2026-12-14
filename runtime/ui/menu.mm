@@ -1031,6 +1031,9 @@ static void tab_audio(void) {
 
 // Cheats (runtime/cheats.h, coop_cheats.inc): 1.9.0 only, in game only, off at every start and in a co-op room
 extern "C" bool coop_net_on(void);
+#ifdef __ANDROID__
+extern "C" void cheats_import_draw(void);
+#endif
 static void tab_cheats(void) {
     opt_begin("##cheats", ImGui::GetFontSize() / 34);
     opt_page("Cheats", "Change the game's rules while you play. They turn off when the app closes.", "Experimental");
@@ -1072,6 +1075,9 @@ static void tab_cheats(void) {
         if (opt_toggle(cheatvm_name(i), &v, false, d)) cheatvm_set(i, v);
         ImGui::PopID();
     }
+#ifdef __ANDROID__  // (the system file picker: where the app's folder can't be copied into, #735, #728 - ui/mods_tab.mm)
+    cheats_import_draw();
+#endif
     opt_end();
 }
 
