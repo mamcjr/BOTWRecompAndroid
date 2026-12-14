@@ -1304,7 +1304,10 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         boolean anyRomfs = rc != null && rc.dir;
         if (romfs == null && anyRomfs) {  // (the game's has System/Version.txt; the DLC's, also with Pack, has
             Doc sys = named(kids, "System");  //  AocVersion.txt there instead - taken for the game's: issue #87)
-            if (sys != null && sys.dir && named(children(tree, sys.id), "Version.txt") != null) romfs = dir;
+            List<Doc> sk = sys != null && sys.dir ? children(tree, sys.id) : null;
+            // (#712: a game romfs/ whose System/Version.txt had gone - edited by a tool - was "no game files found";
+            // without AocVersion.txt it is the game's, and the file check after it names what is missing)
+            if (sk != null && (named(sk, "Version.txt") != null || named(sk, "AocVersion.txt") == null)) romfs = dir;
         }
         Doc ri = named(kids, "romfs.bin");
         if (romfsImage == null && ri != null && !ri.dir) {
