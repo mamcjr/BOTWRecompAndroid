@@ -121,10 +121,58 @@ static void at_horse_aim_read(Cpu *c, uint64_t pa, CoopAsTree *t) {
     t->horse_aim[0] = (uint8_t)v, t->horse_aim[1] = (uint8_t)(v >> 8);
 }
 // The Slate in the hand while the menu's pose is sent (it stays on the hip there): where it was last held, else on Weapon_L
+// (HOLDWIDE, Savage Wind Co-op 0.6.4: the partner's hands missed the Korok Leaf's stalk) The Korok Leaf sits ~90 deg off our
+// Weapon_R in the hand: its own model offset, not a turned wrist (the two-handers measure ~50). gear_read sends every held
+// Weapon_Lsword_* on Arm_2_R (HOLDARM) and HOLDWRIST then turned the avatar's wrist 90 deg, so the hand no longer closed on the
+// stalk. One more than 70 deg off Weapon_R is sent on Weapon_R as it is. Decided once per item while it is in the hand (no
+// flipping between the two bones during a swing). Here, after gear_read, as gear_read is not touched.
+// SAVAGEWIND_COOP_HOLDWIDE=0: off.
+static void at_holdwide(CoopState *s) {
+    CoopGear *g = &s->gear[COOP_GEAR_WEAPON];
+    if (!AT_ON("HOLDWIDE") || !g->name[0] || g->bone != COOP_BONE_ARM_R || strncmp(g->name, "Weapon_Lsword_", 14)) return;
+    uint64_t actor = held[COOP_GEAR_WEAPON].actor;
+    static char wide_name[32];
+    static bool wide;
+    float m[12], wi[12], gw[12];
+    if (!in_window(actor) || !bone_have[COOP_BONE_WEAPON_R] || !mtx_inv(bone_now[COOP_BONE_WEAPON_R], wi)) return;
+    memcpy(m, (void *)(uintptr_t)(actor + ACTOR_MTX), sizeof m);
+    mtx_mul(wi, m, gw);
+    if (strcmp(wide_name, g->name)) {
+        float cosang = (gw[0] + gw[5] + gw[10] - 1) * 0.5f;
+        wide = cosang < 0.342f;  // (cos 70 deg)
+        snprintf(wide_name, sizeof wide_name, "%s", g->name);
+        LOG("[coop] look: %s held %.0f deg off Weapon_R: sent on %s (HOLDWIDE)\n", g->name,
+            acosf(fmaxf(-1.0f, fminf(1.0f, cosang))) * 57.2958f, wide ? "Weapon_R" : "Arm_2_R");
+    }
+    if (wide) g->bone = COOP_BONE_WEAPON_R, memcpy(g->rel, gw, sizeof g->rel);
+}
+// (PADSTOW, Savage Wind Co-op 0.6.4: with a sword and shield drawn, opening the weapon wheel showed the partner holding the
+// Slate up with the shield still on that arm) While the menu pose is sent, a weapon / shield / bow held in a hand is sent at
+// the place it last had on the back (the same item), or not at all when it was never seen there: the Slate pose has empty
+// hands. SAVAGEWIND_COOP_PADSTOW=0: off.
+static void at_padstow(CoopState *s, bool pad) {
+    static CoopGear stowed[COOP_GEAR_BOW + 1];
+    if (!AT_ON("PADSTOW")) return;
+    for (int k = COOP_GEAR_WEAPON; k <= COOP_GEAR_BOW; k++) {
+        CoopGear *w = &s->gear[k];
+        if (!w->name[0]) continue;
+        bool in_hand = w->bone == COOP_BONE_WEAPON_R || w->bone == COOP_BONE_WEAPON_L || w->bone == COOP_BONE_ARM_R;
+        if (!pad) {
+            if (!in_hand && w->bone != COOP_BONE_NONE) stowed[k] = *w;
+            continue;
+        }
+        if (!in_hand) continue;
+        if (!strcmp(stowed[k].name, w->name)) *w = stowed[k];
+        else w->bone = COOP_BONE_NONE;
+    }
+}
 static void at_slate_gear(CoopState *s) {
     static CoopGear hand;
     CoopGear *g = &s->gear[COOP_GEAR_SLATE];
-    if (plat_now_ns() >= at_pad_until_ns) {
+    at_holdwide(s);
+    bool pad = plat_now_ns() < at_pad_until_ns;
+    at_padstow(s, pad);
+    if (!pad) {
         if (g->name[0] && (g->bone == COOP_BONE_WEAPON_L || g->bone == COOP_BONE_WEAPON_R)) hand = *g;
         return;
     }
@@ -143,8 +191,10 @@ static bool at_attn_upper(const char *n) {
     return k > 14 && !strcmp(n + k - 14, "AttentionUpper");
 }
 // What the figure plays instead of some of the player's AS (f's records hold the mapped ones)
+static Cpu *avx_cpu;  // (coop_avatar.inc: the Cpu net_frame gave this frame; as_layer_time needs one)
 static void at_map(int f, CoopAsTree *t) {
-    (void)f;
+    const int arm = 2 * COOP_AS_LAYERS;
+    const uint16_t arm_raw = t->as[arm];  // (as sent)
     if (!t->as[0] && AT_ON("EVENTWAIT")) {  // (an event's own scene AS: stopping every body layer shows the bind pose)
         uint16_t w = (uint16_t)as_index("Wait");
         memset(t->as, 0, sizeof(uint16_t) * 3 * COOP_AS_LAYERS);
@@ -155,6 +205,94 @@ static void at_map(int f, CoopAsTree *t) {
     if (AT_ON("ASMAP"))
         for (int i = 0; i <= AT_UP; i += AT_UP)
             if (!strcmp(at_name(t->as[i]), "SlippingDown") && as_index("SlippingDownLand")) t->as[i] = (uint16_t)as_index("SlippingDownLand");
+    // (OFFHOLD, Savage Wind Co-op 0.6.4: the sheathe from the fighting stance looked off) WaitAttention picks its clip by the
+    // Weapon input (kind 44) and re-judges every frame: a sword gives the battle clip, none the plain one. Mid-sheathe
+    // (WeaponEquipOff in 2.0) the sender's Weapon becomes "": the player's own body keeps the battle clip until the sheathe
+    // ends, the avatar switched at once. While WeaponEquipOff plays over WaitAttention the avatar keeps the last weapon.
+    // SAVAGEWIND_COOP_OFFHOLD=0: off.
+    {
+        static uint8_t held_w[FIGURES];
+        int off_as = as_index("WeaponEquipOff"), wa_as = as_index("WaitAttention");
+        bool off = AT_ON("OFFHOLD") && off_as && wa_as && arm_raw == off_as && t->as[0] == wa_as;
+        if (!off) held_w[f] = 0;
+        else if (t->str[0]) held_w[f] = t->str[0];
+        else if (held_w[f]) {
+            static unsigned said;
+            if (said++ < 3) LOG("[coop] tree: sheathe from the stance: weapon input kept until it ends (OFFHOLD)\n");
+            t->str[0] = held_w[f];
+        }
+    }
+    // (STANCEOFF, Savage Wind Co-op 0.6.4: the sheathe from the fighting stance "looks way off") Whenever the player draws /
+    // sheathes in 2.0 alone (from the stance over WaitAttention, walking over Move, a quick draw right after a sheathe; 1.1
+    // holds an idle upper loop for a few frames or nothing), the avatar's 2.0 copy drew another arm path: hand 30-80 cm off for
+    // the whole clip (cause not found). Played in 1.1 (the upper body; at_upper_weight zeroes 1.0 under it) it matches within
+    // a few cm. Only until the clip has played once: 2.0 keeps the name after a draw ends, and 1.1 would then hold the upper
+    // body still. SAVAGEWIND_COOP_STANCEOFF=0: off.
+    {
+        const int up = AT_UP1;
+        static uint16_t done_as[FIGURES];
+        static uint8_t done_seq[FIGURES];
+        int on_idx = as_index("WeaponEquipOn"), off_idx = as_index("WeaponEquipOff");
+        const char *upn = at_name(t->as[up]);
+        bool up_free = !upn[0] || at_upper_loop(upn) || at_starts(upn, "WaitAttention") || at_starts(upn, "MoveAttention");
+        Cpu *c = avx_cpu;
+        if (AT_ON("STANCEOFF") && c && on_idx && off_idx && t->as[arm] && (t->as[arm] == on_idx || t->as[arm] == off_idx) &&
+            t->as[0] != t->as[arm] && up_free && !(done_as[f] == t->as[arm] && done_seq[f] == t->seq[arm])) {
+            uint64_t av = fig[f].o.actor, r11 = av ? as_layer_rec(av, 1, 1) : 0, tm = 0;
+            bool ended = false;
+            if (r11 && !strcmp(as_layer_name(r11), at_name(t->as[arm])) && fig[f].as[up] == t->as[arm] &&
+                fig[f].seq[up] == t->seq[arm] && (tm = as_layer_time(c, r11))) {
+                float fr, end;
+                memcpy(&fr, (void *)(uintptr_t)(tm + 4), 4), memcpy(&end, (void *)(uintptr_t)(tm + 20), 4);
+                ended = end > 1 && fr >= end - 0.6f;
+            }
+            if (ended) {
+                done_as[f] = t->as[arm], done_seq[f] = t->seq[arm];
+                t->as[arm] = 0, t->seq[arm] = 0;  // (played: not again on the arm either)
+            } else {
+                t->as[up] = t->as[arm], t->seq[up] = t->seq[arm], t->as[arm] = 0, t->seq[arm] = 0;
+                static unsigned said;
+                if (said++ < 3) LOG("[coop] tree: draw / sheathe over another body AS played on the upper body (STANCEOFF)\n");
+            }
+        } else if (AT_ON("STANCEOFF") && t->as[arm] && done_as[f] == t->as[arm] && done_seq[f] == t->seq[arm]) {
+            t->as[arm] = 0, t->seq[arm] = 0;
+        } else if (!t->as[arm] || t->as[arm] != done_as[f]) {
+            done_as[f] = 0;
+        }
+    }
+}
+// (DRAWSNAP, Savage Wind Co-op 0.6.4: the player's own draw / sheathe snaps the arm to the grab pose at once; the figure blended
+// into it over the AS-to-AS frames, so the hand travelled to the weapon) a draw / sheathe starts with no blend, as the game's
+// own cancelled draw does (the last argument of the game's play, 0 = cut to the new AS). figure_animate (coop.c, not touched)
+// plays with the blend, so the layers that started this frame are played again here with the cut, in the same frame, from
+// at_horse_aim: they are at their first frame either way. SAVAGEWIND_COOP_DRAWSNAP=0: blended, as before.
+static bool at_snap[FIGURES][AS_N];
+static void at_play_cut(Cpu *c, uint64_t actor, const char *name, int slot, int layer) {
+    uint64_t as = LD64(actor + ACTOR_AS);
+    size_t n = strlen(name);
+    if (!in_window(as) || n >= 0xc0 || !anim_mem) return;
+    memcpy((void *)(uintptr_t)(anim_mem + 0x40), name, n + 1);
+    ST64(anim_mem, LD64(G(A_SAFESTRING_VT_SLOT)) + 0x10);
+    ST64(anim_mem + 8, anim_mem + 0x40);
+    Cpu saved = *c;
+    float m1 = -1.0f;
+    memset(&c->v[0], 0, 16), memset(&c->v[1], 0, 16);
+    memcpy(&c->v[0], &m1, 4), memcpy(&c->v[1], &m1, 4);
+    c->x[0] = as, c->x[1] = anim_mem, c->x[2] = (uint64_t)slot, c->x[3] = (uint64_t)layer, c->x[4] = 0;
+    guest_call(c, G(A_PLAY_AS));
+    *c = saved;
+}
+static void at_drawsnap(Cpu *c, int f) {
+    for (int i = 0; i < AS_N; i++) {
+        if (!at_snap[f][i]) continue;
+        at_snap[f][i] = false;
+        if (!AT_ON("DRAWSNAP") || !fig[f].as[i] || fig[f].as[i] >= as_count) continue;
+        const char *nm = as_names[fig[f].as[i]];
+        for (int k = 0; k < AT_TARGETS; k++) {
+            uint64_t a = at[f][k].actor;
+            if (a) at_play_cut(c, a, nm, i / COOP_AS_LAYERS, i % COOP_AS_LAYERS);
+        }
+    }
 }
 // Which layers start now: the body layers of one AS together
 static void at_starts_together(int f, const CoopAsTree *t, bool start[AS_N]) {
@@ -164,6 +302,10 @@ static void at_starts_together(int f, const CoopAsTree *t, bool start[AS_N]) {
     if (t->as[0] && t->as[0] == t->as[AT_UP] && (start[0] || start[AT_UP] || (start[AT_UP1] && loop1 && !attn1))) {
         start[0] = start[AT_UP] = true;
         if (loop1 && !attn1) start[AT_UP1] = true;
+    }
+    for (int i = 0; i < AS_N; i++) {  // (DRAWSNAP: a draw / sheathe starting now is replayed without the blend)
+        const char *n = start[i] ? at_name(t->as[i]) : "";
+        at_snap[f][i] = at_starts(n, "WeaponEquip") || at_starts(n, "CoopEquip") || at_starts(n, "ItemEquipLeft") || at_starts(n, "GuardEquip");
     }
 }
 static void at_upper_weight(int f) {
@@ -190,6 +332,7 @@ static void at_upper_weight(int f) {
 }
 static void at_set_frame(Cpu *c, uint64_t actor, int slot, int layer, float frame);  // (coop_horse.inc horse_set_frame)
 static void at_horse_aim(Cpu *c, int f, const CoopAsTree *t) {
+    at_drawsnap(c, f);  // (figure_animate's hook after its play loop: see DRAWSNAP above)
     unsigned v = t->horse_aim[0] | (unsigned)t->horse_aim[1] << 8;
     for (int k = 0; k < AT_TARGETS; k++) {
         uint64_t a = at[f][k].actor, r0 = a ? as_layer_rec(a, 0, 0) : 0, r1 = a ? as_layer_rec(a, 0, 1) : 0;

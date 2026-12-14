@@ -1931,8 +1931,25 @@ static int build_objects_for(int G, CoopObject *out, int max, uint64_t now) {
 // ---- (protocol 29) tree mode
 static CoopAsTree local_astree;  // (the other players': PlayerView.astree)
 static bool local_astree_set;
+// (ASFLUSH, Savage Wind Co-op 0.6.4: a sheathe from the fighting stance looked off on the partner: the player's sheathe starts
+// in 2.0 while 1.1 stops a frame or two later, and the avatar got the two a 50 ms packet apart.) A change of a layer's AS or
+// restart counter sends the state at once (at most once per ~15 ms) as a light send (state, tree, pose), not at the next 20 Hz
+// tick. Same datagrams, no protocol change. SAVAGEWIND_COOP_ASFLUSH=0: off.
+// The net thread polls every 4 ms only for 2 s after a tree change (fighting, moving), its usual 50 ms otherwise (idle).
+static volatile bool astree_urgent;
+static volatile uint64_t astree_changed_ns;
+static int astree_flush_on = -1;
+static bool send_light;  // (net thread) an ASFLUSH send: only the state, the tree and the pose
+static bool astree_flush(void) {
+    if (astree_flush_on < 0)
+        astree_flush_on = !(getenv("SAVAGEWIND_COOP_ASFLUSH") && getenv("SAVAGEWIND_COOP_ASFLUSH")[0] == '0');
+    return astree_flush_on;
+}
 void coop_net_set_astree(const CoopAsTree *t) {
+    bool flush_on = astree_flush();
     pthread_mutex_lock(&lock);
+    if (flush_on && local_astree_set && (memcmp(local_astree.as, t->as, sizeof t->as) || memcmp(local_astree.seq, t->seq, sizeof t->seq)))
+        astree_urgent = true, astree_changed_ns = plat_now_ns();
     local_astree = *t;
     local_astree_set = true;
     pthread_mutex_unlock(&lock);
@@ -2942,6 +2959,8 @@ static void *net_thread(void *arg) {
         if (voice_ticking() && until > now + 8000000ull) until = now + 8000000ull;
 #endif
         long wait_ms = until > now ? (long)((until - now + 999999) / 1000000) : 0;
+        if (wait_ms > 4 && astree_flush() && now - astree_changed_ns < 2000000000ull)
+            wait_ms = 4;  // (ASFLUSH: notice an urgent tree change within a few ms while the tree is changing)
         if (sock_wait(sock, wait_ms)) {
             // An extra byte distinguishes an oversized UDP datagram on POSIX too.
             unsigned char wire[MAX_DATAGRAM + COOP_TAG + 1];  // (the largest kind + its tag; +1 spots an oversized one)
@@ -2986,12 +3005,21 @@ static void *net_thread(void *arg) {
 #ifdef __ANDROID__
         voice_tick(now);
 #endif
-        if (now < next_send) continue;
-        next_send = now + SEND_INTERVAL_MS * 1000000ull;
-        inet_tick(now);
+        static uint64_t last_send;
+        bool urgent = astree_urgent && now - last_send > 15000000ull;
+        if (now < next_send && !urgent) continue;
+        astree_urgent = false;
+        last_send = now;
+        bool light = urgent && now < next_send;  // (ASFLUSH: between two ticks only the state, the tree and the pose)
+        send_light = light;
+        if (!light) next_send = now + SEND_INTERVAL_MS * 1000000ull;
+        if (!light) inet_tick(now);
         send_local(&seq);
-        send_names(now);
-        send_beacon(now);
+        send_light = false;
+        if (!light) {
+            send_names(now);
+            send_beacon(now);
+        }
     }
     net_wifi_lock(false);
     return NULL;
@@ -4009,14 +4037,16 @@ static void send_local(uint32_t *seq) {
     ep.session = local_session; ep.echo = peer_session;
     ep.count = (uint8_t)(local_enemy_count < COOP_ENEMY_MAX ? local_enemy_count : COOP_ENEMY_MAX);
     ep.hour = local_hour;
-    {
+    if (send_light) ep.count = 0;  // (ASFLUSH: no enemy, event, object or fauna work: none of it is sent)
+    else {
         static unsigned turn;
         CoopEnemyDamage view[COOP_ENEMY_LOCAL_MAX];
         int nv = enemy_view(view, turn++);
         memcpy(ep.e, view, sizeof *view * (size_t)(nv < COOP_ENEMY_MAX ? nv : COOP_ENEMY_MAX));
     }
     memcpy(ep.names, local_names, sizeof ep.names);
-    if (host_mode && partner_pid > 0) build_enemies_for(partner_pid, &ep, now_ns);  // (58: the others' damage added...)
+    if (send_light) {}
+    else if (host_mode && partner_pid > 0) build_enemies_for(partner_pid, &ep, now_ns);  // (58: the others' damage added...)
     else for (int i = 0; i < ep.count; i++) ep.e[i].flags &= ~(COOP_ENEMY_OWNER_MASK | COOP_ENEMY_COPY);
     CoopEventPacket vp = {0};
     bool send_events = false;
@@ -4035,7 +4065,8 @@ static void send_local(uint32_t *seq) {
         op[k].magic = COOP_OBJ_MAGIC; op[k].version = COOP_VERSION_OWN; op[k].seq = *seq;
         op[k].session = local_session; op[k].echo = peer_session;
     }
-    if (host_mode && partner_pid > 0) {
+    if (send_light) {
+    } else if (host_mode && partner_pid > 0) {
         CoopObject all[2 * COOP_OBJ_MAX];
         int n = build_objects_for(partner_pid, all, 2 * COOP_OBJ_MAX, now_ns);
         op[0].count = (uint8_t)(n < COOP_OBJ_MAX ? n : COOP_OBJ_MAX), op[1].count = (uint8_t)(n - op[0].count);
@@ -4059,7 +4090,7 @@ static void send_local(uint32_t *seq) {
     bool tree_ok = local_astree_set && coop_astree_ok(&ap.t), pose_ok = local_pose_set && coop_pose_ok(&rp.pose);
     CoopFaunaPacket fp = {0};  // (80) the host's small animals: to the partner, once per new set
     int fpid = host_mode ? partner_pid : -1;
-    bool send_fauna = fpid > 0 && local_fauna_pending[fpid] && peer_session && coop_fauna_ok(&local_fauna[fpid]);
+    bool send_fauna = !send_light && fpid > 0 && local_fauna_pending[fpid] && peer_session && coop_fauna_ok(&local_fauna[fpid]);
     if (send_fauna) {
         fp.magic = COOP_FAUNA_MAGIC; fp.version = COOP_VERSION_OWN; fp.seq = ++local_fauna_seq[fpid];
         fp.session = local_session; fp.echo = peer_session;
@@ -4082,7 +4113,7 @@ static void send_local(uint32_t *seq) {
             x->e.session = local_session; x->e.echo = x->echo; x->e.hour = ep.hour;
             x->e.generation = ep.generation;
             x->events = x->fauna = false;
-            if (!x->world) continue;
+            if (!x->world || send_light) continue;
             if (local_fauna_pending[g] && coop_fauna_ok(&local_fauna[g])) {  // (80) its own small-animal set
                 memset(&x->f, 0, sizeof x->f);
                 x->f.magic = COOP_FAUNA_MAGIC; x->f.version = COOP_VERSION_OWN; x->f.seq = ++local_fauna_seq[g];
@@ -4116,11 +4147,13 @@ static void send_local(uint32_t *seq) {
         CoopPacket q = p;
         q.echo = extra[i].echo, q.your_id = extra[i].pid, q.role = extra[i].world ? COOP_ROLE_WORLD : 0, q.players = players;
         if (coop_sendto(sock, &q, (int)sizeof q, &extra[i].to) == (int)sizeof q) state_sent = true;
-        if (extra[i].e.count || ep.hour >= 0) coop_sendto(sock, &extra[i].e, (int)sizeof extra[i].e, &extra[i].to);
-        if (extra[i].events) coop_sendto(sock, &extra[i].v, (int)sizeof extra[i].v, &extra[i].to);
-        if (extra[i].fauna) coop_sendto(sock, &extra[i].f, (int)sizeof extra[i].f, &extra[i].to);
-        for (int k = 0; k < 2 && extra[i].world; k++)
-            if (extra[i].o[k].count) coop_sendto(sock, &extra[i].o[k], (int)sizeof extra[i].o[k], &extra[i].to);
+        if (!send_light) {
+            if (extra[i].e.count || ep.hour >= 0) coop_sendto(sock, &extra[i].e, (int)sizeof extra[i].e, &extra[i].to);
+            if (extra[i].events) coop_sendto(sock, &extra[i].v, (int)sizeof extra[i].v, &extra[i].to);
+            if (extra[i].fauna) coop_sendto(sock, &extra[i].f, (int)sizeof extra[i].f, &extra[i].to);
+            for (int k = 0; k < 2 && extra[i].world; k++)
+                if (extra[i].o[k].count) coop_sendto(sock, &extra[i].o[k], (int)sizeof extra[i].o[k], &extra[i].to);
+        }
         if (tree_ok) {
             CoopAsTreePacket qa = ap;
             qa.echo = extra[i].echo;
@@ -4145,13 +4178,13 @@ static void send_local(uint32_t *seq) {
             LOG("[coop] blood moon: host sent bloody day %s\n", p.moon_day == COOP_MOON_DAY_ON ? "on" : "off");
         sent_weather = p.weather, sent_moon_day = p.moon_day;
     }
-    if (send && world && (ep.count || ep.hour >= 0)) coop_sendto(sock, &ep, (int)sizeof ep, &to);
-    if (send && world && send_events) coop_sendto(sock, &vp, (int)sizeof vp, &to);
+    if (send && world && (ep.count || ep.hour >= 0) && !send_light) coop_sendto(sock, &ep, (int)sizeof ep, &to);
+    if (send && world && send_events && !send_light) coop_sendto(sock, &vp, (int)sizeof vp, &to);
     for (int k = 0; k < 2; k++)
-        if (send && world && op[k].count) coop_sendto(sock, &op[k], (int)sizeof op[k], &to);
+        if (send && world && op[k].count && !send_light) coop_sendto(sock, &op[k], (int)sizeof op[k], &to);
     if (send && send_astree) coop_sendto(sock, &ap, (int)sizeof ap, &to);
     if (send && send_pose) coop_sendto(sock, &rp, (int)sizeof rp, &to);
-    if (send && world && send_fauna) coop_sendto(sock, &fp, (int)sizeof fp, &to);
+    if (send && world && send_fauna && !send_light) coop_sendto(sock, &fp, (int)sizeof fp, &to);
 }
 
 // The environment's config (the launchers and test scripts): SAVAGEWIND_COOP_PORT / _PEER / _CODE / _NAME.
