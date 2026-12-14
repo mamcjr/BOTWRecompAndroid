@@ -10280,9 +10280,10 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
 static VkPipelineLayout present_layout;
 static VkDescriptorSetLayout present_set_layout;
 
-static VkPipeline present_pipeline_a(VkFormat fmt, bool alpha) {  // alpha: the texture's own (debug pass dumps)
-    static struct { VkFormat f; bool a; VkPipeline p; } cache[6];
-    for (int i = 0; i < 6; i++) if (cache[i].p && cache[i].f == fmt && cache[i].a == alpha) return cache[i].p;
+// fs: present.frag, present_a.frag (the texture's own alpha: debug pass dumps) or present_bicubic.frag (Scaling filter)
+static VkPipeline present_pipeline_fs(VkFormat fmt, const char *fs) {
+    static struct { VkFormat f; const char *fs; VkPipeline p; } cache[8];
+    for (int i = 0; i < 8; i++) if (cache[i].p && cache[i].f == fmt && !strcmp(cache[i].fs, fs)) return cache[i].p;
     if (!present_layout) {
         VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
         VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b};
@@ -10296,7 +10297,7 @@ static VkPipeline present_pipeline_a(VkFormat fmt, bool alpha) {  // alpha: the 
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
          .module = vk_builtin_shader("present.vert"), .pName = "main"},
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-         .module = vk_builtin_shader(alpha ? "present_a.frag" : "present.frag"), .pName = "main"}};
+         .module = vk_builtin_shader(fs), .pName = "main"}};
     VkPipelineVertexInputStateCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
                                                  .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
@@ -10327,10 +10328,9 @@ static VkPipeline present_pipeline_a(VkFormat fmt, bool alpha) {  // alpha: the 
         LOG("[vk] present pipeline failed\n");
         return VK_NULL_HANDLE;
     }
-    for (int i = 0; i < 6; i++) if (!cache[i].p) { cache[i].f = fmt; cache[i].a = alpha; cache[i].p = p; break; }
+    for (int i = 0; i < 8; i++) if (!cache[i].p) { cache[i].f = fmt; cache[i].fs = fs; cache[i].p = p; break; }
     return p;
 }
-static VkPipeline present_pipeline(VkFormat fmt) { return present_pipeline_a(fmt, false); }
 
 // Scanout shows the bytes the game wrote: sRGB images are read through a UNORM view (no decode), like metal.m.
 uint32_t vk_dump_depth_layer = ~0u;
@@ -10502,28 +10502,37 @@ static void post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *src
     vk_end_rendering(cb);
 }
 
-// The view the present samples: the game image, or its anti-aliased / upscaled version. ow x oh: the whole image's
-// size in the window (its crop is drawn into the viewport).
-static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, double oh_d) {
+// The Scaling filter this frame: the setting's (Settings > Video), or bilinear in turns with LARECOMP_AB=<frames>:sfilter
+// (an A/B of the filter's cost in one run: post_process and vk_present_draw ask in the same frame).
+static int scale_filter_now(void) { return AB("sfilter") == 1 ? SCALE_FILTER_BILINEAR : g_settings.scale_filter; }
+
+// The view the present samples: the game image, or its anti-aliased / upscaled / color-graded version. ow x oh: the
+// whole image's size in the window (its crop is drawn into the viewport). *iw x *ih: the returned view's image size.
+static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, double oh_d, uint32_t *iw_out, uint32_t *ih_out) {
     VkImageView v = raw_view(b);
+    *iw_out = b->width, *ih_out = b->height;
     bool smaa = g_settings.antialias == AA_SMAA, fxaa = g_settings.antialias == AA_FXAA;
     uint32_t ow = (uint32_t)lround(ow_d), oh = (uint32_t)lround(oh_d);
     if (ow > 16384) ow = 16384;
     if (oh > 16384) oh = 16384;
-    bool fsr = (g_settings.upscaler == UPSCALE_FSR1 || g_settings.upscaler == UPSCALE_SGSR1) &&
-               (ow > b->width + 1 || oh > b->height + 1);  // (an upscale only)
+    bool upscale = ow > b->width + 1 || oh > b->height + 1;  // (an upscale only)
     // The final image (scene already upscaled, and the HUD) below the window - Output resolution 1080p / Auto on a
-    // 1440-line screen: the present's own bilinear sampling, whichever upscaler is chosen. FSR 1's two passes ran here
-    // again over the whole window (~3 ms of the Adreno 830's frame at 3200x1440), and SGSR 1's one took 1.9 ms against
-    // bilinear's 0.14, with no difference to see in the HUD or the scene at a scale of 1.33 (POCO F7 Ultra, 2026-10-26):
-    // the scene had its own upscale already. LARECOMP_PRESENT_UPSCALE=sgsr: SGSR 1, =setting: the chosen one (A/B).
+    // 1440-line screen: the present's own sampling (Video > Scaling filter, vk_present_draw), whichever upscaler is
+    // chosen. FSR 1's two passes ran here again over the whole window (~3 ms of the Adreno 830's frame at 3200x1440),
+    // and SGSR 1's one took 1.9 ms against bilinear's 0.14, with no difference to see in the HUD or the scene at a
+    // scale of 1.33 (POCO F7 Ultra, 2026-10-26): the scene had its own upscale already. Scaling filter "AMD FSR 1" runs
+    // FSR 1 here, by choice. LARECOMP_PRESENT_UPSCALE (over the setting, A/B): =sgsr: SGSR 1, =setting: the Upscaler's
+    // - both only with the Upscaler on FSR 1 / SGSR 1 -, anything else: none.
     static int pmode = -1;
     if (pmode < 0) {
         const char *e = getenv("LARECOMP_PRESENT_UPSCALE");
-        pmode = !e ? UPSCALE_BILINEAR : !strcmp(e, "sgsr") ? UPSCALE_SGSR1 : !strcmp(e, "setting") ? 99 : UPSCALE_BILINEAR;
+        pmode = !e ? 98 : !strcmp(e, "sgsr") ? UPSCALE_SGSR1 : !strcmp(e, "setting") ? 99 : UPSCALE_BILINEAR;
     }
-    int up = pmode == 99 ? g_settings.upscaler : pmode;
-    if (pmode == UPSCALE_BILINEAR) fsr = false;
+    int up = pmode == 98 ? (scale_filter_now() == SCALE_FILTER_FSR1 ? UPSCALE_FSR1 : UPSCALE_BILINEAR)
+           : pmode == 99 ? g_settings.upscaler : pmode;
+    bool fsr = upscale && (up == UPSCALE_FSR1 || up == UPSCALE_SGSR1) &&
+               (pmode == 98 || g_settings.upscaler == UPSCALE_FSR1 || g_settings.upscaler == UPSCALE_SGSR1);
+    if (fsr) *iw_out = ow, *ih_out = oh;  // (Video > Color after it keeps that size)
     bool color = g_settings.color_saturation != 1.0f || g_settings.color_contrast != 1.0f || g_settings.color_brightness != 1.0f;
     if (!smaa && !fxaa && !fsr && !color) return v;
     gp_mark(cb, "present: %s%s%s %ux%u -> %ux%u", smaa ? "smaa " : fxaa ? "fxaa " : "", !fsr ? "" : up == UPSCALE_SGSR1 ? "sgsr1" : "easu+rcas", color ? " color" : "",
@@ -10660,14 +10669,41 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
     }
 }
 
+// Settings > Video > "Scaling filter" (g_settings.scale_filter) acts here, the one place the final image (3D scene and
+// HUD) is resized to the window, and only when the image is smaller than its place: Output resolution below the
+// screen's lines. Bilinear: the linear sampler, as the present always was; Nearest neighbor: the nearest sampler;
+// Bicubic: present_bicubic.frag (shaders.c); AMD FSR 1: post_process's EASU + RCAS to the image's size in the window,
+// then drawn 1:1. Drawn 1:1 (Output resolution Screen, FSR 1 done): bilinear, whatever is chosen. Not the 3D scene's
+// upscale into the final image (Upscaler: scene_upscale) nor the anti-aliasing / color (post_process), which come before.
+static int g_present_scaled = -1;  // (-1: no game image presented yet - the start screen's Settings)
+// menu.mm: the last present scaled the final image up, or nothing presented yet (the row stays usable before playing)
+bool vk_present_scaled(void) { return g_present_scaled != 0; }
+
 // Inside the window image's rendering (device.c vk_frame_begin): the game image into (vx, vy, vw, vh).
 void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, float vw, float vh, const float pv[8]) {
     if (!b || !b->image || (b->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT)) return;
-    VkImageView src = post_process(cb, b, pv[6] > 0 ? vw / pv[6] : vw, pv[7] > 0 ? vh / pv[7] : vh);
-    VkPipeline p = present_pipeline(g_vk.sc_format);
+    double ow = pv[6] > 0 ? vw / pv[6] : vw, oh = pv[7] > 0 ? vh / pv[7] : vh;  // (the whole image's size in the window)
+    uint32_t iw, ih;
+    VkImageView src = post_process(cb, b, ow, oh, &iw, &ih);
+    g_present_scaled = ow > b->width + 1 || oh > b->height + 1;
+    int filter = ow > iw + 1 || oh > ih + 1 ? scale_filter_now() : SCALE_FILTER_BILINEAR;
+    if (filter == SCALE_FILTER_FSR1) filter = SCALE_FILTER_BILINEAR;  // (LARECOMP_PRESENT_UPSCALE=none: not run)
+    VkPipeline p = filter == SCALE_FILTER_BICUBIC ? present_pipeline_fs(g_vk.sc_format, "present_bicubic.frag") : VK_NULL_HANDLE;
+    if (!p) {  // (the bicubic pipeline failed: bilinear)
+        if (filter == SCALE_FILTER_BICUBIC) filter = SCALE_FILTER_BILINEAR;
+        p = present_pipeline_fs(g_vk.sc_format, "present.frag");
+    }
+    {
+        static int last = -1;
+        int now = filter * 2 + (iw != b->width);
+        if (now != last)
+            LOG("[present] %ux%u -> %.0fx%.0f: %s\n", iw, ih, ow, oh, filter == SCALE_FILTER_NEAREST ? "nearest"
+                : filter == SCALE_FILTER_BICUBIC ? "bicubic" : iw != b->width ? "fsr1 done, bilinear 1:1" : "bilinear");
+        last = now;
+    }
     if (!p || !vk_rendering_active()) return;
     VkDescriptorSet ds = vk_alloc_set(present_set_layout);
-    VkDescriptorImageInfo ii = {vk_default_sampler(true), src, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo ii = {vk_default_sampler(filter != SCALE_FILTER_NEAREST), src, VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0, .descriptorCount = 1,
                               .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
     vkUpdateDescriptorSets(g_vk.dev, 1, &w, 0, NULL);
@@ -10741,7 +10777,7 @@ void renderer_save_texture_tex(TexBackend *b, const char *path) {
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {w, h}}, .layerCount = 1,
                           .colorAttachmentCount = 1, .pColorAttachments = &ca};
     const VkFormat rgba8 = VK_FORMAT_R8G8B8A8_UNORM;
-    VkPipeline p = present_pipeline_a(VK_FORMAT_R8G8B8A8_UNORM, strstr(path, "pass_") != NULL);
+    VkPipeline p = present_pipeline_fs(VK_FORMAT_R8G8B8A8_UNORM, strstr(path, "pass_") ? "present_a.frag" : "present.frag");
     if (p && vk_begin_rendering(cb, &ri, &rgba8, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) {
         VkDescriptorSet ds = vk_alloc_set(present_set_layout);
         VkDescriptorImageInfo ii = {vk_default_sampler(true), raw_view(b), VK_IMAGE_LAYOUT_GENERAL};
