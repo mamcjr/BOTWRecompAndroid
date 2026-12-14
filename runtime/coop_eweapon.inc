@@ -29,14 +29,19 @@
 // (ew_hold_frame; equipping it again binds twice and crashed the game at the next knock-out). The game may unlink a carried
 // weapon: the orphan is deleted (or put where the owner's lies) and, with the copy's slot empty for 1 s while the owner's
 // holds one, WEAPONSYNC gives it anew.
-// Limits: run-time enemies and animals are left alone (the reference also gave its extra enemies weapons: not here). WEAPONTAKE's
-// receiving side (removing the placed weapon the other game's enemy picked up: the reference's ew_gone) is not ported: the
-// weapon the owner's enemy took off a stand, a log or the ground still lies there in our game. We do send `taken` (the placed
-// weapon's map HashId) so a PC removes its own. Slots 2-5 are not synced. An owner's enemy that drops while the copy keeps it
+// WEAPONTAKE: a sent weapon that the enemy picked up off a stand, a log or the ground carries `taken` (the placed weapon's
+// map HashId). The other game removes its own placed one (ew_gone, scanned once a second; also when that area loads later)
+// unless one of its enemies holds it. Its "MainField_<name>_<HashId>" flag is turned on first and kept in coop_share.inc's
+// applied[] so it is not sent back as our pick-up (the reference's split: the other game then removed the weapon in its
+// enemy's hand, both copies unarmed). The reference's removal is 0x7001524598 (the natural death); here it is the game's own
+// delete, as our share removes a placed weapon the other player picked up: the flag keeps it from being made again.
+// Limits: run-time enemies and animals are left alone (the reference also gave its extra enemies weapons: not here). Slots
+// 2-5 are not synced. An owner's enemy that drops while the copy keeps it
 // in its hand: the copy keeps it. The reference's dev parts (ewnear, ewtrace, ewdormant, EWREARM modes 1 / 2, lo_new) are left out.
 // Nothing is created or deleted while a load, an event or a menu is on (drops_hold).
 // Switches (=1 turns off): LARECOMP_COOP_NO_WEAPONSYNC (both sides: nothing sent, received weapons ignored),
-// LARECOMP_COOP_NO_WEAPONTAKE (the placed weapon's id is not sent; the owner's-slot-empty take-over is off),
+// LARECOMP_COOP_NO_WEAPONTAKE (the placed weapon's id is neither sent nor removed when received; the owner's-slot-empty
+// take-over is off),
 // LARECOMP_COOP_NO_EWLOOSE, LARECOMP_COOP_NO_EWREADY (no readiness check: only to reproduce the crash).
 #define EW_SLOTS 2
 #define EW_LIST 0xc40
@@ -84,11 +89,17 @@ static struct EwState {
 } ew[ENEMY_TABLE];
 static struct { uint32_t hash; uint8_t slot; char name[32]; } ew_pending[32];  // (received before it was attached)
 static uint64_t ew_mem;  // guest memory for the weapon's name (reset on reboot)
+// (WEAPONTAKE) placed weapons the other game's enemies picked up, to remove here when they are (the oldest goes when full)
+#define EW_GONE_MAX 32
+#define EW_GONE_SCAN_NS 1000000000ull
+static uint32_t ew_gone[EW_GONE_MAX];
+static int ew_gone_n;
 
 // (coop_reset: the game rebooted: guest memory and actors are gone)
 static void eweapon_reset(void) {
     memset(ew, 0, sizeof ew), memset(ew_pending, 0, sizeof ew_pending);
     ew_mem = 0;
+    ew_gone_n = 0;
 }
 static struct EwState *ew_of(int i) {
     struct EwState *s = &ew[i];
@@ -168,6 +179,12 @@ static bool ew_give(Cpu *c, uint64_t a, int k, const char *name) {
 }
 
 // COOP_EV_ENEMY_WEAPON: what the other game's enemy holds now.
+static void ew_gone_add(uint32_t h) {
+    if (!h || !weapontake_on()) return;
+    for (int i = 0; i < ew_gone_n; i++) if (ew_gone[i] == h) return;
+    if (ew_gone_n == EW_GONE_MAX) memmove(ew_gone, ew_gone + 1, sizeof ew_gone - sizeof ew_gone[0]), ew_gone_n--;
+    ew_gone[ew_gone_n++] = h;
+}
 static void ew_take(int i, int slot, const char *name) {
     struct EwState *s = ew_of(i);
     if (!strcmp(s->want[slot], name) && !s->want_set[slot]) return;
@@ -182,6 +199,7 @@ static void enemyweapon_event(const uint8_t *data, int len) {
     memcpy(&e, data, sizeof e);
     if (!coop_enemy_weapon_ok(&e)) { LOG("[coop] weaponsync: a bad event dropped\n"); return; }
     if (!weaponsync_on()) return;
+    ew_gone_add(e.taken);
     for (int i = 0; i < enemy_count; i++)
         if (enemies[i].hash == e.hash) {
             ew_take(i, e.slot, e.name);
@@ -216,6 +234,57 @@ static bool ew_held(uint64_t w) {
         for (int k = 0; enemies[i].actor && k < EW_SLOTS; k++)
             if (ew_weapon(enemies[i].actor, k, n, sizeof n) == w) return true;
     return false;
+}
+// (WEAPONTAKE) Our placed weapons the other game's enemies picked up: removed here (see the top). The walk only collects;
+// the removals come after it.
+static struct { uint64_t a[EW_GONE_MAX]; int k[EW_GONE_MAX]; char name[EW_GONE_MAX][32]; int n; } ew_gone_scan;
+static Cpu *ew_gone_c;  // (walk_actors passes none)
+static int ew_gone_want(const char *n) { return !strncmp(n, "Weapon_", 7) && strlen(n) < 32 ? 0 : -1; }
+static void ew_gone_seen(uint64_t a, const char *name) {
+    if (ew_gone_scan.n == EW_GONE_MAX) return;
+    uint32_t h = actor_hash(ew_gone_c, a);
+    for (int i = 0; h && i < ew_gone_n; i++)
+        if (ew_gone[i] == h) {
+            int j = ew_gone_scan.n++;
+            ew_gone_scan.a[j] = a, ew_gone_scan.k[j] = i;
+            snprintf(ew_gone_scan.name[j], sizeof ew_gone_scan.name[j], "%s", name);
+            return;
+        }
+}
+static void ew_gone_frame(Cpu *c, uint64_t now) {
+    static uint64_t scan_ns;
+    if (!ew_gone_n || now < scan_ns || !share_in_world()) return;  // (not in the first seconds after a load)
+    scan_ns = now + EW_GONE_SCAN_NS;
+    uint64_t pinfo = LD64(G(A_PLAYER_INFO));
+    if (!in_window(pinfo)) return;
+    memset(&ew_gone_scan, 0, sizeof ew_gone_scan);
+    ew_gone_c = c;
+    walk_actors(c, LD64(pinfo + PINFO_PLAYER), ew_gone_want, ew_gone_seen);
+    bool drop[EW_GONE_MAX] = {0};
+    for (int j = 0; j < ew_gone_scan.n; j++) {
+        uint64_t a = ew_gone_scan.a[j];
+        uint32_t h = ew_gone[ew_gone_scan.k[j]];
+        const char *name = ew_gone_scan.name[j];
+        drop[ew_gone_scan.k[j]] = true;
+        if (ew_held(a)) {  // (one of ours took it here too: it stays theirs; told once)
+            LOG("[coop] weapontake: placed %s %u, picked up in the other game, is held here too: kept\n", name, h);
+            continue;
+        }
+        char fl[96];
+        snprintf(fl, sizeof fl, "MainField_%s_%u", name, h);
+        bool flag = gdt_get_bool(fl) == 0;  // (-1: no such flag, e.g. not on the main field: only the actor goes)
+        if (flag) {
+            gdt_set_bool(c, fl, true);
+            applied[applied_next].crc = crc_of(fl), applied[applied_next].at_ns = now;  // (theirs: not sent back)
+            applied_next = (applied_next + 1) % 64;
+        }
+        bool ok = share_despawn(c, a);
+        LOG("[coop] weapontake: placed %s %u, picked up in the other game, removed here: %s%s\n", name, h,
+            ok ? "ok" : "FAILED", flag ? " (its flag on)" : " (no flag)");
+    }
+    int n = 0;
+    for (int i = 0; i < ew_gone_n; i++) if (!drop[i]) ew_gone[n++] = ew_gone[i];
+    ew_gone_n = n;
 }
 
 // ---- EWLOOSE
@@ -441,6 +510,7 @@ static void eweapon_frame(Cpu *c) {
     // (it makes and deletes actors: only with our world loaded and no event / load / menu running)
     if (now < scan_ns) return;
     scan_ns = now + EW_SCAN_NS;
+    if (weapontake_on()) ew_gone_frame(c, now);
     for (int i = 0; i < enemy_count; i++) {
         struct Enemy *e = &enemies[i];
         if (!e->actor || e->animal || e->spawned || e->last <= 0) continue;
