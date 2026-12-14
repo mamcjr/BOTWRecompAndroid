@@ -17,6 +17,7 @@
 #include "ui_theme.h"
 
 extern "C" {
+#include "../cheatvm.h"
 #include "../mods.h"
 #include "../paths.h"
 #include "../settings.h"
@@ -72,6 +73,87 @@ static void import_mod(bool bnp) {
     g_busy = called;
     g_msg = called ? "" : bnp ? "0|Could not open the file picker." : "0|Could not open the folder picker.";
     pthread_mutex_unlock(&g_lock);
+}
+
+// ---- Import cheat file, the Cheats tab's button (#735, #728): where the app's folder can't be written to by the user
+// (HarmonyOS, some phones), BOTWRecompAndroidActivity.importCheat opens the system file picker and copies the picked
+// Atmosphere .txt to the file runtime/cheatvm.c loads. Its answer, nativeCheatImportDone: "1|" imported, "3|<backup>"
+// imported over an old file, "0|<why>" failed, "2|" cancelled. The page reads the file again (on its own thread).
+static std::string g_cheat_msg;
+static bool g_cheat_busy, g_cheat_reload;
+
+extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeCheatImportDone(JNIEnv *env, jclass,
+                                                                                                           jstring message) {
+    const char *text = env->GetStringUTFChars(message, NULL);
+    pthread_mutex_lock(&g_lock);
+    g_cheat_msg = text ? text : "";
+    g_cheat_busy = false;
+    g_cheat_reload = g_cheat_msg[0] == '1' || g_cheat_msg[0] == '3';
+    pthread_mutex_unlock(&g_lock);
+    if (text) env->ReleaseStringUTFChars(message, text);
+}
+
+static void import_cheat(void) {
+    const char *bid = cheatvm_build_id();
+    char target[1500] = "";
+    // (the file that was loaded is replaced where it is - it may be named with other digits or case; else <build id>.txt)
+    if (cheatvm_loaded() && !cheatvm_moved_from()[0] && cheatvm_file()[0]) snprintf(target, sizeof target, "%s", cheatvm_file());
+    else if (bid[0]) snprintf(target, sizeof target, "%s/%s.txt", cheatvm_folder(), bid);
+    bool called = false;
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject act = (jobject)SDL_GetAndroidActivity();
+    if (target[0] && env && act) {
+        jclass c = env->GetObjectClass(act);
+        jmethodID m = env->GetStaticMethodID(c, "importCheat", "(Ljava/lang/String;)V");
+        if (m) {
+            jstring t = env->NewStringUTF(target);
+            env->CallStaticVoidMethod(c, m, t);
+            env->DeleteLocalRef(t);
+            called = true;
+        }
+        if (env->ExceptionCheck()) env->ExceptionClear(), called = false;
+        env->DeleteLocalRef(c);
+        env->DeleteLocalRef(act);
+    }
+    pthread_mutex_lock(&g_lock);
+    g_cheat_busy = called;
+    g_cheat_msg = called ? "" : !target[0] ? "0|The game's build ID is not known yet." : "0|Could not open the file picker.";
+    pthread_mutex_unlock(&g_lock);
+}
+
+// The button, its help line and the last import's outcome: under the Cheats tab's list
+extern "C" void cheats_import_draw(void) {
+    pthread_mutex_lock(&g_lock);
+    bool busy = g_cheat_busy, reload = g_cheat_reload;
+    std::string msg = g_cheat_msg;
+    g_cheat_reload = false;
+    pthread_mutex_unlock(&g_lock);
+    if (reload) cheatvm_reload();
+    opt_group_end();
+    ImGui::Dummy(ImVec2(0, 12 * ui::k));
+    ui::actions_begin();
+    ui::actions_next("Import cheat file", ui::B_SECONDARY);
+    if (ui::button("Import cheat file", ui::B_SECONDARY, ui::I_NONE, false, busy)) import_cheat();
+    ui::actions_end();
+    ImGui::Dummy(ImVec2(0, 12 * ui::k));
+    {
+        const char *help = tr("Pick a cheat file (.txt, the Atmosphere format). It is copied into the cheats folder under this "
+                              "game version's build ID, and the list above updates at once. An old file is kept as a .bak copy.");
+        float w = ImGui::GetContentRegionAvail().x;
+        float h = ui::text(ImGui::GetWindowDrawList(), ui::F_HELP, ImGui::GetCursorScreenPos(), ui::col::text_secondary, help, w, 1.5f);
+        ImGui::Dummy(ImVec2(w, h + 18 * ui::k));
+    }
+    if (busy) ui::notice("Copying the cheat file...");
+    else if (msg.size() >= 2) {  // (from the activity, see above)
+        char line[500];
+        if (msg[0] == '1') snprintf(line, sizeof line, "%s", tr("Cheat file imported. The list is updated, every cheat is off."));
+        else if (msg[0] == '3')
+            snprintf(line, sizeof line, tr("Cheat file imported. The old file was kept as %s in the cheats folder. The list is "
+                                           "updated, every cheat is off."), msg.c_str() + 2);
+        else if (msg[0] == '2') snprintf(line, sizeof line, "%s", tr("Import cancelled."));
+        else snprintf(line, sizeof line, tr("Import failed: %s"), tr(msg.c_str() + 2));
+        ui::notice(line, msg[0] == '0');
+    }
 }
 
 extern "C" const char *fs_aoc_image(void);  // (runtime/services/fs.c: the DLC image, NULL when not set up)

@@ -727,6 +727,7 @@ uint64_t cheatvm_reg(int i, int r) {
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 static char g_folder[1100], g_file[1400], g_bid[17], g_moved_from[16];
 static _Atomic bool g_loaded;
+static pthread_mutex_t g_run = PTHREAD_MUTEX_INITIALIZER;  // (an entry running in cheatvm_frame / the file read again)
 static void ensure_load(void);
 #define CHEATVM_ENSURE() pthread_once(&g_once, ensure_load)
 
@@ -928,6 +929,19 @@ static void ensure_load(void) {
     free(buf);
 }
 
+// (#735, #728) The file was replaced (the Cheats tab's Import cheat file): read again, so the list updates without a restart.
+// Taken with cheatvm_frame's lock: the game's thread never runs an entry while the old ones are freed. The menu's thread
+// calls this and is the one that lists the entries, so what it lists never changes under it. Every toggle starts off.
+void cheatvm_reload(void) {
+    CHEATVM_ENSURE();
+    pthread_mutex_lock(&g_run);
+    cheatvm_unload();
+    atomic_store(&g_loaded, false);
+    g_file[0] = g_moved_from[0] = 0;
+    ensure_load();
+    pthread_mutex_unlock(&g_run);
+}
+
 bool cheatvm_loaded(void) { CHEATVM_ENSURE(); return atomic_load(&g_loaded); }
 const char *cheatvm_folder(void) { CHEATVM_ENSURE(); return g_folder; }
 const char *cheatvm_build_id(void) { CHEATVM_ENSURE(); return g_bid; }
@@ -997,6 +1011,8 @@ void cheatvm_frame(void) {
     for (int i = 0; i < n && g_nrange < (int)(sizeof g_range / sizeof *g_range); i++)
         if (a[i] >= GUEST_LO && s[i] <= GUEST_HI - a[i]) g_range[g_nrange++] = (Range){a[i], a[i] + s[i], true};
     CheatHost h = {g_nmodules ? g_modules[0].base : 0, heap ? HEAP_BASE : 0, input_buttons_now(), NULL, range_ok};
+    pthread_mutex_lock(&g_run);
     cheatvm_tick(&h);
+    pthread_mutex_unlock(&g_run);
 }
 #endif

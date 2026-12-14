@@ -37,6 +37,7 @@ const char *cheatvm_file(void);                             // the file that was
 // around them), 2 moved, and it also reaches things through pointers - the offsets inside those objects aren't checked
 const char *cheatvm_moved_from(void);
 int cheatvm_moved(int i);
+void cheatvm_reload(void);                                  // the file read again (it was replaced): every toggle off; the menu's thread (#735)
 
 // ---- moving a file to another version (runtime/cheatreloc.c; the host test, tools/test_cheatreloc.c)
 // The distinct main offsets the entries address by a fixed number (main + offset), ascending: up to max, the count
