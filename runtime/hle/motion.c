@@ -602,7 +602,15 @@ static void pad_axes_locked(MotionPad *p, const float d[3], float out[3]) {
 
 // A controller that has a gyroscope: its own sensors, in place of the phone's while it sends them
 void motion_pad_opened(SDL_Gamepad *g) {
-    if (!SDL_GamepadHasSensor(g, SDL_SENSOR_GYRO)) return;
+    if (!SDL_GamepadHasSensor(g, SDL_SENSOR_GYRO)) {
+        // (#634: a Pro Controller over Bluetooth on HarmonyOS aimed with the tablet, not the controller - the system
+        // gave no gyroscope for it, and the log said nothing: said once per controller, with what it is)
+        const char *n = SDL_GetGamepadName(g), *path = SDL_GetGamepadPath(g);
+        LOG("[motion] controller %s (vendor %04x product %04x, path %s): the system gives no gyroscope for it - for motion "
+            "aiming, the phone's (Settings > Controls > Motion sensor: Phone)\n", n ? n : "(unnamed)", SDL_GetGamepadVendor(g),
+            SDL_GetGamepadProduct(g), path ? path : "-");
+        return;
+    }
     SDL_JoystickID id = SDL_GetGamepadID(g);
     uint16_t vendor = SDL_GetGamepadVendor(g);
     uint16_t product = SDL_GetGamepadProduct(g);
