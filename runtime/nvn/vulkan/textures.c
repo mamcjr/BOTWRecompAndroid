@@ -438,6 +438,34 @@ static void bc_decode(VkFormat bc, const uint8_t *blocks, uint32_t wb, uint32_t 
     }
     bc_decode_rows(bc, blocks, wb, 0, hb, bsize, out, bpp);
 }
+
+static uint8_t *texture_scratch(size_t size);
+
+// Buffer -> texture copies into a BC texture decoded on the CPU (b->bc_vf): nz slices of wb x hb blocks (bsize bytes,
+// block rows `row` and slices `img` apart at src) into what the image holds - texels (bc_decode, rows of wb * 4) or
+// ASTC 4x4 blocks (bc1_to_astc / bc3_to_astc / bc5_unorm_to_astc_la).
+VkSpan vk_bc_decode_copy(const TexBackend *b, const uint8_t *src, uint64_t row, uint64_t img, uint32_t wb, uint32_t hb, uint32_t nz,
+                         uint32_t bsize) {
+    uint32_t bpp = 0;
+    uint8_t astc_mode = VK_BC_ASTC_NONE;
+    bc_target_ex(b->bc_vf, b->bc_astc_mode != VK_BC_ASTC_NONE, &bpp, &astc_mode);
+    uint64_t slice_in = (uint64_t)wb * hb * bsize, slice_out = bpp ? (uint64_t)wb * 4 * hb * 4 * bpp : (uint64_t)wb * hb * 16;
+    uint8_t *blocks = texture_scratch(slice_in * nz);
+    for (uint32_t z = 0; z < nz; z++)
+        for (uint32_t y = 0; y < hb; y++)
+            memcpy(blocks + z * slice_in + (uint64_t)y * wb * bsize, src + z * img + y * row, (uint64_t)wb * bsize);
+    VkSpan s = vk_transient(slice_out * nz, 16);
+    for (uint32_t z = 0; z < nz; z++) {
+        if (bpp) bc_decode(b->bc_vf, blocks + z * slice_in, wb, hb, bsize, (uint8_t *)s.ptr + z * slice_out, bpp);
+        else if (astc_mode == VK_BC_ASTC_LA)
+            bc5_unorm_to_astc_la(blocks + z * slice_in, (uint8_t *)s.ptr + z * slice_out, (uint64_t)wb * hb);
+        else if (b->bc_vf == VK_FORMAT_BC3_UNORM_BLOCK || b->bc_vf == VK_FORMAT_BC3_SRGB_BLOCK)
+            bc3_to_astc(blocks + z * slice_in, (uint8_t *)s.ptr + z * slice_out, (uint64_t)wb * hb);
+        else
+            bc1_to_astc(blocks + z * slice_in, (uint8_t *)s.ptr + z * slice_out, (uint64_t)wb * hb);
+    }
+    return s;
+}
 #endif
 
 // ================================================================== output resolution / per-frame clears
@@ -1753,6 +1781,17 @@ VkFormat vk_sampled_format(NvnTexture *t, const NvnTextureView *v, bool has_view
     VkFormat vf = resolve_tex_format(t, &bc_vf, &bc_am, NULL, true);
     VkImageAspectFlags asp = renderer_format_is_depth(t->format) ? aspect_of(t->format) : VK_IMAGE_ASPECT_COLOR_BIT;
     return view_format(vf, bc_vf, bc_am, asp, false, VK_FORMAT_UNDEFINED, t, v, has_view, false);
+}
+
+VkFormat vk_view_format(const NvnTexture *t, const TexBackend *b, const NvnTextureView *v) {
+#ifdef __ANDROID__
+    VkFormat bc_vf = b->bc_vf;
+    uint8_t bc_am = b->bc_astc_mode;
+#else
+    VkFormat bc_vf = VK_FORMAT_UNDEFINED;
+    uint8_t bc_am = 0;
+#endif
+    return view_format(b->format, bc_vf, bc_am, b->aspect, b->fixed_fmt, b->view_alt, t, v, v != NULL, false);
 }
 
 VkImageView vk_view(NvnTexture *t, const NvnTextureView *v, bool has_view, bool render, int want_textype) {

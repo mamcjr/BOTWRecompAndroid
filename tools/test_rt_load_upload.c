@@ -424,6 +424,16 @@ static VKAPI_ATTR void VKAPI_CALL n_sets(VkCommandBuffer c, VkPipelineBindPoint 
 static VKAPI_ATTR void VKAPI_CALL n_push(VkCommandBuffer c, VkPipelineLayout l, VkShaderStageFlags s, uint32_t o, uint32_t z, const void *v) { (void)c, (void)l, (void)s, (void)o, (void)z, (void)v; }
 static VKAPI_ATTR void VKAPI_CALL n_draw(VkCommandBuffer c, uint32_t v, uint32_t i, uint32_t fv, uint32_t fi) { (void)c, (void)v, (void)i, (void)fv, (void)fi; }
 static VKAPI_ATTR void VKAPI_CALL n_dispatch(VkCommandBuffer c, uint32_t x, uint32_t y, uint32_t z) { (void)c, (void)x, (void)y, (void)z; stat_dispatch++; }
+static int stat_dispatch_indirect;
+static VkBuffer last_di_buf;
+static VkDeviceSize last_di_off;
+static VKAPI_ATTR void VKAPI_CALL n_dispatch_indirect(VkCommandBuffer c, VkBuffer b, VkDeviceSize o) {
+    (void)c;
+    stat_dispatch++;
+    stat_dispatch_indirect++;
+    last_di_buf = b;
+    last_di_off = o;
+}
 static VKAPI_ATTR void VKAPI_CALL n_cat(VkCommandBuffer c, uint32_t na, const VkClearAttachment *ca, uint32_t nr, const VkClearRect *cr) { (void)c, (void)na, (void)ca, (void)nr, (void)cr; }
 static VKAPI_ATTR void VKAPI_CALL n_rqp(VkCommandBuffer c, VkQueryPool q, uint32_t f, uint32_t n) { (void)c, (void)q, (void)f, (void)n; }
 static VKAPI_ATTR void VKAPI_CALL n_ts2(VkCommandBuffer c, VkPipelineStageFlags2 s, VkQueryPool q, uint32_t n) { (void)c, (void)s, (void)q, (void)n; }
@@ -519,6 +529,7 @@ PFN_vkCmdBlitImage vkCmdBlitImage = n_blit; PFN_vkCmdResolveImage vkCmdResolveIm
 PFN_vkCmdBindPipeline vkCmdBindPipeline = n_pipe; PFN_vkCmdBindDescriptorSets vkCmdBindDescriptorSets = n_sets;
 PFN_vkCmdPushConstants vkCmdPushConstants = n_push; PFN_vkCmdDraw vkCmdDraw = n_draw;
 PFN_vkCmdDispatch vkCmdDispatch = n_dispatch;
+PFN_vkCmdDispatchIndirect vkCmdDispatchIndirect = n_dispatch_indirect;
 PFN_vkCmdClearAttachments vkCmdClearAttachments = n_cat; PFN_vkCmdResetQueryPool vkCmdResetQueryPool = n_rqp;
 PFN_vkCmdWriteTimestamp2 vkCmdWriteTimestamp2 = n_ts2; PFN_vkGetQueryPoolResults vkGetQueryPoolResults = n_gqp;
 PFN_vkGetPhysicalDeviceMemoryProperties vkGetPhysicalDeviceMemoryProperties = n_mp;
@@ -968,6 +979,27 @@ int main(void) {
                               stat_bar == bar_gf0 + 5 && !dchain_after;
     memset(st.sbuf, 0, sizeof st.sbuf);
 
+    // CMD_DISPATCH_INDIRECT: breaks dchain, barriers before indirect GPU dispatch, and falls back to CPU read when gcopy_mode=1.
+    dchain = true; dchain_after = true; dchain_cb = vk_cmd();
+    uint32_t *ind_counts = (uint32_t *)alloc_guest(64);
+    ind_counts[0] = 3; ind_counts[1] = 2; ind_counts[2] = 1;
+    uint64_t ind_addr = (uint64_t)(uintptr_t)ind_counts;
+    _Alignas(CmdRec) CmdRec di_cmds[3] = {
+        {.op = CMD_BIND_PROGRAM, .size = sizeof(CmdRec), .x = {(uint64_t)(uintptr_t)&prog_img}},
+        {.op = CMD_DISPATCH_INDIRECT, .size = sizeof(CmdRec), .x = {ind_addr}},
+        {.op = CMD_END, .size = sizeof(CmdRec)},
+    };
+    int di0 = stat_dispatch_indirect, bar_di0 = stat_bar, disp_di0 = stat_dispatch;
+    exec_list((uint64_t)(uintptr_t)di_cmds, 0);
+    bool ok_di_gpu = stat_dispatch_indirect == di0 + 1 && !dchain &&
+                     stat_bar >= bar_di0 + 1 && last_di_buf == gmem_buf &&
+                     last_di_off == (VkDeviceSize)(ind_addr - HEAP_BASE);
+    gcopy_mode = true;
+    int di_cpu0 = stat_dispatch_indirect;
+    exec_list((uint64_t)(uintptr_t)di_cmds, 0);
+    bool ok_di_cpu_fb = stat_dispatch_indirect == di_cpu0 && stat_dispatch > disp_di0 + 1;
+    gcopy_mode = false;
+
     e_plain->object = NULL; e_img->object = NULL; e_gstore->object = NULL;
     free(cp_plain); free(cp_img); free(cp_gstore);
     st.program = NULL;
@@ -980,9 +1012,10 @@ int main(void) {
     bool ok_reset = !dchain && !dchain_after && dchain_cb == VK_NULL_HANDLE && dchain_env == -1 &&
                     !gwin_mode && gfast_win.buffer == VK_NULL_HANDLE;
 
-    check("dchain integration: dispatch chaining, gcopy_mode, chain=0, plain 0-bar, gfast pre-flush, and reset",
+    check("dchain integration: dispatch chaining, gcopy_mode, chain=0, plain 0-bar, gfast pre-flush, indirect dispatch, and reset",
           ok_dchain_seq && ok_gcopy_chain && ok_dchain_after_only && ok_submit_flush &&
-          ok_chain_off && ok_plain_zero_bar && ok_gstore_fallback && ok_gfast_pre_flush && ok_reset);
+          ok_chain_off && ok_plain_zero_bar && ok_gstore_fallback && ok_gfast_pre_flush &&
+          ok_di_gpu && ok_di_cpu_fb && ok_reset);
     }
     {
         // 9. Integration: cbwin_bind, g_cbwin_cache, cbpatch dedupe, #453 snapshot=0 paths, isolated seqlock, and flushes.

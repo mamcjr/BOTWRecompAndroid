@@ -161,6 +161,8 @@ void renderer_get_scene_scale(float *sx, float *sy);
 void renderer_set_scene_scale(float sx, float sy);
 // View of t (optionally through an NVN texture view) for rendering or sampling.
 VkImageView vk_view(NvnTexture *t, const NvnTextureView *v, bool has_view, bool render, int want_textype);
+// The format vk_view gives a view of t (v: NULL without one) - render passes and pipelines must name the same one
+VkFormat vk_view_format(const NvnTexture *t, const TexBackend *b, const NvnTextureView *v);
 VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uint32_t lv0, uint32_t nlv, uint32_t ly0,
                           uint32_t nly, VkComponentMapping sw, VkImageAspectFlags aspect);
 VkImageView vk_dummy_view(int textype);
@@ -171,6 +173,9 @@ VkImageView vk_dummy_view(int textype);
 // views[i] when has_view[i]; outside any pass, before anything reads them; waits for the GPU).
 VkImageView vk_bc_shadow_view(NvnTexture *t, const NvnTextureView *v, VkFormat *fmt, uint32_t *w, uint32_t *h);
 void vk_bc_shadows_resolve(NvnTexture *const *targets, const NvnTextureView *views, const uint8_t *has_view, int ntargets);
+// Buffer -> texture copies into a BC texture decoded on the CPU (b->bc_vf): the blocks decoded into what the image holds
+VkSpan vk_bc_decode_copy(const TexBackend *b, const uint8_t *src, uint64_t row, uint64_t img, uint32_t wb, uint32_t hb, uint32_t nz,
+                         uint32_t bsize);
 #endif
 VkFormat vk_sampled_format(NvnTexture *t, const NvnTextureView *v, bool has_view);
 bool vk_format_filters_linear(VkFormat f);

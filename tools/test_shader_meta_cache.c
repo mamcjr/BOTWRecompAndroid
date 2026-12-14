@@ -152,6 +152,10 @@ int main(void) {
     assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_VERTEX, &vk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, h1a, h2a);
     vk_var = vkey; vk_var.soft_linear_rep_v = 1ull;
     assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_VERTEX, &vk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, h1a, h2a);
+    vk_var = vkey; vk_var.tex_uint = 1u;
+    assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_VERTEX, &vk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, h1a, h2a);
+    vk_var = vkey; vk_var.tex_sint = 1u;
+    assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_VERTEX, &vk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, h1a, h2a);
 
     for (unsigned bit = 0; bit <= 22; bit++)
         assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_VERTEX, &vkey, tf ^ (1u << bit), 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, h1a, h2a);
@@ -189,6 +193,10 @@ int main(void) {
     fk_var = fkey; fk_var.soft_linear_rep_u = 2ull;
     assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_FRAGMENT, &fk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, fh1, fh2);
     fk_var = fkey; fk_var.soft_linear_rep_v = 2ull;
+    assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_FRAGMENT, &fk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, fh1, fh2);
+    fk_var = fkey; fk_var.tex_uint = 2u;
+    assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_FRAGMENT, &fk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, fh1, fh2);
+    fk_var = fkey; fk_var.tex_sint = 2u;
     assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_FRAGMENT, &fk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, fh1, fh2);
 
     // w == 0 && i > 4 stop + BRX in dead padding past w == 0 ignored

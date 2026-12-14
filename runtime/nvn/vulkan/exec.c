@@ -28,6 +28,7 @@
 #include "../../hle.h"
 #include "../../kernel.h"
 #include "shaders.h"
+#include "copy_layout.h"
 #include "shader_meta_cache.h"
 #include "vk.h"
 #ifdef __ANDROID__
@@ -2923,7 +2924,7 @@ static void begin_pass(void) {
                                     t->width, t->height, t->format, st.rt.cview[i].format, b->format);
                 continue;
             }
-            vf = view_fmt && vk_format(t->format) == b->format ? vk_format(st.rt.cview[i].format) : b->format;
+            vf = vk_view_format(t, b, st.rt.has_cview[i] ? &st.rt.cview[i] : NULL);  // (the attachment view's)
             ew = level_extent(b->width, lv), eh = level_extent(b->height, lv);
         }
         ca[i].imageView = v;
@@ -3431,7 +3432,7 @@ static bool prewarm_enabled(void) {
     return e >= 0 ? e != 0 : __atomic_load_n(&g_settings.pipe_prewarm, __ATOMIC_RELAXED);
 }
 #endif
-typedef struct {
+typedef struct Prog {
     ShaderInfo *vi, *fi;
     uint64_t code[2], cmax[2];  // guest addresses retained for translation and diagnostics
     size_t const_bytes[2];
@@ -3457,6 +3458,8 @@ typedef struct {
     uint8_t evict;      // (prog_evict, vk_exec_reset) 1: to be freed, 2: kept - a pipeline of its still building
     uint32_t used_s;    // when a draw last used it (g_exec_s), and that submission (prog_evict)
     uint64_t used_seq;
+    struct Prog *ivar;       // (draw_) the variant for the integer texture slots ivar_mask last named
+    uint32_t ivar_mask[4];   // (vkey / fkey tex_uint, tex_sint)
 } Prog;
 
 static VkPipelineLayout make_layout(Prog *p, int nsets, VkShaderStageFlags s0, VkShaderStageFlags s1) {
@@ -3962,6 +3965,7 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
     for (int i = 0; i < 2; i++) { uint64_t a = np->stages[i].code_addr; for (int k = 0; k < 8; k++) { h ^= (a >> (k * 8)) & 0xFF; h *= 0x100000001B3ull; } }
     h = hash_words(h, vkey, sizeof *vkey);  // (8 bytes a step: the table is in memory only)
     for (int i = 0; i < 8; i++) { h ^= fkey->rt_kind[i]; h *= 0x100000001B3ull; }
+    if (fkey->tex_uint | fkey->tex_sint) h = hash_words(h ^ 0x17, &fkey->tex_uint, 8);  // (keys without them hash as before)
 #ifdef __ANDROID__
     if (fkey->no_ds_write) { h ^= 0xE1; h *= 0x100000001B3ull; }  // (keys without it hash as before)
 #endif
@@ -4496,6 +4500,10 @@ static void prog_evict(void) {
             if (p && p->evict) { if (marked < want) marked++; else p->evict = 0; }
         }
         if (!marked) continue;
+        for (size_t i = 0; i < prog_cache.capacity; i++) {
+            Prog *p = prog_cache.entries[i].object;
+            if (p && !p->evict && p->ivar && p->ivar->evict == 1) p->ivar = NULL;
+        }
         size_t np = pipe_cache.count;
         cache_drop(&pipe_cache, pipe_gone);
         fpipes += (int)(np - pipe_cache.count);
@@ -4837,6 +4845,48 @@ static NvnTexEntry *shader_texture_entry(int stage, ShaderTexture *st_) {
     uint32_t tic = h & 0xFFFFF;
     if (!h || !st.tpool || tic >= (uint32_t)st.tpool->count) return NULL;
     return &((NvnTexEntry *)st.tpool->entries)[tic];
+}
+
+// 2 unsigned, 1 signed integer, 0 other (matches textures.c vk_format_is_int())
+static int vk_format_int_kind(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8_UINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8B8_UINT: case VK_FORMAT_B8G8R8_UINT:
+    case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_B8G8R8A8_UINT: case VK_FORMAT_A8B8G8R8_UINT_PACK32:
+    case VK_FORMAT_A2R10G10B10_UINT_PACK32: case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+    case VK_FORMAT_R16_UINT: case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16B16_UINT: case VK_FORMAT_R16G16B16A16_UINT:
+    case VK_FORMAT_R32_UINT: case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32B32_UINT: case VK_FORMAT_R32G32B32A32_UINT:
+    case VK_FORMAT_S8_UINT:
+        return 2;
+    case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8B8_SINT: case VK_FORMAT_B8G8R8_SINT:
+    case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_B8G8R8A8_SINT: case VK_FORMAT_A8B8G8R8_SINT_PACK32:
+    case VK_FORMAT_A2R10G10B10_SINT_PACK32: case VK_FORMAT_A2B10G10R10_SINT_PACK32:
+    case VK_FORMAT_R16_SINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16B16_SINT: case VK_FORMAT_R16G16B16A16_SINT:
+    case VK_FORMAT_R32_SINT: case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32B32_SINT: case VK_FORMAT_R32G32B32A32_SINT:
+        return 1;
+    default: return 0;
+    }
+}
+
+// The texture slots of si bound to unsigned / signed integer formats (fast-skips float textures; realizes backend on
+// integer textures when needed so fixed_fmt / bc_vf clamping matches vk_view() on first draw): their GLSL sampler
+// types must say so (ShaderKey.tex_uint / tex_sint) - a float sampler over an integer view is undefined.
+static void tex_int_kinds(int stage, ShaderInfo *si, uint32_t *u, uint32_t *s) {
+    *u = *s = 0;
+    for (int i = 0; si && i < si->ntex && i < 32; i++) {
+        ShaderTexture *t = &si->tex[i];
+        if (t->shadow || t->is_image) continue;
+        NvnTexEntry *e = shader_texture_entry(stage, t);
+        if (!e || !e->tex) continue;
+        TexBackend *b = e->tex->backend;
+        uint32_t raw_fmt = (e->has_view && (e->view.setmask & 4)) ? e->view.format : e->tex->format;
+        bool may_int = rt_kind(raw_fmt) != 0 || raw_fmt == 0x31 || (b && vk_format_int_kind(b->format) != 0);
+        if (!may_int) continue;
+        if (!b) b = vk_tex(e->tex, false);
+        int k = b ? vk_format_int_kind(vk_view_format(e->tex, b, e->has_view ? &e->view : NULL))
+                  : (raw_fmt == 0x31 ? 2 : rt_kind(raw_fmt));
+        if (k == 2) *u |= 1u << i;
+        else if (k == 1) *s |= 1u << i;
+    }
 }
 
 // The 3D scene upscaled for this draw (scene_upscale): sampled instead of the scene texture, at its scale.
@@ -5514,6 +5564,10 @@ static void panefix_log(const char *why, const float *f) {
         (unsigned long long)g_cur_fs_hash, why, f[19], f[132], f[133], f[44], f[45], framepace_in_menu(), widescreen_in_menu());
 }
 
+// (an indirect dispatch: its driver cbuf gets the group counts on the GPU - not shared with other dispatches, and
+// where it went: dispatch_compute)
+static VkDescriptorBufferInfo *cs_drv_out;
+
 static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32_t gx, uint32_t gy, uint32_t gz) {
     static const uint8_t zeros[0x10000];
     if (k == 0) {
@@ -5537,6 +5591,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         }
         uint64_t size = si->cbuf_size[0] > sizeof drv ? sizeof drv : (si->cbuf_size[0] ? si->cbuf_size[0] : 256);
         if (size < 0x500 && stage == 5) size = 0x500;
+        if (stage == 5 && cs_drv_out) return *cs_drv_out = ubo_span(vk_transient_copy(drv, size, 256), size);
         return ubo_span(copy_dedupe(stage == 5 ? DEDUPE_DRV_C : stage == 1 ? DEDUPE_DRV_F : DEDUPE_DRV_V, drv, size, 256), size);
     }
     if (k == 1) {  // compiler constants stored after the shader code
@@ -6159,7 +6214,8 @@ static bool gmem_import(uint64_t size) {
                                            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &eb, .size = size,
                              .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT};
+                                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                                      VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT};  // (indirect dispatches)
     VkBuffer buf;
     if (vkCreateBuffer(g_vk.dev, &bi, NULL, &buf) != VK_SUCCESS) { vkFreeMemory(g_vk.dev, mem, NULL); return false; }
     vkBindBufferMemory(g_vk.dev, buf, mem, 0);
@@ -6265,7 +6321,7 @@ bool vk_heap_place(uint64_t size) {
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = memfd ? &ebi : NULL, .size = size,
                              .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};  // (ubo_direct)
+                                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT};  // (ubo_direct, indirect dispatches)
     VkPhysicalDeviceMemoryProperties mp;
     vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &mp);
     // The exported file's kind: opaque first, a dma-buf where the opaque one takes no host-visible coherent memory (the
@@ -8301,8 +8357,9 @@ static CsProg *compute_program_ex(NvnProgram *np, const ShaderKey *slk, bool war
     NvnShaderStage *ss = &np->stages[5];
     if (!ss->code_addr) return NULL;
     uint64_t key = ss->code_addr;
-    if (slk && slk->soft_linear) {
-        key = hash_words(key, &slk->soft_linear, 4 * sizeof(uint64_t));
+    if (slk && (slk->soft_linear || slk->tex_uint || slk->tex_sint)) {
+        if (slk->soft_linear) key = hash_words(key, &slk->soft_linear, 4 * sizeof(uint64_t));
+        if (slk->tex_uint || slk->tex_sint) key = hash_words(key ^ 0x17, &slk->tex_uint, 8);
         if (!key) key = 1;
     }
     pthread_mutex_lock(&compute_cache_lock);
@@ -8345,6 +8402,8 @@ static CsProg *compute_program_ex(NvnProgram *np, const ShaderKey *slk, bool war
         k.soft_linear_mip = slk->soft_linear_mip;
         k.soft_linear_rep_u = slk->soft_linear_rep_u;
         k.soft_linear_rep_v = slk->soft_linear_rep_v;
+        k.tex_uint = slk->tex_uint;
+        k.tex_sint = slk->tex_sint;
     }
 #ifdef __ANDROID__
     {   // Keep the cached binary lookup for graphics and Turnip; Qualcomm rejects it in large compute shaders.
@@ -8565,9 +8624,30 @@ static void warm_report(const char *where) {
 }
 #endif
 
-static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
+// indirect: the guest address of the group counts (nvnCommandBufferDispatchComputeIndirect; gx..gz unused). The GPU
+// reads them where the guest heap is its buffer - a dispatch before may have written them; otherwise (copy mode:
+// shader stores reach guest memory when their submission is done) the CPU reads them now.
+static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz, uint64_t indirect) {
     snap_reason = "compute"; snapshots_invalidate(NULL);
-    if (!st.program || !gx || !gy || !gz) return;
+    if (indirect) {
+#ifdef __ANDROID__
+        if (!gmem_buf && !gcopy_mode) gmem_info();  // (the heap import, made on first use)
+#else
+        if (!gmem_buf) gmem_info();
+#endif
+        bool gpu = gmem_buf && indirect >= HEAP_BASE && indirect + 12 <= HEAP_BASE + gmem_size && !(indirect & 3);
+#ifdef __ANDROID__
+        gpu &= !gcopy_mode;
+#endif
+        if (!gpu) {
+            if (indirect < HEAP_BASE || indirect + 12 > HEAP_BASE + kernel_heap_size() || indirect & 3) return;
+            const uint32_t *g = (const uint32_t *)(uintptr_t)indirect;
+            dispatch_compute(g[0], g[1], g[2], 0);
+            return;
+        }
+        gx = gy = gz = 0;
+    }
+    if (!st.program || (!indirect && (!gx || !gy || !gz))) return;
     {   extern uint64_t nvn_watch_texaddr(void);
         uint64_t wa = nvn_watch_texaddr();
         for (int i = 0; wa && i < 16; i++)
@@ -8583,10 +8663,15 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
         atomic_fetch_add_explicit(atomic_load(&cp->p.state) == 1 ? &cw_stat_hit : &cw_stat_late, 1, memory_order_relaxed);
     }
 #endif
+    ShaderKey ivk = {0};
+    if (cp && atomic_load(&cp->p.state) == 1 && cp->si->ntex) {  // (integer textures: their own variant)
+        tex_int_kinds(5, cp->si, &ivk.tex_uint, &ivk.tex_sint);
+        if (ivk.tex_uint | ivk.tex_sint) cp = compute_program(st.program, &ivk);
+    }
     if (cp && !atomic_load(&cp->p.state)) stat_skipped_building++;
     if (!cp || atomic_load(&cp->p.state) != 1) { stat_skipped++; return; }
     if (vk_any_format_no_linear()) {
-        ShaderKey ck = {0};
+        ShaderKey ck = ivk;
         stage_fill_soft_linear(5, cp->si, &ck);
         if (ck.soft_linear) {
             CsProg *sl = compute_program(st.program, &ck);
@@ -8628,7 +8713,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     vk_bc_shadows_resolve(NULL, NULL, NULL, 0);  // (BC textures drawn into: decoded before anything outside a pass reads them)
 #endif
     VkCommandBuffer cb = vk_cmd();
-    bool chained = dchain && cb == dchain_cb && dchain_ok();
+    bool chained = !indirect && dchain && cb == dchain_cb && dchain_ok();
     bool owe_after = chained && dchain_after;
     if (chained) stat_dchained++;
     else vk_full_barrier(cb);
@@ -8656,10 +8741,19 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     }
 #endif
     if (cp->si->uses_gmem_map && !cs_snapped && !gcopied) gfast_prepare(cb);
+    VkDescriptorBufferInfo drv = {0};
+    cs_drv_out = indirect ? &drv : NULL;
     VkDescriptorSet ds = stage_set(&cp->p, cp->p.set_layout[0], 0, 5, cp->si, NULL, NULL, gx, gy, gz, NULL, NULL, NULL);
+    cs_drv_out = NULL;
+    if (indirect && drv.buffer) {  // the group counts into the driver cbuf (0x200), as a direct dispatch has them
+        VkBufferCopy bc = {indirect - HEAP_BASE, drv.offset + 0x200, 12};
+        vkCmdCopyBuffer(cb, gmem_buf, drv.buffer, 1, &bc);
+        vk_full_barrier(cb);
+    }
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->p.layout, 0, 1, &ds, 0, NULL);
-    vkCmdDispatch(cb, gx, gy, gz);
+    if (indirect) vkCmdDispatchIndirect(cb, gmem_buf, indirect - HEAP_BASE);
+    else vkCmdDispatch(cb, gx, gy, gz);
 #ifdef __ANDROID__
     if (cs_snapped) {
         cs_snap_finish(cb, cp->si->uses_gmem_store);
@@ -8692,7 +8786,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     if (cp->si->uses_gmem_store) vc_mark_sbufs(5), note_gmem_store(5);
     stat_dispatches++;
 #ifdef __ANDROID__
-    dchain = !gfast_n && vk_cmd() == cb && dchain_ok();
+    dchain = !indirect && !gfast_n && vk_cmd() == cb && dchain_ok();
 #endif
     dchain_cb = cb;
 }
@@ -8897,6 +8991,24 @@ static void draw_(CmdRec *r, bool indexed) {
             int sl_state = sl ? atomic_load(&sl->state) : 2;
             if (sl_state == 0) { stat_skipped_building++; stat_skipped++; skip_note("shader"); return; }
             if (sl_state == 1) { vkey = vk2; fkey = fk2; pr = sl; }
+        }
+    }
+    if (pr && atomic_load(&pr->state) == 1 && (pr->vi->ntex || pr->fi->ntex)) {  // (integer textures: their own variant)
+        tex_int_kinds(0, pr->vi, &vkey.tex_uint, &vkey.tex_sint);
+        tex_int_kinds(1, pr->fi, &fkey.tex_uint, &fkey.tex_sint);
+        uint32_t m[4] = {vkey.tex_uint, vkey.tex_sint, fkey.tex_uint, fkey.tex_sint};
+        if (m[0] | m[1] | m[2] | m[3]) {  // (the variant memoized on the program: get_program's one-entry memo stays
+            Prog *base = pr;              // on the plain keys)
+            if (base->ivar && !memcmp(base->ivar_mask, m, sizeof m)) {
+                pr = prog_used(base->ivar);
+                if (pr && keep) wait_built_job(&pr->state, &pr->urgent, pr, pr->code[1]);
+            } else {
+                pr = get_program(st.program, &vkey, &fkey, keep && urgent_shaders_on());
+                if (pr && keep) wait_built_job(&pr->state, &pr->urgent, pr, pr->code[1]);
+                if (pr && atomic_load(&pr->state) == 1) base->ivar = pr, memcpy(base->ivar_mask, m, sizeof m);
+            }
+            if (pr && !atomic_load(&pr->state)) stat_skipped_building++;
+            if (!pr || atomic_load(&pr->state) != 1) { stat_skipped++; skip_note("shader"); return; }
         }
     }
     {   // fragment-shader hash: interior backdrop detection (widescreen), skip lists, item twinkle (renderer.m)
@@ -10111,21 +10223,30 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);
     uint64_t out_row = (uint64_t)wb * out_bpb;
-    VkSpan s = vk_transient(out_row * hb * nz, 16);
-    for (uint32_t z = 0; z < nz; z++)
-        for (uint32_t y = 0; y < hb; y++) {
-            const uint8_t *sr = (const uint8_t *)(uintptr_t)(src + (uint64_t)z * img + (uint64_t)y * row);
-            uint8_t *dr = (uint8_t *)s.ptr + ((uint64_t)z * hb + y) * out_row;
-            if (out_bpb == fi->bpb) memcpy(dr, sr, out_row);
-            else if (depth16_expand) {
-                for (uint32_t x = 0; x < wb; x++) {
-                    uint16_t value;
-                    memcpy(&value, sr + x * 2, sizeof value);
-                    uint32_t wide = vk_depth16_out(value, b->format);
-                    memcpy(dr + x * 4, &wide, sizeof wide);
-                }
-            } else for (uint32_t x = 0; x < wb; x++) { memcpy(dr + x * 4, sr + x * 3, 3); dr[x * 4 + 3] = 255; }
-        }
+    VkSpan s;
+#ifdef __ANDROID__
+    // (no BC on this GPU: the image holds decoded texels or ASTC blocks - copied as they are, the image's own format
+    // would read past the blocks)
+    if (b->bc_vf) s = vk_bc_decode_copy(b, (const uint8_t *)(uintptr_t)src, row, img, wb, hb, nz, fi->bpb);
+    else
+#endif
+    {
+        s = vk_transient(out_row * hb * nz, 16);
+        for (uint32_t z = 0; z < nz; z++)
+            for (uint32_t y = 0; y < hb; y++) {
+                const uint8_t *sr = (const uint8_t *)(uintptr_t)(src + (uint64_t)z * img + (uint64_t)y * row);
+                uint8_t *dr = (uint8_t *)s.ptr + ((uint64_t)z * hb + y) * out_row;
+                if (out_bpb == fi->bpb) memcpy(dr, sr, out_row);
+                else if (depth16_expand) {
+                    for (uint32_t x = 0; x < wb; x++) {
+                        uint16_t value;
+                        memcpy(&value, sr + x * 2, sizeof value);
+                        uint32_t wide = vk_depth16_out(value, b->format);
+                        memcpy(dr + x * 4, &wide, sizeof wide);
+                    }
+                } else for (uint32_t x = 0; x < wb; x++) { memcpy(dr + x * 4, sr + x * 3, 3); dr[x * 4 + 3] = 255; }
+            }
+    }
     VkBufferImageCopy c = {.bufferOffset = s.off, .bufferRowLength = wb * fi->bw, .bufferImageHeight = hb * fi->bh,
                            .imageSubresource = {b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : b->aspect,
                                                 (uint32_t)level, array ? (uint32_t)rg[2] : 0, array ? nz : 1},
@@ -10153,6 +10274,15 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst) {
     copy_region_dims(t, src, &fi, rg, &level, &row, &img);
     if (!fi || !fi->bpb || fi->bpb == 3 || row % fi->bpb) return;
     TexBackend *b = vk_tex(t, false);
+#ifdef __ANDROID__
+    if (b->bc_vf || b->astc_bw) {  // decoded on the CPU: texels, not the guest's blocks (no encoder back)
+        static int nlog;           // (the first 5, then every 256th: the guest's buffer keeps what it had)
+        if (nlog++ < 5 || nlog % 256 == 0)
+            LOG("[vk] (%d so far) texture -> buffer copy from a CPU-decoded compressed texture skipped (%ux%u f%#x)\n",
+                nlog, t->width, t->height, t->format);
+        return;
+    }
+#endif
     bool depth16_pack = vk_depth16_wide(t->format, b->format);
     float tsx, tsy;
     renderer_texture_scale(t, &tsx, &tsy);
@@ -10175,11 +10305,12 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst) {
     }
     bool array = b->layers > 1 && b->depth == 1;
     uint32_t nz = (uint32_t)rg[5];
-    uint64_t total = img * nz;
-    uint64_t readback_size = depth16_pack ? total * 2 : total;
+    uint32_t wb = ((uint32_t)rg[3] + fi->bw - 1) / fi->bw, hb = ((uint32_t)rg[4] + fi->bh - 1) / fi->bh;
+    ReadbackLayout rl = readback_layout((uint64_t)wb * (depth16_pack ? 4u : fi->bpb), hb, nz, row, img);
+    uint64_t readback_size = rl.size, total = readback_size;
     VkSpan out = vk_readback(readback_size);
-    VkBufferImageCopy c = {.bufferOffset = out.off, .bufferRowLength = (uint32_t)(row / fi->bpb) * fi->bw,
-                           .bufferImageHeight = (uint32_t)(img / row) * fi->bh,
+    VkBufferImageCopy c = {.bufferOffset = out.off, .bufferRowLength = wb * fi->bw,
+                           .bufferImageHeight = hb * fi->bh,
                            .imageSubresource = {b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : b->aspect,
                                                 (uint32_t)level, array ? (uint32_t)rg[2] : 0, array ? nz : 1},
                            .imageOffset = {rg[0], rg[1], array ? 0 : rg[2]},
@@ -10194,11 +10325,11 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst) {
             for (uint32_t y = 0; y < (uint32_t)rg[4]; y++)
                 for (uint32_t x = 0; x < (uint32_t)rg[3]; x++) {
                     uint32_t wide;
-                    memcpy(&wide, (const uint8_t *)out.ptr + (uint64_t)z * img * 2 + (uint64_t)y * row * 2 + x * 4, sizeof wide);
+                    memcpy(&wide, (const uint8_t *)out.ptr + (uint64_t)z * rl.slice + (uint64_t)y * rl.row + (uint64_t)x * 4, sizeof wide);
                     uint16_t value = vk_depth16_in(wide, b->format);
-                    memcpy((uint8_t *)(uintptr_t)dst + (uint64_t)z * img + (uint64_t)y * row + x * 2, &value, sizeof value);
+                    memcpy((uint8_t *)(uintptr_t)dst + (uint64_t)z * img + (uint64_t)y * row + (uint64_t)x * 2, &value, sizeof value);
                 }
-    } else memcpy((void *)(uintptr_t)dst, out.ptr, total);
+    } else readback_to_guest((uint8_t *)(uintptr_t)dst, out.ptr, rl, (uint64_t)wb * fi->bpb, hb, nz, row, img);
     {   static int nlog;
         if (getenv("LARECOMP_LOG_READBACK") && nlog++ < 20) {
             uint64_t nz = 0;
@@ -10249,6 +10380,13 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
     uint32_t sly = src->has_view && (src->view.setmask & 2) ? src->view.min_layer : 0;
     uint32_t dly = dst->has_view && (dst->view.setmask & 2) ? dst->view.min_layer : 0;
     if (slv >= s->levels || dlv >= d->levels || sly >= s->layers || dly >= d->layers) return;
+    // the region's z / depth: slices of a 3D image, layers of an array (copy_slice)
+    bool s3 = s->base_type == VK_IMAGE_VIEW_TYPE_3D, d3 = d->base_type == VK_IMAGE_VIEW_TYPE_3D;
+    int32_t snz = sr[5] ? sr[5] : dr[5], dnz = dr[5] ? dr[5] : sr[5];
+    uint32_t ns = copy_slice_count(sr[2], snz, s3 ? level_extent(s->depth, slv) : s->layers - sly);
+    uint32_t nd = copy_slice_count(dr[2], dnz, d3 ? level_extent(d->depth, dlv) : d->layers - dly);
+    uint32_t nz = ns < nd ? ns : nd;
+    if (!nz) return;
     {   // whole-image regions are the level's extent, and every region stays inside its level: scaled allocations
         // (internal resolution below 1x) round guest regions past the edge, and out-of-bounds copies / blits are
         // undefined in Vulkan (garbage that changed every frame on NVIDIA: flicker in the depth pyramid's users)
@@ -10288,7 +10426,7 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
             dt->height, dt->format, dlv, dr[0], dr[1], dr[3], dr[4], d->width, d->height, sx0, sy0, sw, sh, dx0, dy0, dw, dh,
             (unsigned long long)flags);
     if (copy_opt() && sx0 == 0 && sy0 == 0 && dx0 == 0 && dy0 == 0 && sw == (int)s->width && sh == (int)s->height && dw == (int)d->width &&
-        dh == (int)d->height && slv == 0 && dlv == 0 && sly == 0 && dly == 0 && alias_make(st_, dt, s, d)) {
+        dh == (int)d->height && slv == 0 && dlv == 0 && sly == 0 && dly == 0 && !sr[2] && !dr[2] && nz == 1 && alias_make(st_, dt, s, d)) {
         if (ct_on()) LOG("[ct] alias made %p -> %p\n", (void *)st_, (void *)dt);
         return;
     }
@@ -10298,9 +10436,12 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
     vk_full_barrier(cb);
     VkImageAspectFlags sa = s->aspect, da = d->aspect;
     if (s->samples > 1 && d->samples == 1 && sw == dw && sh == dh && s->format == d->format && !(sa & VK_IMAGE_ASPECT_DEPTH_BIT)) {
-        VkImageResolve rv = {.srcSubresource = {sa, slv, sly, 1}, .srcOffset = {sx0, sy0, 0}, .dstSubresource = {da, dlv, dly, 1},
-                             .dstOffset = {dx0, dy0, 0}, .extent = {(uint32_t)sw, (uint32_t)sh, 1}};
-        vkCmdResolveImage(cb, s->image, VK_IMAGE_LAYOUT_GENERAL, d->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rv);
+        for (uint32_t i = 0; i < nz; i++) {
+            CopySlice a = copy_slice(s3, sly, sr[2], i), b = copy_slice(d3, dly, dr[2], i);
+            VkImageResolve rv = {.srcSubresource = {sa, slv, a.layer, 1}, .srcOffset = {sx0, sy0, a.z}, .dstSubresource = {da, dlv, b.layer, 1},
+                                 .dstOffset = {dx0, dy0, b.z}, .extent = {(uint32_t)sw, (uint32_t)sh, 1}};
+            vkCmdResolveImage(cb, s->image, VK_IMAGE_LAYOUT_GENERAL, d->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rv);
+        }
         return;
     }
     if (s->samples != d->samples) return;
@@ -10309,22 +10450,28 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
         && s->bc_astc_mode == d->bc_astc_mode
 #endif
     ) {
-        VkImageCopy c = {.srcSubresource = {sa, slv, sly, 1}, .srcOffset = {sx0, sy0, 0}, .dstSubresource = {da, dlv, dly, 1},
-                         .dstOffset = {dx0, dy0, 0}, .extent = {(uint32_t)sw, (uint32_t)sh, 1}};
-        vkCmdCopyImage(cb, s->image, VK_IMAGE_LAYOUT_GENERAL, d->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+        for (uint32_t i = 0; i < nz; i++) {
+            CopySlice a = copy_slice(s3, sly, sr[2], i), b = copy_slice(d3, dly, dr[2], i);
+            VkImageCopy c = {.srcSubresource = {sa, slv, a.layer, 1}, .srcOffset = {sx0, sy0, a.z}, .dstSubresource = {da, dlv, b.layer, 1},
+                             .dstOffset = {dx0, dy0, b.z}, .extent = {(uint32_t)sw, (uint32_t)sh, 1}};
+            vkCmdCopyImage(cb, s->image, VK_IMAGE_LAYOUT_GENERAL, d->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+        }
         return;
     }
     // scaled / converting copy: the game builds its depth pyramid this way (nearest), colour copies filter if asked
     bool depth = (sa | da) & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
     if (depth && s->format != d->format) return;
-    VkImageBlit bl = {.srcSubresource = {depth ? (sa & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : sa) : sa, slv, sly, 1},
-                      .srcOffsets = {{sx0, sy0, 0}, {sx0 + sw, sy0 + sh, 1}},
-                      .dstSubresource = {depth ? (da & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : da) : da, dlv, dly, 1},
-                      .dstOffsets = {{dx0, dy0, 0}, {dx0 + dw, dy0 + dh, 1}}};
     bool linear = (flags & 1) && !depth && !rt_kind(st_->format) && vk_format_filters_linear(s->format);
     dl_note("  blit %p lv%u/%u %ux%u (%d,%d %dx%d) -> %p lv%u/%u %ux%u (%d,%d %dx%d) %s", (void *)s->image, slv, s->levels, s->width,
             s->height, sx0, sy0, sw, sh, (void *)d->image, dlv, d->levels, d->width, d->height, dx0, dy0, dw, dh, linear ? "linear" : "nearest");
-    vkCmdBlitImage(cb, s->image, VK_IMAGE_LAYOUT_GENERAL, d->image, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+    for (uint32_t i = 0; i < nz; i++) {
+        CopySlice a = copy_slice(s3, sly, sr[2], i), b = copy_slice(d3, dly, dr[2], i);
+        VkImageBlit bl = {.srcSubresource = {depth ? (sa & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : sa) : sa, slv, a.layer, 1},
+                          .srcOffsets = {{sx0, sy0, a.z}, {sx0 + sw, sy0 + sh, a.z + 1}},
+                          .dstSubresource = {depth ? (da & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : da) : da, dlv, b.layer, 1},
+                          .dstOffsets = {{dx0, dy0, b.z}, {dx0 + dw, dy0 + dh, b.z + 1}}};
+        vkCmdBlitImage(cb, s->image, VK_IMAGE_LAYOUT_GENERAL, d->image, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+    }
 }
 
 // ================================================================== present helpers (device.c)
@@ -11109,7 +11256,8 @@ static void exec_list(uint64_t handle, int depth) {
                 clear(-1, 0, NULL, 0, r->x[0] != 0, r->f[0], has_stencil && r->x[2] != 0, (uint32_t)r->x[1], (uint32_t)r->x[2]);
             }
             break;
-        case CMD_DISPATCH: dispatch_compute((uint32_t)r->x[0], (uint32_t)r->x[1], (uint32_t)r->x[2]); break;
+        case CMD_DISPATCH: dispatch_compute((uint32_t)r->x[0], (uint32_t)r->x[1], (uint32_t)r->x[2], 0); break;
+        case CMD_DISPATCH_INDIRECT: dispatch_compute(0, 0, 0, r->x[0]); break;
         case CMD_DRAW_ARRAYS: frame_draws++; draw(r, false); split_long_pass(); break;
         case CMD_DRAW_ELEMENTS: frame_draws++; draw(r, true); split_long_pass(); break;
         case CMD_UPDATE_UNIFORM_BUFFER: {
