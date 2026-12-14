@@ -13,7 +13,7 @@
 #include "nvn/vulkan/warm_cache_fastpath.h"
 
 int main(void) {
-    // Default gating: strictly proprietary ARM Mali r49+; excluded elsewhere until verified.
+    // Default gating: proprietary ARM Mali r49+ and RADV; excluded elsewhere until verified.
     assert(vk_pipe_cache_ctrl_driver_default(VK_DRIVER_ID_ARM_PROPRIETARY, "v1.r49p1-03bet0") == true);
     assert(vk_pipe_cache_ctrl_driver_default(VK_DRIVER_ID_ARM_PROPRIETARY, "v1.r52p0-01eac0") == true);
     assert(vk_pipe_cache_ctrl_driver_default(VK_DRIVER_ID_ARM_PROPRIETARY, "v1.r48p1-01eac0") == false);
@@ -22,7 +22,8 @@ int main(void) {
     assert(vk_pipe_cache_ctrl_driver_default(VK_DRIVER_ID_QUALCOMM_PROPRIETARY, "v1.r50p0") == false);
     assert(vk_pipe_cache_ctrl_driver_default(VK_DRIVER_ID_MESA_PANVK, "Mesa 25.0") == false);
     assert(vk_pipe_cache_ctrl_driver_default(VK_DRIVER_ID_SAMSUNG_PROPRIETARY, "Xclipse 940") == false);
-    assert(vk_pipe_cache_ctrl_driver_default(VK_DRIVER_ID_MESA_RADV, "RADV") == false);
+    assert(vk_pipe_cache_ctrl_driver_default(VK_DRIVER_ID_MESA_RADV, "RADV") == true);
+    assert(vk_pipe_cache_ctrl_driver_default(VK_DRIVER_ID_MESA_RADV, NULL) == true);
     assert(vk_pipe_cache_ctrl_driver_default(0, "v1.r50p0") == false);
     assert(vk_pipe_cache_ctrl_driver_default(VK_DRIVER_ID_ARM_PROPRIETARY, "") == false);
     assert(vk_pipe_cache_ctrl_driver_default(VK_DRIVER_ID_ARM_PROPRIETARY, "v1.r49x1") == false);
