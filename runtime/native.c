@@ -14,11 +14,9 @@
 // g_native_tab (native_gate.S). Everything the runtime does with a Cpu (kernel.c, services, NVN) is unchanged.
 #if defined(__aarch64__) && defined(__ANDROID__)
 #include <errno.h>
-#include <sched.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <time.h>
 
 #include <pthread.h>
 
@@ -316,78 +314,11 @@ static int fix_cam_pitch_item(Cpu *c) { return cam_pitch_scale(c, 0x2c0); }
 static int fix_cam_reverse_x(Cpu *c) { rt_cam_reverse(0, c->x[0] & 1); return c->x[0] & 1 ? 3 : 1; }
 static int fix_cam_reverse_y(Cpu *c) { rt_cam_reverse(1, c->x[0] & 1); return c->x[0] & 1 ? 3 : 1; }
 
-// The game's job queue (1.9.0 main+0xef62dc, 1.8.2 +0xde2c8c; x21 the queue): a thread takes a batch of items under the
-// queue's spin lock (+0x1c). While the queue's flag (+0x98) is set and its cursor (+0x94) is at 0 or below, the first
-// item is for the thread of core 0: the others (cores 1 and 2, the game's two workers) release the lock and take it
-// again, at full speed, until that thread has taken it. On the Switch that poll costs nothing. Here the two workers'
-// lock passes take the lock's cache line from the main thread, whose item it is (cherry-native measured 30-210 ms CPU
-// frames every 1-10 s in Zora's Domain on a Mac, with the three threads in this loop: README.md of
-// dm/games/01007EF00011E000, dm/tools/patch_nso.py "Spin waits"; GPL-3, the finding only). At the loop's back-edge
-// (`cbz w14, <the lock pass>`, w14 = 0: the pass took nothing), the worker now waits for the loop's own exit condition
-// (the flag clear or the cursor past 0) with plain loads, the lock left alone, then makes its pass under the lock as
-// before: only timing changes. The first 2 ms it polls (the yield hint), then sched_yield, past 8 ms short sleeps.
-// LARECOMP_JOBQ_WAIT=0: not installed (the game's loop as it is); 2: installed, only counting the empty passes and how
-// long the workers sat in the loop (the "[jobq]" log line, every 10 s, also in mode 1); 3: as 1, the core's turn kept.
-// POCO F7 Ultra, Native, built-in benchmark in Zora's Domain at 30 fps, 2 x 45 s, 2 launches each (13/12): without it
-// 1% low 18.0-21.8 fps, 13-26 frames over 40 ms and 2-9 over 50 ms a window, longest 62-70 ms; with it 1% low 29.0-29.2,
-// 0-1 over 40 ms, none over 50, longest 41 ms. The waits are short (50-165 a 10 s, longest 0.2-4 ms, none over 8 ms):
-// what cost the frames was the workers' lock traffic, and mode 2 (no wait, only the trip through the gate between the
-// passes) already removes most of it (1% low 29.4-29.7). The overlay's 1% Low, free run with the camera turning: median
-// 16.8 -> 20.1 fps. 1.8.2: the same function (same words around the site), not measured.
-void kernel_blocking_begin(void), kernel_blocking_end(void);  // kernel.c
-bool kernel_turns_past_core0(void);
-static int jobq_mode(void) {
-    static int m = -1;
-    if (m < 0) m = getenv("LARECOMP_JOBQ_WAIT") ? atoi(getenv("LARECOMP_JOBQ_WAIT")) : 1;
-    return m;
-}
-static struct { uint64_t start, passes, waits, total_ns, longest_ns, over8, over30; } jobq_stat;  // (relaxed atomics)
-static __thread uint64_t jobq_since;  // (this thread's first empty pass of the loop it is in; 0: none)
-static int fix_jobq_wait(Cpu *c) {
-    uint64_t now = plat_now_ns();
-    if ((uint32_t)c->x[14]) {  // the pass took its items: on out of the loop
-        if (jobq_since) {
-            uint64_t d = now - jobq_since, l = __atomic_load_n(&jobq_stat.longest_ns, __ATOMIC_RELAXED);
-            jobq_since = 0;
-            __atomic_add_fetch(&jobq_stat.waits, 1, __ATOMIC_RELAXED);
-            __atomic_add_fetch(&jobq_stat.total_ns, d, __ATOMIC_RELAXED);
-            if (d > 8000000) __atomic_add_fetch(&jobq_stat.over8, 1, __ATOMIC_RELAXED);
-            if (d > 30000000) __atomic_add_fetch(&jobq_stat.over30, 1, __ATOMIC_RELAXED);
-            while (d > l && !__atomic_compare_exchange_n(&jobq_stat.longest_ns, &l, d, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
-        }
-        uint64_t s = __atomic_load_n(&jobq_stat.start, __ATOMIC_RELAXED);
-        if (!s) __atomic_compare_exchange_n(&jobq_stat.start, &s, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
-        else if (now - s >= 10000000000ull && __atomic_compare_exchange_n(&jobq_stat.start, &s, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-            uint64_t w = __atomic_exchange_n(&jobq_stat.waits, 0, __ATOMIC_RELAXED), p = __atomic_exchange_n(&jobq_stat.passes, 0, __ATOMIC_RELAXED);
-            uint64_t t = __atomic_exchange_n(&jobq_stat.total_ns, 0, __ATOMIC_RELAXED), lo = __atomic_exchange_n(&jobq_stat.longest_ns, 0, __ATOMIC_RELAXED);
-            uint64_t o8 = __atomic_exchange_n(&jobq_stat.over8, 0, __ATOMIC_RELAXED), o30 = __atomic_exchange_n(&jobq_stat.over30, 0, __ATOMIC_RELAXED);
-            LOG("[jobq] last %.0f s (%s): %llu waits for core 0's item, %llu empty passes, %.1f ms in all, longest %.2f ms, "
-                "%llu over 8 ms, %llu over 30 ms\n", (now - s) / 1e9, jobq_mode() == 2 ? "the game's loop, counted" : "waiting without the lock",
-                (unsigned long long)w, (unsigned long long)p, t / 1e6, lo / 1e6, (unsigned long long)o8, (unsigned long long)o30);
-        }
-        return 3;
-    }
-    if (!jobq_since) jobq_since = now;
-    __atomic_add_fetch(&jobq_stat.passes, 1, __ATOMIC_RELAXED);
-    if (jobq_mode() != 2) {
-        const volatile uint8_t *flag = (const volatile uint8_t *)(uintptr_t)(c->x[21] + 0x98);
-        const volatile int32_t *cursor = (const volatile int32_t *)(uintptr_t)(c->x[21] + 0x94);
-        uint64_t t0 = now;
-        bool released = false;
-        for (unsigned i = 1; *flag && *cursor <= 0 && !g_rt_unwind; i++) {
-            if (i & 63) { __asm__ volatile("yield"); continue; }
-            uint64_t d = plat_now_ns() - t0;
-            if (d < 2000000) continue;
-            // (Switch-style core turns: past the poll, the worker's core goes to its other threads meanwhile, as the
-            // Switch's scheduler would give it to a thread of higher priority; its turn comes back before the lock pass)
-            if (!released && jobq_mode() != 3 && kernel_turns_past_core0()) kernel_blocking_begin(), released = true;
-            if (d < 8000000) sched_yield();
-            else { struct timespec ts = {0, 50000}; nanosleep(&ts, NULL); }
-        }
-        if (released) kernel_blocking_end();
-    }
-    return 1;  // the lock pass again (the alt address)
-}
+// The game's job queue: its two workers wait for the main thread's item without the lock (hle/jobq.c, where the
+// measurements are). At the loop's back-edge `cbz w14, <the lock pass>` (the alt address).
+int rt_jobq_mode(void);
+void rt_jobq_pass(Cpu *c);
+static int fix_jobq_wait(Cpu *c) { rt_jobq_pass(c); return (uint32_t)c->x[14] ? 3 : 1; }
 // #333: observe the task's registered queue node before setup consumes it and before
 // cancellation removes it. Opt-in only; replay the original instructions unchanged.
 typedef struct { uint64_t before, after, thread, when; unsigned phase; int core; } Task160Event;
@@ -848,7 +779,7 @@ static void prepare_module(Module *m) {
         if ((fixes[f].fn == trace_virtual160_create || fixes[f].fn == trace_virtual160_start ||
              fixes[f].fn == trace_virtual160_drop || fixes[f].fn == trace_virtual160_update) &&
             !ENV("LARECOMP_TRACE_VIRTUAL160")) continue;
-        if (fixes[f].fn == fix_jobq_wait && !jobq_mode()) continue;
+        if (fixes[f].fn == fix_jobq_wait && !rt_jobq_mode()) continue;
         uint64_t site = MAIN_BASE + (fixes[f].addr - 0x7000000000ull);
         uint64_t alt = fixes[f].alt ? MAIN_BASE + (fixes[f].alt - 0x7000000000ull) : 0;
         uint32_t *w = (uint32_t *)(uintptr_t)site;

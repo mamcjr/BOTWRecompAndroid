@@ -379,6 +379,21 @@ PATCHES_182[0x7001209804] = _yaz0_stream
 PATCHES_182[0x7001209978] = _yaz0_stream_ret
 
 
+# The game's job queue: at the back-edge of its lock loop (`cbz w14, <the lock pass>`), the two workers wait for the
+# main thread's item without the lock (runtime/hle/jobq.c rt_jobq_pass; runtime/native.c has the same sites)
+def _jobq_wait(gen, a):
+    w = _w(gen, a)
+    assert w == 0x34fffb6e, hex(w)  # cbz w14, -0x94
+    off = (w >> 5) & 0x7ffff
+    to = a + ((off - (1 << 19) if off & (1 << 18) else off) << 2)
+    return (f'{{ extern void rt_jobq_pass(Cpu *); rt_jobq_pass(c); if ((uint32_t)c->x[14] == 0) goto L_{to:x}; }}'
+            f'  /* {a:#x}: cbz w14 (job queue: the workers wait without the lock; tools/patches.py) */')
+
+
+PATCHES_190[0x7000ef63e8] = _jobq_wait
+PATCHES_182[0x7000de2d98] = _jobq_wait
+
+
 def patches_for(build_id):
     """The patches for a module, by its build id (sdk and anything unknown: none)."""
     return {BUILD_1_0_0: PATCHES, BUILD_1_6_0: PATCHES_160, BUILD_1_8_2: PATCHES_182, BUILD_1_9_0: PATCHES_190}.get(build_id[:32], {})
