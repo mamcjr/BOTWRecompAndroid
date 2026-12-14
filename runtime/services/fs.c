@@ -15,6 +15,7 @@
 #include "../ipc.h"
 #include "../paths.h"
 #include "../romfs_build.h"
+#include "../botw_formats.h"
 #include "../coop_overlay.h"
 #include "../coop_session.h"
 #include "../platform.h"
@@ -472,6 +473,113 @@ static void add_new_files(int fd, const uint64_t *h, const uint8_t *dmeta, uint6
 static ssize_t romfs_read(int fd, uint8_t *dst, uint64_t size, uint64_t off);
 #include "audio_groups.inc"
 
+// (#725) Folder mods (mods/<name>/romfs) replace files with bigger ones (Zelda's Ballad: 1045 files, armor packs 2-20x the
+// game's) while the game's ResourceSizeTable still lists the old sizes: the game can't load such a resource (it waits or
+// crashes - runtime/bnp.c does the same for .bnp mods). The table that is served - the game's, a BCML merge's, the co-op
+// overlay's, or one a mod ships - gets its too-small entries raised, in a copy served in its place (as the plain file the
+// co-op overlay uses too: yaz0_read wraps it). A mod's own table wins: only entries still too small for the mod's files
+// are raised, none lowered or taken out. Files of the BCML merge (mods/.bnp-*) were sized by it and are left out.
+#define RSTB_PATH "System/Resource/ResourceSizeTable.product.srsizetable"
+#define FOLDER_RSTB "mods/.folder-rstb/ResourceSizeTable.product.rsizetable"
+static bool folder_rstb_on;
+
+static uint64_t yaz0_decomp_size(const uint8_t *h, size_t n, uint64_t file_size) {  // (Yaz0 header: size at 4, big endian)
+    if (n >= 16 && !memcmp(h, "Yaz0", 4)) return ((uint64_t)h[4] << 24) | ((uint64_t)h[5] << 16) | ((uint64_t)h[6] << 8) | h[7];
+    return file_size;
+}
+
+static void folder_rstb_prepare(int fd, const uint8_t *fmeta) {
+    folder_rstb_on = false;
+    if (R->dlc) return;
+    remove(FOLDER_RSTB);  // (made again below when still needed: a mod taken out leaves no old table behind)
+    typedef struct { int i; uint64_t now, was; } Grown;
+    Grown *g = NULL;
+    int ng = 0, cap = 0, rstb_i = -1;
+    for (int i = 0; i < rom_nfiles; i++) {  // (headers only: nothing is decompressed)
+        char host[1200];
+        if (!strcmp(rom_files[i].path, RSTB_PATH)) rstb_i = i;
+        if (!(!R->dlc && mods_override(rom_files[i].path, host, sizeof host)) && !mods_romfs_override(rom_files[i].path, host, sizeof host)) continue;
+        struct stat sb;
+        uint64_t was_raw;
+        memcpy(&was_raw, fmeta + rom_files[i].meta + 0x10, 8);
+        if (strstr(host, "/.bnp-") || stat(host, &sb) || (uint64_t)sb.st_size <= was_raw) continue;
+        uint8_t hd[16] = {0}, gd[16] = {0};
+        FILE *f = fopen(host, "rb");
+        size_t hn = f ? fread(hd, 1, sizeof hd, f) : 0;
+        if (f) fclose(f);
+        size_t gn = was_raw >= sizeof gd && img_pread(fd, gd, sizeof gd, rom_files[i].off) == (ssize_t)sizeof gd ? sizeof gd : 0;
+        uint64_t now = yaz0_decomp_size(hd, hn, (uint64_t)sb.st_size), was = yaz0_decomp_size(gd, gn, was_raw);
+        if (now <= was) continue;
+        if (ng == cap) { cap = cap ? cap * 2 : 256; g = realloc(g, sizeof *g * (size_t)cap); }
+        g[ng++] = (Grown){i, now, was};
+    }
+    if (!ng || rstb_i < 0) { free(g); return; }
+    // the table that is served now (same order as the scan below: a file, else the plain one the co-op overlay writes)
+    uint8_t *src = NULL, *dec = NULL;
+    size_t sn = 0, dn = 0;
+    char host[1200];
+    bool found = (mods_override(RSTB_PATH, host, sizeof host) || mods_romfs_override(RSTB_PATH, host, sizeof host));
+    if (!found) {
+        static const char plain[] = "System/Resource/ResourceSizeTable.product.rsizetable";
+        found = mods_override(plain, host, sizeof host) || mods_romfs_override(plain, host, sizeof host);
+    }
+    if (found) {
+        FILE *f = fopen(host, "rb");
+        long len = f && !fseek(f, 0, SEEK_END) ? ftell(f) : -1;
+        if (len > 0 && !fseek(f, 0, SEEK_SET) && (src = malloc((size_t)len)) && fread(src, 1, (size_t)len, f) == (size_t)len) sn = (size_t)len;
+        else free(src), src = NULL;
+        if (f) fclose(f);
+    } else if ((src = malloc(rom_files[rstb_i].size ? rom_files[rstb_i].size : 1)) &&
+               img_pread(fd, src, rom_files[rstb_i].size, rom_files[rstb_i].off) == (ssize_t)rom_files[rstb_i].size) {
+        sn = rom_files[rstb_i].size;
+    } else {
+        free(src), src = NULL;
+    }
+    Rstb t;
+    bool have = false;
+    if (src) {
+        dec = sn >= 16 && !memcmp(src, "Yaz0", 4) ? yaz0_decompress(src, sn, &dn) : (dn = sn, src);
+        have = dec && rstb_read(dec, dn, &t);
+    }
+    int raised = 0;
+    char names[3][96] = {{0}};
+    for (int k = 0; have && k < ng; k++) {
+        const char *path = rom_files[g[k].i].path;
+        char name[1100];
+        uint32_t cur;
+        rstb_name_from_path(path, name, sizeof name);
+        if (!rstb_get(&t, name, &cur)) continue;  // (no entry: the game sizes that file itself)
+        const char *dot = strrchr(name, '.');
+        bool pack = dot && !strcmp(dot, ".bactorpack"), archive = dot && (strstr(dot, "sarc") || strstr(dot, "pack"));
+        // as bnp.c's merge: the new size and some room for actor packs; anything but an archive also by four times its growth
+        uint64_t need = ((g[k].now + 0xFF) & ~0xFFull) + (pack ? 0x1000 : 0);
+        if (!archive) {
+            uint64_t grown = (uint64_t)cur + ((g[k].now - g[k].was) * 4 + 0xFF) / 0x100 * 0x100;
+            if (grown > need) need = grown;
+        }
+        if (need > 0xFFFFFFFFull) need = 0xFFFFFFFFull;
+        if (need <= cur || !rstb_set(&t, name, (uint32_t)need)) continue;
+        if (raised < 3) snprintf(names[raised], sizeof names[0], "%s", name);
+        raised++;
+    }
+    if (raised) {
+        size_t on;
+        uint8_t *o = rstb_write(&t, &on);
+        mkdir("mods", 0755), mkdir("mods/.folder-rstb", 0755);
+        FILE *f = o ? fopen(FOLDER_RSTB, "wb") : NULL;
+        bool ok = f && fwrite(o, 1, on, f) == on;
+        if (f) fclose(f);
+        folder_rstb_on = ok;
+        LOG("[fs] mods: size table raised for %d files (folder mods)%s: %s%s%s%s%s%s\n", raised, ok ? "" : " but NOT written",
+            names[0], names[1][0] ? ", " : "", names[1], names[2][0] ? ", " : "", names[2], raised > 3 ? ", ..." : "");
+        free(o);
+    }
+    if (have) rstb_free(&t);
+    if (dec != src) free(dec);
+    free(src);
+    free(g);
+}
+
 static void rom_index(int fd) {
     uint64_t h[10];
     if (img_pread(fd, h, sizeof h, 0) != (ssize_t)sizeof h) return;
@@ -520,10 +628,16 @@ static void rom_index(int fd) {
     }
     mods_scan();
     mods_select_dlc(R->dlc);  // (the DLC's image: the mods of its title)
+    folder_rstb_prepare(fd, fmeta);
     for (int i = 0; i < rom_nfiles; i++) {
         char host[1200];
         uint64_t raw = 0;
-        if (!(!R->dlc && mods_override(rom_files[i].path, host, sizeof host)) && !mods_romfs_override(rom_files[i].path, host, sizeof host)) {
+        if (folder_rstb_on && !R->dlc && !strcmp(rom_files[i].path, RSTB_PATH)) {  // (#725: the raised copy, served as Yaz0)
+            struct stat rs;
+            if (stat(FOLDER_RSTB, &rs) || !rs.st_size) continue;
+            snprintf(host, sizeof host, "%s", FOLDER_RSTB);
+            raw = (uint64_t)rs.st_size;
+        } else if (!(!R->dlc && mods_override(rom_files[i].path, host, sizeof host)) && !mods_romfs_override(rom_files[i].path, host, sizeof host)) {
             // X.s<ext> (Yaz0) asked for, the mod has X.<ext>: wrapped (yaz0_read)
             const char *dot = strrchr(rom_files[i].path, '.');
             if (!dot || dot[1] != 's' || !dot[2] || strchr(dot, '/')) continue;
