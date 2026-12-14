@@ -143,6 +143,8 @@ int rt_yaz0(Cpu *c) {
     const uint8_t *src = (const uint8_t *)(uintptr_t)c->x[1];
     uint32_t len = (uint32_t)c->x[2];
     if (!mode || s[0x1a] || !len) return 0;
+    static int said;
+    if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) LOG("[yaz0] native decoder in use (LARECOMP_YAZ0=%d)\n", mode);
     uint64_t d; memcpy(&d, s, 8);
     if (mode != 2) {
         bool stored;
