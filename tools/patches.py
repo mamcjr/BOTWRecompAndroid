@@ -356,6 +356,172 @@ for _a190, _a182, _f in CAMERA_SITES.values():
     PATCHES_182[_a182] = _f
 
 
+# The game's code above 30 fps (runtime/hle/framepace.c, "the game's code above 30 fps"; SavageWindRecomp's, MIT:
+# its tools/patches.py and its tools/game_sites.py patterns, each unique in 1.9.0 and in 1.8.2 - 1.8.2's demo move
+# by a longer pattern of the same code). Each replaces one instruction with a call that scales a per-update step to the
+# frame's length (rt_frame_ratio there: 1 at 30 fps, where every one gives the game's own value). runtime/native.c has
+# the same sites for Native mode. 1.6.0: not found by these patterns (its code is laid out differently) and its frame
+# pacing is off unless asked for.
+def _f32(reg):  # a float view of the low 32 bits of v<reg>
+    return f'({{ union {{ uint32_t u; float f; }} g_ = {{ .u = (uint32_t)c->v[{reg}] }}; g_.f; }})'
+
+
+def _set_f32(reg, expr):
+    return f'{{ union {{ uint32_t u; float f; }} t_ = {{ .f = ({expr}) }}; c->v[{reg}] = t_.u; }}'
+
+
+def _arrow_gravity(gen, a):  # an arrow's gravity in its fall, added once per update (#144)
+    assert _w(gen, a) == 0xbd410a81, hex(_w(gen, a))  # ldr s1, [x20, #0x108]
+    return ('{ extern float rt_arrow_gravity(uint64_t, float); '
+            'union { uint32_t u; float f; } g = { .u = (uint32_t)LD32(c->x[20] + 0x108ull) }; '
+            + _set_f32(1, 'rt_arrow_gravity(c->x[20], g.f)') + ' }'
+            f'  /* {a:#x}: ldr s1, [x20, #0x108] (arrow gravity; tools/patches.py) */')
+
+
+def _glide(word, fn, op):  # the paraglider's OverSpeedDec, taken off (fsub) or added (fadd) once per update
+    def patch(gen, a):
+        assert _w(gen, a) == word, hex(_w(gen, a))  # fsub / fadd s0, s0, s1
+        return (f'{{ extern float {fn}(float, float); ' + _set_f32(0, f'{fn}({_f32(0)}, {_f32(1)})') + ' }'
+                f'  /* {a:#x}: {op} s0, s0, s1 (glide OverSpeedDec; tools/patches.py) */')
+    return patch
+
+
+def _surf_contact(gen, a):  # shield surfing: the surf controller's contact flags (#305)
+    assert _w(gen, a) == 0x3941d2a8, hex(_w(gen, a))  # ldrb w8, [x21, #0x74]
+    return ('{ extern void rt_surf_contact(uint64_t, unsigned); '
+            'c->x[8] = LD8(c->x[21] + 0x74ull); rt_surf_contact(c->x[21], (unsigned)c->x[8]); }'
+            f'  /* {a:#x}: ldrb w8, [x21, #0x74] (surf contact; tools/patches.py) */')
+
+
+def _surf_boost_remove(gen, a):  # ... the takeoff's boost taken off again (kept while the takeoff is protected)
+    assert _w(gen, a) == 0x1e203820, hex(_w(gen, a))  # fsub s0, s1, s0
+    return ('{ extern int rt_surf_takeoff_pending(uint64_t); '
+            'if (rt_surf_takeoff_pending(c->x[21])) c->v[0] = (uint32_t)c->v[1]; '
+            'else ' + _set_f32(0, f'{_f32(1)} - {_f32(0)}') + ' }'
+            f'  /* {a:#x}: fsub s0, s1, s0 (surf boost; tools/patches.py) */')
+
+
+def _surf_jump_request(gen, a):  # ... and the jump's request
+    w = _w(gen, a)
+    assert w & 0xfff8001f == 0x36000000, hex(w)  # tbz w0, #0, <no jump>
+    target = a + ((((w >> 5) & 0x3fff) ^ 0x2000) - 0x2000) * 4
+    return ('{ extern int rt_surf_jump_request(uint64_t); '
+            f'if (!(c->x[0] & 1) || !rt_surf_jump_request(c->x[19])) goto L_{target:x}; }}'
+            f'  /* {a:#x}: tbz w0, #0 (surf jump; tools/patches.py) */')
+
+
+def _solver_steps(gen, a):  # the physics step's solver microsteps: delta frame x 6 (#161)
+    assert _w(gen, a) == 0x1e220822, hex(_w(gen, a))  # fmul s2, s1, s2
+    return ('{ extern float rt_solver_steps(float, float); ' + _set_f32(2, f'rt_solver_steps({_f32(1)}, {_f32(2)})') + ' }'
+            f'  /* {a:#x}: fmul s2, s1, s2 (solver microsteps; tools/patches.py) */')
+
+
+def _kf_angle(gen, a):  # a keyframed body's turn left: the call to hkQuaternion::getAngle (#209)
+    assert _w(gen, a) >> 26 == 0x25, hex(_w(gen, a))  # bl getAngle
+    return ('{ extern float rt_kf_angle(uint64_t); ' + _set_f32(0, 'rt_kf_angle(c->x[0])') + ' }'
+            f'  /* {a:#x}: bl hkQuaternion::getAngle (keyframed body turn; tools/patches.py) */')
+
+
+def _demo_move_arrive(gen, a):  # a player demo move: arrived within a frame of walking (#364)
+    assert _w(gen, a) == 0x1e292100, hex(_w(gen, a))  # fcmp s8, s9
+    return ('{ extern float rt_demo_move_arrive(float, float); '
+            f'float l_ = {_f32(8)}, r_ = rt_demo_move_arrive({_f32(9)}, {_f32(0)}); '
+            'c->nzcv = l_ == r_ ? 0x60000000ull : l_ < r_ ? 0x80000000ull : l_ > r_ ? 0x20000000ull : 0x30000000ull; }'
+            f'  /* {a:#x}: fcmp s8, s9 (player demo move arrival; tools/patches.py) */')
+
+
+def _rail_point_radius(gen, a):  # a player rail move: the radius its point moves on within (#364)
+    assert _w(gen, a) == 0xbd60f100, hex(_w(gen, a))  # ldr s0, [x8, #0x20f0]
+    return ('{ extern float rt_rail_point_radius(float); '
+            'union { uint32_t u; float f; } r = { .u = (uint32_t)LD32(c->x[8] + 0x20f0ull) }; '
+            + _set_f32(0, 'rt_rail_point_radius(r.f)') + ' }'
+            f'  /* {a:#x}: ldr s0, [x8, #0x20f0] (rail point radius; tools/patches.py) */')
+
+
+def _cbnz_w9(gen, a):
+    w = _w(gen, a)
+    assert w & 0xff00001f == 0x35000009, hex(w)  # cbnz w9, <target>
+    return _imm19(a, w)
+
+
+def _phys_tick(gen, a):  # Havok's world step: its deactivation counter (#398)
+    assert _w(gen, a) == 0x394fbd0a, hex(_w(gen, a))  # ldrb w10, [x8, #0x3ef]
+    skip = _cbnz_w9(gen, a + 0x3c)  # (past the update: the counter wraps every 16 steps)
+    return ('{ extern int rt_phys_tick(uint64_t); '
+            f'if (!rt_phys_tick(c->x[8])) goto L_{skip:x}; c->x[10] = LD8(c->x[8] + 0x3efull); }}'
+            f'  /* {a:#x}: ldrb w10, [x8, #0x3ef] (world step: deactivation counter; tools/patches.py) */')
+
+
+def _phys_motion_info(gen, a):  # (the body's check: its counter's register, the skip, where its solver info is)
+    w = _w(gen, a)
+    assert w & 0xfffffc1f == 0x39403408, hex(w)  # ldrb w8, [x<motion>, #0xd]
+    info = _w(gen, a + 0xc0)  # the function's own load of the solver info for the check: ldur / ldr x13, [xn, #off]
+    if info & 0xffe00c1f == 0xf840000d:
+        base, off = (info >> 5) & 31, (((info >> 12) & 0x1ff) ^ 0x100) - 0x100
+    else:
+        assert info & 0xffc0001f == 0xf940000d, hex(info)
+        base, off = (info >> 5) & 31, ((info >> 10) & 0xfff) * 8
+    return (w >> 5) & 31, _cbnz_w9(gen, a + 0x10), base, off
+
+
+def _phys_motion_tick(gen, a):  # a body's deactivation check counter
+    motion, skip, base, off = _phys_motion_info(gen, a)
+    reg = 'c->sp' if base == 31 else f'c->x[{base}]'
+    return ('{ extern int rt_phys_ticked(uint64_t); '
+            f'if (!rt_phys_ticked(LD64({reg} + ({off}ll)))) goto L_{skip:x}; c->x[8] = LD8(c->x[{motion}] + 0xdull); }}'
+            f'  /* {a:#x}: ldrb w8, [x{motion}, #0xd] (body: deactivation check counter; tools/patches.py) */')
+
+
+def _snd_frame_floor(gen, a):  # the sound system's frame: the delta frame, at least 0.5 (#145)
+    assert _w(gen, a) == 0x1e2c1001, hex(_w(gen, a))  # fmov s1, #0.5
+    return ('{ extern float rt_snd_frame_floor(void); ' + _set_f32(1, 'rt_snd_frame_floor()') + ' }'
+            f'  /* {a:#x}: fmov s1, #0.5 (sound frame floor; tools/patches.py) */')
+
+
+def _gui_speed(gen, a):  # the GUI speed: the frame interval x 0.5
+    assert _w(gen, a) == 0xbd0b2100, hex(_w(gen, a))  # str s0, [x8, #0xb20]
+    return (f'{{ extern float rt_gui_speed(float); union {{ uint32_t u; float f; }} s_ = {{ .f = rt_gui_speed({_f32(0)}) }}; '
+            'ST32(c->x[8] + 0xb20ull, s_.u); }'
+            f'  /* {a:#x}: str s0, [x8, #0xb20] (GUI speed; tools/patches.py) */')
+
+
+# MainShortCut's HoldShortCutBg (the quick menus' backdrop) corrects its P_Capture_00 alpha only at animation frame 1.0;
+# with the GUI speed above a frame can be fractional and skip 1.0, and the backdrop flashed black (SavageWind's #173).
+# The correction runs once the animation has started.
+def _quick_menu_capture_alpha(gen, a):
+    w = _w(gen, a)
+    assert w & 0xff00001f == 0x54000001, hex(w)  # b.ne <skip the correction>
+    assert _w(gen, a - 4) == 0x1e212000 and _w(gen, a - 8) == 0x1e2e1001  # fmov s1, #1.0; fcmp s0, s1
+    return (f'{{ if (!({_f32(0)} > 0.0f)) goto L_{_imm19(a, w):x}; }}'
+            f'  /* {a:#x}: b.ne (quick menu backdrop alpha once its animation started; tools/patches.py) */')
+
+
+HIGH_FPS_SITES = {  # name: (1.9.0, 1.8.2) - runtime/native.c has the same table
+    'arrow_fall_gravity': (0x70005ee734, 0x70004db204, _arrow_gravity),
+    'glide_dec_181c': (0x7000c866f0, 0x7000b72fe0, _glide(0x1e213800, 'rt_glide_overspeed_dec', 'fsub')),
+    'glide_dec_1824': (0x7000c867b4, 0x7000b730a4, _glide(0x1e213800, 'rt_glide_overspeed_dec', 'fsub')),
+    'glide_add_181c': (0x7000c86718, 0x7000b73008, _glide(0x1e212800, 'rt_glide_overspeed_add', 'fadd')),
+    'glide_add_1824': (0x7000c867dc, 0x7000b730cc, _glide(0x1e212800, 'rt_glide_overspeed_add', 'fadd')),
+    'surf_contact': (0x70011e9e74, 0x70010d60e4, _surf_contact),
+    'surf_boost_remove': (0x70011e9e94, 0x70010d6104, _surf_boost_remove),
+    'surf_jump_request': (0x70011ea3d4, 0x70010d6644, _surf_jump_request),
+    'phys_solver_steps': (0x700156f930, 0x700145b790, _solver_steps),
+    'kf_angle': (0x70012d57fc, 0x70011c19ac, _kf_angle),
+    'demo_move_arrive': (0x7000c711dc, 0x7000b5dacc, _demo_move_arrive),
+    'rail_point_radius': (0x7000c89d4c, 0x7000b7663c, _rail_point_radius),
+    'phys_tick': (0x70000f5e20, 0x70000f4540, _phys_tick),
+    'phys_tick_mt': (0x700012644c, 0x7000124b6c, _phys_tick),
+    'phys_motion_tick': (0x700011f95c, 0x700011e07c, _phys_motion_tick),
+    'phys_motion_tick_c': (0x70001207cc, 0x700011eeec, _phys_motion_tick),
+    'snd_frame_floor': (0x7001551004, 0x700143ce64, _snd_frame_floor),
+    'gui_speed': (0x7001280ee8, 0x700116d0e8, _gui_speed),
+    'quick_menu_capture_alpha': (0x7000e26a38, 0x7000d13728, _quick_menu_capture_alpha),
+}
+for _a190, _a182, _f in HIGH_FPS_SITES.values():
+    PATCHES_190[_a190] = _f
+    PATCHES_182[_a182] = _f
+
+
 def patches_for(build_id):
     """The patches for a module, by its build id (sdk and anything unknown: none)."""
     return {BUILD_1_0_0: PATCHES, BUILD_1_6_0: PATCHES_160, BUILD_1_8_2: PATCHES_182, BUILD_1_9_0: PATCHES_190}.get(build_id[:32], {})
