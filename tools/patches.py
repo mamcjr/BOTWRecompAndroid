@@ -356,6 +356,29 @@ for _a190, _a182, _f in CAMERA_SITES.values():
     PATCHES_182[_a182] = _f
 
 
+# BOTW's streaming Yaz0 decoder (runtime/hle/yaz0.c rt_yaz0, SavageWindRecomp's, MIT; x0 its state, x1/w2 the input
+# chunk) in native code: the generated loop decoded ~200 MB/s on a POCO F7 Ultra, the C one 1.1-1.7 GB/s. rt_yaz0
+# declines the first call of a stream (the one that reads its header), and the game's code runs then. The return
+# instruction checks the native result against the game's code with LARECOMP_YAZ0=2. Recompiled mode only: Native mode
+# runs the game's own decoder. The function is the same in 1.9.0 and 1.8.2 (SavageWind's tools/game_sites.py patterns).
+def _yaz0_stream(gen, a):
+    assert _w(gen, a) == 0xa9bd7bfd, hex(_w(gen, a))  # stp x29, x30, [sp, #-0x30]!
+    return ('{ extern int rt_yaz0(Cpu *); if (rt_yaz0(c)) return; '
+            'uint64_t ea = c->sp - 0x30; ST64(ea, c->x[29]); ST64(ea + 8, c->x[30]); c->sp = ea; }'
+            f'  /* {a:#x}: stp x29, x30, [sp, #-0x30]! (Yaz0 stream decoder; tools/patches.py) */')
+
+
+def _yaz0_stream_ret(gen, a):
+    assert _w(gen, a) == 0xd65f03c0, hex(_w(gen, a))  # ret
+    return '{ extern void rt_yaz0_done(Cpu *); rt_yaz0_done(c); return; }' + f'  /* {a:#x}: ret (Yaz0 stream decoder) */'
+
+
+PATCHES_190[0x700131d674] = _yaz0_stream
+PATCHES_190[0x700131d7e8] = _yaz0_stream_ret
+PATCHES_182[0x7001209804] = _yaz0_stream
+PATCHES_182[0x7001209978] = _yaz0_stream_ret
+
+
 def patches_for(build_id):
     """The patches for a module, by its build id (sdk and anything unknown: none)."""
     return {BUILD_1_0_0: PATCHES, BUILD_1_6_0: PATCHES_160, BUILD_1_8_2: PATCHES_182, BUILD_1_9_0: PATCHES_190}.get(build_id[:32], {})
