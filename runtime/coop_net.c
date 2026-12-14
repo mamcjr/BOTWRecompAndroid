@@ -809,17 +809,20 @@ static CoopSocket sock = COOP_BAD_SOCKET;
 //  - the fire event's flags bit 1 (112: a blue flame, the Hateno lanterns): cleared (ours are lit the usual colour);
 //  - drop flags 4 TREE / 8 LIVE (124: fruit fallen from a tree / still on it): TREE cleared (a normal item), LIVE ignored;
 //  - name packet: share_opts bit 0x80 (118 HOSTSAVE) and host options 2 bits 0x40 LIVEWORLD / 0x80 LWHITS_OFF (117): masks 0xff;
-//  - reliable events 44..55 (bullet time, partners' hearts, "gone" flags, enemy weapons, host save, dropped-item lightning,
-//    map pings, cutscene start, live trees, fruit, 126 EWLOOSE: an enemy's weapon lying loose): acknowledged and ignored;
-//  - enemy flags bits 20 NOTICED (116) and 21..31 HITKIND (126: the kind and power of the PC player's last hit): not
-//    taken (take_remote_enemies keeps only the bits we know), never sent;
+//  - reliable events 47 ENEMY_WEAPON (116 WEAPONSYNC) and 55 ENEMY_WEAPON_REST (126 EWLOOSE): ours too (the same numbers and
+//    layouts), taken and sent as they are;
+//  - reliable events 44..54 otherwise (bullet time, partners' hearts, "gone" flags, host save, dropped-item lightning, map
+//    pings, cutscene start, live trees, fruit): acknowledged and ignored;
+//  - enemy flag bit 20 NOTICED (116): not taken (take_remote_enemies keeps only the bits we know), never sent;
+//  - enemy flag bits 21..31 HITKIND (126: the kind and power of the sender's player's last hit): ours too (the same bits
+//    between phones), taken and sent;
 //  - "SWCK" chunks (115: a datagram over 1160 B in two parts, only to a peer that seems not to get large ones): joined
 //    here (pc_chunk_in); "SWCD" enemy ragdoll poses (124): not used (no branch takes their size and magic);
 //  - a guest's COOP_EV_LIGHTNING is taken by the host now (GUESTBOLT): sent.
 // Sent: held items as name[24] with no rotation, respawn / share_opts 0 and revive = off as a host (what we do not have),
 // event 39 (ours) swallowed, drops with an unknown orientation (rot all 0: the receiver keeps the
 // item's own), no speed and no spin. Received: everything above accepted and turned into ours; events 40..43 acknowledged
-// and ignored; so are 44..55.
+// and ignored; so are 44..54 (47 and 55 taken: see above).
 typedef struct { char name[24]; float pos[3]; int16_t rot[4]; } PcHeldItem;
 _Static_assert(sizeof(PcHeldItem) == sizeof(CoopHeldItem) && sizeof(PcHeldItem) == 44, "PC held item layout");
 typedef struct {
@@ -1101,6 +1104,8 @@ static bool pc_event_in(int link, CoopEvent *e) {
     uint16_t type = e->type & 0xff;
     if (type == 39) return pc_seen[link].revive_events++, false;  // (COOP_EV_REVIVE: a downed / revive game we do not have)
     if (type >= PC_EV_SHAREDINV && type <= PC_EV_KOROK) return pc_seen[link].ignored_events++, false;  // (40..43: see above)
+    // (47 ENEMY_WEAPON, 55 ENEMY_WEAPON_REST: ours too, the same layout: taken as they are)
+    if (type == COOP_EV_ENEMY_WEAPON || type == COOP_EV_ENEMY_WEAPON_REST) return true;
     if (type >= PC_EV_NEW_FIRST && type <= PC_EV_NEW_LAST) return pc_seen[link].ignored_events++, false;  // (44..55: 0.4 .. 0.6.3)
     if (type == COOP_EV_FIRE && e->len == sizeof(CoopFire)) {  // (112: the blue flame of the Hateno lanterns)
         CoopFire f;
@@ -2040,6 +2045,39 @@ bool coop_arrow_fly_ok(const CoopArrowFly *e) {
     return v2 > 1.0f && isfinite(e->gravity) && e->gravity >= -50.0f && e->gravity <= 0.0f;
 }
 _Static_assert(sizeof(CoopThrowFly) == 92 && sizeof(CoopThrowFly) <= COOP_EVENT_DATA, "co-op throw fly layout (102)");
+// (WEAPONSYNC / EWLOOSE: the PC's validations, Savage Wind Co-op 0.6.3.2 coop_net.c)
+static bool eweapon_name_ok(const char *name, size_t cap, bool empty_ok) {
+    size_t n = strnlen(name, cap);
+    if (n >= cap || (!n && !empty_ok)) return false;
+    if (n && (n <= 7 || strncmp(name, "Weapon_", 7))) return false;
+    for (size_t i = 7; i < n; i++) {
+        char ch = name[i];
+        if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_')) return false;
+    }
+    for (size_t i = n; i < cap; i++)
+        if (name[i]) return false;
+    return true;
+}
+_Static_assert(sizeof(CoopEnemyWeapon) == 44 && sizeof(CoopEnemyWeapon) <= COOP_EVENT_DATA, "co-op enemy weapon (PC 116)");
+bool coop_enemy_weapon_ok(const CoopEnemyWeapon *e) {
+    if (!e->hash || e->slot >= 2 || e->pad[0] || e->pad[1] || e->pad[2]) return false;
+    if (!e->name[0] && e->taken) return false;
+    return eweapon_name_ok(e->name, sizeof e->name, true);
+}
+_Static_assert(sizeof(CoopEnemyWeaponRest) == 68 && sizeof(CoopEnemyWeaponRest) <= COOP_EVENT_DATA,
+               "co-op enemy weapon rest (PC 126)");
+bool coop_enemy_weapon_rest_ok(const CoopEnemyWeaponRest *e) {
+    if (!e->hash || e->slot != 0 || e->held > 1 || e->pad[0] || e->pad[1]) return false;
+    if (!eweapon_name_ok(e->name, sizeof e->name, false)) return false;
+    float q2 = 0;
+    for (int i = 0; i < 3; i++)
+        if (!isfinite(e->pos[i]) || fabsf(e->pos[i]) >= 100000.0f || (e->held && e->pos[i] != 0)) return false;
+    for (int i = 0; i < 4; i++) {
+        if (!isfinite(e->rot[i]) || (e->held && e->rot[i] != 0)) return false;
+        q2 += e->rot[i] * e->rot[i];
+    }
+    return e->held || (q2 >= 0.81f && q2 <= 1.21f);
+}
 bool coop_throw_fly_ok(const CoopThrowFly *e) {
     bool weapon = e->what == COOP_THROW_WEAPON, stop = e->op == COOP_THROW_STOP;
     if (!e->id || !e->area || (!weapon && e->what != COOP_THROW_BEAM) || weapon != ((e->id & COOP_DROP_ID) != 0)) return false;
@@ -2521,8 +2559,11 @@ static void take_remote_enemies(int L, const CoopEnemyPacket *p) {
         if (!w->heard[k] || (int32_t)(p->seq - w->flags_seq[k]) >= 0) {  // (newest flags win)
             w->en[k].flags = p->e[i].flags & (COOP_ENEMY_POS | COOP_ENEMY_LOADED | COOP_ENEMY_GUEST_RUNS | COOP_ENEMY_SPAWNED |
                                               COOP_ENEMY_LOOK | COOP_ENEMY_LOOK_PARTNER | COOP_ENEMY_LOOK_BATTLE |
-                                              COOP_ENEMY_MTXPOS | COOP_ENEMY_LOOK_PID | COOP_ENEMY_LOOK_PID_MASK);
+                                              COOP_ENEMY_MTXPOS | COOP_ENEMY_LOOK_PID | COOP_ENEMY_LOOK_PID_MASK |
+                                              COOP_ENEMY_HITKIND | COOP_ENEMY_HIT_KIND_MASK | COOP_ENEMY_HIT_POW_MASK);
             if (!(w->en[k].flags & COOP_ENEMY_LOOK)) w->en[k].flags &= ~(COOP_ENEMY_LOOK_PID | COOP_ENEMY_LOOK_PID_MASK);
+            if (!(w->en[k].flags & COOP_ENEMY_HITKIND))  // (HITKIND: kind / power only with their flag)
+                w->en[k].flags &= ~(COOP_ENEMY_HIT_KIND_MASK | COOP_ENEMY_HIT_POW_MASK);
             // The host can relay another guest's status even when the enemy is unloaded on the host.
             if (!host_mode || (w->en[k].flags & COOP_ENEMY_LOADED)) w->en[k].flags |= p->e[i].flags & COOP_ENEMY_ELEM_MASK;
             w->flags_seq[k] = p->seq;

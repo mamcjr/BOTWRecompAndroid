@@ -511,10 +511,13 @@ static void test_events(void) {
         e2 = e, e2.type = 38, e2.len = 16;
         CoopEvent keep38 = e2;
         CHECK(pc_event_in(0, &e2) && !memcmp(&e2, &keep38, sizeof e2));
-        // (0.4 .. 0.6.3: 44..55 are the PC's, ignored; 56 is nobody's yet and passes unchanged)
+        // (0.4 .. 0.6.3: 44..55 are the PC's, ignored but 47 / 55, ours too (taken unchanged); 56 is nobody's yet and
+        // passes unchanged)
         for (int t = 44; t <= 55; t++) {
             e2 = e, e2.type = (uint16_t)t, e2.len = 16;
-            CHECK(!pc_event_in(0, &e2));
+            CoopEvent keep = e2;
+            if (t == COOP_EV_ENEMY_WEAPON || t == COOP_EV_ENEMY_WEAPON_REST) CHECK(pc_event_in(0, &e2) && !memcmp(&e2, &keep, sizeof e2));
+            else CHECK(!pc_event_in(0, &e2));
         }
         e2 = e, e2.type = 56, e2.len = 16;
         CoopEvent keep55 = e2;
@@ -924,7 +927,7 @@ static void test_v126(void) {
     for (int i = 0; i < 3; i++) CHECK(pc_version_to(&from) == COOP_VERSION_PC);  // (nothing heard: 126, no turns)
     host_mode = false, pc_mode = true;
     memset(pc_ver, 0, sizeof pc_ver), pc_ver_last = 0;
-    // EWLOOSE: event 55, the 68-byte CoopEnemyWeaponRest, acknowledged and ignored
+    // EWLOOSE: event 55, the 68-byte CoopEnemyWeaponRest, taken as it is (ours too)
     {
         uint8_t rest[68];
         memset(rest, 0, sizeof rest);
@@ -937,9 +940,35 @@ static void test_v126(void) {
         memcpy(e.data, rest, sizeof rest);
         CoopPcSeen n0, n1;
         coop_net_pc_seen(&n0);
-        CHECK(!pc_event_in(0, &e));
+        CoopEvent keep = e;
+        CHECK(pc_event_in(0, &e) && !memcmp(&e, &keep, sizeof e));
         coop_net_pc_seen(&n1);
-        CHECK(n1.ignored_events == n0.ignored_events + 1);
+        CHECK(n1.ignored_events == n0.ignored_events);
+        // its layout is ours: held 1, pos / rot 0 is valid; the bytes above (lying, rot 0) are not
+        CoopEnemyWeaponRest r;
+        memcpy(&r, rest, sizeof r);
+        CHECK(!coop_enemy_weapon_rest_ok(&r));
+        r.held = 1;
+        CHECK(coop_enemy_weapon_rest_ok(&r));
+        r.held = 0, r.rot[3] = 1, r.pos[0] = 12.5f;
+        CHECK(coop_enemy_weapon_rest_ok(&r));
+        r.rot[3] = 0.5f;
+        CHECK(!coop_enemy_weapon_rest_ok(&r));
+        r.rot[3] = 1, r.name[7] = '-';
+        CHECK(!coop_enemy_weapon_rest_ok(&r));
+        // WEAPONSYNC: event 47, 44 bytes
+        CoopEnemyWeapon w;
+        memset(&w, 0, sizeof w);
+        w.hash = 7, w.slot = 1;
+        CHECK(coop_enemy_weapon_ok(&w));  // ("" = dropped)
+        w.taken = 9;
+        CHECK(!coop_enemy_weapon_ok(&w));  // (taken only with a name)
+        memcpy(w.name, "Weapon_Shield_001", 17);
+        CHECK(coop_enemy_weapon_ok(&w));
+        w.slot = 2;
+        CHECK(!coop_enemy_weapon_ok(&w));
+        w.slot = 0, memcpy(w.name, "Item_Apple", 10);
+        CHECK(!coop_enemy_weapon_ok(&w));
     }
     // "SWCK" chunks in 125 and 126 are joined; 127 is not ours
     {
@@ -1029,6 +1058,28 @@ static void test_v125(void) {
     pc_mode = false;
 }
 
+// (HITKIND, 126) enemy flag bits 21..31 from a PC (or a phone): the kind and power of the sender's player's hit, kept with
+// their flag; without the flag, kind / power bits are dropped; bit 20 (NOTICED, not ours) is never kept
+static void test_hitkind(void) {
+    CoopEnemyPacket ep;
+    memset(&ep, 0, sizeof ep);
+    ep.magic = COOP_ENEMY_MAGIC, ep.version = COOP_VERSION_OWN, ep.count = 2, ep.seq = 900;
+    ep.e[0].hash = 0x1111, ep.e[0].damage = 30, ep.e[0].rot[3] = 1;
+    ep.e[0].flags = COOP_ENEMY_LOADED | (1u << 20) | COOP_ENEMY_HITKIND | (9u << COOP_ENEMY_HIT_KIND_SHIFT) | (31u << COOP_ENEMY_HIT_POW_SHIFT);
+    ep.e[1].hash = 0x2222, ep.e[1].damage = 4, ep.e[1].rot[3] = 1;
+    ep.e[1].flags = COOP_ENEMY_LOADED | (7u << COOP_ENEMY_HIT_KIND_SHIFT) | (3u << COOP_ENEMY_HIT_POW_SHIFT);
+    take_remote_enemies(0, &ep);
+    uint32_t f = 0;
+    double age = 9;
+    CHECK(enemy_flags_in(0, 0x1111, &f, &age) && (f & COOP_ENEMY_HITKIND) && !(f & (1u << 20)) &&
+          (f & COOP_ENEMY_HIT_KIND_MASK) >> COOP_ENEMY_HIT_KIND_SHIFT == 9 && (f & COOP_ENEMY_HIT_POW_MASK) >> COOP_ENEMY_HIT_POW_SHIFT == 31);
+    CHECK(enemy_flags_in(0, 0x2222, &f, &age) && f == COOP_ENEMY_LOADED);
+    // the bits do not overlap ours (owner / copy are host-only, the look's player id, the element bits)
+    uint32_t hk = COOP_ENEMY_HITKIND | COOP_ENEMY_HIT_KIND_MASK | COOP_ENEMY_HIT_POW_MASK;
+    CHECK(hk == 0xffe00000u && !(hk & (COOP_ENEMY_OWNER_MASK | COOP_ENEMY_COPY | COOP_ENEMY_LOOK_PID | COOP_ENEMY_LOOK_PID_MASK |
+                                     COOP_ENEMY_ELEM_MASK | 0xffu)));
+}
+
 int main(void) {
     test_version();
     test_held();
@@ -1046,6 +1097,7 @@ int main(void) {
     test_mixed_events();
     test_v125();
     test_v126();
+    test_hitkind();
     printf("%d checks, %d failed\n", checks, fails);
     printf(fails ? "FAIL\n" : "PASS\n");
     return fails ? 1 : 0;
