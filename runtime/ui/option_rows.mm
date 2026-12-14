@@ -577,10 +577,12 @@ bool opt_button(const char *label, const char *desc, const char *btn, int sheika
     return hit;
 }
 
-bool opt_radio(const char *label, bool selected, const char *desc) {
+bool opt_radio(const char *label, bool selected, const char *desc, bool focus) {
     ImGui::PushID(label);
     Row r = row_layout(label, desc, 24 * k, 24 * k, false);
     bool hit = row_item(r);
+    // row_end submits a Dummy with ID zero. Focus the button while it is still the last item.
+    if (focus && !r.off && r.id) ImGui::SetFocusID(r.id, ImGui::GetCurrentWindow());
     row_copy(r);
     if (selected) icon(ImGui::GetWindowDrawList(), I_CHECK, ImVec2(r.ctl.x + 12 * k, r.ctl.y + 12 * k), 24,
                        alpha(IM_COL32_WHITE, r.off ? 0.4f : 1));
