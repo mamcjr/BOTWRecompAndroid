@@ -1520,14 +1520,27 @@ static void image_barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, V
     vkCmdPipelineBarrier2(cb, &di);
 }
 
-typedef struct { uint32_t image; VkSemaphore acquired; bool ok; } Frame;
+typedef struct {
+    uint32_t image;
+    VkSemaphore acquired;
+    bool ok;
+#ifdef __ANDROID__
+    BenchPresentStages stages;
+#endif
+} Frame;
 static Frame cur_frame;
 void vk_frame_end(const char *shot_path);
 
 // Acquire the next window image and begin rendering into it (cleared to `clear`). Returns false when there is
 // nothing to draw into (minimised window).
-bool vk_frame_begin(const float clear[4]) {
+static bool frame_begin_timed(const float clear[4], uint64_t render_start) {
     cur_frame.ok = false;
+#ifdef __ANDROID__
+    BenchPresentStages *s = &cur_frame.stages;
+    s->render = render_start;
+#else
+    (void)render_start;
+#endif
     int w, h;
     SDL_GetWindowSizeInPixels(window, &w, &h);
     if (!w || !h) return false;  // minimised
@@ -1544,9 +1557,11 @@ bool vk_frame_begin(const float clear[4]) {
 #ifdef __ANDROID__
     bool timing = vk_timing_trace_on();
     uint64_t trace_start = timing ? SDL_GetTicksNS() : 0;
+    if (render_start) s->slot = plat_now_ns();
 #endif
     vk_wait_seq(slot_seq[slot]);
 #ifdef __ANDROID__
+    if (render_start) s->slot_ready = plat_now_ns();
     if (timing) vk_timing_trace_wait(VK_TIMING_SLOT, SDL_GetTicksNS() - trace_start);
     trace_start = timing ? SDL_GetTicksNS() : 0;
 #endif
@@ -1556,9 +1571,11 @@ bool vk_frame_begin(const float clear[4]) {
     const uint64_t acquire_ns = 1000000000ull;
 #ifdef __ANDROID__
     WdMark wd_mark = vk_wd_enter(WD_R_ACQUIRE, 0);  // (freeze watchdog)
+    if (render_start) s->acquire = plat_now_ns();
 #endif
     VkResult r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, acquire_ns, acquire_sem[slot], VK_NULL_HANDLE, &cur_frame.image);
 #ifdef __ANDROID__
+    if (render_start) s->acquired = plat_now_ns();
     vk_wd_leave(wd_mark);
 #endif
     if (r == VK_TIMEOUT || r == VK_NOT_READY) {
@@ -1570,6 +1587,7 @@ bool vk_frame_begin(const float clear[4]) {
         recreate_swapchain();
         if (!g_vk.swapchain) return false;
 #ifdef __ANDROID__
+        s->render = 0;  // A retry would combine multiple acquires with swapchain reconstruction.
         wd_mark = vk_wd_enter(WD_R_ACQUIRE, 1);
 #endif
         r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, acquire_ns, acquire_sem[slot], VK_NULL_HANDLE, &cur_frame.image);
@@ -1594,6 +1612,9 @@ bool vk_frame_begin(const float clear[4]) {
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, g_vk.sc_extent}, .layerCount = 1,
                           .colorAttachmentCount = 1, .pColorAttachments = &ca};
     if (!vk_begin_rendering(cb, &ri, &g_vk.sc_format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) {
+#ifdef __ANDROID__
+        s->render = 0;
+#endif
         cur_frame.ok = true;
         vk_frame_end(NULL);
         return false;
@@ -1604,6 +1625,10 @@ bool vk_frame_begin(const float clear[4]) {
     vkCmdSetScissor(cb, 0, 1, &sc);
     cur_frame.ok = true;
     return true;
+}
+
+bool vk_frame_begin(const float clear[4]) {
+    return frame_begin_timed(clear, 0);
 }
 
 // Passes of their own between vk_frame_begin and vk_frame_end (exec.c post passes): end the window image's
@@ -1733,7 +1758,14 @@ void vk_frame_end(const char *shot_path) {
     uint32_t img = cur_frame.image;
     if (!done_sem[img]) done_sem[img] = binary_semaphore();
     uint64_t seq = vk_pending_seq();
+#ifdef __ANDROID__
+    BenchPresentStages *s = cur_frame.stages.render ? &cur_frame.stages : NULL;
+    if (s) s->submit = plat_now_ns();
+#endif
     vk_submit_extra(cur_frame.acquired, done_sem[img], VK_NULL_HANDLE);
+#ifdef __ANDROID__
+    if (s) s->submitted = plat_now_ns();
+#endif
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &done_sem[img],
                            .swapchainCount = 1, .pSwapchains = &g_vk.swapchain, .pImageIndices = &img};
 #ifdef __ANDROID__
@@ -1755,8 +1787,13 @@ void vk_frame_end(const char *shot_path) {
 #endif
     VkResult r = vkQueuePresentKHR(g_vk.queue, &pi);
 #ifdef __ANDROID__
+    if (s) {
+        s->returned = plat_now_ns();
+        s->present = queued;
+    }
     vk_wd_leave(wd_mark);
-    if (g_benchmark && display_timing && r >= 0) bench_present_queue(when.presentID, present_asked);
+    if (g_benchmark && display_timing && r >= 0)
+        bench_present_queue_stages(when.presentID, present_asked, s);
     if (display_timing && r >= 0) vsync_update(queued);
     if (trace_start) vk_timing_trace_wait(VK_TIMING_PRESENT, SDL_GetTicksNS() - trace_start);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) recreate_swapchain();  // (SUBOPTIMAL: every frame of an unrotated swapchain)
@@ -1875,6 +1912,9 @@ void backend_represent(void) {
 #ifdef __ANDROID__
 void vk_present_now(NvnTexture *t, uint64_t asked) {  // (the window's half of backend_present; asked: when the game's
     present_asked = asked;                              // thread handed it over)
+    // Intermediate generated frames do not have a one-to-one mapping to game handoffs.
+    uint64_t render_start = g_benchmark && display_timing && asked && !g_settings.lsfg && bench_present_stages_on()
+                            ? plat_now_ns() : 0;
 #else
 void backend_present(NvnTexture *t) {
 #endif
@@ -1911,7 +1951,11 @@ void backend_present(NvnTexture *t) {
     }
 #endif
     uint64_t t0 = SDL_GetTicksNS();
+#ifdef __ANDROID__
+    bool have = frame_begin_timed(black, render_start);
+#else
     bool have = vk_frame_begin(black);
+#endif
     uint64_t nd = SDL_GetTicksNS() - t0;
     if (nd > 30000000) {
         static int warned;
