@@ -6765,7 +6765,8 @@ static void gcopy_retire(uint64_t done) {
 // and copied into the slot by the GPU at the start of the submission. What a shader stored also goes back to guest
 // memory once its submission is done (the game reads some of it as uniform buffers, vertices, textures), and to the
 // range's last-uploaded copy, so that isn't taken for the CPU's write.
-typedef struct { uint64_t lo, hi; bool store, learned; } GcRange;  // heap offsets, 256-aligned; learned: gres_learn
+typedef struct { uint64_t lo, hi; bool store, learned; uint8_t age; } GcRange;  // heap offsets, 256-aligned; learned:
+                                                                                // gres_learn (age 1: the newest)
 #define GA_SIZE (128ull << 20)  // (the minimum maxStorageBufferRange)
 #define GA_RES (48ull << 20)    // [0, GA_RES): resident slots; the rest: the ring
 #define GA_SEG (8ull << 20)
@@ -7034,7 +7035,22 @@ static GcRange gl_learned[GL_MAX];
 static int gl_n;
 
 static void gres_learn(uint32_t off) {
-    for (int i = 0; i < gl_n; i++) if (gl_learned[i].lo <= off && off < gl_learned[i].hi) return;
+    for (int i = 0; i < gl_n; i++)
+        if (gl_learned[i].lo <= off && off < gl_learned[i].hi) {
+            // (#607: a miss inside a window already learned - one the table had no room for, left out at the oldest
+            // end: the lighting read zeros there for as long as the set of windows stayed the same, a black scene with
+            // only what glows on a Mali-G615 after a shrine. It goes to the newest end, into the next tables.)
+            if (i < gl_n - 1) {
+                GcRange t = gl_learned[i];
+                memmove(gl_learned + i, gl_learned + i + 1, sizeof gl_learned[0] * (size_t)(gl_n - 1 - i));
+                gl_learned[gl_n - 1] = t;
+                static unsigned logs;
+                if (logs++ < 20)
+                    LOG("[vk] global memory: shaders reach heap %x in a learned window left out of their tables - %llx+%llx "
+                        "back to the front\n", off, (unsigned long long)t.lo, (unsigned long long)(t.hi - t.lo));
+            }
+            return;
+        }
     GaRes *in = NULL;
     for (int i = 0; i < ga_nres && !in; i++)
         if (ga_res[i].live && ga_res[i].lo <= off && off < ga_res[i].hi) in = &ga_res[i];
@@ -7160,6 +7176,25 @@ static bool gres_prepare(const GcRange *r, int m, bool store) {
         need[i] = r[i].store ? 1 : gres_need(r[i].lo, r[i].hi);
         after[i] = after[i + 1] + (r[i].learned ? 0 : need[i]);
     }
+    // (#607) The learned ranges that fit, newest first: by address, the low ones always won and a window learned
+    // again high in the heap could stay out of every table.
+    bool take[6 * 16 + GL_MAX];
+    {
+        int room = GMAP_MAX - after[0], want = 0, nl = 0, li[GL_MAX];
+        for (int i = 0; i < m; i++) {
+            take[i] = true;
+            if (r[i].learned && nl < GL_MAX) want += need[i], li[nl++] = i;
+        }
+        if (want > room) {  // (not all of them: sorted by age, at most GL_MAX of them)
+            for (int a = 1; a < nl; a++)
+                for (int b = a; b > 0 && r[li[b]].age < r[li[b - 1]].age; b--) { int t = li[b]; li[b] = li[b - 1], li[b - 1] = t; }
+            for (int k = 0; k < nl; k++) {
+                int i = li[k];
+                take[i] = need[i] <= room;
+                if (take[i]) room -= need[i];
+            }
+        }
+    }
     uint32_t tab[(GMAP_MAX + 1) * 4];
     memset(tab, 0, sizeof tab);
     int n = 0;
@@ -7173,7 +7208,10 @@ static bool gres_prepare(const GcRange *r, int m, bool store) {
     } while (0)
     for (int i = 0; i < m; i++) {
         uint64_t lo = r[i].lo, hi = r[i].hi;
-        if (r[i].learned && n + need[i] + after[i + 1] > GMAP_MAX && AB("glskip") != 0) { stat_gres_fail[4]++; continue; }
+        if (r[i].learned && (!take[i] || n + need[i] + after[i + 1] > GMAP_MAX) && AB("glskip") != 0) {
+            stat_gres_fail[4]++;
+            continue;
+        }
         if (r[i].store) {  // a storing shader's bound ranges: resident from now on
             GaRes *e = gres_get(lo, hi, true);
             if (!e) { stat_gres_fail[0]++; return false; }
@@ -7479,8 +7517,9 @@ static void gcopy_prepare(unsigned stage_mask, bool store) {
     int m = gcopy_ranges(stage_mask, store, r);
     // The learned ranges (reached through pointers - gres_learn): newest first while table slots remain, never
     // expanding a storing range's write-back or collapsing unrelated heap regions into one multi-megabyte span.
-    for (int i = gl_n - 1; i >= 0 && m < GMAP_MAX - 2; i--) {
-        uint64_t lo = gl_learned[i].lo, hi = gl_learned[i].hi;
+    int gi = gl_n - 1;
+    for (; gi >= 0 && m < GMAP_MAX - 2; gi--) {
+        uint64_t lo = gl_learned[gi].lo, hi = gl_learned[gi].hi;
         bool covered = false;
         for (int k = 0; k < m && !covered; k++) {
             if (r[k].lo <= lo && hi <= r[k].hi) { covered = true; break; }
@@ -7493,8 +7532,9 @@ static void gcopy_prepare(unsigned stage_mask, bool store) {
         if (covered) continue;
         int k = m++;
         while (k > 0 && r[k - 1].lo > lo) { r[k] = r[k - 1]; k--; }
-        r[k] = (GcRange){lo, hi, false, true};
+        r[k] = (GcRange){lo, hi, false, true, (uint8_t)(gl_n - gi)};
     }
+    if (gi >= 0) stat_gres_fail[4] += (uint64_t)(gi + 1);  // (the oldest learned ones, no slot left: counted as left out)
     uint64_t total = 0;
     for (int i = 0; i < m; i++) total += (r[i].hi - r[i].lo + 255) & ~255ull;
     {   // LARECOMP_LOG_GCOPY=n: every copy of one frame in n (which stages, storing or not, the ranges) - diagnostics
