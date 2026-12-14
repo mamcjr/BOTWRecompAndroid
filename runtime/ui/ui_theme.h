@@ -165,6 +165,13 @@ void modal_body(const char *t);
 // -1 cancelled (Cancel, B, the Android back), 0 neither (or not open).
 int confirm(const char *id, const char *title, const char *body, const char *yes, bool danger = false);
 
+// The project's Discord server (README.md's badge): a pill with the logo and "Discord" at the right of the start
+// screen's and the menu's headers. discord_size: its size for layout; discord_button: drawn at p (its top left), true
+// when tapped (the caller opens DISCORD_INVITE)
+constexpr const char *DISCORD_INVITE = "https://discord.gg/XvfThEkx8S";
+ImVec2 discord_size(float h);
+bool discord_button(ImVec2 p, float h);
+
 // A brief confirmation at the bottom (3.2 s): copied, saved
 void toast(const char *text);
 void toast_draw(void);  // once a frame, last

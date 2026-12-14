@@ -1433,11 +1433,19 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
         float tx = c0.x + crest + 17 * k, ty = A.y + ht + (inner - id_h) * 0.5f;
         text(wdl, F_APP, ImVec2(tx, ty), col::app_label, "BOTWRecompAndroid", 0, 0, 1.2f);
         text(wdl, F_HEADER, ImVec2(tx, ty + lab_h + 2 * k), col::text_primary, tr("Settings"), 0, 0, -0.7f);
+        // the project's Discord server at the right end, the session before it
+        float right_x = B.x - hx, sy = A.y + ht + inner * 0.5f;
+        {
+            float dh = fminf(40 * k, inner);
+            ImVec2 dsz = discord_size(dh);
+            if (discord_button(ImVec2(right_x - dsz.x, sy - dh * 0.5f), dh)) SDL_OpenURL(DISCORD_INVITE);
+            right_x -= dsz.x + 20 * k;
+        }
         if (!nar) {
             const char *sess = tr(in_game ? "Game in progress" : "Before playing");
-            float sw = text_size(F_SESSION, sess).x, sy = A.y + ht + inner * 0.5f;
-            text(wdl, F_SESSION, ImVec2(B.x - hx - sw, sy - size(F_SESSION) * 0.5f), col::session_text, sess);
-            wdl->AddCircleFilled(ImVec2(B.x - hx - sw - 8 * k - 3.5f * k, sy), 3.5f * k, col::status_online, 12);
+            float sw = text_size(F_SESSION, sess).x;
+            text(wdl, F_SESSION, ImVec2(right_x - sw, sy - size(F_SESSION) * 0.5f), col::session_text, sess);
+            wdl->AddCircleFilled(ImVec2(right_x - sw - 8 * k - 3.5f * k, sy), 3.5f * k, col::status_online, 12);
         }
         wdl->AddLine(ImVec2(wp.x, A.y + head_h), ImVec2(wp.x + ws.x, A.y + head_h), col::header_border, fmaxf(1, k));
     }
