@@ -266,6 +266,7 @@ static struct { uint64_t obj[140]; uint32_t crc[140]; uint8_t val[140]; bool map
 static uint64_t story_monk_sent_ns;
 
 // ---- a cutscene started here (a new event, or one called from inside the running event)
+static bool beast_join_quiet(void);  // (coop_beast.inc)
 static void story_started(const char *flow, const char *entry, uint64_t now, uint32_t here) {
     bool replayed = story_mine.at && now - story_mine.at < 30000000000ull && !strcmp(flow, story_mine.flow) &&
                     !strcmp(entry, story_mine.entry);
@@ -278,6 +279,10 @@ static void story_started(const char *flow, const char *entry, uint64_t now, uin
     snprintf(story_done[k].flow, sizeof story_done[k].flow, "%s", flow);
     snprintf(story_done[k].entry, sizeof story_done[k].entry, "%s", entry);
     story_done[k].at = now;
+    if (!replayed && beast_join_quiet()) {  // (coop_beast.inc: our late start of another player's boss fight)
+        LOG("[coop] story: cutscene %s / %s here: our own catch-up of another player's boss fight, not sent\n", flow, entry);
+        return;
+    }
     if (replayed || !story_shared(flow, entry) || !coop_net_players(5.0)) return;
     uint64_t pi = story_pinfo();
     if (!pi) return;

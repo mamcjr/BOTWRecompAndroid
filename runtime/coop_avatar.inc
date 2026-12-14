@@ -1309,6 +1309,38 @@ static void avx_tree_publish(uint64_t pa, CoopAsTree *t) {
     avx_eat_publish(c, pa, t);
     avx_champ_publish(pa, t);
 }
+// (GEARLAG, Savage Wind Co-op 0.6.4: "when the sword appears it's not in the right position") The sender moves the sword to
+// Weapon_R on the draw's first frame, where its hand is already at the hilt, but the avatar shows the new animation one frame
+// after it is started: for that frame its hand was still at the hip with the sword in it. A move of the same item between two
+// bones (back <-> hand) is shown N frames late, so it lands with the animation. gear_frame (coop.c, not touched) has placed
+// the puppet by then: the puppet is put back at the item's previous bone here. SAVAGEWIND_COOP_GEARLAG=N (default 1; 0 = off).
+static void avx_gearlag(AvCtx *x) {
+    static int lag = -1;
+    static CoopGear shown[FIGURES][COOP_GEAR_COUNT];
+    static uint8_t held_n[FIGURES][COOP_GEAR_COUNT];
+    if (lag < 0) lag = getenv("SAVAGEWIND_COOP_GEARLAG") ? atoi(getenv("SAVAGEWIND_COOP_GEARLAG")) : 1;
+    if (lag <= 0 || !x->have || getenv("LARECOMP_COOP_NO_GEAR")) return;
+    int f = x->f;
+    for (int k = 0; k < COOP_GEAR_COUNT; k++) {
+        const CoopGear *g = &x->r.gear[k];
+        Pup *p = &fig[f].gear[k];
+        if (!g->name[0] || g->bone <= COOP_BONE_NONE || g->bone >= COOP_BONE_COUNT) {
+            held_n[f][k] = 0, memset(&shown[f][k], 0, sizeof shown[f][k]);
+            continue;
+        }
+        if (!strcmp(shown[f][k].name, g->name) && shown[f][k].bone != g->bone && shown[f][k].bone != COOP_BONE_NONE && held_n[f][k] < lag) {
+            held_n[f][k]++;
+            float bm[12], w[12];
+            if (p->o.actor && p->frames > 1 && owned_alive(&p->o, x->pinfo) && bone_matrix(x->c, x->actor, bone_names[shown[f][k].bone], bm)) {
+                mtx_mul(bm, shown[f][k].rel, w);
+                memcpy((void *)(uintptr_t)(p->o.actor + ACTOR_MTX), w, 48);
+                memcpy((void *)(uintptr_t)(p->o.actor + ACTOR_MTX2), w, 48);
+            }
+        } else {
+            held_n[f][k] = 0, shown[f][k] = *g;
+        }
+    }
+}
 // (receiver, net_frame, per figure, after figure_animate) everything that is per figure
 static void avx_frame(Cpu *c, int f, uint64_t pinfo) {
     AvFig *a = &avf[f];
@@ -1334,6 +1366,7 @@ static void avx_frame(Cpu *c, int f, uint64_t pinfo) {
     x.have_t = coop_net_remote_astree(&x.t, &x.tage) && x.tage < 1.0;
     coop_net_view(-1);
     x.quiet = share_paused() || framepace_in_event();
+    avx_gearlag(&x);
     avx_aim_frame(&x, a);
     avx_ears_frame(&x, a);
     avx_hurt_frame(&x, a);
