@@ -313,6 +313,67 @@ static int fix_cam_pitch_item(Cpu *c) { return cam_pitch_scale(c, 0x2c0); }
 // At the `tbz w0, #0, <not inverted>` after the option's getter (the alt address: where that goes)
 static int fix_cam_reverse_x(Cpu *c) { rt_cam_reverse(0, c->x[0] & 1); return c->x[0] & 1 ? 3 : 1; }
 static int fix_cam_reverse_y(Cpu *c) { rt_cam_reverse(1, c->x[0] & 1); return c->x[0] & 1 ? 3 : 1; }
+// The game's code above 30 fps (hle/framepace.c; tools/patches.py HIGH_FPS_SITES, the same sites and the same answers):
+// per-update steps scaled to the frame's length. Each takes the instruction's place (3: on after it), or goes to its
+// branch's target (1, the alt address).
+float rt_arrow_gravity(uint64_t arrow, float g);
+float rt_glide_overspeed_dec(float v, float dec);
+float rt_glide_overspeed_add(float v, float dec);
+void rt_surf_contact(uint64_t controller, unsigned flags);
+int rt_surf_takeoff_pending(uint64_t controller);
+int rt_surf_jump_request(uint64_t controller);
+float rt_solver_steps(float delta_frame, float per_frame);
+float rt_kf_angle(uint64_t q);
+float rt_demo_move_arrive(float speed, float delta_frame);
+float rt_rail_point_radius(float radius);
+int rt_phys_tick(uint64_t world);
+int rt_phys_ticked(uint64_t solver_info);
+float rt_snd_frame_floor(void);
+float rt_gui_speed(float game);
+static float get_s(const Cpu *c, int r) { float f; uint32_t u = (uint32_t)c->v[r]; memcpy(&f, &u, 4); return f; }
+static void set_s(Cpu *c, int r, float f) { uint32_t u; memcpy(&u, &f, 4); c->v[r] = u; }  // (the rest of the register 0)
+static float ld_s(uint64_t a) { float f; memcpy(&f, (const void *)(uintptr_t)a, 4); return f; }
+static int fix_arrow_gravity(Cpu *c) { set_s(c, 1, rt_arrow_gravity(c->x[20], ld_s(c->x[20] + 0x108))); return 3; }  // ldr s1, [x20, #0x108]
+static int fix_glide_dec(Cpu *c) { set_s(c, 0, rt_glide_overspeed_dec(get_s(c, 0), get_s(c, 1))); return 3; }  // fsub s0, s0, s1
+static int fix_glide_add(Cpu *c) { set_s(c, 0, rt_glide_overspeed_add(get_s(c, 0), get_s(c, 1))); return 3; }  // fadd s0, s0, s1
+static int fix_surf_contact(Cpu *c) {  // ldrb w8, [x21, #0x74]
+    c->x[8] = *(const uint8_t *)(uintptr_t)(c->x[21] + 0x74);
+    rt_surf_contact(c->x[21], (unsigned)c->x[8]);
+    return 3;
+}
+static int fix_surf_boost(Cpu *c) {  // fsub s0, s1, s0
+    if (rt_surf_takeoff_pending(c->x[21])) c->v[0] = (uint32_t)c->v[1];
+    else set_s(c, 0, get_s(c, 1) - get_s(c, 0));
+    return 3;
+}
+static int fix_surf_jump(Cpu *c) { return (c->x[0] & 1) && rt_surf_jump_request(c->x[19]) ? 3 : 1; }  // tbz w0, #0, <no jump>
+static int fix_solver_steps(Cpu *c) { set_s(c, 2, rt_solver_steps(get_s(c, 1), get_s(c, 2))); return 3; }  // fmul s2, s1, s2
+static int fix_kf_angle(Cpu *c) { set_s(c, 0, rt_kf_angle(c->x[0])); return 3; }  // bl hkQuaternion::getAngle
+static int fix_demo_arrive(Cpu *c) {  // fcmp s8, s9 (s9 the speed, s0 the delta frame)
+    float l = get_s(c, 8), r = rt_demo_move_arrive(get_s(c, 9), get_s(c, 0));
+    c->nzcv = l == r ? 0x60000000ull : l < r ? 0x80000000ull : l > r ? 0x20000000ull : 0x30000000ull;
+    return 3;
+}
+static int fix_rail_radius(Cpu *c) { set_s(c, 0, rt_rail_point_radius(ld_s(c->x[8] + 0x20f0))); return 3; }  // ldr s0, [x8, #0x20f0]
+static int fix_phys_tick(Cpu *c) {  // ldrb w10, [x8, #0x3ef] (the world); the alt address: past the counter's update
+    if (!rt_phys_tick(c->x[8])) return 1;
+    c->x[10] = *(const uint8_t *)(uintptr_t)(c->x[8] + 0x3ef);
+    return 3;
+}
+static int phys_motion(Cpu *c, int motion, uint64_t info_at) {  // ldrb w8, [x<motion>, #0xd]; the alt: no check
+    if (!rt_phys_ticked(*(const uint64_t *)(uintptr_t)info_at)) return 1;
+    c->x[8] = *(const uint8_t *)(uintptr_t)(c->x[motion] + 0xd);
+    return 3;
+}
+static int fix_phys_motion(Cpu *c) { return phys_motion(c, 20, c->x[29] - 0x78); }  // (the solver info at [x29 - 0x78])
+static int fix_phys_motion_c(Cpu *c) { return phys_motion(c, 26, c->sp + 0x38); }  // (... at [sp + 0x38])
+static int fix_snd_floor(Cpu *c) { set_s(c, 1, rt_snd_frame_floor()); return 3; }  // fmov s1, #0.5
+static int fix_gui_speed(Cpu *c) {  // str s0, [x8, #0xb20]
+    float s = rt_gui_speed(get_s(c, 0));
+    memcpy((void *)(uintptr_t)(c->x[8] + 0xb20), &s, 4);
+    return 3;
+}
+static int fix_quick_capture(Cpu *c) { return get_s(c, 0) > 0.0f ? 3 : 1; }  // b.ne <no correction> (after fcmp s0, 1.0)
 // #333: observe the task's registered queue node before setup consumes it and before
 // cancellation removes it. Opt-in only; replay the original instructions unchanged.
 typedef struct { uint64_t before, after, thread, when; unsigned phase; int core; } Task160Event;
@@ -626,6 +687,25 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {182, 0x7000adf55c, 0, 0xbd400101, fix_cam_pitch_item, "camera pitch: a held item"},
     {182, 0x7000c03d98, 0x7000c03da8, 0x36000080, fix_cam_reverse_x, "camera X-axis option"},
     {182, 0x7000c03db0, 0x7000c03dc0, 0x36000080, fix_cam_reverse_y, "camera Y-axis option"},
+    {182, 0x70004db204, 0, 0xbd410a81, fix_arrow_gravity, "high fps: arrow gravity"},
+    {182, 0x7000b72fe0, 0, 0x1e213800, fix_glide_dec, "high fps: glide OverSpeedDec (+0x181c)"},
+    {182, 0x7000b730a4, 0, 0x1e213800, fix_glide_dec, "high fps: glide OverSpeedDec (+0x1824)"},
+    {182, 0x7000b73008, 0, 0x1e212800, fix_glide_add, "high fps: glide OverSpeedDec, added (+0x181c)"},
+    {182, 0x7000b730cc, 0, 0x1e212800, fix_glide_add, "high fps: glide OverSpeedDec, added (+0x1824)"},
+    {182, 0x70010d60e4, 0, 0x3941d2a8, fix_surf_contact, "high fps: surf contact"},
+    {182, 0x70010d6104, 0, 0x1e203820, fix_surf_boost, "high fps: surf boost"},
+    {182, 0x70010d6644, 0x70010d665c, 0x360000c0, fix_surf_jump, "high fps: surf jump"},
+    {182, 0x700145b790, 0, 0x1e220822, fix_solver_steps, "high fps: solver microsteps"},
+    {182, 0x70011c19ac, 0, 0x97bbb512, fix_kf_angle, "high fps: keyframed body turn"},
+    {182, 0x7000b5dacc, 0, 0x1e292100, fix_demo_arrive, "high fps: player demo move arrival"},
+    {182, 0x7000b7663c, 0, 0xbd60f100, fix_rail_radius, "high fps: rail point radius"},
+    {182, 0x70000f4540, 0x70000f4594, 0x394fbd0a, fix_phys_tick, "high fps: physics world step"},
+    {182, 0x7000124b6c, 0x7000124bc0, 0x394fbd0a, fix_phys_tick, "high fps: physics world step (threads)"},
+    {182, 0x700011e07c, 0x700011e280, 0x39403688, fix_phys_motion, "high fps: body deactivation check"},
+    {182, 0x700011eeec, 0x700011f0f0, 0x39403748, fix_phys_motion_c, "high fps: body deactivation check (constraints)"},
+    {182, 0x700143ce64, 0, 0x1e2c1001, fix_snd_floor, "high fps: sound frame floor"},
+    {182, 0x700116d0e8, 0, 0xbd0b2100, fix_gui_speed, "high fps: GUI speed"},
+    {182, 0x7000d13728, 0x7000d13744, 0x540000e1, fix_quick_capture, "high fps: quick menu backdrop"},
     {190, 0x7000e9487c, 0, 0xa9bd7bfd, fix_frame_wait, "frame wait"},
     {190, 0x700151d494, 0, 0xb9407a68, fix_vfr, "VFR ratio"},
     {190, 0x7000eb4a44, 0, 0xbd409800, fix_persp_matrix, "projection matrix"},
@@ -650,6 +730,25 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {190, 0x7000bf2c0c, 0, 0xbd400101, fix_cam_pitch_item, "camera pitch: a held item"},
     {190, 0x7000d17028, 0x7000d17038, 0x36000080, fix_cam_reverse_x, "camera X-axis option"},
     {190, 0x7000d17040, 0x7000d17050, 0x36000080, fix_cam_reverse_y, "camera Y-axis option"},
+    {190, 0x70005ee734, 0, 0xbd410a81, fix_arrow_gravity, "high fps: arrow gravity"},
+    {190, 0x7000c866f0, 0, 0x1e213800, fix_glide_dec, "high fps: glide OverSpeedDec (+0x181c)"},
+    {190, 0x7000c867b4, 0, 0x1e213800, fix_glide_dec, "high fps: glide OverSpeedDec (+0x1824)"},
+    {190, 0x7000c86718, 0, 0x1e212800, fix_glide_add, "high fps: glide OverSpeedDec, added (+0x181c)"},
+    {190, 0x7000c867dc, 0, 0x1e212800, fix_glide_add, "high fps: glide OverSpeedDec, added (+0x1824)"},
+    {190, 0x70011e9e74, 0, 0x3941d2a8, fix_surf_contact, "high fps: surf contact"},
+    {190, 0x70011e9e94, 0, 0x1e203820, fix_surf_boost, "high fps: surf boost"},
+    {190, 0x70011ea3d4, 0x70011ea3ec, 0x360000c0, fix_surf_jump, "high fps: surf jump"},
+    {190, 0x700156f930, 0, 0x1e220822, fix_solver_steps, "high fps: solver microsteps"},
+    {190, 0x70012d57fc, 0, 0x97b76bb6, fix_kf_angle, "high fps: keyframed body turn"},
+    {190, 0x7000c711dc, 0, 0x1e292100, fix_demo_arrive, "high fps: player demo move arrival"},
+    {190, 0x7000c89d4c, 0, 0xbd60f100, fix_rail_radius, "high fps: rail point radius"},
+    {190, 0x70000f5e20, 0x70000f5e74, 0x394fbd0a, fix_phys_tick, "high fps: physics world step"},
+    {190, 0x700012644c, 0x70001264a0, 0x394fbd0a, fix_phys_tick, "high fps: physics world step (threads)"},
+    {190, 0x700011f95c, 0x700011fb60, 0x39403688, fix_phys_motion, "high fps: body deactivation check"},
+    {190, 0x70001207cc, 0x70001209d0, 0x39403748, fix_phys_motion_c, "high fps: body deactivation check (constraints)"},
+    {190, 0x7001551004, 0, 0x1e2c1001, fix_snd_floor, "high fps: sound frame floor"},
+    {190, 0x7001280ee8, 0, 0xbd0b2100, fix_gui_speed, "high fps: GUI speed"},
+    {190, 0x7000e26a38, 0x7000e26a54, 0x540000e1, fix_quick_capture, "high fps: quick menu backdrop"},
 };
 int native_patch_c(Cpu *c, uint32_t i) { return fixes[i].fn(c); }
 
