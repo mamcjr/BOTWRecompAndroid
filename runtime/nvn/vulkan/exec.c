@@ -30,6 +30,7 @@
 #include "shaders.h"
 #include "shader_meta_cache.h"
 #include "vk.h"
+#include "gp_attachments.h"
 #ifdef __ANDROID__
 #include "bc_astc_policy.h"
 #endif
@@ -1028,6 +1029,25 @@ static int gp_n;
 #endif
 static char gp_label[GP_MAX][112];
 static uint32_t gp_draws[GP_MAX];
+// Allocate only for explicitly profiled frames. Keep the existing timestamp sequence and defer I/O to the report.
+static GpAttachments *gp_atts, *gp_current;
+static GpAttachments *gp_attachment_row(int index) {
+    const char *e = getenv("LARECOMP_GPUPROF_ATTACHMENTS");
+    if (!e || strcmp(e, "1")) return NULL;
+    if (!gp_atts) gp_atts = calloc(GP_MAX, sizeof *gp_atts);
+    return gp_atts ? &gp_atts[index] : NULL;
+}
+static void gp_report_attachments(void) {
+    for (int i = 0; gp_atts && i < gp_n; ++i) {
+        const GpAttachments *p = &gp_atts[i];
+        if (!p->samples) continue;
+        const VkFormat *f = p->formats;
+        LOG("[gp-attachments] mark=%d area=%ux%u samples=%u slots=%u dropped=%x active=%x load=%x clear=%x store=%x "
+            "folded=%u full=%x partial=%x formats=%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
+            i, p->w, p->h, p->samples, p->slots, p->dropped, p->active, p->load, p->clear, p->store,
+            p->folded, p->explicit_full, p->explicit_other, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]);
+    }
+}
 // LARECOMP_VK_DEVLOST_TRACE=1: the last 64 GPU operations, dumped on device loss (with LARECOMP_SYNC_SUBMIT=1 the
 // dump ends with the command list that faulted).
 static char dl_ring[64][128];
@@ -1099,7 +1119,10 @@ void vk_gpuprof_report(void) {
             if (gp_draws[i]) LOG(", %u draws\n", gp_draws[i]);
         }
         LOG("[gpuprof] (last mark: %s)\n", gp_label[gp_n - 1]);
+        gp_report_attachments();
     }
+    free(gp_atts);
+    gp_atts = gp_current = NULL;
     gp_n = 0;
 }
 
@@ -2732,6 +2755,7 @@ void vk_end_pass(void) { vk_end_pass_at(0); }
 static void vk_end_pass_at(int line) {
     if (!in_pass) return;
     if (prof && line < 4096) prof_end_line[line]++;
+    gp_current = NULL;
     vk_end_rendering(vk_cmd());
     in_pass = false;
     {   extern TexBackend *g_dump_sampled;
@@ -2886,10 +2910,13 @@ static void begin_pass(void) {
         dl_note("pass %d color %ux%u fmt %#x depth %p", st.rt.ncolor, t0n ? t0n->width : 0, t0n ? t0n->height : 0, t0n ? t0n->format : 0,
                 (void *)st.rt.depth);
     }
+    GpAttachments *row = NULL;
     if (g_gpuprof_frame) {
+        int index = gp_n;
         NvnTexture *t0 = st.rt.ncolor ? st.rt.color[0] : NULL;
         gp_mark(cb, "pass: %d color %ux%u fmt %#x, depth %s", st.rt.ncolor, t0 ? t0->width : 0, t0 ? t0->height : 0,
                 t0 ? t0->format : 0, st.rt.depth ? "yes" : "no");
+        if (gp_n == index + 1) row = gp_attachment_row(index);
     }
     {   // one scale for the pass: attachments the size of a scaled one are scaled too (BOTW's G-buffer mixes
         // targets the scaling rule takes and ones it does not; the unscaled ones got only part of the pass)
@@ -3135,6 +3162,8 @@ static void begin_pass(void) {
     ss_forget();  // (whatever ran between the passes may have set its own state)
     in_pass = true;
     pass_written = cleared_at_load;
+    gp_current = row;
+    if (row) gp_attachments_begin(row, &ri, pass_color, pass_depth, pass_stencil, pass_samples, pass_dup_null, nlclear);
     vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
     stat_passes++;
 }
@@ -3403,6 +3432,8 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
         VkClearRect cr = {rect, 0, 1};
         if (n) {
             vkCmdClearAttachments(cb, n, a, 1, &cr);
+            if (gp_current)
+                for (uint32_t i = 0; i < n; ++i) gp_attachments_clear(gp_current, rect, &a[i]);
             pass_written |= written;
         }
         return;
