@@ -55,6 +55,7 @@ typedef VkSpan CbwinSpan;
 #include "timing_trace.h"
 #include "object_cache.h"
 #include "dyn_vi.h"
+#include "effects.h"
 #include "warm_cache_fastpath.h"
 #ifdef __ANDROID__
 #include "device_compat.h"
@@ -9003,6 +9004,56 @@ static void draw_(CmdRec *r, bool indexed) {
             }
         }
         g_cur_fs_hash = last_hash;
+        {   // Video > Effects (settings.h; effects.h: the programs, SavageWindRecomp's): an effect turned off has its draws
+            // skipped - Bloom: its targets cleared instead, so the glow added over the scene is black; Ambient occlusion:
+            // its last pass's target cleared to 1 (unoccluded), so the composite reads none. Less GPU work for a flatter
+            // picture: for phones at their GPU's limit (Mali). LARECOMP_AB=<frames>:bloom / dof / ao / lights / shafts,
+            // or :fx for all five (measuring): the effect drawn on side B even while it is off. Each effect's first draw
+            // found is logged once ("[fx] ..."): its programs are in this game version.
+            const uint64_t h = last_hash;
+#define FX_DRAWN(name) (AB(name) == 1 || AB("fx") == 1)
+            static unsigned fx_seen;
+#define FX_SEEN(bit, name) \
+    do { if (!(fx_seen & (bit))) fx_seen |= (bit), LOG("[fx] %s: its draws found (fs %016llx)\n", name, (unsigned long long)h); } while (0)
+            if (!g_settings.bloom && !FX_DRAWN("bloom")) {
+                bool bloom = false;
+                for (int i = 0; i < st.rt.ncolor; i++) {
+                    NvnTexture *t = st.rt.color[i];
+                    if (t && fx_bloom_target(h, t->target, t->format, t->width, t->height, t->samples)) {
+                        static const float zero[4];
+                        clear(i, 0, zero, 0xF, false, 0, false, 0, 0);
+                        bloom = true;
+                    }
+                }
+                if (bloom) { FX_SEEN(1, "bloom"); stat_skipped++; return; }
+            }
+            if (!g_settings.depth_of_field && h == FX_DOF_BLUR && !FX_DRAWN("dof")) {
+                FX_SEEN(2, "depth of field");
+                stat_skipped++;
+                return;
+            }
+            if (!g_settings.ambient_occlusion && (h == FX_AO_DRAW || h == FX_AO_BLUR || h == FX_AO_LAST) && !FX_DRAWN("ao")) {
+                FX_SEEN(4, "ambient occlusion");
+                if (h == FX_AO_LAST && st.rt.ncolor > 0 && st.rt.color[0]) {
+                    static const float one[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                    clear(0, 0, one, 0xF, false, 0, false, 0, 0);
+                }
+                stat_skipped++;
+                return;
+            }
+            if (!g_settings.local_lights && h == FX_LOCAL_LIGHTS && !FX_DRAWN("lights")) {
+                FX_SEEN(8, "lamp and torch light");
+                stat_skipped++;
+                return;
+            }
+            if (!g_settings.light_shafts && h == FX_LIGHT_SHAFTS && !FX_DRAWN("shafts")) {
+                FX_SEEN(16, "light shafts");
+                stat_skipped++;
+                return;
+            }
+#undef FX_SEEN
+#undef FX_DRAWN
+        }
         {   // Widescreen: a menu's layout pane that shows a picture of the world (the blurred world behind the pause
             // menu: a copy of the scene, a target widened to the window's shape) widens with it - drawn in the middle
             // 16:9 part, its sides were black

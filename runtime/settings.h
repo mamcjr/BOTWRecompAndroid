@@ -40,6 +40,10 @@ typedef struct {
     float color_saturation, color_contrast, color_brightness;  // Video > Color: a last post pass (1 / 1 / 1: off)
     bool shadows;        // the game's shadows drawn (off: their draws skipped - a flatter picture, a little less GPU
                          // work; vulkan/exec.c)
+    // Video > Effects: the game's post effects, each drawn or left out (vulkan/exec.c, by fragment-shader hash: BOTW
+    // 1.9.0's / 1.8.2's programs, SavageWind's): the bloom's glow, the distance blur, the ambient occlusion, the light
+    // lamps / torches / fires cast around them, the light shafts. Off: less GPU work - for GPU-bound phones (Mali)
+    bool bloom, depth_of_field, ambient_occlusion, local_lights, light_shafts;
     float volume;        // master volume, 1 = 100%
     int music_volume;    // percent of the game's music group volume at boot
     int effects_volume;  // percent of the game's effects group volume at boot
