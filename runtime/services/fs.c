@@ -491,6 +491,7 @@ static uint64_t yaz0_decomp_size(const uint8_t *h, size_t n, uint64_t file_size)
 static void folder_rstb_prepare(int fd, const uint8_t *fmeta) {
     folder_rstb_on = false;
     if (R->dlc) return;
+    remove(FOLDER_RSTB);  // (made again below when still needed: a mod taken out leaves no old table behind)
     typedef struct { int i; uint64_t now, was; } Grown;
     Grown *g = NULL;
     int ng = 0, cap = 0, rstb_i = -1;
