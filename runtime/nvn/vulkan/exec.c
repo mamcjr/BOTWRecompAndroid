@@ -1014,6 +1014,55 @@ void vk_full_barrier(VkCommandBuffer cb) {
     vkCmdPipelineBarrier2(cb, &di);
 }
 
+// ---- A draw sampling a target it writes (resolve_feedback, in place) through the attachment feedback loop layout
+// (g_vk.feedback_loop: device_compat.h vk_feedback_loop_want, RADV). The pass has that target in
+// VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT, as an attachment and in its draws' descriptors (texture_info),
+// its pipelines made for it. RADV keeps a target's DCC compressed in GENERAL: sampled while drawn into there, its blocks
+// came out as garbage - dark stains on BOTW's ground at night (Xclipse 960, the render targets in a format list). Going
+// into the layout decompresses the DCC (a pass over the image), so a target stays in it from a pass to the next one
+// that draws into it (begin_pass, fbl_setup); every other end of a pass and every submission put it back in GENERAL
+// (the next submission's uploads run before its main commands).
+typedef struct { TexBackend *b; VkImage image; } FblImage;
+static FblImage fbl_img[8];  // the images in the layout now (b NULL: freed since)
+static int nfbl;
+static uint32_t fbl_slots, fbl_able;  // the open pass's color slots in the layout, and those that could be
+static bool fbl_keep;  // (begin_pass ending the previous pass: its images stay in the layout for fbl_setup)
+static uint64_t stat_nodcc;  // (targets made again without DCC: textures.c vk_tex_drop_dcc)
+static uint64_t stat_fbl_enter, stat_fbl_breaks;  // (images put in it; passes ended to put one in it: resolve_feedback)
+static void fbl_barrier(VkCommandBuffer cb, const FblImage *im, int n, bool into) {
+    VkImageMemoryBarrier2 ib[8];
+    uint32_t m = 0;
+    for (int i = 0; i < n && m < 8; i++) {
+        if (!im[i].b || im[i].b->image != im[i].image) continue;  // (freed or made again since: in GENERAL)
+        ib[m++] = (VkImageMemoryBarrier2){
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+            .oldLayout = into ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
+            .newLayout = into ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT : VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = im[i].image,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}};
+    }
+    if (!m) return;
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = m, .pImageMemoryBarriers = ib};
+    vkCmdPipelineBarrier2(cb, &di);
+}
+static void fbl_release(VkCommandBuffer cb) {  // (every image in the layout back to GENERAL)
+    fbl_barrier(cb, fbl_img, nfbl, false);
+    nfbl = 0;
+    fbl_slots = fbl_able = 0;
+}
+static void fbl_forget(TexBackend *b) {  // (vk_alias_texture_destroyed: its image goes - no barrier for it)
+    for (int i = 0; b && i < nfbl; i++) if (fbl_img[i].b == b) fbl_img[i].b = NULL;
+}
+// The descriptor layout of a draw's texture t sampled whole through its own image (not a copy of it, nor an alias's)
+static VkImageLayout fbl_sampled_layout(NvnTexture *t) {
+    TexBackend *b = t && fbl_slots ? t->backend : NULL;
+    for (int k = 0; b && k < nfbl; k++)
+        if (fbl_img[k].b == b && fbl_img[k].image == b->image) return VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+    return VK_IMAGE_LAYOUT_GENERAL;
+}
+
 static void ring_retire(void);
 void vc_flush(void);
 
@@ -1134,6 +1183,7 @@ static bool dchain_after;        // that dispatch's barrier after it is still ow
 void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra) {
     (void)extra;
     vk_end_pass();
+    if (nfbl) fbl_release(vk_cmd());  // (kept by begin_pass for the pass it opens: GENERAL between submissions)
     Sub *s = sub();
     if (!s->main_begun && !s->upload_begun && !wait && !signal) return;
     VkCommandBufferSubmitInfo cbs[2];
@@ -2190,13 +2240,20 @@ const char *renderer_stats(void) {
     int compiles = atomic_exchange(&stat_compiles, 0);
     compiles_before += (uint64_t)compiles;
     skipped_before += stat_skipped;
+    char fbl_text[64] = "";  // (the feedback loop layout: images put in it, passes ended for it - fbl_setup)
+    if (g_vk.feedback_loop)
+        snprintf(fbl_text, sizeof fbl_text, ", loop layout %llu (breaks %llu)", (unsigned long long)stat_fbl_enter,
+                 (unsigned long long)stat_fbl_breaks);
+    else if (g_vk.inplace_nodcc)
+        snprintf(fbl_text, sizeof fbl_text, ", without DCC %llu", (unsigned long long)stat_nodcc);
     snprintf(stats_text, sizeof stats_text,
-             "%llu draws, %llu skipped, %llu passes, %llu dispatches (%llu chained), %llu flushes, wait %.0fms, compile %d (waited %.0fms), fbcopy %llu (read %llu, breaks %llu), upload %.1fMB, binds %llu pipe %llu sets",
+             "%llu draws, %llu skipped, %llu passes, %llu dispatches (%llu chained), %llu flushes, wait %.0fms, compile %d (waited %.0fms), fbcopy %llu (read %llu, breaks %llu)%s, upload %.1fMB, binds %llu pipe %llu sets",
              (unsigned long long)stat_draws, (unsigned long long)stat_skipped, (unsigned long long)stat_passes,
              (unsigned long long)stat_dispatches, (unsigned long long)stat_dchained, (unsigned long long)stat_flushes, (double)stat_wait_ns / 1e6,
-             compiles, (double)stat_build_wait_ns / 1e6, (unsigned long long)stat_feedback_copies, (unsigned long long)stat_feedback_reads, (unsigned long long)stat_inplace_breaks, (double)stat_upload_bytes / 1048576.0,
+             compiles, (double)stat_build_wait_ns / 1e6, (unsigned long long)stat_feedback_copies, (unsigned long long)stat_feedback_reads, (unsigned long long)stat_inplace_breaks, fbl_text, (double)stat_upload_bytes / 1048576.0,
              (unsigned long long)stat_pipe_binds, (unsigned long long)stat_set_binds);
     stat_feedback_copies = stat_feedback_reads = stat_inplace_breaks = stat_upload_bytes = stat_build_wait_ns = stat_pipe_binds = stat_set_binds = 0;
+    stat_fbl_enter = stat_fbl_breaks = 0;
     if (getenv("LARECOMP_LOG_CBUF_BYTES")) {
         LOG("[cbuf] fixed %llu x %.1f KB, dynamic %llu x %.1f KB; copied %.1f MB; in place, patched %llu\n",
             (unsigned long long)stat_cb_n[0], stat_cb_n[0] ? stat_cb_bytes[0] / 1024.0 / stat_cb_n[0] : 0,
@@ -2747,6 +2804,9 @@ void vk_dump_watch_frame(void) {
         (unsigned long long)renderer_present_count(), b->width, b->height, nl, b->levels, (int)b->format, bpp);
 }
 static void vk_end_pass_at(int line);
+// vk_end_pass_at: the pass's images in the feedback loop layout stay there for the next pass (begin_pass ending this one:
+// fbl_setup), unless its write-backs (wb_queue) or the debug dumps copy them right after, in GENERAL
+static bool fbl_kept(void) { return fbl_keep && !wb_npass && !g_debug_frame; }
 static void save_texture_raw(TexBackend *b, const char *path);
 static TexBackend *pass_dump_b;  // (debug frame) the color target the open pass draws into
 static uint32_t pass_dump_layer = ~0u;  // (a depth-only pass: its depth target's layer, dumped as red)
@@ -2758,6 +2818,8 @@ static void vk_end_pass_at(int line) {
     gp_current = NULL;
     vk_end_rendering(vk_cmd());
     in_pass = false;
+    fbl_slots = fbl_able = 0;
+    if (nfbl && !fbl_kept()) fbl_release(vk_cmd());  // (its images in the feedback loop layout back to GENERAL)
     {   extern TexBackend *g_dump_sampled;
         if (g_dump_sampled) { TexBackend *db = g_dump_sampled; g_dump_sampled = NULL; dump_layers_raw(db); }
     }
@@ -2827,6 +2889,47 @@ static NvnTexture *inplace_tex[4];  // (targets this draw samples in place while
 static int ninplace;
 static int nfeedback;  // (the copies it samples instead: resolve_feedback)
 static void snapshots_invalidate_for(NvnTexture *t, const char *why);
+// resolve_feedback: a draw samples in place a target (its color slots: bit) the open pass has in GENERAL, though it
+// could have it in the feedback loop layout - that pass ends, and the next one has it there (fbl_setup)
+static bool fbl_ends_pass(uint32_t bit) {
+    return g_vk.feedback_loop && in_pass && !st.rt_dirty && (bit & fbl_able & ~fbl_slots);
+}
+// begin_pass, before the pass begins: its color attachments in the feedback loop layout (g_vk.feedback_loop) - those its
+// first draw samples in place, and those of the previous pass still in it (fbl_keep) that it draws into again. ca: the
+// pass's attachments, shadow: its slots drawn into through a BC shadow (another image). The previous pass's images it
+// doesn't draw into go back to GENERAL.
+static void fbl_setup(VkCommandBuffer cb, VkRenderingAttachmentInfo *ca, uint32_t ncolor, uint32_t shadow) {
+    fbl_slots = fbl_able = 0;
+    if (!g_vk.feedback_loop) return;
+    FblImage want[8], enter[8], leave[8];
+    int nwant = 0, nenter = 0, nleave = 0;
+    for (uint32_t i = 0; i < ncolor && i < 8; i++) {
+        NvnTexture *t = st.rt.color[i];
+        TexBackend *b = t ? t->backend : NULL;
+        if (!ca[i].imageView || (shadow >> i & 1) || !b || !b->fbl || !(b->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) continue;
+        fbl_able |= 1u << i;
+        bool armed = false, kept = false, dup = false;
+        for (int k = 0; k < ninplace; k++) armed |= inplace_tex[k] == t;
+        for (int k = 0; k < nfbl; k++) kept |= fbl_img[k].b == b && fbl_img[k].image == b->image;
+        if (!armed && !kept) continue;
+        fbl_slots |= 1u << i;
+        ca[i].imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+        for (int k = 0; k < nwant; k++) dup |= want[k].image == b->image;
+        if (dup) continue;  // (the same image in two slots)
+        want[nwant++] = (FblImage){b, b->image};
+        if (!kept) enter[nenter++] = (FblImage){b, b->image};
+    }
+    for (int k = 0; k < nfbl; k++) {
+        bool still = false;
+        for (int j = 0; j < nwant; j++) still |= want[j].b == fbl_img[k].b && want[j].image == fbl_img[k].image;
+        if (!still) leave[nleave++] = fbl_img[k];
+    }
+    fbl_barrier(cb, leave, nleave, false);
+    fbl_barrier(cb, enter, nenter, true);
+    stat_fbl_enter += (uint64_t)nenter;
+    for (int k = 0; k < nwant; k++) fbl_img[k] = want[k];
+    nfbl = nwant;
+}
 // No submissions in the middle of a frame (LARECOMP_VK_CHUNK_US, LARECOMP_VK_SPLIT_US) while a menu is up (inventory, map,
 // pause: hle/framepace.c framepace_in_menu): each one has the vertex cache read the game's memory again (vc_flush), and
 // by then the game was writing its next frame's text - the menus' letters were those of other words, a frame at a time
@@ -2841,7 +2944,9 @@ static bool no_chunks_now(void) {
 static void begin_pass(void) {
     if (in_pass && !st.rt_dirty) return;
     pipeline_dirty = true;
+    fbl_keep = true;  // (its targets in the feedback loop layout stay in it for this pass: fbl_setup)
     vk_end_pass();
+    fbl_keep = false;
     if (st.rt.depth && st.rt.ncolor >= 3 && st.rt.color[0] && vk_texture_scale_group(st.rt.color[0]) == RS_SCENE) {
         g_scene_frame = renderer_present_count();
         static float last_w, last_h;  // (LARECOMP_LOG_SCENE=1: the game's dynamic resolution, the G-buffer's size)
@@ -2941,7 +3046,7 @@ static void begin_pass(void) {
         if (st.rt.ncolor && st.rt.has_cview[0] && (st.rt.cview[0].setmask & 1) && st.rt.cview[0].base_level) g_pass_layer = -1;  // (mips: not these)
     }
     wb_npass = 0;
-    uint32_t unowned_slots = 0, unowned_wb = 0;
+    uint32_t unowned_slots = 0, unowned_wb = 0, shadow_slots = 0;
     uint32_t att_ew[8] = {0}, att_eh[8] = {0};
     for (int i = 0; i < st.rt.ncolor; i++) {
         NvnTexture *t = st.rt.color[i];
@@ -2974,6 +3079,7 @@ static void begin_pass(void) {
 #endif
         renderer_mark_gpu_owned(t);
         bool bc_shadow = v != VK_NULL_HANDLE;
+        if (bc_shadow && i < 8) shadow_slots |= 1u << i;
         if (!v) v = vk_view(t, &st.rt.cview[i], st.rt.has_cview[i], true, TEXTYPE_2D);
         TexBackend *b = t->backend;
         if (!v) continue;
@@ -3124,9 +3230,12 @@ static void begin_pass(void) {
         }
     }
     vk_pass_ring_note(pass_dup_null, nfeedback, ninplace);  // (a crash report's last passes: rpcompat.c)
+    fbl_setup(cb, ca, pass_ncolor, shadow_slots);
     if (!vk_begin_rendering(cb, &ri, pass_color, pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
-                            (VkSampleCountFlagBits)pass_samples))
+                            (VkSampleCountFlagBits)pass_samples)) {
+        if (nfbl) fbl_release(cb);
         return;
+    }
 #ifdef __ANDROID__
     if (mali_tile_stats) {
         unsigned colors = 0, loads = 0;
@@ -4699,6 +4808,9 @@ static bool build_pipeline_ex(Pipe *pp, bool cache_only) {
         }
         pi.pNext = ri.pNext, pi.renderPass = crp;
     }
+    // (its draws may sample a target they write, in the feedback loop layout: fbl_setup; RADV's shaders and their cache
+    // don't depend on it)
+    if (g_vk.feedback_loop) pi.flags |= VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
 #ifdef __ANDROID__
     if (cache_only) pi.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
     if (g_vk.exec_stats && !cache_only) pi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
@@ -5144,6 +5256,8 @@ static void alias_before_write(NvnTexture *t, VkImageAspectFlags full, const cha
         st.rt_dirty = true;
         VkImage im = s->image; s->image = d->image; d->image = im;
         VmaAllocation m = s->mem; s->mem = d->mem; d->mem = m;
+        bool nd = s->nodcc; s->nodcc = d->nodcc; d->nodcc = nd;  // (the image's: made without DCC, vk_tex_drop_dcc)
+        nd = s->dcc_maybe; s->dcc_maybe = d->dcc_maybe; d->dcc_maybe = nd;
         vk_views_forget(s);
         vk_views_forget(d);
         stat_alias_renamed++;
@@ -5191,10 +5305,13 @@ void vk_alias_texture_destroyed(NvnTexture *t) {
         if (snap_tex[i] == t) { snap_tex[i] = NULL; snap_ok[i] = false; snap_fb_dirty[i] = false; }
     for (int i = 0; i < nsnaps; i++) if (snaps[i].key == t) snaps[i].key = NULL;
     for (int i = 0; i < ninplace; i++) if (inplace_tex[i] == t) inplace_tex[i] = NULL;
+    fbl_forget(t->backend);
 }
 void vk_alias_reset(void) {
     naliases = 0;
     ninplace = 0;
+    nfbl = 0;  // (every image goes: no barriers for them)
+    fbl_slots = fbl_able = 0;
     for (int i = 0; i < 8; i++) { snap_tex[i] = NULL; snap_ok[i] = false; snap_fb_dirty[i] = false; }
     for (int i = 0; i < nsnaps; i++) snaps[i].key = NULL;
 }  // (reboot: every texture goes)
@@ -5231,6 +5348,34 @@ static uint32_t draw_writes(const Prog *pr) {
     if (st.rt.depth && ((st.ds[0] && st.ds[1]) || (st.ds[3] && ((st.stencil_mask[0] | st.stencil_mask[1]) & 0xFF)))) w |= 1u << 8;
     return w;
 }
+
+#ifdef __ANDROID__
+// RADV on the Xclipse 960 (inplace_reads_on; ui/launcher.mm: the note on which options apply there).
+bool vk_xclipse960_radv(void) {
+    extern bool vk_driver_is_radv(void);
+    return g_vk.props.vendorID == 0x144D && g_vk.props.deviceID == 0x04600200 && vk_driver_is_radv();
+}
+// Automatic samples in place there too, the targets made without DCC or in the feedback loop layout (inplace_reads_on;
+// ui/launcher.mm says so).
+bool vk_xclipse960_inplace(void) { return vk_xclipse960_radv() && (g_vk.inplace_nodcc || g_vk.feedback_loop); }
+// Where Automatic samples the targets a draw writes in place (resolve_feedback; setting: settings.h inplace_reads, -1
+// Automatic, 0 Off, 1 On). RADV on the Xclipse 960: no tiles either, these passes run like Turnip's in system memory.
+// Automatic there only with the targets made without DCC (g_vk.inplace_nodcc, textures.c vk_tex_drop_dcc) or in the
+// feedback loop layout (g_vk.feedback_loop, fbl_setup): with DCC, sampled in GENERAL, they drew dark stains on the
+// ground at night. With the layout, decompressing them at every pass that entered it, the GPU median was 2-9% lower than
+// with copies at 3900x1800 (Hateno, the Great Plateau, Akkala, Riverside stable) instead of 29% at Hateno at night
+// before it. Before that layout, at 3900x1800 with copies and in place alternated
+// every 150 frames in one run, the GPU median was 12% and 16% lower at Hateno and the Great Plateau; Samsung's driver and
+// other Xclipse GPUs were not compared.
+static bool inplace_reads_on(int setting) {
+    extern bool vk_driver_is_turnip(void);
+    extern bool vk_driver_is_mali(void);
+    extern bool vk_turnip_path_on(int setting);
+    bool mali_on = vk_driver_is_mali() && setting != 0;  // (Automatic or On: #549)
+    bool xclipse_on = setting > 0 ? vk_xclipse960_radv() : setting < 0 && vk_xclipse960_inplace();
+    return (vk_driver_is_turnip() && vk_turnip_path_on(setting)) || mali_on || xclipse_on;
+}
+#endif
 
 static void resolve_feedback(Prog *pr, uint32_t draw_written) {
     nfeedback = 0;
@@ -5275,11 +5420,13 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written) {
                 // bookkeeping) share that pass. Those passes of a few draws run in system memory on Turnip (~0.02 ms).
                 // Only the writes before the game's last barrier (NVN's rule) left the ground dark: its draws don't
                 // fence every write they then read. Sampling a target the pass writes is a feedback loop Vulkan leaves
-                // undefined (without VK_EXT_attachment_feedback_loop_layout): Automatic is on for Adreno 8xx Turnip and
+                // undefined (without VK_EXT_attachment_feedback_loop_layout): Automatic is on for Adreno 8xx Turnip,
                 // for ARM's Mali driver (#549: a Mali-G615 r44p1 drew it right, 27.6 -> 29.7 fps and 25% -> 88% of the
-                // time at 30, the copies gone; TOTKRecompAndroid's G720 likewise), off elsewhere; settings.h
-                // inplace_reads On / Off over it, LARECOMP_FEEDBACK_INPLACE=1 / 0 too; LARECOMP_FEEDBACK_COPY=1 forces
-                // copies on any driver.
+                // time at 30, the copies gone; TOTKRecompAndroid's G720 likewise) and for RADV on the Xclipse 960
+                // (inplace_reads_on), off elsewhere; settings.h inplace_reads On / Off over it,
+                // LARECOMP_FEEDBACK_INPLACE=1 / 0 too; LARECOMP_FEEDBACK_COPY=1 forces copies on any driver. With the
+                // extension (g_vk.feedback_loop: RADV) the target is in its layout for the pass (fbl_setup): one the
+                // open pass has in GENERAL ends it, and past 4 targets in place a draw copies the others.
                 if (g_inplace_copy < 0) {
                     const char *fi_raw = getenv("LARECOMP_FEEDBACK_INPLACE");
                     const char *fi = (fi_raw && *fi_raw) ? fi_raw : NULL;
@@ -5287,13 +5434,9 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written) {
                     bool fb_copy = getenv("LARECOMP_FEEDBACK_COPY") != NULL;
                     const char *why = fb_copy ? "LARECOMP_FEEDBACK_COPY" : fi ? "LARECOMP_FEEDBACK_INPLACE" : "automatic";
 #ifdef __ANDROID__
-                    extern bool vk_driver_is_turnip(void);
-                    extern bool vk_driver_is_mali(void);
-                    extern bool vk_turnip_path_on(int setting);
                     int ir_set = g_settings.inplace_reads;
                     if (!fi) {
-                        bool mali_on = vk_driver_is_mali() && ir_set != 0;  // (Automatic or On: #549)
-                        inplace = (vk_driver_is_turnip() && vk_turnip_path_on(ir_set)) || mali_on;
+                        inplace = inplace_reads_on(ir_set);
                         if (!fb_copy)
                             why = ir_set < 0 ? "automatic" : "settings";
                     }
@@ -5302,7 +5445,16 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written) {
                     LOG("[vk] targets a draw writes, sampled by it: %s (%s)\n", g_inplace_copy ? "copies" : "in place", why);
                 }
                 extern int vk_ab(const char *what);
-                if (!g_inplace_copy && bit && bit < 1u << 8 && AB("copy") != 1) {
+                bool armed = false;  // (in the feedback loop layout fbl_setup needs them all: once each)
+                for (int k = 0; k < ninplace; k++) armed |= inplace_tex[k] == t;
+                bool room = !g_vk.feedback_loop || ninplace < 4 || armed;
+                if (!g_inplace_copy && bit && bit < 1u << 8 && AB("copy") != 1 && room) {
+                    // (g_vk.inplace_nodcc: once, made again without DCC - the pass ends, and its contents are copied)
+                    TexBackend *bd = t->backend;
+                    if (g_vk.inplace_nodcc && bd && !bd->nodcc) {
+                        if (bd->dcc_maybe) vk_end_pass(), st.rt_dirty = true;
+                        if (vk_tex_drop_dcc(t, vk_cmd())) stat_nodcc++;
+                    }
                     TexBackend *b0 = t->backend;
                     if (!b0 || !b0->gpu_owned) {
                         for (int k = 0; k < nsnaps; k++) if (snaps[k].key == t) snaps[k].key = NULL;
@@ -5316,7 +5468,8 @@ static void resolve_feedback(Prog *pr, uint32_t draw_written) {
                         snap_ok[si] = true;
                         snap_fb_dirty[si] = false;
                     }
-                    if (ninplace < 4) inplace_tex[ninplace++] = t;
+                    if (fbl_ends_pass(bit)) st.rt_dirty = true, stat_fbl_breaks++;
+                    if (ninplace < 4 && !(g_vk.feedback_loop && armed)) inplace_tex[ninplace++] = t;
                     stat_feedback_reads++;
                     continue;
                 }
@@ -7991,9 +8144,11 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
     sc[0] = sc[1] = 1;
     wh[0] = wh[1] = 0;
     VkFormat tfmt = VK_FORMAT_UNDEFINED;  // (the image's: vk_format_filters_linear below)
+    NvnTexture *own = NULL;  // (sampled through a view of its own image: its layout - fbl_sampled_layout)
     if (h && st.tpool && tic < (uint32_t)st.tpool->count) {
         NvnTexEntry *e = &((NvnTexEntry *)st.tpool->entries)[tic];
         if (e->tex) {
+            own = e->tex;
             // Per-frame memo: ~2400 lookups per overworld frame recomputed the view (format / range math, cache
             // probe). The first lookup of a frame still runs vk_view (upload check); a view that may have been
             // destroyed (eviction, image re-created) bumps vk_view_gen. LARECOMP_VK_NO_TEX_MEMO=1 disables.
@@ -8016,10 +8171,11 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
                 memo[ms].type = (uint8_t)st_->type; memo[ms].has_view = e->has_view; memo[ms].tfmt = tfmt; memo[ms].view = view;
             }
             renderer_texture_scale(e->tex, &sc[0], &sc[1]);
-            if (e->tex == scene_up.t && stage == 1) { view = scene_up_view(e); sc[0] = scene_up.sx; sc[1] = scene_up.sy; }
+            if (e->tex == scene_up.t && stage == 1) { view = scene_up_view(e); sc[0] = scene_up.sx; sc[1] = scene_up.sy; own = NULL; }
             wh[0] = e->tex->width; wh[1] = e->tex->height;
             for (int k = 0; k < nfeedback; k++)
                 if (e->tex == feedback_tex[k] && is_attachment_entry(e) && (st_->type == TEXTYPE_2D || st_->type == TEXTYPE_2D_ARRAY)) {
+                    own = NULL;
                     view = feedback_view[k];
                     TexBackend *sn = feedback_snap[k];
                     if (sn && (st_->type == TEXTYPE_2D_ARRAY || sn->layers > 1 || sn->levels > 1)) {
@@ -8067,9 +8223,14 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
         if (!vk_format_filters_linear(tfmt))
             smp = vk_sampler_nearest(&((NvnSamplerDesc *)st.spool->entries)[tsc], st_->shadow);
     }
+    VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;
+    if (own && view && fbl_slots) {  // (an attachment of the pass in the feedback loop layout: fbl_setup)
+        layout = fbl_sampled_layout(own);
+        if (layout != VK_IMAGE_LAYOUT_GENERAL && naliases && alias_read(own) != own) layout = VK_IMAGE_LAYOUT_GENERAL;
+    }
     if (!view) view = vk_dummy_view(st_->type);
     if (!smp) smp = vk_default_sampler(true);
-    *out = (VkDescriptorImageInfo){smp, view, VK_IMAGE_LAYOUT_GENERAL};
+    *out = (VkDescriptorImageInfo){smp, view, layout};
 }
 
 // Writes the descriptor set of one stage. gx..gz: compute group counts (driver constants).

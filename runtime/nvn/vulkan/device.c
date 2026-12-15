@@ -598,6 +598,10 @@ static void create_device(void) {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
     VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vids_have = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
+    VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT fbl_have = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT};
+    VkPhysicalDeviceImageCompressionControlFeaturesEXT icc_have = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT};
     VkPhysicalDeviceFeatures2 optional = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
 #define QUERY_OPTIONAL(name, feature) do { if (has_ext(ep, ne, name)) { \
         feature.pNext = optional.pNext; optional.pNext = &feature; } } while (0)
@@ -607,6 +611,8 @@ static void create_device(void) {
     QUERY_OPTIONAL(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, maintenance5_have);
     QUERY_OPTIONAL(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME, executable_have);
     QUERY_OPTIONAL(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME, vids_have);
+    QUERY_OPTIONAL(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME, fbl_have);
+    QUERY_OPTIONAL(VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME, icc_have);
 #undef QUERY_OPTIONAL
     vkGetPhysicalDeviceFeatures2(g_vk.phys, &optional);
 #endif
@@ -1058,6 +1064,33 @@ static void create_device(void) {
         vids.pNext = f.pNext;
         f.pNext = &vids;
     }
+    // The draws that sample a target they write, through VK_EXT_attachment_feedback_loop_layout (device_compat.h
+    // vk_feedback_loop_want: RADV; exec.c fbl_setup)
+    // (or made again without DCC: device_compat.h vk_inplace_nodcc_want, textures.c vk_tex_drop_dcc)
+    const char *icc_why = NULL, *fbl_why = NULL;
+    bool nodcc = vk_inplace_nodcc_want((uint32_t)driver.driverID, icc_have.imageCompressionControl,
+                                       getenv("LARECOMP_VK_INPLACE_NODCC"), &icc_why);
+    g_vk.feedback_loop = vk_feedback_loop_want((uint32_t)driver.driverID, fbl_have.attachmentFeedbackLoopLayout, g_vk.dyn_render,
+                                               g_vk.sync2, nodcc, getenv("LARECOMP_VK_FEEDBACK_LOOP"), &fbl_why);
+    g_vk.inplace_nodcc = nodcc && !g_vk.feedback_loop;
+    VkPhysicalDeviceImageCompressionControlFeaturesEXT icc = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT, .imageCompressionControl = VK_TRUE};
+    if (g_vk.inplace_nodcc) {
+        ext[n_ext++] = VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME;
+        icc.pNext = f.pNext;
+        f.pNext = &icc;
+    }
+    LOG("[vk-cap] targets sampled in place without DCC: %s (%s)\n", g_vk.inplace_nodcc ? "on" : "off",
+        nodcc && g_vk.feedback_loop ? "the feedback loop layout instead" : icc_why);
+    VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT fbl = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT,
+        .attachmentFeedbackLoopLayout = VK_TRUE};
+    if (g_vk.feedback_loop) {
+        ext[n_ext++] = VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME;
+        fbl.pNext = f.pNext;
+        f.pNext = &fbl;
+    }
+    LOG("[vk-cap] attachment feedback loop layout: %s (%s)\n", g_vk.feedback_loop ? "on" : "off", fbl_why);
     // Enable Vulkan 1.3 pipelineCreationCacheControl on verified Mali r49+ drivers so warm cache hits resolve inline
     // without skipping frames (LARECOMP_VK_CACHE_CTRL=1/0 overrides, LARECOMP_VK_NO_CACHE_CTRL=1: off).
     const char *pcc_env = getenv("LARECOMP_VK_CACHE_CTRL");

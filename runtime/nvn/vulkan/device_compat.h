@@ -134,3 +134,36 @@ static inline bool vk_dyn_render_want(bool supported, uint32_t driver_id, const 
     if (reason_out) *reason_out = "default";
     return true;
 }
+
+// VK_EXT_image_compression_control for the targets a draw samples while drawing into them (textures.c vk_tex_drop_dcc),
+// on RADV: each made again once without DCC, in place of the feedback loop layout (vk_feedback_loop_want), which
+// decompressed them at every pass - ~7 ms of GPU a frame at 3900x1800 on the Xclipse 960. A valid
+// LARECOMP_VK_INPLACE_NODCC (1 / 0) overrides the driver.
+static inline bool vk_inplace_nodcc_want(uint32_t driver_id, bool feature, const char *env, const char **reason_out) {
+    const char *why;
+    bool on = false, forced = false;
+    if (!feature) why = "the driver lacks it";
+    else if (vk_compat_parse_env_bool(env, &forced)) on = forced, why = forced ? "LARECOMP_VK_INPLACE_NODCC=1" : "LARECOMP_VK_INPLACE_NODCC=0";
+    else on = driver_id == VK_DRIVER_ID_MESA_RADV, why = on ? "RADV" : "not RADV";
+    if (reason_out) *reason_out = why;
+    return on;
+}
+
+// VK_EXT_attachment_feedback_loop_layout for the draws that sample a target they write (exec.c fbl_setup), on RADV: its
+// GENERAL layout keeps a target's DCC compressed, and sampled while drawn into there its blocks came out as garbage (dark
+// stains on BOTW's ground at night, Xclipse 960). It needs the driver's feature, dynamic rendering and synchronization2
+// (exec.c's attachments and barriers), and the targets not made without DCC instead (nodcc: vk_inplace_nodcc_want). A
+// valid LARECOMP_VK_FEEDBACK_LOOP (1 / 0) overrides the driver and nodcc.
+static inline bool vk_feedback_loop_want(uint32_t driver_id, bool feature, bool dyn_render, bool sync2, bool nodcc,
+                                         const char *env, const char **reason_out) {
+    const char *why;
+    bool on = false, forced = false;
+    if (!feature) why = "the driver lacks it";
+    else if (!dyn_render) why = "no dynamic rendering";
+    else if (!sync2) why = "no synchronization2";
+    else if (vk_compat_parse_env_bool(env, &forced)) on = forced, why = forced ? "LARECOMP_VK_FEEDBACK_LOOP=1" : "LARECOMP_VK_FEEDBACK_LOOP=0";
+    else if (nodcc) why = "the targets without DCC instead";
+    else on = driver_id == VK_DRIVER_ID_MESA_RADV, why = on ? "RADV" : "not RADV";
+    if (reason_out) *reason_out = why;
+    return on;
+}
