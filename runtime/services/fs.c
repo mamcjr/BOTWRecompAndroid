@@ -38,10 +38,55 @@ static int romfs_fd = -1;
 // read of the image goes through img_pread. Kept over a reboot (the same files).
 #define VIRT_FD (-2)
 static RomfsVirtual *romfs_virt;
-static ssize_t img_pread(int fd, void *dst, size_t n, uint64_t off) {
+static ssize_t img_pread_once(int fd, void *dst, size_t n, uint64_t off) {
     if (fd == VIRT_FD) return romfs_virt ? (ssize_t)romfs_virtual_read(romfs_virt, dst, n, off) : -1;
     return pread(fd, dst, n, (off_t)off);
 }
+// A read by the kernel into the game's memory (pread) can't fault: a page that write tracking made read-only (the copy
+// mode, Mali) fails it with EFAULT, or cuts it short. Even after plat_write_prepare, the render thread may close pages
+// again before pread gets there. On EFAULT, what's left goes through a bounce buffer + memcpy so write tracking's fault
+// handler opens the page normally and the read cannot come back short. LARECOMP_FS_BOUNCE=1: every read through buffer.
+static uint64_t fs_read_bounced;
+static ssize_t pread_bounced(int fd, uint8_t *dst, size_t n, uint64_t off) {
+    enum { CHUNK = 1 << 20 };
+    uint8_t *buf = malloc(n < CHUNK ? n : CHUNK);
+    if (!buf) return -1;
+    size_t done = 0;
+    while (done < n) {
+        size_t want = n - done < CHUNK ? n - done : CHUNK;
+        ssize_t r = img_pread_once(fd, buf, want, off + done);
+        if (r <= 0) break;
+        memcpy(dst + done, buf, (size_t)r);
+        done += (size_t)r;
+    }
+    free(buf);
+    return (ssize_t)done;
+}
+static ssize_t pread_guest(int fd, void *dst, size_t n, uint64_t off) {
+    static int always = -1;
+    if (always < 0) {
+        always = getenv("LARECOMP_FS_BOUNCE") && atoi(getenv("LARECOMP_FS_BOUNCE")) > 0;
+        if (always) LOG("[fs] LARECOMP_FS_BOUNCE: every read into the game's memory through a buffer\n");
+    }
+    if (always) return pread_bounced(fd, dst, n, off);
+    size_t done = 0;
+    while (done < n) {
+        errno = 0;
+        ssize_t r = img_pread_once(fd, (uint8_t *)dst + done, n - done, off + done);
+        if (r > 0) { done += (size_t)r; continue; }
+        if (r == 0) break;
+        if (errno != EFAULT) return done ? (ssize_t)done : -1;
+        uint64_t k = __atomic_add_fetch(&fs_read_bounced, 1, __ATOMIC_RELAXED);
+        ssize_t b = pread_bounced(fd, (uint8_t *)dst + done, n - done, off + done);
+        if ((k & (k - 1)) == 0 || b < (ssize_t)(n - done))
+            LOG("[fs] a read into the game's memory found its pages read-only: read through a buffer (%llu times)%s\n",
+                (unsigned long long)k, b < (ssize_t)(n - done) ? " - and it still came back short" : "");
+        if (b > 0) done += (size_t)b;
+        break;
+    }
+    return (ssize_t)done;
+}
+static ssize_t img_pread(int fd, void *dst, size_t n, uint64_t off) { return pread_guest(fd, dst, n, off); }
 static uint64_t img_size(int fd) {
     if (fd == VIRT_FD) return romfs_virt ? romfs_virtual_size(romfs_virt) : 0;
     struct stat sb;
@@ -75,7 +120,7 @@ static ssize_t yaz0_read(int fd, uint64_t raw, uint8_t *dst, uint64_t n, uint64_
         if (k > n - done) k = n - done;
         if (src + k > raw) k = raw > src ? raw - src : 0;
         if (!k) { dst[done++] = 0; continue; }
-        ssize_t r = pread(fd, dst + done, (size_t)k, (off_t)src);
+        ssize_t r = pread_guest(fd, dst + done, (size_t)k, src);
         if (r <= 0) { memset(dst + done, 0, (size_t)(n - done)); return (ssize_t)n; }
         done += (uint64_t)r;
     }
@@ -711,7 +756,7 @@ static ssize_t romfs_read_base(int fd, uint8_t *dst, uint64_t size, uint64_t off
             } else {
                 if (ov[i].fd < 0) ov[i].fd = open(ov[i].path, O_RDONLY);
                 if (ov[i].raw) r = in < ov[i].size ? yaz0_read(ov[i].fd, ov[i].raw, dst + done, n, in) : 0;
-                else r = in < ov[i].size ? pread(ov[i].fd, dst + done, n < ov[i].size - in ? n : ov[i].size - in, (off_t)in) : 0;
+                else r = in < ov[i].size ? pread_guest(ov[i].fd, dst + done, n < ov[i].size - in ? n : ov[i].size - in, in) : 0;
             }
             if (r < 0) r = 0;
             if ((uint64_t)r < n) memset(dst + done + r, 0, n - r);
@@ -819,7 +864,7 @@ static void storage(Service *s, IpcReq *req, IpcResp *resp) {
         if (size > b->size) size = b->size;
         plat_write_prepare(b->addr, size);  // (pread into pages write tracking made read-only: EFAULT)
         uint64_t bench_read_t = bench_clock();
-        ssize_t n = st->plain ? pread(st->fd, (uint8_t *)(uintptr_t)b->addr, size, (off_t)off)
+        ssize_t n = st->plain ? pread_guest(st->fd, (uint8_t *)(uintptr_t)b->addr, size, off)
                               : romfs_read(st->fd, (uint8_t *)(uintptr_t)b->addr, size, off);
         bench_io_done(BP_FILE_NS, BP_FILE_BYTES, bench_read_t, n > 0 ? (uint64_t)n : 0);
         if (n < 0) LOG("[fs] storage read failed at %llx: %s\n", off, strerror(errno));
@@ -1052,7 +1097,7 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         if ((uint64_t)size > b->size) size = (int64_t)b->size;
         plat_write_prepare(b->addr, size);
         uint64_t bench_read_t = bench_clock();
-        ssize_t n = pread(f->fd, (void *)(uintptr_t)b->addr, (size_t)size, off);
+        ssize_t n = pread_guest(f->fd, (void *)(uintptr_t)b->addr, (size_t)size, (uint64_t)off);
         bench_io_done(BP_FILE_NS, BP_FILE_BYTES, bench_read_t, n > 0 ? (uint64_t)n : 0);
         save_read(f, off, size);
         if (strstr(f->path, "savedata")) {

@@ -49,6 +49,7 @@ enum {
     MW_TF_NO_DISCARD       = 1u << 20,
     MW_TF_NO_STEP_CLAMP    = 1u << 21,
     MW_TF_NO_UNORM_ROUND   = 1u << 22,
+    MW_TF_CB1_OPAQUE       = 1u << 23,  // (maxwell_cb1_opaque: Mali r42-r47 Arm erratum 3787671)
 };
 
 enum {
