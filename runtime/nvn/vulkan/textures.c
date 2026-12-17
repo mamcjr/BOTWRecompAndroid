@@ -1006,6 +1006,7 @@ static TexBackend *tex_backend(NvnTexture *t) {
 }
 
 static void texture_snapshot_forget(TexBackend *b);
+static void tex_check_forget(TexBackend *b);
 
 void backend_texture_destroyed(NvnTexture *t) {
     TexBackend *b = t->backend;
@@ -1019,6 +1020,7 @@ void backend_texture_destroyed(NvnTexture *t) {
     live_remove(b);
     destroy_image(b);
     texture_snapshot_forget(b);
+    tex_check_forget(b);
     free(b->pending_rgba);
     free(b);
     t->backend = NULL;
@@ -1241,6 +1243,84 @@ static void tex_emit_image_barrier(VkCommandBuffer cb, const TexBackend *b, VkPi
     vkCmdPipelineBarrier2(cb, &di);
 }
 
+// ---- the sampled checks of textures not seen changing, on a helper thread (the render thread queues them and goes
+// on): a sample that differs marks the texture (check_suspect), and its next use checks it on the render thread at once
+// - instead of at its turn, one frame in eight. A change shows up a frame later at most than when the render thread
+// sampled it itself. Destroying a texture waits for the helper to be done with it (tex_check_forget).
+// LARECOMP_TEX_CHECK_THREAD=0: on the render thread, as before; LARECOMP_AB=<frames>:texhelper alternates it.
+// Woken 16 checks at a time (and at each present: tex_check_kick) to avoid a futex syscall per check;
+// LARECOMP_TEX_CHECK_BATCH=0 / LARECOMP_AB=<frames>:tcbatch alternates per-check wake.
+enum { TCHECK_N = 1024 };
+static struct { TexBackend *b; const uint8_t *mem; uint64_t size, expect; } tcheck_q[TCHECK_N];
+static unsigned tcheck_head, tcheck_tail;  // (head: next to take; tail: next free - under tcheck_lock)
+static TexBackend *tcheck_cur;             // (the one the helper is hashing now)
+static pthread_mutex_t tcheck_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t tcheck_more = PTHREAD_COND_INITIALIZER, tcheck_idle = PTHREAD_COND_INITIALIZER;
+static int tcheck_started;
+uint64_t prof_tex_helper_jobs, prof_tex_helper_hits;
+static void *tcheck_main(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&tcheck_lock);
+    for (;;) {
+        while (tcheck_head == tcheck_tail) pthread_cond_wait(&tcheck_more, &tcheck_lock);
+        unsigned i = tcheck_head++ % TCHECK_N;
+        TexBackend *b = tcheck_q[i].b;
+        if (!b) continue;  // (forgotten: tex_check_forget)
+        const uint8_t *mem = tcheck_q[i].mem;
+        uint64_t size = tcheck_q[i].size, expect = tcheck_q[i].expect;
+        tcheck_cur = b;
+        pthread_mutex_unlock(&tcheck_lock);
+        bool differs = fnv_sample(mem, size) != expect;
+        pthread_mutex_lock(&tcheck_lock);
+        if (differs) __atomic_store_n(&b->check_suspect, 1, __ATOMIC_RELEASE), prof_tex_helper_hits++;
+        tcheck_cur = NULL;
+        pthread_cond_broadcast(&tcheck_idle);
+    }
+    return NULL;
+}
+static bool tex_check_thread_on(void) {
+    static int on = -1;
+    if (on < 0) on = !getenv("LARECOMP_TEX_CHECK_THREAD") || atoi(getenv("LARECOMP_TEX_CHECK_THREAD"));
+    extern int vk_ab(const char *what);
+    int ab = vk_ab("texhelper");
+    return ab >= 0 ? ab == 1 : on;
+}
+static bool tex_check_queue(TexBackend *b, const uint8_t *mem, uint64_t size, uint64_t expect) {  // false: full queue
+    pthread_mutex_lock(&tcheck_lock);
+    if (!tcheck_started) {
+        pthread_t th;
+        tcheck_started = pthread_create(&th, NULL, tcheck_main, NULL) == 0 ? 1 : -1;
+#ifdef __ANDROID__
+        if (tcheck_started > 0) pthread_setname_np(th, "tex check");
+#endif
+    }
+    bool ok = tcheck_started > 0 && tcheck_tail - tcheck_head < TCHECK_N;
+    if (ok) {
+        tcheck_q[tcheck_tail++ % TCHECK_N] = (typeof(tcheck_q[0])){b, mem, size, expect};
+        prof_tex_helper_jobs++;
+        static int batch = -1;
+        if (batch < 0) batch = !getenv("LARECOMP_TEX_CHECK_BATCH") || atoi(getenv("LARECOMP_TEX_CHECK_BATCH"));
+        extern int vk_ab(const char *what);
+        int ab = vk_ab("tcbatch");
+        if (!(ab >= 0 ? ab == 1 : batch) || tcheck_tail - tcheck_head >= 16) pthread_cond_signal(&tcheck_more);
+    }
+    pthread_mutex_unlock(&tcheck_lock);
+    return ok;
+}
+void tex_check_kick(void) {  // (each present: the checks queued since the last wake)
+    if (!tcheck_started) return;
+    pthread_mutex_lock(&tcheck_lock);
+    if (tcheck_tail != tcheck_head) pthread_cond_signal(&tcheck_more);
+    pthread_mutex_unlock(&tcheck_lock);
+}
+static void tex_check_forget(TexBackend *b) {  // (before b is freed)
+    pthread_mutex_lock(&tcheck_lock);
+    for (unsigned i = tcheck_head; i != tcheck_tail; i++)
+        if (tcheck_q[i % TCHECK_N].b == b) tcheck_q[i % TCHECK_N].b = NULL;
+    while (tcheck_cur == b) pthread_cond_wait(&tcheck_idle, &tcheck_lock);
+    pthread_mutex_unlock(&tcheck_lock);
+}
+
 static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) {
     if (!t->addr || t->target == 10) return false;
     uint64_t frame = vk_frame_counter();
@@ -1254,13 +1334,16 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
     // linear textures, and page tracking makes most checks free. LARECOMP_LIN_STAGGER=1: every 8th frame, as before.
     static int lin_every = -1;
     if (lin_every < 0) lin_every = !getenv("LARECOMP_LIN_STAGGER");
-    if (!for_rt_load && b->uploaded && !b->dynamic && !(lin_every && (t->flags & 0x50)) && ((frame + ((uintptr_t)b >> 6)) & 7)) return false;
+    if (!for_rt_load && b->uploaded && !b->dynamic && !(lin_every && (t->flags & 0x50)) &&
+        ((frame + ((uintptr_t)b >> 6)) & 7) && !__atomic_load_n(&b->check_suspect, __ATOMIC_ACQUIRE))
+        return false;
     const FormatInfo *fi = t->layout.fmt;
     if (!fi || !fi->bpb) return false;
     VkFmt mf = fmt_of(t->format);
     uint64_t total = tegra_total_size(&t->layout);
     b->checked_frame = frame;
     prof_tex_checks++;
+    bool suspect = __atomic_load_n(&b->check_suspect, __ATOMIC_ACQUIRE) && __atomic_exchange_n(&b->check_suspect, 0, __ATOMIC_ACQ_REL);
     if (t->flags & 0x10) b->dynamic = true;
     if (full_hash_budget_frame != frame) { full_hash_budget_frame = frame; full_hash_budget = 4 << 20; }
     const uint8_t *mem = (const uint8_t *)(uintptr_t)t->addr;
@@ -1312,6 +1395,10 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
     if (!for_rt_load && b->uploaded && b->dynamic && !always_full && !restyle && !periodic && texture_unchanged(b, mem, total)) return false;
     if (!full && !restyle) {
         prof_tex_samples++;
+        // (a non-linear texture not seen changing: its sample on the helper thread, unless that already found it differing)
+        if (!suspect && b->uploaded && !b->dynamic && !(lin_every && (t->flags & 0x50)) && tex_check_thread_on() &&
+            tex_check_queue(b, mem, total, b->sample_hash))
+            return false;
         uint64_t sh = fnv_sample(mem, total);
         if (sh == b->sample_hash) return false;
     }
@@ -1642,9 +1729,22 @@ void vk_views_forget(TexBackend *b) { views_forget(b); }
 uint32_t vk_view_gen;  // bumped whenever a cached view may be destroyed (exec.c's per-frame texture memo)
 void vk_texture_views_drop(TexBackend *b);  // (lsfg/lsfg_present.c: its outputs, before they go)
 static void views_forget(TexBackend *b) {
+    static int check = -1;
+    if (check < 0) check = getenv("LARECOMP_VIEWS_CHECK") && atoi(getenv("LARECOMP_VIEWS_CHECK"));
     vk_view_gen++;
-    for (int i = 0; i < VIEW_TAB; i++)
-        if (view_tab[i].b == b) { defer((Dead){.view = view_tab[i].view}); view_tab[i].b = NULL; view_tab[i].view = VK_NULL_HANDLE; }
+    if (b->view_count <= 4) {
+        for (int i = 0; i < b->view_count; i++) {
+            ViewEnt *e = &view_tab[b->view_slots[i]];
+            if (e->b == b) { defer((Dead){.view = e->view}); e->b = NULL; e->view = VK_NULL_HANDLE; }
+        }
+    }
+    if (b->view_count > 4 || check) {
+        int left = 0;
+        for (int i = 0; i < VIEW_TAB; i++)
+            if (view_tab[i].b == b) { defer((Dead){.view = view_tab[i].view}); view_tab[i].b = NULL; view_tab[i].view = VK_NULL_HANDLE; left++; }
+        if (check && b->view_count <= 4 && left) LOG("[vk] views_forget: %d view(s) not in the texture's slots\n", left);
+    }
+    b->view_count = 0;
 }
 
 VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uint32_t lv0, uint32_t nlv, uint32_t ly0,
@@ -1672,6 +1772,8 @@ VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uin
     ViewEnt *e = &view_tab[slot];
     if (e->b) { defer((Dead){.view = e->view}); vk_view_gen++; }  // evict (16 probes taken)
     *e = (ViewEnt){b, k1, k2, v};
+    if (b->view_count < 4) b->view_slots[b->view_count++] = (uint16_t)slot;
+    else b->view_count = 5;
     return v;
 }
 

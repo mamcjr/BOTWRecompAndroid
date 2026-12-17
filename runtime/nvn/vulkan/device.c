@@ -1942,6 +1942,10 @@ void backend_present(NvnTexture *t) {
     b->presented = true;
     vk_end_pass();
 #ifdef __ANDROID__
+    {
+        extern void tex_check_kick(void);
+        tex_check_kick();
+    }
     vk_bc_shadows_resolve(NULL, NULL, NULL, 0);  // (BC textures drawn into: decoded, as before anything outside a pass)
 #endif
     static const float black[4] = {0, 0, 0, 1};

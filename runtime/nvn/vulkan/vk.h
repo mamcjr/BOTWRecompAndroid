@@ -150,6 +150,9 @@ typedef struct TexBackend {
     int tp;              // runtime/nvn/texpatch.c: 0 not checked yet, -1 none, else known UI texture + 1
     uint32_t tp_gen;     // texpatch_generation() it was last uploaded with
     int reg;  // slot in textures.c's live list + 1 (a reboot destroys them all)
+    uint16_t view_slots[4];  // the view_tab slots this texture's views went into (textures.c views_forget)
+    uint8_t view_count;      // 0..4 of them; 5: more than that - views_forget scans the table
+    uint8_t check_suspect;  // (textures.c tcheck_main) helper thread found sample differing (__atomic builtins)
 } TexBackend;
 
 TexBackend *vk_tex(NvnTexture *t, bool for_render);  // backend image (uploads CPU contents unless for_render)

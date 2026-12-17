@@ -8190,11 +8190,165 @@ static float g_mirror_w;  // mirror mode's composite: its render target width (r
 
 static bool is_ubo(VkDescriptorType t) { return t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; }
 
+#ifdef __ANDROID__
+typedef union { VkDescriptorBufferInfo b; VkDescriptorImageInfo i; } StageVal;
+static struct { uint64_t seq, h1, h2; VkDescriptorSet ds; } ds_set_cache[4096];
+
+static inline bool ds_is_img(VkDescriptorType t) {
+    return t == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || t == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+}
+
+__attribute__((noinline)) static VkDescriptorSet stage_set_miss(VkDescriptorSetLayout layout, const Prog *p,
+                                                                const DescriptorPlan *plan, const StageVal *val, int n,
+                                                                uint64_t seq, uint64_t h1, uint64_t h2, uint32_t slot) {
+    prof_set_miss++;
+    uint64_t tw_ = prof > 0 ? plat_now_ns() : 0;
+    VkDescriptorSet ds = vk_alloc_set(layout);
+    VkWriteDescriptorSet w[MAX_BIND];
+    int k = 0;
+    for (int i = 0; i < plan->nregular; i++, k++) {
+        const VkBindingInfo *b = &p->binds[plan->regular[i]];
+        w[k] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = b->binding,
+                                      .descriptorCount = 1, .descriptorType = b->type};
+        if (ds_is_img(b->type)) w[k].pImageInfo = &val[k].i;
+        else w[k].pBufferInfo = &val[k].b;
+    }
+    for (int i = 0; i < plan->ndeferred; i++, k++) {
+        const VkBindingInfo *b = &p->binds[plan->deferred[i]];
+        w[k] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = b->binding,
+                                      .descriptorCount = 1, .descriptorType = b->type, .pBufferInfo = &val[k].b};
+    }
+    if (n) vkUpdateDescriptorSets(g_vk.dev, (uint32_t)n, w, 0, NULL);
+    if (prof > 0) prof_dsw += plat_now_ns() - tw_;
+    ds_set_cache[slot].seq = seq, ds_set_cache[slot].h1 = h1, ds_set_cache[slot].h2 = h2, ds_set_cache[slot].ds = ds;
+    return ds;
+}
+
+// Fast stage_set (default on Android; LARECOMP_VK_FAST_SET=0 disables, LARECOMP_AB=<frames>:fastset alternates): uses
+// DescriptorPlan, hashes descriptors inline without filling the 6 KB VkWriteDescriptorSet[MAX_BIND] array on the ~88%
+// cache-hit path, and builds VkWriteDescriptorSet only in the noinline stage_set_miss helper.
+static VkDescriptorSet stage_set_fast(Prog *p, VkDescriptorSetLayout layout, uint32_t set, int stage, ShaderInfo *si,
+                                      const float *rscale_row0, const float tint[8], uint32_t gx, uint32_t gy, uint32_t gz,
+                                      const VkDescriptorImageInfo *pre_ii, uint32_t *dyn, uint32_t *ndyn) {
+    static int cache_off = -1;
+    if (cache_off < 0) cache_off = getenv("LARECOMP_NO_SET_CACHE") != NULL;
+    const DescriptorPlan *plan = &p->descriptor_plans[set];
+    StageVal val[MAX_BIND];
+    uint32_t dyn_bind[MAX_BIND], nd = 0;
+    int n = 0, sg = stage == 1 ? 1 : 0;
+    uint64_t h1 = (uint64_t)(uintptr_t)layout * 0x9E3779B97F4A7C15ull;
+    uint64_t h2 = (uint64_t)(uintptr_t)layout ^ 0xC2B2AE3D27D4EB4Full;
+#define DS_MIX(v) do { uint64_t v_ = (uint64_t)(v); h1 = (h1 ^ v_) * 0x100000001B3ull; h1 ^= h1 >> 29; \
+                       h2 = (h2 + v_) * 0xFF51AFD7ED558CCDull; h2 ^= h2 >> 33; } while (0)
+    for (int i = 0; i < plan->nregular; i++) {
+        const VkBindingInfo *b = &p->binds[plan->regular[i]];
+        DS_MIX(b->binding | (uint64_t)b->type << 32);
+        if (ds_is_img(b->type)) {
+            int ti = (int)b->binding - 32;
+            float sc[2]; uint32_t wh[2];
+            if (ti < si->ntex && pre_ii && ti < 64) { val[n].i = pre_ii[ti]; sc[0] = tex_sc[sg][ti][0]; sc[1] = tex_sc[sg][ti][1]; wh[0] = tex_wh[sg][ti][0]; wh[1] = tex_wh[sg][ti][1]; }
+            else if (ti < si->ntex) texture_info(stage, si, ti, &val[n].i, sc, wh);
+            else { val[n].i = (VkDescriptorImageInfo){vk_default_sampler(true), vk_dummy_view(TEXTYPE_2D), VK_IMAGE_LAYOUT_GENERAL}; sc[0] = sc[1] = 1; wh[0] = wh[1] = 0; }
+            if (ti < 64) {
+                tex_sc[sg][ti][0] = sc[0]; tex_sc[sg][ti][1] = sc[1];
+                tex_wh[sg][ti][0] = wh[0]; tex_wh[sg][ti][1] = wh[1];
+            }
+            DS_MIX((uintptr_t)val[n].i.sampler); DS_MIX((uintptr_t)val[n].i.imageView); DS_MIX(val[n].i.imageLayout);
+        } else if (is_ubo(b->type)) {
+            uint64_t tc_ = prof > 0 ? plat_now_ns() : 0;
+            val[n].b = cbuf_info(stage, si, (int)b->binding, gx, gy, gz);
+            if (prof > 0) prof_cbuf += plat_now_ns() - tc_;
+            if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+                uint32_t k = nd++;
+                while (k > 0 && dyn_bind[k - 1] > b->binding) { dyn_bind[k] = dyn_bind[k - 1]; if (dyn) dyn[k] = dyn[k - 1]; k--; }
+                dyn_bind[k] = b->binding;
+                if (dyn) dyn[k] = (uint32_t)val[n].b.offset;
+                val[n].b.offset = 0;
+            }
+            DS_MIX((uintptr_t)val[n].b.buffer); DS_MIX(val[n].b.offset); DS_MIX(val[n].b.range);
+        } else {
+            if (b->binding == GMISS_BUFFER_INDEX) val[n].b = gmiss_info();
+            else val[n].b = b->binding == GFAST_BUFFER_INDEX ? gfast_info() : gmem_info();
+            DS_MIX((uintptr_t)val[n].b.buffer); DS_MIX(val[n].b.offset); DS_MIX(val[n].b.range);
+        }
+        n++;
+    }
+    for (int i = 0; i < plan->ndeferred; i++) {
+        const VkBindingInfo *b = &p->binds[plan->deferred[i]];
+        DS_MIX(b->binding | (uint64_t)b->type << 32);
+        if (b->binding == CBPATCH_BUFFER_INDEX) {
+            uint64_t cbp_seq = vk_pending_seq();
+            uint32_t cbp_active = 0;
+            VkSpan cbp_sp;
+            if (!cbpatch_lookup(&g_cbpatch_dedupe, sg, cbp_seq, &cbw_patch[sg], &cbp_active, &cbp_sp)) {
+                cbp_sp = vk_transient(sizeof cbw_patch[sg], 256);
+                cbpatch_commit(&g_cbpatch_dedupe, sg, cbp_seq, &cbw_patch[sg], cbp_active, cbp_sp);
+            }
+            val[n].b = ubo_span(cbp_sp, sizeof cbw_patch[sg]);
+        } else if (b->binding == GMAP_BUFFER_INDEX) {
+            val[n].b = ubo_span(gmap_copy(), sizeof gmap_tab);
+        } else if (b->binding == 18) {
+            static struct { uint64_t seq; int nt; float r0[4], mw; float sc[64][2]; VkSpan span; } rl[2];
+            int nt = si->ntex < 64 ? si->ntex : 64;
+            float r0[4] = {1, 1, 0, 0};
+            if (rscale_row0) memcpy(r0, rscale_row0, 16);
+            uint64_t rseq = vk_pending_seq();
+            if (AB("rscache") != 0 && rl[sg].seq == rseq && rl[sg].nt == nt && rl[sg].mw == g_mirror_w &&
+                !memcmp(rl[sg].r0, r0, sizeof r0) && !memcmp(rl[sg].sc, tex_sc[sg], (size_t)nt * sizeof rl[sg].sc[0])) {
+                val[n].b = ubo_span(rl[sg].span, 66 * 16);
+            } else {
+                float rs[66][4];
+                memset(rs, 0, sizeof rs);
+                rs[0][0] = rs[0][1] = 1;
+                if (rscale_row0) memcpy(rs[0], rscale_row0, 16);
+                rs[65][0] = g_mirror_w;
+                for (int t = 0; t < nt; t++) { rs[1 + t][0] = tex_sc[sg][t][0]; rs[1 + t][1] = tex_sc[sg][t][1]; }
+                VkSpan rspan = copy_dedupe(sg ? DEDUPE_RSCALE_F : DEDUPE_RSCALE_V, rs, sizeof rs, 256);
+                rl[sg].seq = rseq, rl[sg].nt = nt, rl[sg].mw = g_mirror_w, rl[sg].span = rspan;
+                memcpy(rl[sg].r0, r0, sizeof r0);
+                memcpy(rl[sg].sc, tex_sc[sg], (size_t)nt * sizeof rl[sg].sc[0]);
+                val[n].b = ubo_span(rspan, sizeof rs);
+            }
+        } else {
+            float zero[8] = {0};
+            val[n].b = ubo_span(copy_dedupe(DEDUPE_TINT, tint ? tint : zero, 32, 256), 32);
+        }
+        if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+            uint32_t k = nd++;
+            while (k > 0 && dyn_bind[k - 1] > b->binding) { dyn_bind[k] = dyn_bind[k - 1]; if (dyn) dyn[k] = dyn[k - 1]; k--; }
+            dyn_bind[k] = b->binding;
+            if (dyn) dyn[k] = (uint32_t)val[n].b.offset;
+            val[n].b.offset = 0;
+        }
+        DS_MIX((uintptr_t)val[n].b.buffer); DS_MIX(val[n].b.offset); DS_MIX(val[n].b.range);
+        n++;
+    }
+#undef DS_MIX
+    if (ndyn) *ndyn = nd;
+    uint64_t seq = vk_pending_seq();
+    uint32_t slot = (uint32_t)(h1 ^ (h1 >> 32)) & 4095;
+    if (!cache_off && ds_set_cache[slot].seq == seq && ds_set_cache[slot].h1 == h1 && ds_set_cache[slot].h2 == h2) {
+        prof_set_hits++;
+        return ds_set_cache[slot].ds;
+    }
+    return stage_set_miss(layout, p, plan, val, n, seq, h1, h2, slot);
+}
+#endif
+
 // dyn / ndyn: the set's dynamic uniform buffer offsets, in binding order (its bindings of that type: compile_program)
 static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t set, int stage, ShaderInfo *si, const float *rscale_row0,
                                  const float tint[8], uint32_t gx, uint32_t gy, uint32_t gz, const VkDescriptorImageInfo *pre_ii,
                                  uint32_t *dyn, uint32_t *ndyn) {
 #ifdef __ANDROID__
+    static int fast_set = -1;
+    if (fast_set < 0) {
+        const char *e = getenv("LARECOMP_VK_FAST_SET");
+        fast_set = !e || atoi(e) != 0;
+        if (!fast_set) LOG("[vk] stage_set fast path off (LARECOMP_VK_FAST_SET=0)\n");
+        else if (e) LOG("[vk] stage_set fast path (plan + inline hash, deferred VkWriteDescriptorSet: LARECOMP_VK_FAST_SET)\n");
+    }
+    if (fast_set ? AB("fastset") != 0 : AB("fastset") == 1)
+        return stage_set_fast(p, layout, set, stage, si, rscale_row0, tint, gx, gy, gz, pre_ii, dyn, ndyn);
     VkDescriptorSet ds = VK_NULL_HANDLE;  // (allocated at the end, unless this submission already wrote the same set)
 #else
     VkDescriptorSet ds = vk_alloc_set(layout);
@@ -8343,12 +8497,11 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
             else { DS_MIX((uintptr_t)w[i].pBufferInfo->buffer); DS_MIX(w[i].pBufferInfo->offset); DS_MIX(w[i].pBufferInfo->range); }
         }
 #undef DS_MIX
-        static struct { uint64_t seq, h1, h2; VkDescriptorSet ds; } cache[4096];
         uint64_t seq = vk_pending_seq();
         uint32_t slot = (uint32_t)(h1 ^ (h1 >> 32)) & 4095;
-        if (!off && cache[slot].seq == seq && cache[slot].h1 == h1 && cache[slot].h2 == h2) {
+        if (!off && ds_set_cache[slot].seq == seq && ds_set_cache[slot].h1 == h1 && ds_set_cache[slot].h2 == h2) {
             prof_set_hits++;
-            return cache[slot].ds;
+            return ds_set_cache[slot].ds;
         }
         prof_set_miss++;
         uint64_t tw_ = prof > 0 ? plat_now_ns() : 0;
@@ -8356,7 +8509,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
         for (int i = 0; i < n; i++) w[i].dstSet = ds;
         if (n) vkUpdateDescriptorSets(g_vk.dev, (uint32_t)n, w, 0, NULL);
         if (prof > 0) prof_dsw += plat_now_ns() - tw_;
-        cache[slot].seq = seq, cache[slot].h1 = h1, cache[slot].h2 = h2, cache[slot].ds = ds;
+        ds_set_cache[slot].seq = seq, ds_set_cache[slot].h1 = h1, ds_set_cache[slot].h2 = h2, ds_set_cache[slot].ds = ds;
         return ds;
     }
 #else

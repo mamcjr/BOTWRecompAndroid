@@ -25,6 +25,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <string>
 #include <vector>
 
 #include "coop_menu.h"
@@ -36,6 +37,10 @@ extern "C" {
 #include "paths.h"
 #include "touch_cam.h"
 uint64_t vk_imgui_texture_rgba(const void *rgba, int w, int h);
+uint64_t vk_imgui_texture_rgba_dyn(const void *rgba, int w, int h);  // nvn/vulkan/imgui_glue.cpp: one that can be dropped
+void vk_imgui_texture_drop(uint64_t id);
+void vk_imgui_textures_collect(void);
+void vk_imgui_textures_stats(uint32_t *live, uint64_t *live_bytes, uint32_t *dying, uint64_t *dying_bytes);
 bool menu_input_captured(void);  // ui/menu.mm
 void menu_test_open(void);       // ui/menu.mm: opens the in-game menu
 int nfp_reader_state(void);      // services/nfp.c: 1 while the game looks for an amiibo
@@ -48,8 +53,11 @@ _Atomic int32_t g_touch_rx, g_touch_ry;  // right stick
 bool widescreen_world_play(void);                       // hle/widescreen.c
 bool widescreen_minimap_at(float w, float h, float *x, float *y, float *r);
 bool widescreen_talk(void);
-uint8_t *fs_romfs_read(const char *path, size_t *size);  // services/fs.c
+uint8_t *fs_romfs_read_ex(const char *path, size_t *size, int *why);  // services/fs.c
+uint32_t fs_romfs_generation(void);
 }
+#include "icon_cache.h"
+enum { FS_ROMFS_OK, FS_ROMFS_NOT_READY, FS_ROMFS_ABSENT, FS_ROMFS_IO };  // (services/fs.c fs_romfs_read_ex)
 
 // the Switch button bits (runtime/hle/input.c)
 enum { TB_A = 0, TB_B, TB_X, TB_Y, TB_LSTICK, TB_RSTICK, TB_L, TB_R, TB_ZL, TB_ZR, TB_PLUS, TB_MINUS,
@@ -926,30 +934,102 @@ static bool bntx_rgba(const std::vector<uint8_t> &f, std::vector<uint8_t> &px, u
     return true;
 }
 
-static ImTextureID decode_item_icon(const char *item) {  // (UI/StockItem/<item>.sbitemico; 0: not there, not decoded)
+// An item's icon as RGBA (UI/StockItem/<item>.sbitemico): ICON_OK, ICON_ABSENT (not in the RomFS, or not an icon we
+// read), ICON_RETRY (the RomFS not open yet, or a read that failed)
+static int read_item_icon(const char *item, std::vector<uint8_t> &px, uint32_t *w, uint32_t *h) {
     char path[128];
     snprintf(path, sizeof path, "UI/StockItem/%s.sbitemico", item);
     size_t n = 0;
-    uint8_t *raw = fs_romfs_read(path, &n);
-    if (!raw) return 0;
-    std::vector<uint8_t> f = yaz0(raw, n), px;
+    int why = 0;
+    uint8_t *raw = fs_romfs_read_ex(path, &n, &why);
+    if (!raw) return why == FS_ROMFS_ABSENT ? ICON_ABSENT : ICON_RETRY;
+    std::vector<uint8_t> f = yaz0(raw, n);
     free(raw);
+    return bntx_rgba(f, px, w, h) ? ICON_OK : ICON_ABSENT;
+}
+static ImTextureID decode_item_icon(const char *item) {  // (a fixed icon, kept: 0 - not there, not decoded)
+    std::vector<uint8_t> px;
     uint32_t w, h;
-    return bntx_rgba(f, px, &w, &h) ? (ImTextureID)vk_imgui_texture_rgba(px.data(), (int)w, (int)h) : 0;
+    return read_item_icon(item, px, &w, &h) == ICON_OK ? (ImTextureID)vk_imgui_texture_rgba(px.data(), (int)w, (int)h) : 0;
 }
 
-// The equipped weapon, bow and shield (hle/pouch.c), by actor name - their icons read once each and kept (a DLC item,
-// in the DLC's own files: none, the fixed icon stays)
+// The equipped weapon, bow, shield and rune (hle/pouch.c), by actor name: their icons through icon_cache.h - at most
+// ICON_CACHE_MAX names and ICON_BYTES of images, the least recently drawn replaced first (a DLC item or one not read:
+// the fixed icon stays). Tests: LARECOMP_ICON_CAP=<n> fewer entries, LARECOMP_ICON_STATS=1 the counts every 600 frames,
+// LARECOMP_ICON_CYCLE=<frames>:<item>,<item>,... the weapon shown as each item in turn.
+enum { ICON_BYTES = 8 << 20 };  // (144 pixels square: ~81 KB each)
 extern "C" bool pouch_equipped(char out[4][64]);
 static char equipped[4][64];
+static IconCache icons;
+static struct { uint64_t reads, decoded, uploads, upload_failed; } icon_io;
+static IconLoad load_item_icon(void *, const char *item) {
+    IconLoad r = {ICON_RETRY, 0, 0};
+    std::vector<uint8_t> px;
+    uint32_t w = 0, h = 0;
+    icon_io.reads++;
+    r.result = read_item_icon(item, px, &w, &h);
+    if (r.result != ICON_OK) return r;
+    icon_io.decoded++;
+    r.tex = vk_imgui_texture_rgba_dyn(px.data(), (int)w, (int)h);
+    if (!r.tex) { icon_io.upload_failed++; r.result = ICON_RETRY; return r; }
+    icon_io.uploads++;
+    r.bytes = (uint64_t)w * h * 4;
+    return r;
+}
+static void drop_item_icon(void *, uint64_t tex) { vk_imgui_texture_drop(tex); }
 static ImTextureID item_icon(const char *item) {
-    static struct { char name[64]; ImTextureID tex; } cache[64];
-    static int n;
-    if (!item[0]) return 0;
-    for (int i = 0; i < n; i++) if (!strcmp(cache[i].name, item)) return cache[i].tex;
-    ImTextureID t = decode_item_icon(item);
-    if (n < 64) snprintf(cache[n].name, sizeof cache[n].name, "%s", item), cache[n++].tex = t;
-    return t;
+    static bool init;
+    if (!init) {
+        init = true;
+        const char *e = getenv("LARECOMP_ICON_CAP");
+        icons.cap = e && atoi(e) > 0 ? atoi(e) : ICON_CACHE_MAX;
+        icons.max_bytes = ICON_BYTES;
+    }
+    // (the RomFS generation read once a frame: a remount in the middle of one is seen at the next, so the images asked
+    // for earlier in this frame - drawn by it and by its frame-generation repeats - are never the ones dropped)
+    uint64_t frame = (uint64_t)ImGui::GetFrameCount();
+    static uint64_t gen_frame = ~0ull;
+    static uint32_t gen;
+    if (frame != gen_frame) gen_frame = frame, gen = fs_romfs_generation();
+    return (ImTextureID)icon_cache_get(&icons, item, frame, SDL_GetTicks(), gen, load_item_icon, drop_item_icon, NULL);
+}
+// (each frame, before the icons are asked for) dropped images whose frames are done; LARECOMP_ICON_STATS, LARECOMP_ICON_CYCLE
+static void item_icons_frame(void) {
+    vk_imgui_textures_collect();
+    static int stats = -1, cycle_frames;
+    static std::vector<std::string> cycle;
+    if (stats < 0) {
+        stats = getenv("LARECOMP_ICON_STATS") != NULL;
+        const char *c = getenv("LARECOMP_ICON_CYCLE");
+        if (c && atoi(c) > 0 && strchr(c, ':')) {
+            cycle_frames = atoi(c);
+            for (const char *p = strchr(c, ':') + 1; *p;) {
+                const char *q = strchr(p, ',');
+                size_t len = q ? (size_t)(q - p) : strlen(p);
+                if (len && len < 64) cycle.emplace_back(p, len);
+                p += len + (q ? 1 : 0);
+            }
+            fprintf(stderr, "[touch] icon test: the weapon cycles through %zu items, %d frames each\n", cycle.size(), cycle_frames);
+        }
+    }
+    uint64_t f = (uint64_t)ImGui::GetFrameCount();
+    if (!cycle.empty()) snprintf(equipped[0], sizeof equipped[0], "%s", cycle[(f / cycle_frames) % cycle.size()].c_str());
+    if (stats && f % 600 == 0) {
+        uint32_t live, dying;
+        uint64_t live_b, dying_b;
+        vk_imgui_textures_stats(&live, &live_b, &dying, &dying_b);
+        const IconStats &s = icons.st;
+        fprintf(stderr, "[touch] icons f%llu: entries %d/%d (%llu KB) asks %llu hits %llu misses %llu loads %llu (ok %llu absent "
+                "%llu retry %llu) evicted %llu no_slot %llu invalidated %llu | reads %llu decoded %llu uploads %llu failed %llu "
+                "| images live %u (%llu KB) dropped-pending %u (%llu KB)\n",
+                (unsigned long long)f, icons.n, icons.cap, (unsigned long long)(icons.bytes >> 10),
+                (unsigned long long)s.asks, (unsigned long long)s.hits, (unsigned long long)s.misses,
+                (unsigned long long)s.loads, (unsigned long long)s.ok, (unsigned long long)s.absent,
+                (unsigned long long)s.retry, (unsigned long long)s.evicted, (unsigned long long)s.no_slot,
+                (unsigned long long)s.invalidated, (unsigned long long)icon_io.reads, (unsigned long long)icon_io.decoded,
+                (unsigned long long)icon_io.uploads, (unsigned long long)icon_io.upload_failed, live,
+                (unsigned long long)(live_b >> 10), dying, (unsigned long long)(dying_b >> 10));
+    }
 }
 static void poll_equipped(void) {  // twice a second
     static uint64_t last;
@@ -977,7 +1057,9 @@ static void load_icon_art(void) {
     bool missing = false;
     for (int i = 0; i < GI_N; i++) missing |= !gi_tex[i];
     if (!missing) return;
-    last_ms = now, tries++;
+    last_ms = now;
+    if (!fs_romfs_generation()) return;  // (not open yet: not a try)
+    tries++;
     for (int i = 0; i < GI_N; i++) {
         if (gi_tex[i]) continue;
         gi_tex[i] = decode_item_icon(gi_item[i]);
@@ -1051,6 +1133,7 @@ static void folded_map(ImDrawList *dl, ImVec2 p, float r, ImU32 col) {
 static void draw_icons(ImDrawList *dl, ImFont *font, float alpha, float op, ImU32 fill, ImU32 fill_on, ImU32 line, ImU32 text) {
     load_icon_art();
     poll_equipped();
+    item_icons_frame();
     uint32_t pressed = 0;  // (the controls a finger is on)
     pthread_mutex_lock(&t_lock);
     for (int i = 0; i < nfingers; i++)

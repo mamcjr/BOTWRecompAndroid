@@ -471,7 +471,7 @@ static void init(void) {
         fprintf(stderr, "[ui] the menu's fonts didn't build: ImGui's default font instead\n");
         io.Fonts->Clear();
         g_font = g_font_big = g_menu_font = g_menu_font_big = io.Fonts->AddFontDefault();
-    }
+    } else io.Fonts->ClearInputData();  // (free per-face font file buffers once the atlas is built: CJK .ttc is ~20 MB each)
     style_init();
 #ifdef __APPLE__
     ImGui_ImplMetal_Init(dev);
