@@ -1573,9 +1573,13 @@ static void guest_copy_flush(void) { gcopy_gen++; gcopy_nactive = 0; cbwin_cache
 static void guest_copy_invalidate(uint64_t lo, uint64_t hi) {
     uint64_t seq = vk_pending_seq() + (gcopy_gen << 40);
     if (gcopy_active_seq != seq) return;
-    for (int i = 0; i < gcopy_nactive; i++) {
+    // A later bind re-adds an invalidated slot. Remove it now so repeated writes cannot fill the list with duplicates (PR #752).
+    for (int i = gcopy_nactive - 1; i >= 0; i--) {
         uint16_t s = gcopy_active[i];
-        if (gcopy[s].seq == seq && gcopy[s].addr < hi && lo < gcopy[s].addr + gcopy[s].size) gcopy[s].seq = 0;
+        if (gcopy[s].seq == seq && gcopy[s].addr < hi && lo < gcopy[s].addr + gcopy[s].size) {
+            gcopy[s].seq = 0;
+            gcopy_active[i] = gcopy_active[--gcopy_nactive];
+        }
     }
 }
 static VkSpan guest_copy(uint64_t addr, uint64_t size) {

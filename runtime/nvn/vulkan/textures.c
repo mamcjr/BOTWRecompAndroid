@@ -822,12 +822,14 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     // list: a Mali driver doesn't compress (AFBC) an image whose views may take any format - each pass's loads and
     // stores move it whole (from p5r-android's notes). BOTW views none in another format (title, world: logged) but the
     // window's sRGB; a view that asks for one gets the image's own (vk_view). On Turnip it made no difference (UBWC,
-    // docs/BOTW-PORT.md), and it once broke a compressed image there (exec.c post_image): Mali only.
-    // LARECOMP_VK_RT_FORMAT_LIST=1 / 0 (LARECOMP_VK_NO_MUTABLE=1 as 1).
+    // docs/BOTW-PORT.md), and it once broke a compressed image there (exec.c post_image). On the Xclipse 960 (0x144D)
+    // neither RADV nor Samsung's driver compresses (DCC) a target whose views may take any format either (PR #789).
+    // Mali and Xclipse GPUs only. LARECOMP_VK_RT_FORMAT_LIST=1 / 0 (LARECOMP_VK_NO_MUTABLE=1 as 1).
     static int rt_list = -1;
     if (rt_list < 0) {
         const char *e = getenv("LARECOMP_VK_RT_FORMAT_LIST");
-        rt_list = e ? atoi(e) != 0 : getenv("LARECOMP_VK_NO_MUTABLE") != NULL || g_vk.props.vendorID == 0x13B5;
+        uint32_t vendor = g_vk.props.vendorID;
+        rt_list = e ? atoi(e) != 0 : getenv("LARECOMP_VK_NO_MUTABLE") != NULL || vendor == 0x13B5 || vendor == 0x144D;
         if (rt_list) LOG("[vk] render targets without mutable formats (their sRGB twin in a format list)\n");
     }
     VkFormat twin = vf == VK_FORMAT_R8G8B8A8_UNORM ? VK_FORMAT_R8G8B8A8_SRGB : vf == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_R8G8B8A8_UNORM

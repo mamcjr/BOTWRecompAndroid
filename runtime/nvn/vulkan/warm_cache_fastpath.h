@@ -21,10 +21,11 @@ enum {
     VK_WARM_INLINE_MAX_US = 20000,
 };
 
-// Default to enabled only on verified proprietary Mali r49+ drivers where Vulkan 1.3 cache-control queries succeed.
+// Default to enabled on verified proprietary Mali r49+ drivers where Vulkan 1.3 cache-control queries succeed,
+// and on RADV (PR #782: ~92% of BOTW pipelines are already cached on Xclipse 960).
 static inline bool vk_pipe_cache_ctrl_driver_default(uint32_t driver_id, const char *driver_info) {
     if (driver_id == VK_DRIVER_ID_ARM_PROPRIETARY) return vk_arm_driver_major(driver_info) >= 49;
-    return false;
+    return driver_id == VK_DRIVER_ID_MESA_RADV;
 }
 
 static inline bool vk_pipe_cache_ctrl_want(uint32_t driver_id, const char *driver_info, bool have_driver_props,
