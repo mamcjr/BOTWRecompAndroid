@@ -3701,6 +3701,17 @@ static bool cb1_opaque_on(void) {
     return on != 0;
 }
 
+// (maxwell_finite_position, shader.h) LARECOMP_FINITE_POSITION=1: on (any GPU). Off by default.
+static bool finite_position_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_FINITE_POSITION");
+        on = e ? atoi(e) != 0 : 0;
+        if (on) LOG("[vk] shaders: vertex positions with a NaN moved out of the view (LARECOMP_FINITE_POSITION)\n");
+    }
+    return on != 0;
+}
+
 static uint32_t current_trans_flags(int stage) {
     pthread_once(&trans_env_once, init_trans_env);
     uint32_t tf = trans_env_tf;
@@ -3715,12 +3726,14 @@ static uint32_t current_trans_flags(int stage) {
     }
     if (cbwin_wanted()) tf |= MW_TF_CB_WINDOW;
     if (cb1_opaque_on()) tf |= MW_TF_CB1_OPAQUE;
+    if (finite_position_on()) tf |= MW_TF_FINITE_POS;
     uint32_t api = g_vk.api ? g_vk.api : VK_API_VERSION_1_3;
     if (api < VK_API_VERSION_1_2) tf |= MW_TF_API_11;
     else if (api < VK_API_VERSION_1_3) tf |= MW_TF_API_12;
     if ((unsigned)stage < 32u && ((trans_gmiss_stages >> stage) & 1u)) tf |= MW_TF_GMISS_STAGE;
 #else
     if (cb1_opaque_on()) tf |= MW_TF_CB1_OPAQUE;
+    if (finite_position_on()) tf |= MW_TF_FINITE_POS;
     (void)stage;
 #endif
     return tf;
@@ -3881,6 +3894,7 @@ static void translate_program(void *arg) {
     maxwell_cb_window = cbwin_wanted();
 #endif
     maxwell_cb1_opaque = cb1_opaque_on();
+    maxwell_finite_position = finite_position_on();
     p->vi = maxwell_translate_bounded((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], p->const_bytes[0], STAGE_VERTEX, &p->vkey);
     if (p->vi->msl) {
         p->fkey.vs_out_mask = p->vi->out_mask;
@@ -3904,6 +3918,7 @@ static void translate_program(void *arg) {
         signal_build_done(&p->state, 2);
         return;
     }
+    if (p->vkey.perf & MW_PERF_VSTRIM) maxwell_trim_outputs(p->vi, p->fi->attr_mask);  // (what the fragment shader reads)
     if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) {
         free(p->vi->msl); p->vi->msl = NULL;
         free(p->fi->msl); p->fi->msl = NULL;
@@ -3972,7 +3987,8 @@ static void translate_program(void *arg) {
     p->fs_gather = gather_slot >= 0 && gather_slot < p->fi->ntex && gather_slot < 64 ? (uint8_t)(2 + gather_slot) : 1;
     save_glsl(p->vi->msl, p->code[0], "vs");
     save_glsl(p->fi->msl, p->code[1], "fs");
-    if (meta_cache_on() && !p->fkey.emulate_linear_inputs) {
+    // (MW_PERF_VSTRIM: the vertex stage's text depends on the fragment stage it goes with - not under its own key)
+    if (meta_cache_on() && !p->fkey.emulate_linear_inputs && !(p->vkey.perf & MW_PERF_VSTRIM)) {
         p->meta_key_ok[0] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], p->const_bytes[0],
                                           STAGE_VERTEX, &p->vkey, vs_tf,
                                           HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &p->meta_h1[0], &p->meta_h2[0]);
@@ -4131,7 +4147,8 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
 #endif
     // For these pairs the emitted vertex code depends on the translated fragment inputs,
     // so a metadata cache keyed by either stage alone cannot serve the unweighted vertex.
-    if (meta_cache_on() && !p->fkey.emulate_linear_inputs) {
+    // (MW_PERF_VSTRIM: the vertex stage's text depends on the fragment stage it goes with - not under its own key)
+    if (meta_cache_on() && !p->fkey.emulate_linear_inputs && !(p->vkey.perf & MW_PERF_VSTRIM)) {
         p->meta_key_ok[0] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], p->const_bytes[0],
                                           STAGE_VERTEX, &p->vkey, current_trans_flags(STAGE_VERTEX),
                                           HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &p->meta_h1[0], &p->meta_h2[0]);
@@ -9210,11 +9227,27 @@ static void draw(CmdRec *r, bool indexed) {
     PROF_ADD(prof_draw);
 }
 static uint64_t prof_tp_;
+// LARECOMP_TRSW=<MW_PERF_* mask> (shader.h: 1 NMINMAX, 2 IPA, 4 VSTRIM - MHGU gu-native's translator switches): the
+// programs drawn translated with them (ShaderKey.perf: programs of their own). LARECOMP_AB=<frames>:trsw alternates
+// them in one run - side 1 the mask, side 0 none. By default IPA + VSTRIM on Mali (vendor 0x13B5); off elsewhere;
+// LARECOMP_TRSW=0 turns it off.
+static uint8_t trsw_perf(void) {
+    static int m = -1;
+    if (m < 0) {
+        const char *e = getenv("LARECOMP_TRSW");
+        m = e ? (int)(strtol(e, NULL, 0) & 7) : g_vk.props.vendorID == 0x13B5 ? (MW_PERF_IPA | MW_PERF_VSTRIM) : 0;
+        if (m) LOG("[vk] shaders: translator switches %d (NMINMAX %d, IPA %d, VSTRIM %d)%s\n", m, m & 1, m >> 1 & 1, m >> 2 & 1,
+                   vk_ab("trsw") >= 0 ? ", alternated (LARECOMP_AB)" : "");
+    }
+    if (!m) return 0;
+    return AB("trsw") == 0 ? 0 : (uint8_t)m;
+}
 static void draw_(CmdRec *r, bool indexed) {
     if (prof) prof_tp_ = SDL_GetTicksNS();
     if (!st.program) { stat_skipped++; return; }
     ShaderKey vkey = {0}, fkey = {0};
     vkey.glsl = fkey.glsl = 1;
+    vkey.perf = fkey.perf = trsw_perf();
     vkey.flip_y = fkey.flip_y = nvn_window_origin() == 0;
     vkey.depth_minus_one = nvn_depth_mode() == 0;
     for (int i = 0; i < st.nattrib; i++) vkey.attr_kind[i] = (uint8_t)attr_kind(st.attrib[i] & 0xFF);
@@ -11149,6 +11182,24 @@ void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, floa
     vkCmdDraw(cb, 3, 1, 0, 0);
     VkViewport full = {0, 0, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height, 0, 1};
     vkCmdSetViewport(cb, 0, 1, &full);
+}
+
+// Pre-rotation (device.c vk_frame_end): the landscape window image src into the portrait window image whose rendering
+// is begun, turned a quarter (mode 1 / 2, present.vert), texel for texel.
+void vk_present_rotate(VkCommandBuffer cb, VkImageView src, int mode) {
+    VkPipeline p = present_pipeline_fs(g_vk.sc_format, "present.frag");
+    if (!p) return;
+    VkDescriptorSet ds = vk_alloc_set(present_set_layout);
+    VkDescriptorImageInfo ii = {vk_default_sampler(false), src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0, .descriptorCount = 1,
+                              .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
+    vkUpdateDescriptorSets(g_vk.dev, 1, &w, 0, NULL);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, present_layout, 0, 1, &ds, 0, NULL);
+    float pv[8] = {0, (float)mode, 0, 0, 0, 0, 1, 1};
+    vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32, pv);
+    ss_forget();
+    vkCmdDraw(cb, 3, 1, 0, 0);
 }
 
 // Screenshot of a game texture (presented crop applied to build/frame_* shots), via the present shader into RGBA8.

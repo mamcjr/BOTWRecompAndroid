@@ -382,11 +382,25 @@ static int bc_parallel_threads_cfg(void) {
     const char *e = no_env ? NULL : getenv("LARECOMP_BC_THREADS");
     bool from_env = false;
     int env_n = e ? vk_bc_parallel_threads(e, false, false, 1, &from_env) : 1;
-    int def_threads = (cpu_bc && !from_env) ? vk_bc_detect_default_threads() : 1;
+    // On Mali SoCs with little cores (cpu_capacity < 300, e.g. Pixel 9 Pro A520 cap 188), worker threads run on little
+    // cores while render_main runs on a big core, stalling frame pacing on stragglers. A 300 cutoff keeps helpers on
+    // all-big-core Dimensity SoCs (A720 cap ~494-509). LARECOMP_BC_THREADS overrides.
+    bool mali_little = false;
+    if (cpu_bc && !from_env && g_vk.props.vendorID == 0x13B5) {
+        for (int c = 0; c < 64 && !mali_little; c++) {
+            char path[96];
+            long cap = 0;
+            snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", c);
+            FILE *f = fopen(path, "re");
+            if (f) { if (fscanf(f, "%ld", &cap) == 1 && cap > 0 && cap < 300) mali_little = true; fclose(f); }
+        }
+    }
+    int def_threads = (cpu_bc && !from_env && !mali_little) ? vk_bc_detect_default_threads() : 1;
     n = from_env ? env_n : vk_bc_parallel_threads(e, no_env, cpu_bc, def_threads, &from_env);
     if (atomic_exchange_explicit(&cached, n, memory_order_relaxed) < 0 && (cpu_bc || n > 1 || no_env)) {
         const char *why = no_env ? "LARECOMP_NO_BC_PARALLEL"
-            : from_env ? "LARECOMP_BC_THREADS" : "driver default";
+            : from_env ? "LARECOMP_BC_THREADS"
+            : mali_little ? "Mali little-core default" : "driver default";
         LOG("[vk] parallel BC CPU decode: %d thread%s (%s)\n", n, n == 1 ? "" : "s", why);
     }
     return n;

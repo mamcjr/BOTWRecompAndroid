@@ -1389,3 +1389,7 @@
  "チートファイルではありません。[名前]の行と16進コードの行が必要です。"},
 {"The game's build ID is not known yet.",
  "ゲームのビルドIDがまだ分かりません。"},
+{"Scaling to the screen",
+ "画面への拡大"},
+{"How Output resolution's image is scaled up to the screen. GPU: in the game's last pass, at the screen's resolution. Display: the screen's own hardware scales it, so the last pass and the menus are drawn with fewer pixels and the GPU has a little more room (about 3% on a Mali-G68 at 540p). The menus and touch controls look a little softer. Only applies when Output resolution has fewer lines than the screen.",
+ "出力解像度の画像を画面まで拡大する方法です。GPU：ゲームの最後のパスで、画面の解像度で拡大します。表示：画面自体のハードウェアが拡大するため、最後のパスとメニューは少ないピクセルで描かれ、GPUに少し余裕ができます（Mali-G68の540pで約3%）。メニューとタッチ操作は少しぼやけて見えます。出力解像度の行数が画面より少ないときだけ有効です。"},

@@ -1389,3 +1389,7 @@
  "这不是作弊文件:需要有 [名称] 行和十六进制代码行。"},
 {"The game's build ID is not known yet.",
  "还不知道游戏的 build ID。"},
+{"Scaling to the screen",
+ "放大到屏幕"},
+{"How Output resolution's image is scaled up to the screen. GPU: in the game's last pass, at the screen's resolution. Display: the screen's own hardware scales it, so the last pass and the menus are drawn with fewer pixels and the GPU has a little more room (about 3% on a Mali-G68 at 540p). The menus and touch controls look a little softer. Only applies when Output resolution has fewer lines than the screen.",
+ "输出分辨率的画面如何放大到屏幕。GPU：在游戏的最后一个渲染步骤中，以屏幕分辨率放大。显示：由屏幕自身的硬件放大，因此最后一步和菜单用更少的像素绘制，GPU 会多一点余量（Mali-G68 在 540p 时约 3%）。菜单和触屏按键会稍微模糊一些。仅在输出分辨率的行数少于屏幕时生效。"},

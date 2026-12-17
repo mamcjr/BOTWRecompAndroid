@@ -100,9 +100,8 @@ int main(void) {
     assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_VERTEX, &vkey, tf, 0x100000000ull, 0x80000000ull,
                           NULL, h1a, h2a);
 
-    // Explicit pad_ bytes and opposite-stage fields must not perturb STAGE_VERTEX hash
+    // Opposite-stage fields must not perturb STAGE_VERTEX hash
     ShaderKey vk_pad = vkey;
-    memset(vk_pad.pad_, 0xA5, sizeof vk_pad.pad_);
     vk_pad.rt_kind[0] = 2;
     vk_pad.no_ds_write = true;
     vk_pad.vs_out_mask = 0x12345678u;
@@ -153,7 +152,10 @@ int main(void) {
     vk_var = vkey; vk_var.soft_linear_rep_v = 1ull;
     assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_VERTEX, &vk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, h1a, h2a);
 
-    for (unsigned bit = 0; bit <= 22; bit++)
+    vk_var = vkey; vk_var.perf = MW_PERF_IPA | MW_PERF_VSTRIM;
+    assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_VERTEX, &vk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, h1a, h2a);
+
+    for (unsigned bit = 0; bit <= 24; bit++)
         assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_VERTEX, &vkey, tf ^ (1u << bit), 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, h1a, h2a);
 
     // Fragment ShaderKey fields
@@ -162,13 +164,14 @@ int main(void) {
     uint64_t fh1 = 0, fh2 = 0;
     assert(mw_stage_key(blob_a, cmax, const_sz, STAGE_FRAGMENT, &fkey, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, &fh1, &fh2));
     ShaderKey fk_pad = fkey;
-    memset(fk_pad.pad_, 0x5A, sizeof fk_pad.pad_);
     fk_pad.attr_kind[3] = 2;
     fk_pad.depth_minus_one = true;
     assert(mw_stage_key(blob_a, cmax, const_sz, STAGE_FRAGMENT, &fk_pad, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, &h1b, &h2b));
     assert(fh1 == h1b && fh2 == h2b);
 
-    ShaderKey fk_var = fkey; fk_var.vs_out_mask = 0x7fu;
+    ShaderKey fk_var = fkey; fk_var.perf = MW_PERF_IPA;
+    assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_FRAGMENT, &fk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, fh1, fh2);
+    fk_var = fkey; fk_var.vs_out_mask = 0x7fu;
     assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_FRAGMENT, &fk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, fh1, fh2);
     fk_var = fkey; fk_var.rt_kind[0] = 2;
     assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_FRAGMENT, &fk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, fh1, fh2);
