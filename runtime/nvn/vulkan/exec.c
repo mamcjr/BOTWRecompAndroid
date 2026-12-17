@@ -30,6 +30,7 @@
 #include "../../kernel.h"
 #include "shaders.h"
 #include "glsl_input_att.h"
+#include "panvk_cs_hangs.h"
 #include "shader_meta_cache.h"
 #include "vk.h"
 #include "gp_attachments.h"
@@ -2879,6 +2880,13 @@ static int rt_kind(uint32_t f);
 // keeps the title screen and loading screens - no scene - at 16:9
 static volatile uint64_t g_scene_frame;
 uint64_t vk_scene_frame(void) { return g_scene_frame; }
+bool vk_gcopy_mode(void) {
+#ifdef __ANDROID__
+    return atomic_load_explicit(&gcopy_mode, memory_order_relaxed);
+#else
+    return false;
+#endif
+}
 
 static VkRect2D scissor_rect(void);
 static NvnTexture *inplace_tex[4];  // (targets this draw samples in place while writing them: resolve_feedback)
@@ -8765,15 +8773,12 @@ static bool cs_hang_on(void) {
 }
 static void cs_hang_load_locked(void) {
     if (cs_hang_n >= 0) return;
-    cs_hang_n = 0;
-    FILE *f = fopen(CS_HANG_FILE, "r");
-    if (!f) return;
-    char line[64];
-    while (cs_hang_n < 512 && fgets(line, sizeof line, f)) {
-        uint64_t h = strtoull(line, NULL, 16);
-        if (h) cs_hang[cs_hang_n++] = h;
-    }
-    fclose(f);
+    extern const char *vk_driver_info(void);
+    const char *drv = vk_driver_info();
+    bool stale = false;
+    cs_hang_n = panvk_cs_hangs_load(CS_HANG_FILE, drv, cs_hang, 512, &stale);
+    if (stale)
+        LOG("[compute] PanVK: cleared stale %s (driver changed to '%s')\n", CS_HANG_FILE, drv);
     if (cs_hang_n) LOG("[compute] PanVK: %d compute shader%s not compiled (they never finished before: %s)\n", cs_hang_n,
                        cs_hang_n == 1 ? "" : "s", CS_HANG_FILE);
 }
@@ -8789,14 +8794,15 @@ static void *worker(void *a);
 // (watchdog.c, its thread) a compile job noted with vk_wd_job_note has run for 10 s
 void vk_job_stuck(uint64_t what) {
     if (!what || !cs_hang_on()) return;
+    extern const char *vk_driver_info(void);
+    const char *drv = vk_driver_info();
     pthread_mutex_lock(&cs_hang_lock);
     cs_hang_load_locked();
     bool known = false;
     for (int i = 0; i < cs_hang_n && !known; i++) known = cs_hang[i] == what;
     if (!known && cs_hang_n < 512) {
         cs_hang[cs_hang_n++] = what;
-        FILE *f = fopen(CS_HANG_FILE, "a");
-        if (f) { fprintf(f, "%016llx\n", (unsigned long long)what); fclose(f); }
+        panvk_cs_hangs_record(CS_HANG_FILE, drv, what);
     }
     pthread_mutex_unlock(&cs_hang_lock);
     LOG("[compute] PanVK: compute shader %016llx never finished compiling (Bifrost's loop finder): not compiled from now "
