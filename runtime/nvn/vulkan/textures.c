@@ -22,7 +22,52 @@
 #include "device_compat.h"
 #include "bc_astc_policy.h"
 #include "bc_parallel.h"
+#include "../bc_eac.h"
 #endif
+#include "texture_trace.h"
+
+static bool texture_trace_on(void);
+static TtState tt_state;
+static pthread_mutex_t tt_lock = PTHREAD_MUTEX_INITIALIZER;
+static int tt_kind_of(const TexBackend *b) {
+#ifdef __ANDROID__
+    if (b->bc_vf) {
+        if (b->format >= VK_FORMAT_EAC_R11_UNORM_BLOCK && b->format <= VK_FORMAT_EAC_R11G11_SNORM_BLOCK) return TT_BC_EAC;
+        if (b->format >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && b->format <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK)
+            return b->bc_vf == VK_FORMAT_BC3_UNORM_BLOCK || b->bc_vf == VK_FORMAT_BC3_SRGB_BLOCK ? TT_BC3_ASTC : TT_BC1_ASTC;
+        return TT_BC_EXPAND;
+    }
+#endif
+    if (b->astc_bw) return TT_ASTC_CPU;
+    return b->format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && b->format <= VK_FORMAT_BC7_SRGB_BLOCK ? TT_BC_NATIVE : TT_NATIVE;
+}
+static void tt_note_upload(const NvnTexture *t, const TexBackend *b, uint64_t blocks, uint64_t in, uint64_t staging, uint64_t ns) {
+    pthread_mutex_lock(&tt_lock);
+    tt_upload(&tt_state, tt_row(&tt_state, t->format, vk_format(t->format), b->format, tt_kind_of(b)), blocks, in, staging, ns);
+    pthread_mutex_unlock(&tt_lock);
+}
+static void tt_note_alloc(VmaAllocation mem, uint32_t nvn, int32_t src, int32_t dst, int kind, uint64_t guest) {
+    if (!mem) return;
+    VmaAllocationInfo info;
+    vmaGetAllocationInfo(g_vk.vma, mem, &info);
+    pthread_mutex_lock(&tt_lock);
+    tt_alloc(&tt_state, mem, tt_row(&tt_state, nvn, src, dst, kind), info.size, guest);
+    pthread_mutex_unlock(&tt_lock);
+}
+static void tt_note_gone(VmaAllocation mem, bool freed) {
+    pthread_mutex_lock(&tt_lock);
+    if (freed) tt_free(&tt_state, mem);
+    else tt_retire(&tt_state, mem);
+    pthread_mutex_unlock(&tt_lock);
+}
+static void tt_emit(void *ctx, const char *line) { (void)ctx; LOG("%s\n", line); }
+uint64_t renderer_present_count(void);
+void vk_texture_trace_tick(void) {
+    if (!texture_trace_on()) return;
+    pthread_mutex_lock(&tt_lock);
+    tt_window(&tt_state, SDL_GetTicksNS(), renderer_present_count(), tt_emit, NULL);
+    pthread_mutex_unlock(&tt_lock);
+}
 
 // ================================================================== formats
 typedef struct { VkFormat vf; uint8_t expand_rgb, alpha_one; } VkFmt;
@@ -272,10 +317,36 @@ static void bc_astc_cfg(bool *bc1_on, bool *bc3_on, bool *bc5_on) {
     if (bc5_on) *bc5_on = (m & 8) != 0;
 }
 
-// The format a BC texture is decoded into without BC; *bpp: bytes per texel (0: ASTC 4x4 blocks).
-static VkFormat bc_target_ex(VkFormat bc, bool allow_astc, uint32_t *bpp, uint8_t *astc_mode) {
+// Experimental M05 (off by default): LARECOMP_BC_EAC=1 keeps BC4/BC5 compressed as EAC R11/RG11 (8/16 bytes per block,
+// including signed BC4/BC5 normal maps) on GPUs without BC. Palettes are fitted in a background thread and cached.
+static bool is_eac(VkFormat f) { return f >= VK_FORMAT_EAC_R11_UNORM_BLOCK && f <= VK_FORMAT_EAC_R11G11_SNORM_BLOCK; }
+static uint32_t bc_out_block(VkFormat bc) { return bc == VK_FORMAT_BC4_UNORM_BLOCK || bc == VK_FORMAT_BC4_SNORM_BLOCK ? 8 : 16; }
+static bool bc_eac_on(void) {
+    static _Atomic int on = -1;
+    int v = atomic_load_explicit(&on, memory_order_acquire);
+    if (v < 0) {
+        const char *e = getenv("LARECOMP_BC_EAC");
+        VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        v = (e && atoi(e) && format_supports(VK_FORMAT_EAC_R11_UNORM_BLOCK, need) &&
+             format_supports(VK_FORMAT_EAC_R11_SNORM_BLOCK, need) &&
+             format_supports(VK_FORMAT_EAC_R11G11_UNORM_BLOCK, need) &&
+             format_supports(VK_FORMAT_EAC_R11G11_SNORM_BLOCK, need)) ? 1 : 0;
+        int expected = -1;
+        if (atomic_compare_exchange_strong_explicit(&on, &expected, v, memory_order_acq_rel, memory_order_acquire)) {
+            if (e && atoi(e)) LOG("[vk] BC4 / BC5 textures as EAC R11 / RG11 (LARECOMP_BC_EAC): %s\n", v ? "on" : "EAC not sampled here");
+            if (v) bc_eac_warmup_start();
+        } else {
+            v = expected;
+        }
+    }
+    return v != 0;
+}
+
+// The format a BC texture is decoded into without BC; *bpp: bytes per texel (0: ASTC 4x4 or EAC blocks).
+static VkFormat bc_target_ex(VkFormat bc, bool allow_astc, bool allow_eac, uint32_t *bpp, uint8_t *astc_mode) {
     bool bc1_on = false, bc3_on = false, bc5_on = false;
     if (allow_astc) bc_astc_cfg(&bc1_on, &bc3_on, &bc5_on);
+    bool eac = allow_eac && bc_eac_on();
     if (astc_mode) *astc_mode = VK_BC_ASTC_NONE;
     switch (bc) {
     case VK_FORMAT_BC1_RGB_UNORM_BLOCK: case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
@@ -291,11 +362,18 @@ static VkFormat bc_target_ex(VkFormat bc, bool allow_astc, uint32_t *bpp, uint8_
         if (bc3_on) { *bpp = 0; if (astc_mode) *astc_mode = VK_BC_ASTC_RGBA; return VK_FORMAT_ASTC_4x4_SRGB_BLOCK; }
         *bpp = 4; return VK_FORMAT_R8G8B8A8_SRGB;
     case VK_FORMAT_BC5_UNORM_BLOCK:
+        if (eac) { *bpp = 0; return VK_FORMAT_EAC_R11G11_UNORM_BLOCK; }
         if (bc5_on) { *bpp = 0; if (astc_mode) *astc_mode = VK_BC_ASTC_LA; return VK_FORMAT_ASTC_4x4_UNORM_BLOCK; }
         *bpp = 2; return VK_FORMAT_R8G8_UNORM;
-    case VK_FORMAT_BC4_UNORM_BLOCK: *bpp = 1; return VK_FORMAT_R8_UNORM;
-    case VK_FORMAT_BC4_SNORM_BLOCK: *bpp = 1; return VK_FORMAT_R8_SNORM;
-    case VK_FORMAT_BC5_SNORM_BLOCK: *bpp = 2; return VK_FORMAT_R8G8_SNORM;
+    case VK_FORMAT_BC4_UNORM_BLOCK:
+        if (eac) { *bpp = 0; return VK_FORMAT_EAC_R11_UNORM_BLOCK; }
+        *bpp = 1; return VK_FORMAT_R8_UNORM;
+    case VK_FORMAT_BC4_SNORM_BLOCK:
+        if (eac) { *bpp = 0; return VK_FORMAT_EAC_R11_SNORM_BLOCK; }
+        *bpp = 1; return VK_FORMAT_R8_SNORM;
+    case VK_FORMAT_BC5_SNORM_BLOCK:
+        if (eac) { *bpp = 0; return VK_FORMAT_EAC_R11G11_SNORM_BLOCK; }
+        *bpp = 2; return VK_FORMAT_R8G8_SNORM;
     case VK_FORMAT_BC6H_UFLOAT_BLOCK: case VK_FORMAT_BC6H_SFLOAT_BLOCK: *bpp = 8; return VK_FORMAT_R16G16B16A16_SFLOAT;
     case VK_FORMAT_BC2_SRGB_BLOCK:
     case VK_FORMAT_BC7_SRGB_BLOCK: *bpp = 4; return VK_FORMAT_R8G8B8A8_SRGB;
@@ -424,10 +502,21 @@ typedef struct {
     VkFormat bc;
     const uint8_t *blocks;
     uint8_t *astc;
+    bool eac;
 } BcAstcTask;
 
 static void bc_astc_task(void *ctx, uint32_t start, uint32_t count) {
     const BcAstcTask *t = (const BcAstcTask *)ctx;
+    if (t->eac) {
+        switch (t->bc) {
+        case VK_FORMAT_BC4_UNORM_BLOCK: bc4_to_eac(t->blocks + (uint64_t)start * 8, t->astc + (uint64_t)start * 8, count, 0); break;
+        case VK_FORMAT_BC4_SNORM_BLOCK: bc4_to_eac(t->blocks + (uint64_t)start * 8, t->astc + (uint64_t)start * 8, count, 1); break;
+        case VK_FORMAT_BC5_UNORM_BLOCK: bc5_to_eac(t->blocks + (uint64_t)start * 16, t->astc + (uint64_t)start * 16, count, 0); break;
+        case VK_FORMAT_BC5_SNORM_BLOCK: bc5_to_eac(t->blocks + (uint64_t)start * 16, t->astc + (uint64_t)start * 16, count, 1); break;
+        default: break;
+        }
+        return;
+    }
     switch (t->bc) {
     case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC3_SRGB_BLOCK:
         bc3_to_astc(t->blocks + (uint64_t)start * 16, t->astc + (uint64_t)start * 16, count);
@@ -613,7 +702,10 @@ void vk_collect_dead(void) {
         if (dead[i].seq > done) { dead[k++] = dead[i]; continue; }
         if (dead[i].view) dv_set(dead[i].view, true);  // (#176: the check above)
         if (dead[i].view) vk_rp_forget_view(dead[i].view), vkDestroyImageView(g_vk.dev, dead[i].view, NULL);
-        else vmaDestroyImage(g_vk.vma, dead[i].img, dead[i].mem);
+        else {
+            if (dead[i].mem && texture_trace_on()) tt_note_gone(dead[i].mem, true);
+            vmaDestroyImage(g_vk.vma, dead[i].img, dead[i].mem);
+        }
     }
     ndead = k;
     DEAD_UNLOCK();
@@ -635,8 +727,14 @@ static VkFormat resolve_tex_format(const NvnTexture *t, VkFormat *bc_vf_out, uin
         const FormatInfo *fi = t->layout.fmt;
 #ifdef __ANDROID__
         uint32_t bpp;
+        static int keep_f4 = -1;
+        if (keep_f4 < 0) {
+            keep_f4 = getenv("LARECOMP_BC_KEEP_FLAG4") && atoi(getenv("LARECOMP_BC_KEEP_FLAG4"));
+            if (keep_f4) LOG("[vk] BC textures with image flag 0x4 kept compressed as EAC too (LARECOMP_BC_KEEP_FLAG4)\n");
+        }
         bool allow_astc = !(t->flags & 8) && t->target != 0 && t->target != 2 && t->target != 3 && t->samples <= 1;
-        VkFormat target_vf = is_bc(vf) ? bc_target_ex(vf, allow_astc, &bpp, &bc_am) : VK_FORMAT_UNDEFINED;
+        bool allow_eac = allow_astc && (keep_f4 || !(t->flags & 4));
+        VkFormat target_vf = is_bc(vf) ? bc_target_ex(vf, allow_astc, allow_eac, &bpp, &bc_am) : VK_FORMAT_UNDEFINED;
         if (is_bc(vf) && fi && (fi->bpb == 8 || fi->bpb == 16) && fi->bw == 4 && fi->bh == 4 &&
             format_supports(target_vf, need)) {
             if (!quiet) {
@@ -833,9 +931,12 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
         vkCmdPipelineBarrier2(cb, &di);
     }
+    if (texture_trace_on())
+        tt_note_alloc(b->mem, t->format, vk_format(t->format), b->format, tt_kind_of(b), tegra_total_size(&t->layout));
 }
 
 static void defer(Dead d) {
+    if (d.mem && texture_trace_on()) tt_note_gone(d.mem, false);
     d.seq = vk_pending_seq();
     DEAD_LOCK();
     if (ndead == cap_dead) { cap_dead = cap_dead ? cap_dead * 2 : 256; dead = realloc(dead, cap_dead * sizeof *dead); }
@@ -859,8 +960,9 @@ static void bc_shadow_destroy(TexBackend *b);
 static uint64_t bc_upload_blocks(VkCommandBuffer cb, TexBackend *b, const uint8_t *blocks, uint32_t wb, uint32_t hb,
                                  uint32_t bsize, uint32_t lv, uint32_t layer, uint32_t z, uint64_t *decode_ns) {
     uint32_t bpp;
-    bc_target_ex(b->bc_vf, b->bc_astc_mode != VK_BC_ASTC_NONE, &bpp, NULL);
-    uint64_t out_size = bpp ? (uint64_t)wb * 4 * hb * 4 * bpp : (uint64_t)wb * hb * 16;
+    bool dst_eac = is_eac(b->format);
+    bc_target_ex(b->bc_vf, b->bc_astc_mode != VK_BC_ASTC_NONE, dst_eac, &bpp, NULL);
+    uint64_t out_size = bpp ? (uint64_t)wb * 4 * hb * 4 * bpp : (uint64_t)wb * hb * bc_out_block(b->bc_vf);
     VkSpan s = vk_transient(out_size, 16);
     bool measure_decode = bench_on();
     uint64_t decode_start = (decode_ns || measure_decode) ? SDL_GetTicksNS() : 0;
@@ -870,10 +972,18 @@ static uint64_t bc_upload_blocks(VkCommandBuffer cb, TexBackend *b, const uint8_
         uint64_t nblocks = (uint64_t)wb * hb;
         int threads = bc_parallel_threads_cfg();
         if (nblocks <= UINT32_MAX && vk_bc_parallel_should_split(b->bc_vf, wb, hb, true, threads)) {
-            BcAstcTask task = {b->bc_vf, blocks, s.ptr};
+            BcAstcTask task = {b->bc_vf, blocks, s.ptr, dst_eac};
             WdMark wm = vk_wd_enter(WD_R_BC_DECODE, (uint64_t)b->bc_vf);
             vk_bc_pool_run(&g_bc_pool, bc_astc_task, &task, (uint32_t)nblocks, 256, threads);
             vk_wd_leave(wm);
+        } else if (dst_eac) {
+            switch (b->bc_vf) {
+            case VK_FORMAT_BC4_UNORM_BLOCK: bc4_to_eac(blocks, s.ptr, nblocks, 0); break;
+            case VK_FORMAT_BC4_SNORM_BLOCK: bc4_to_eac(blocks, s.ptr, nblocks, 1); break;
+            case VK_FORMAT_BC5_UNORM_BLOCK: bc5_to_eac(blocks, s.ptr, nblocks, 0); break;
+            case VK_FORMAT_BC5_SNORM_BLOCK: bc5_to_eac(blocks, s.ptr, nblocks, 1); break;
+            default: break;
+            }
         } else {
             switch (b->bc_vf) {
             case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC3_SRGB_BLOCK:
@@ -885,6 +995,15 @@ static uint64_t bc_upload_blocks(VkCommandBuffer cb, TexBackend *b, const uint8_
             default:
                 bc1_to_astc(blocks, s.ptr, nblocks);
                 break;
+            }
+        }
+        if (dst_eac) {
+            static uint64_t next_log = 1024;
+            uint64_t n = bc_eac_fits();
+            if (n >= next_log) {
+                next_log = n * 2;
+                LOG("[vk] EAC palettes fitted: %llu (warm-up %llu, state %d, phase %d)\n", (unsigned long long)n,
+                    (unsigned long long)bc_eac_warm_fits(), bc_eac_warm_state(), bc_eac_warm_phase());
             }
         }
     }
@@ -1532,6 +1651,7 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
                 vk_dl_note_upload((void *)b->image, rg.imageExtent.width, rg.imageExtent.height, rg.imageSubresource.mipLevel);
                 vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
                 texture_trace_record(TEX_TRACE_ASTC, (uint64_t)l.wb * l.hb * 16, (uint64_t)l.w * l.h * 4, decode_ns);
+                if (texture_trace_on()) tt_note_upload(t, b, (uint64_t)l.wb * l.hb, (uint64_t)l.wb * l.hb * 16, (uint64_t)l.w * l.h * 4, decode_ns);
                 continue;
             }
 #ifdef __ANDROID__
@@ -1545,6 +1665,7 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
                 uint64_t decode_ns = 0;
                 uint64_t out_size = bc_upload_blocks(cb, b, blocks, l.wb, l.hb, bsize, il, layer, 0, texture_trace_on() ? &decode_ns : NULL);
                 texture_trace_record(TEX_TRACE_BC, (uint64_t)l.wb * l.hb * bsize, out_size, decode_ns);
+                if (texture_trace_on()) tt_note_upload(t, b, (uint64_t)l.wb * l.hb, (uint64_t)l.wb * l.hb * bsize, out_size, decode_ns);
                 continue;
             }
 #endif
@@ -1619,6 +1740,7 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
             vk_dl_note_upload((void *)b->image, rg.imageExtent.width, rg.imageExtent.height, rg.imageSubresource.mipLevel);
                 vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
             texture_trace_record(TEX_TRACE_NATIVE, sz, (uint64_t)out_row * l.hb * l.d, 0);
+            if (texture_trace_on()) tt_note_upload(t, b, (uint64_t)l.wb * l.hb * l.d, sz, (uint64_t)out_row * l.hb * l.d, 0);
         }
     }
     if (in_main) {
@@ -1831,10 +1953,15 @@ static VkFormat view_format(VkFormat base_fmt, VkFormat bc_vf, uint8_t bc_astc_m
 #ifdef __ANDROID__
         else if (bc_vf && is_bc(vf)) {
             bool img_astc = bc_astc_mode != VK_BC_ASTC_NONE;
+            bool img_eac = is_eac(base_fmt);
             uint32_t bpp;
             uint8_t vm = VK_BC_ASTC_NONE;
-            VkFormat cand = bc_target_ex(vf, img_astc, &bpp, &vm);
-            if (!img_astc || vm == bc_astc_mode) fmt = cand;
+            VkFormat cand = bc_target_ex(vf, img_astc, img_eac, &bpp, &vm);
+            if (img_eac) {
+                if (is_eac(cand) && bc_out_block(vf) == bc_out_block(bc_vf)) fmt = cand;
+            } else if (!img_astc || vm == bc_astc_mode) {
+                fmt = cand;
+            }
         }  // (decoded BC: its sRGB / UNORM view)
 #else
         (void)bc_astc_mode;
