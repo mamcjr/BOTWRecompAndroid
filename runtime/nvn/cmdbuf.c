@@ -475,22 +475,17 @@ NVN(nvnCommandBufferSetProgramSubroutines) { (void)c; }
 NVN(nvnCommandBufferSaveZCullData) { (void)c; }
 NVN(nvnCommandBufferRestoreZCullData) { (void)c; }
 
-static uint64_t copy_row_stride, copy_image_stride;
-RT_ON_RESET(cmdbuf_reset) { copy_row_stride = copy_image_stride = 0; }
-NVN(nvnCommandBufferSetCopyRowStride) {
-    Snap s = snap(c);
-    copy_row_stride = s.x[1];
-    CmdRec *r = record(c, CMD_SET_COPY_STRIDES, 0, &s);
-    r->x[0] = copy_row_stride; r->x[1] = copy_image_stride;
+// The copy strides belong to the command buffer (NvnCmdBuf) and go with each buffer <-> texture copy it records
+// (record_copy_strides), not a global state carried from list to list.
+NVN(nvnCommandBufferSetCopyRowStride) { cb_of(A(0))->copy_row_stride = A(1); }
+NVN(nvnCommandBufferSetCopyImageStride) { cb_of(A(0))->copy_image_stride = A(1); }
+NVN(nvnCommandBufferGetCopyRowStride) { RET(cb_of(A(0))->copy_row_stride); }
+NVN(nvnCommandBufferGetCopyImageStride) { RET(cb_of(A(0))->copy_image_stride); }
+static void record_copy_strides(CmdRec *r, const Snap *s) {
+    const NvnCmdBuf *cb = cb_of(s->x[0]);
+    r->x[5] = cb->copy_row_stride;
+    r->x[6] = cb->copy_image_stride;
 }
-NVN(nvnCommandBufferSetCopyImageStride) {
-    Snap s = snap(c);
-    copy_image_stride = s.x[1];
-    CmdRec *r = record(c, CMD_SET_COPY_STRIDES, 0, &s);
-    r->x[0] = copy_row_stride; r->x[1] = copy_image_stride;
-}
-NVN(nvnCommandBufferGetCopyRowStride) { RET(copy_row_stride); }
-NVN(nvnCommandBufferGetCopyImageStride) { RET(copy_image_stride); }
 
 // ---- clears
 NVN(nvnCommandBufferClearColor) { record_copy(c, CMD_CLEAR_COLOR, 2, 16); }
@@ -590,6 +585,7 @@ NVN(nvnCommandBufferCopyBufferToTexture) {  // (cmd, src, dst, dstView, dstRegio
     tex_ref(&t, s.x[2], s.x[3], s.x[4]);
     CmdRec *r = record(c, CMD_COPY_BUFFER_TO_TEXTURE, sizeof t, &s);
     memcpy(r->extra, &t, sizeof t);
+    record_copy_strides(r, &s);
 }
 NVN(nvnCommandBufferCopyTextureToBuffer) {  // (cmd, src, srcView, srcRegion, dst, flags)
     Snap s = snap(c);
@@ -597,6 +593,7 @@ NVN(nvnCommandBufferCopyTextureToBuffer) {  // (cmd, src, srcView, srcRegion, ds
     tex_ref(&t, s.x[1], s.x[2], s.x[3]);
     CmdRec *r = record(c, CMD_COPY_TEXTURE_TO_BUFFER, sizeof t, &s);
     memcpy(r->extra, &t, sizeof t);
+    record_copy_strides(r, &s);
 }
 NVN(nvnCommandBufferCopyTextureToTexture) {  // (cmd, src, srcView, srcRegion, dst, dstView, dstRegion, flags)
     Snap s = snap(c);

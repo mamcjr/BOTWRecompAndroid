@@ -19,9 +19,10 @@ message(STATUS "GAMELIB_ID ${GAMELIB_ID}")
 
 add_subdirectory(${R}/third_party/libadrenotools ${CMAKE_BINARY_DIR}/adrenotools)
 # Qualcomm's custom drivers (891.x) on Android 15: an API 36 Binder symbol they import, defined in the driver's namespace
-# (android/common/adreno_binder_compat.c; -z global so the driver's libraries find it)
+# (android/common/adreno_binder_compat.c; -z global so the driver's libraries find it, with a version script so
+# linkernsbypass's android_get_exported_namespace data symbol is kept local and doesn't shadow bionic on Android 11, #790)
 target_sources(hook_impl PRIVATE ${R}/android/common/adreno_binder_compat.c)
-target_link_options(hook_impl PRIVATE -z global)
+target_link_options(hook_impl PRIVATE -z global -Wl,--version-script=${R}/android/common/hook_impl.map)
 
 add_library(SDL3 SHARED IMPORTED)
 set_target_properties(SDL3 PROPERTIES IMPORTED_LOCATION ${DEPS}/lib/libSDL3.so)

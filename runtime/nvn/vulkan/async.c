@@ -14,6 +14,7 @@
 // (vk_async_drain): those are rare, and so they run as before, with the render thread idle.
 #ifdef __ANDROID__
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -233,7 +234,62 @@ static void mark_fences(uint64_t p, uint64_t id, int depth) {
 // (fence: where the copy's CMD_FENCE_SYNC records are, noted while copying, so mark_fences doesn't walk the whole copy
 // again - that walk was ~19% of the game's presenting thread; nfence -1: more than fit, or a call deeper than 8
 // copied as a record, walk it)
-typedef struct { uint8_t *b; size_t n, cap; size_t fence[64]; int nfence; } Snap;
+typedef struct { uint8_t *b; size_t n, cap; size_t fence[64]; int nfence; bool hist; } Snap;
+
+// LARECOMP_CMD_HIST=1: the records copied per opcode - how many, their bytes, the bytes past the fixed header
+// (copied data) and the largest - logged every 3000 lists with the frames in between. Atomic counters: several of
+// the game's threads submit lists. Off: one test per list.
+static _Atomic uint64_t hist_n[CMD_COUNT + 1], hist_bytes[CMD_COUNT + 1], hist_extra[CMD_COUNT + 1];
+static _Atomic uint32_t hist_max[CMD_COUNT + 1];
+static void hist_note(uint32_t op, uint32_t size) {
+    uint32_t k = op < CMD_COUNT ? op : CMD_COUNT;
+    atomic_fetch_add_explicit(&hist_n[k], 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&hist_bytes[k], size, memory_order_relaxed);
+    atomic_fetch_add_explicit(&hist_extra[k], size > sizeof(CmdRec) ? size - sizeof(CmdRec) : 0, memory_order_relaxed);
+    uint32_t m = atomic_load_explicit(&hist_max[k], memory_order_relaxed);
+    while (size > m && !atomic_compare_exchange_weak_explicit(&hist_max[k], &m, size, memory_order_relaxed, memory_order_relaxed)) {}
+}
+static void hist_report(uint64_t lists) {
+    static const char *names[CMD_COUNT + 1] = {
+        "END", "JUMP", "CALL", "BIND_PROGRAM", "BIND_BLEND", "BIND_CHANNEL_MASK", "BIND_COLOR", "BIND_DEPTH_STENCIL",
+        "BIND_MULTISAMPLE", "BIND_POLYGON", "BIND_VERTEX_ATTRIB", "BIND_VERTEX_STREAM", "BIND_VERTEX_BUFFERS",
+        "BIND_UNIFORM_BUFFERS", "BIND_STORAGE_BUFFERS", "BIND_TEXTURES", "BIND_IMAGES", "SET_TEXTURE_POOL",
+        "SET_SAMPLER_POOL", "SET_RENDER_TARGETS", "SET_VIEWPORTS", "SET_SCISSORS", "SET_DEPTH_RANGES", "SET_BLEND_COLOR",
+        "SET_STENCIL", "SET_PRIMITIVE_RESTART", "SET_ALPHA_REF", "SET_DEPTH_BOUNDS", "SET_POLYGON_OFFSET", "SET_LINE_WIDTH",
+        "SET_POINT_SIZE", "SET_SAMPLE_MASK", "SET_RENDER_ENABLE", "CLEAR_COLOR", "CLEAR_DEPTH_STENCIL", "CLEAR_TEXTURE",
+        "CLEAR_BUFFER", "DRAW_ARRAYS", "DRAW_ELEMENTS", "DRAW_ARRAYS_INDIRECT", "DRAW_ELEMENTS_INDIRECT", "DISPATCH",
+        "DISPATCH_INDIRECT", "COPY_BUFFER_TO_BUFFER", "COPY_BUFFER_TO_TEXTURE", "COPY_TEXTURE_TO_BUFFER",
+        "COPY_TEXTURE_TO_TEXTURE", "DOWNSAMPLE", "UPDATE_UNIFORM_BUFFER", "FENCE_SYNC", "WAIT_SYNC", "BARRIER",
+        "SIGNAL_EVENT", "WAIT_EVENT", "REPORT_COUNTER", "DISCARD_COLOR", "DISCARD_DEPTH_STENCIL", "SET_COPY_STRIDES",
+        "DRAW_TEXTURE", "RESOLVE_DEPTH", "SET_DEPTH_CLAMP", "BIND_TEXTURES_DEFERRED", "?"
+    };
+    extern uint64_t renderer_present_count(void);
+    static uint64_t last_frame;
+    uint64_t frame = renderer_present_count(), frames = frame - last_frame;
+    last_frame = frame;
+    uint64_t n[CMD_COUNT + 1], b[CMD_COUNT + 1], x[CMD_COUNT + 1], tn = 0, tb = 0, tx = 0;
+    uint32_t mx[CMD_COUNT + 1];
+    for (int i = 0; i <= CMD_COUNT; i++) {
+        n[i] = atomic_exchange_explicit(&hist_n[i], 0, memory_order_relaxed);
+        b[i] = atomic_exchange_explicit(&hist_bytes[i], 0, memory_order_relaxed);
+        x[i] = atomic_exchange_explicit(&hist_extra[i], 0, memory_order_relaxed);
+        mx[i] = atomic_exchange_explicit(&hist_max[i], 0, memory_order_relaxed);
+        tn += n[i], tb += b[i], tx += x[i];
+    }
+    if (!frames) frames = 1;
+    LOG("[cmdhist] %llu lists, %llu frames: %llu records %.1f KB a frame (%.1f KB of it copied data, header %u bytes)\n",
+        (unsigned long long)lists, (unsigned long long)frames, (unsigned long long)(tn / frames), tb / 1024.0 / frames,
+        tx / 1024.0 / frames, (unsigned)sizeof(CmdRec));
+    for (int shown = 0; shown < 16; shown++) {  // (the largest by bytes first)
+        int best = -1;
+        for (int i = 0; i <= CMD_COUNT; i++)
+            if (b[i] && (best < 0 || b[i] > b[best])) best = i;
+        if (best < 0) break;
+        LOG("[cmdhist]   %-24s %7llu a frame, %7.1f KB a frame (data %6.1f KB), largest %u bytes\n", names[best],
+            (unsigned long long)(n[best] / frames), b[best] / 1024.0 / frames, x[best] / 1024.0 / frames, mx[best]);
+        b[best] = 0;
+    }
+}
 
 // The copies' buffers come from a small pool, the render thread giving each back once its list has run: a fresh buffer
 // per list grew by doubling reallocs (each copying the list so far), was shrunk by another and freed by munmap - on the
@@ -311,11 +367,15 @@ static void snap_add(Snap *s, uint64_t p, int depth) {
             }
             memcpy(s->b + s->n, r, r->size);
             s->n += r->size;
+            if (s->hist) hist_note(r->op, r->size);
         }
         p += r->size;
     }
 }
 static uint8_t *snap_list(uint64_t handle, Snap *s) {
+    static int hist = -1;
+    if (hist < 0) hist = getenv("LARECOMP_CMD_HIST") && atoi(getenv("LARECOMP_CMD_HIST")) != 0;
+    s->hist = hist;
     bool pool = snap_pool_on();
     pthread_mutex_lock(&snap_pool_lock);
     size_t want = pool ? snap_hint : 0x10000;
@@ -341,6 +401,15 @@ void vk_async_execute(uint64_t handle) {
     Snap s = {0};
     uint8_t *copy = no_copy ? NULL : snap_list(handle, &s);
     if (copy) handle = (uint64_t)(uintptr_t)copy;
+    {
+        static int hist = -1;
+        static _Atomic uint64_t lists;
+        if (hist < 0) hist = getenv("LARECOMP_CMD_HIST") && atoi(getenv("LARECOMP_CMD_HIST")) != 0;
+        if (hist && copy) {
+            uint64_t k = atomic_fetch_add_explicit(&lists, 1, memory_order_relaxed) + 1;
+            if (!(k % 3000)) hist_report(3000);
+        }
+    }
     pthread_mutex_lock(&p_lock);
     pthread_mutex_lock(&q_lock);
     uint64_t next = q_tail + 1;  // (the id the push gets: the list's fences carry it before the render thread sees them)

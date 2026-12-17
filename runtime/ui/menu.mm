@@ -471,7 +471,7 @@ static void init(void) {
         fprintf(stderr, "[ui] the menu's fonts didn't build: ImGui's default font instead\n");
         io.Fonts->Clear();
         g_font = g_font_big = g_menu_font = g_menu_font_big = io.Fonts->AddFontDefault();
-    }
+    } else io.Fonts->ClearInputData();  // (free per-face font file buffers once the atlas is built: CJK .ttc is ~20 MB each)
     style_init();
 #ifdef __APPLE__
     ImGui_ImplMetal_Init(dev);
@@ -501,10 +501,14 @@ static void drain_events(ImGuiIO &io) {
         case QEvent::ANALOG: io.AddKeyAnalogEvent(q.key, q.value > 0.1f, q.value); break;
         // (a finger: ImGui's touch source - it gives the item a frame under the pointer before the press; a tab,
         // which needs to have been hovered the frame before (overlap), ignored quick taps as a mouse's clicks)
-        case QEvent::MOUSE_POS:
+        case QEvent::MOUSE_POS: {
+            // (the window's pixels; the menus are drawn at the window images' size, smaller with Output resolution's
+            // "Scaling to the screen: Display" - nvn/vulkan/device.c swap_size)
+            float k = g_screen_h_px > 0 && io.DisplaySize.y > 0 ? io.DisplaySize.y / (float)g_screen_h_px : 1.0f;
             io.AddMouseSourceEvent(q.touch ? ImGuiMouseSource_TouchScreen : ImGuiMouseSource_Mouse);
-            io.AddMousePosEvent(q.x, q.y);
+            io.AddMousePosEvent(q.x * k, q.y * k);
             break;
+        }
         case QEvent::MOUSE_BUTTON:
             io.AddMouseSourceEvent(q.touch ? ImGuiMouseSource_TouchScreen : ImGuiMouseSource_Mouse);
             io.AddMouseButtonEvent(q.button, q.down);
@@ -877,10 +881,10 @@ static void tab_display(void) {
         if (opt_choice("Upscaler", &ui, ups, NUP, UP_DEFAULT, ud)) g_settings.upscaler = up_mode[ui];
     }
     {   // the final image's lines (nvn/output_scale.c): the screen's, or fewer, scaled up to it when presented
-        static const char *outs[] = {"Auto", "Screen", "1080p", "900p", "720p"};
-        static const int out_lines[] = {OUT_AUTO, 0, 1080, 900, 720};
+        static const char *outs[] = {"Auto", "Screen", "1080p", "900p", "720p", "540p"};
+        static const int out_lines[] = {OUT_AUTO, 0, 1080, 900, 720, 540};
         int oi = 1;
-        for (int i = 0; i < 5; i++) if (out_lines[i] == g_settings.out_lines) oi = i;
+        for (int i = 0; i < 6; i++) if (out_lines[i] == g_settings.out_lines) oi = i;
         float ox, oy;
         renderer_get_scale(&ox, &oy);
         char od[1280];
@@ -901,7 +905,21 @@ static void tab_display(void) {
 #else
         enum { OUT_DEFAULT = 1 };
 #endif
-        if (opt_choice("Output resolution", &oi, outs, 5, OUT_DEFAULT, od, false)) g_settings.out_lines = out_lines[oi];
+        if (opt_choice("Output resolution", &oi, outs, 6, OUT_DEFAULT, od, false)) g_settings.out_lines = out_lines[oi];
+#ifdef __ANDROID__
+        {   // who scales that image up to the screen (nvn/vulkan/device.c swap_size): the GPU's last pass, or the display
+            static const char *scalers[] = {"GPU", "Display"};
+            int si = g_settings.out_display ? 1 : 0;
+            if (g_settings.out_lines == 0) opt_disable_next();  // (Screen: nothing to scale)
+            if (opt_choice("Scaling to the screen", &si, scalers, 2, 0,
+                           "How Output resolution's image is scaled up to the screen. GPU: in the game's last pass, at "
+                           "the screen's resolution. Display: the screen's own hardware scales it, so the last pass and "
+                           "the menus are drawn with fewer pixels and the GPU has a little more room (about 3% on a "
+                           "Mali-G68 at 540p). The menus and touch controls look a little softer. Only applies when "
+                           "Output resolution has fewer lines than the screen.", false))
+                g_settings.out_display = si == 1;
+        }
+#endif
     }
 #ifdef __ANDROID__
     {   // the GPU's resize of that image to the screen (nvn/vulkan/exec.c vk_present_draw): the present's own filter

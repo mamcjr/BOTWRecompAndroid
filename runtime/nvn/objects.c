@@ -468,7 +468,13 @@ NVN(nvnMemoryPoolInitialize) {
     SET_HOST(A(0), p);
     RET(1);
 }
-NVN(nvnMemoryPoolFinalize) { free(HOST(NvnPool, A(0))); SET_HOST(A(0), 0); }
+NVN(nvnMemoryPoolFinalize) {
+    extern void vk_wb_forget(uint64_t lo, uint64_t hi) __attribute__((weak));  // (vulkan/exec.c: its queued write-backs)
+    NvnPool *p = HOST(NvnPool, A(0));
+    if (p && vk_wb_forget) vk_wb_forget(p->storage, p->storage + p->size);
+    free(p);
+    SET_HOST(A(0), 0);
+}
 NVN(nvnMemoryPoolSetDebugLabel) { (void)c; }
 NVN(nvnMemoryPoolMap) { RET(HOST(NvnPool, A(0))->storage); }
 NVN(nvnMemoryPoolGetBufferAddress) { RET(HOST(NvnPool, A(0))->storage); }  // GPU address == CPU address

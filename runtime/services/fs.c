@@ -1,6 +1,10 @@
 // fsp-srv: RomFS as a raw storage image, save data and SD card backed by host directories.
 #include <dirent.h>
 #include <errno.h>
+#if defined(__ANDROID__) || defined(__linux__)
+#include <malloc.h>
+#endif
+#include <pthread.h>
 #include <fcntl.h>
 #include <math.h>
 #include <stdlib.h>
@@ -33,15 +37,75 @@ bool rt_coop_wanted(void);          // (coop.c: co-op asked for in this run)
 const char *g_save_dir = "save";
 static int romfs_fd = -1;
 
+// The app's own reads of the game's RomFS (fs_romfs_read: the touch controls' icons, on the thread that draws the
+// overlay) against the game's thread making the index (rom_index, at the first open) or dropping it (a reboot): the
+// index is theirs only between the two, under rom_ui_lock. rom_gen: which mount it is (0: none yet) - a new one each
+// time the index is made, the game's files or mods possibly others.
+static pthread_mutex_t rom_ui_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t rom_gen, rom_gens;
+
+static size_t fs_heap_used(void) {
+#if defined(__ANDROID__) || defined(__linux__)
+    return (size_t)mallinfo().uordblks;
+#else
+    return 0;
+#endif
+}
+
 // The game files used in place (main.c g_romfs_link: extracted/romfs.link names the player's own romfs/ folder): no
 // romfs.bin, its image made up from that folder (romfs_build.h romfs_virtual) - romfs_fd is then VIRT_FD, and every
 // read of the image goes through img_pread. Kept over a reboot (the same files).
 #define VIRT_FD (-2)
 static RomfsVirtual *romfs_virt;
-static ssize_t img_pread(int fd, void *dst, size_t n, uint64_t off) {
+static ssize_t img_pread_once(int fd, void *dst, size_t n, uint64_t off) {
     if (fd == VIRT_FD) return romfs_virt ? (ssize_t)romfs_virtual_read(romfs_virt, dst, n, off) : -1;
     return pread(fd, dst, n, (off_t)off);
 }
+// A read by the kernel into the game's memory (pread) can't fault: a page that write tracking made read-only (the copy
+// mode, Mali) fails it with EFAULT, or cuts it short. Even after plat_write_prepare, the render thread may close pages
+// again before pread gets there. On EFAULT, what's left goes through a bounce buffer + memcpy so write tracking's fault
+// handler opens the page normally and the read cannot come back short. LARECOMP_FS_BOUNCE=1: every read through buffer.
+static uint64_t fs_read_bounced;
+static ssize_t pread_bounced(int fd, uint8_t *dst, size_t n, uint64_t off) {
+    enum { CHUNK = 1 << 20 };
+    uint8_t *buf = malloc(n < CHUNK ? n : CHUNK);
+    if (!buf) return -1;
+    size_t done = 0;
+    while (done < n) {
+        size_t want = n - done < CHUNK ? n - done : CHUNK;
+        ssize_t r = img_pread_once(fd, buf, want, off + done);
+        if (r <= 0) break;
+        memcpy(dst + done, buf, (size_t)r);
+        done += (size_t)r;
+    }
+    free(buf);
+    return (ssize_t)done;
+}
+static ssize_t pread_guest(int fd, void *dst, size_t n, uint64_t off) {
+    static int always = -1;
+    if (always < 0) {
+        always = getenv("LARECOMP_FS_BOUNCE") && atoi(getenv("LARECOMP_FS_BOUNCE")) > 0;
+        if (always) LOG("[fs] LARECOMP_FS_BOUNCE: every read into the game's memory through a buffer\n");
+    }
+    if (always) return pread_bounced(fd, dst, n, off);
+    size_t done = 0;
+    while (done < n) {
+        errno = 0;
+        ssize_t r = img_pread_once(fd, (uint8_t *)dst + done, n - done, off + done);
+        if (r > 0) { done += (size_t)r; continue; }
+        if (r == 0) break;
+        if (errno != EFAULT) return done ? (ssize_t)done : -1;
+        uint64_t k = __atomic_add_fetch(&fs_read_bounced, 1, __ATOMIC_RELAXED);
+        ssize_t b = pread_bounced(fd, (uint8_t *)dst + done, n - done, off + done);
+        if ((k & (k - 1)) == 0 || b < (ssize_t)(n - done))
+            LOG("[fs] a read into the game's memory found its pages read-only: read through a buffer (%llu times)%s\n",
+                (unsigned long long)k, b < (ssize_t)(n - done) ? " - and it still came back short" : "");
+        if (b > 0) done += (size_t)b;
+        break;
+    }
+    return (ssize_t)done;
+}
+static ssize_t img_pread(int fd, void *dst, size_t n, uint64_t off) { return pread_guest(fd, dst, n, off); }
 static uint64_t img_size(int fd) {
     if (fd == VIRT_FD) return romfs_virt ? romfs_virtual_size(romfs_virt) : 0;
     struct stat sb;
@@ -49,8 +113,7 @@ static uint64_t img_size(int fd) {
 }
 
 // ------------------------------------------------------------------ RomFS file index (offset -> path)
-// raw: a mod's uncompressed file served as the Yaz0 the game asks for (its size before wrapping; 0: as it is) - yaz0_at
-typedef struct { uint64_t start, size; char *path; int fd; const uint8_t *mem; uint64_t raw; } Overlay;
+#include "romfs_overlay.h"  // (Overlay)
 
 // A mod with the uncompressed form of a Yaz0 file the game reads (X.bfres for X.sbfres, #353: the tools extract them so,
 // and the game never asked for that name): served as Yaz0 without compression - the 16-byte header, then groups of a
@@ -75,7 +138,7 @@ static ssize_t yaz0_read(int fd, uint64_t raw, uint8_t *dst, uint64_t n, uint64_
         if (k > n - done) k = n - done;
         if (src + k > raw) k = raw > src ? raw - src : 0;
         if (!k) { dst[done++] = 0; continue; }
-        ssize_t r = pread(fd, dst + done, (size_t)k, (off_t)src);
+        ssize_t r = pread_guest(fd, dst + done, (size_t)k, src);
         if (r <= 0) { memset(dst + done, 0, (size_t)(n - done)); return (ssize_t)n; }
         done += (uint64_t)r;
     }
@@ -101,6 +164,13 @@ typedef struct {
     int rom_nfiles_;
     uint64_t rom_data_off_;
     bool dlc;
+    char **arena_;       // (the paths' blocks: rom_strcat; arena_paths_ false: each path malloc'd)
+    int narena_;
+    char *arena_cur_;
+    size_t arena_left_;
+    bool arena_paths_;
+    int *icon_idx_;      // (fs_romfs_read_ex: the UI/StockItem/ files' indexes, by path; NULL: not made yet)
+    int nicon_idx_;
 } RomImage;
 static RomImage img_game, img_dlc = {.dlc = true};
 static __thread RomImage *R = &img_game;
@@ -127,7 +197,11 @@ static void image_reset(RomImage *img) {
         free(ov[i].path);
     }
     for (int i = 0; i < npatches; i++) free(patches[i].data);  // (ov_meta and the extended table are among these)
-    for (int i = 0; i < rom_nfiles; i++) free(rom_files[i].path);
+    if (!R->arena_paths_)
+        for (int i = 0; i < rom_nfiles; i++) free(rom_files[i].path);
+    for (int i = 0; i < R->narena_; i++) free(R->arena_[i]);
+    free(R->arena_), R->arena_ = NULL, R->narena_ = 0, R->arena_cur_ = NULL, R->arena_left_ = 0, R->arena_paths_ = false;
+    free(R->icon_idx_), R->icon_idx_ = NULL, R->nicon_idx_ = 0;
     free(ov), free(rom_files);
     ov = NULL, ov_n = ov_cap = 0;
     ov_meta = NULL, ov_meta_off = ov_meta_size = ov_end = 0;
@@ -140,7 +214,10 @@ static int aoc_fd = -1;
 
 // Reboot: the next boot builds its own index / overlay when the game opens the RomFS again.
 RT_ON_RESET(fs_reset) {
+    pthread_mutex_lock(&rom_ui_lock);
+    __atomic_store_n(&rom_gen, 0, __ATOMIC_RELEASE);
     image_reset(&img_game);
+    pthread_mutex_unlock(&rom_ui_lock);
     image_reset(&img_dlc);
     if (aoc_fd >= 0) close(aoc_fd);
     aoc_fd = -1;
@@ -244,6 +321,33 @@ static uint8_t *bnp_base_read(void *ud, const char *path, size_t *n) {
 static int rom_cmp(const void *a, const void *b) {
     const RomFile *x = a, *y = b;
     return x->off < y->off ? -1 : x->off > y->off;
+}
+
+// A path for the index (a + b): from blocks of 1 MB that live as long as the index - tens of thousands of paths
+// otherwise take one malloc each, with its own header and rounding (LARECOMP_ROM_INDEX_OLD=1: a malloc each)
+static char *rom_strcat(const char *a, size_t la, const char *b, size_t lb) {
+    size_t n = la + lb + 1;
+    char *p;
+    if (!R->arena_paths_) p = malloc(n);
+    else {
+        enum { BLOCK = 1 << 20 };
+        if (n > R->arena_left_) {
+            size_t sz = n > BLOCK ? n : BLOCK;
+            char **a2 = realloc(R->arena_, sizeof *a2 * (R->narena_ + 1));
+            char *blk = a2 ? malloc(sz) : NULL;
+            if (a2) R->arena_ = a2;
+            if (!blk) FATAL("[fs] out of memory for the RomFS index\n");
+            R->arena_[R->narena_++] = blk;
+            R->arena_cur_ = blk, R->arena_left_ = sz;
+        }
+        p = R->arena_cur_;
+        R->arena_cur_ += n, R->arena_left_ -= n;
+    }
+    if (!p) FATAL("[fs] out of memory for the RomFS index\n");
+    memcpy(p, a, la);
+    memcpy(p + la, b, lb);
+    p[la + lb] = 0;
+    return p;
 }
 
 static void rom_dir_path(const uint8_t *dmeta, uint32_t dsize, uint32_t dir, char *out, size_t cap) {
@@ -352,7 +456,16 @@ static int64_t dir_lookup(DirTab *t, const char *path, uint8_t *hb, uint32_t nb)
     return cur;
 }
 
+// LARECOMP_ROM_INDEX_OLD=1 (an A/B's control): the index made as before - each file's directory walked up,
+// a malloc per path, every path sorted for the mods even with none
+static int rom_index_old(void) {
+    static int old = -1;
+    if (old < 0) old = getenv("LARECOMP_ROM_INDEX_OLD") && atoi(getenv("LARECOMP_ROM_INDEX_OLD")) > 0;
+    return old;
+}
+
 static void add_new_files(int fd, const uint64_t *h, const uint8_t *dmeta, uint64_t dsz, uint64_t fsz) {
+    if (!rom_index_old() && !(R->dlc ? NULL : coop_dir()) && !(R->dlc ? NULL : mods_dir()) && !mods_file_count()) return;
     char **known = malloc(sizeof *known * rom_nfiles);
     for (int i = 0; i < rom_nfiles; i++) known[i] = rom_files[i].path;
     qsort(known, rom_nfiles, sizeof *known, path_cmp);
@@ -446,8 +559,8 @@ static void add_new_files(int fd, const uint64_t *h, const uint8_t *dmeta, uint6
         memcpy(hcopy + 4 * bucket, &entry, 4);
         o += 0x20 + ((nl + 3) & ~3u);
         if (ov_n == ov_cap) { ov_cap = ov_cap ? ov_cap * 2 : 256; ov = realloc(ov, sizeof *ov * ov_cap); }
-        ov[ov_n++] = (Overlay){data_at, size, strdup(nf[i].host), -1, NULL};
-        rom_files[rom_nfiles++] = (RomFile){data_at, size, strdup(nf[i].rel), entry};
+        ov[ov_n++] = (Overlay){data_at, size, strdup(nf[i].host), -1, NULL, 0};
+        rom_files[rom_nfiles++] = (RomFile){data_at, size, rom_strcat(nf[i].rel, strlen(nf[i].rel), "", 0), entry};
         data_at = (data_at + size + 0xF) & ~0xFull;
         added++;
     }
@@ -492,6 +605,7 @@ static void folder_rstb_prepare(int fd, const uint8_t *fmeta) {
     folder_rstb_on = false;
     if (R->dlc) return;
     remove(FOLDER_RSTB);  // (made again below when still needed: a mod taken out leaves no old table behind)
+    if (!rom_index_old() && !coop_dir() && !mods_dir() && !mods_file_count()) return;
     typedef struct { int i; uint64_t now, was; } Grown;
     Grown *g = NULL;
     int ng = 0, cap = 0, rstb_i = -1;
@@ -588,8 +702,16 @@ static void rom_index(int fd) {
     rom_data_off = h[9];
     uint8_t *dmeta = malloc(dsz), *fmeta = malloc(fsz);
     if (img_pread(fd, dmeta, dsz, (off_t)doff) != (ssize_t)dsz || img_pread(fd, fmeta, fsz, (off_t)foff) != (ssize_t)fsz) return;
+    uint64_t t0 = plat_now_ns();
+    size_t heap0 = fs_heap_used();  // (the index's own memory, for the log)
+    R->arena_paths_ = !rom_index_old();
     int cap = 4096;
     rom_files = malloc(sizeof(RomFile) * cap);
+    // (a directory's files come one after another: its path made once for them, not walked up again for each)
+    uint32_t last_parent = 0xFFFFFFFF;
+    char dir[1024];
+    size_t dirlen = 0;
+    uint64_t path_bytes = 0;
     for (uint64_t o = 0; o + 0x20 <= fsz;) {
         uint32_t parent, namelen;
         uint64_t data, size;
@@ -597,18 +719,20 @@ static void rom_index(int fd) {
         memcpy(&data, fmeta + o + 8, 8);
         memcpy(&size, fmeta + o + 0x10, 8);
         memcpy(&namelen, fmeta + o + 0x1C, 4);
-        char dir[1024], name[256];
-        rom_dir_path(dmeta, (uint32_t)dsz, parent, dir, sizeof dir);
+        if (parent != last_parent || rom_index_old()) {
+            rom_dir_path(dmeta, (uint32_t)dsz, parent, dir, sizeof dir);
+            dirlen = strlen(dir);
+            last_parent = parent;
+        }
         uint32_t nl = namelen > 255 ? 255 : namelen;
-        memcpy(name, fmeta + o + 0x20, nl);
-        name[nl] = 0;
+        if (o + 0x20 + nl > fsz) break;  // (a name past the table's end: a damaged table)
         if (rom_nfiles == cap) { cap *= 2; rom_files = realloc(rom_files, sizeof(RomFile) * cap); }
-        char *path = malloc(strlen(dir) + nl + 1);
-        strcpy(path, dir);
-        strcat(path, name);
+        char *path = rom_strcat(dir, dirlen, (const char *)fmeta + o + 0x20, strnlen((const char *)fmeta + o + 0x20, nl));
+        path_bytes += dirlen + nl + 1;
         rom_files[rom_nfiles++] = (RomFile){rom_data_off + data, size, path, (uint32_t)o};
         o += 0x20 + ((namelen + 3) & ~3u);
     }
+    uint64_t t_paths = plat_now_ns();
     for (int i = 0; i < rom_nfiles && !R->dlc; i++)
         if (romfs_path_is_dlc(rom_files[i].path))  // (#615 #617: 47749 files, a white screen after the intro)
             LOG("[fs] the DLC's files are mixed into the game's (%d files, with %s)\n", rom_nfiles, rom_files[i].path);
@@ -629,7 +753,9 @@ static void rom_index(int fd) {
     mods_scan();
     mods_select_dlc(R->dlc);  // (the DLC's image: the mods of its title)
     folder_rstb_prepare(fd, fmeta);
-    for (int i = 0; i < rom_nfiles; i++) {
+    bool mods_env = !R->dlc && (coop_dir() || mods_dir());
+    int mods_walk = rom_index_old() || mods_env || mods_file_count() || folder_rstb_on ? rom_nfiles : 0;
+    for (int i = 0; i < mods_walk; i++) {
         char host[1200];
         uint64_t raw = 0;
         if (folder_rstb_on && !R->dlc && !strcmp(rom_files[i].path, RSTB_PATH)) {  // (#725: the raised copy, served as Yaz0)
@@ -683,11 +809,18 @@ static void rom_index(int fd) {
     }
     if (ov_n) LOG("[fs] mods: %d romfs files replaced\n", ov_n);
     if (ov_meta) { patches[npatches++] = (Patch){ov_meta_off, ov_meta_size, ov_meta}; }
+    uint64_t t_mods = plat_now_ns();
     add_new_files(fd, h, dmeta, dsz, fsz);
-    qsort(rom_files, rom_nfiles, sizeof *rom_files, rom_cmp);
+    uint64_t t_added = plat_now_ns();
+    bool in_order = !rom_index_old();  // (already by offset - as the game's own table may be - no sort needed)
+    for (int i = 1; in_order && i < rom_nfiles; i++) in_order = rom_files[i - 1].off <= rom_files[i].off;
+    if (!in_order) qsort(rom_files, rom_nfiles, sizeof *rom_files, rom_cmp);
     free(dmeta);
     free(fmeta);
-    LOG("[fs] %s index: %d files\n", R->dlc ? "the DLC's romfs" : "romfs", rom_nfiles);
+    LOG("[fs] %s index: %d files in %.1f ms (paths %.1f, mods %.1f, added files %.1f, sort %.1f; %.1f MB of paths, %s; "
+        "heap %+.1f MB)\n", R->dlc ? "the DLC's romfs" : "romfs", rom_nfiles, (plat_now_ns() - t0) / 1e6, (t_paths - t0) / 1e6,
+        (t_mods - t_paths) / 1e6, (t_added - t_mods) / 1e6, (plat_now_ns() - t_added) / 1e6, path_bytes / 1e6,
+        R->arena_paths_ ? "in 1 MB blocks" : "a malloc each, as before", ((double)fs_heap_used() - (double)heap0) / 1e6);
     mods_select_dlc(false);
     if (!R->dlc) audio_group_prepare(fd);
 }
@@ -699,9 +832,8 @@ static ssize_t romfs_read_base(int fd, uint8_t *dst, uint64_t size, uint64_t off
     while (done < size) {
         uint64_t o = off + done, n = size - done;
         if (o >= ov[0].start) {  // appended region
-            int i = 0;
-            while (i < ov_n && !(o >= ov[i].start && o < ov[i].start + ((ov[i].size + 0xF) & ~0xFull))) i++;
-            if (i == ov_n) { memset(dst + done, 0, n); done += n; break; }
+            int i = romfs_overlay_at(ov, ov_n, o);
+            if (i < 0) { memset(dst + done, 0, n); done += n; break; }
             uint64_t in = o - ov[i].start, avail = ((ov[i].size + 0xF) & ~0xFull) - in;
             if (n > avail) n = avail;
             ssize_t r;
@@ -709,9 +841,18 @@ static ssize_t romfs_read_base(int fd, uint8_t *dst, uint64_t size, uint64_t off
                 r = in < ov[i].size ? (ssize_t)(n < ov[i].size - in ? n : ov[i].size - in) : 0;
                 memcpy(dst + done, ov[i].mem + in, (size_t)r);
             } else {
-                if (ov[i].fd < 0) ov[i].fd = open(ov[i].path, O_RDONLY);
-                if (ov[i].raw) r = in < ov[i].size ? yaz0_read(ov[i].fd, ov[i].raw, dst + done, n, in) : 0;
-                else r = in < ov[i].size ? pread(ov[i].fd, dst + done, n < ov[i].size - in ? n : ov[i].size - in, (off_t)in) : 0;
+                int ofd = __atomic_load_n(&ov[i].fd, __ATOMIC_ACQUIRE);
+                if (ofd < 0) {
+                    int nfd = open(ov[i].path, O_RDONLY);
+                    if (nfd >= 0) {
+                        int expected = -1;
+                        if (__atomic_compare_exchange_n(&ov[i].fd, &expected, nfd, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                            ofd = nfd;
+                        else { close(nfd); ofd = expected; }
+                    }
+                }
+                if (ov[i].raw) r = ofd >= 0 && in < ov[i].size ? yaz0_read(ofd, ov[i].raw, dst + done, n, in) : 0;
+                else r = ofd >= 0 && in < ov[i].size ? pread_guest(ofd, dst + done, n < ov[i].size - in ? n : ov[i].size - in, in) : 0;
             }
             if (r < 0) r = 0;
             if ((uint64_t)r < n) memset(dst + done + r, 0, n - r);
@@ -756,23 +897,71 @@ const char *romfs_file_at(uint64_t off) {
 }
 
 // A file of the game's RomFS (its path as the index has it: "UI/StockItem/Weapon_Sword_070.sbitemico"), whole, in a
-// malloc'd buffer - mods included. For the app's own use (ui/touch_icons.mm: the touch controls' item icons). NULL
-// until the game has opened its RomFS, or when the path isn't there.
-uint8_t *fs_romfs_read(const char *path, size_t *size) {
-    if (romfs_fd == -1) return NULL;
+// malloc'd buffer - mods included. For the app's own use (ui/touch_controls.mm: the touch controls' item icons). NULL
+// until the game has opened its RomFS, or when the path isn't there; why (may be NULL) says which: FS_ROMFS_NOT_READY
+// (not open yet, or being indexed or dropped right now: try again later), FS_ROMFS_ABSENT (not in this mount),
+// FS_ROMFS_IO (the read failed).
+enum { FS_ROMFS_OK, FS_ROMFS_NOT_READY, FS_ROMFS_ABSENT, FS_ROMFS_IO };
+// The index of a file by path, for the app's reads: the UI/StockItem/ files (the item icons) by binary search in a
+// list of their own made at the first one (the index itself stays in offset order, the game's reads need it so);
+// any other path, walked (-1: not there)
+static int icon_path_cmp(const void *a, const void *b) {
+    return strcmp(rom_files[*(const int *)a].path, rom_files[*(const int *)b].path);
+}
+static int rom_find_ui(const char *path) {
+    static const char prefix[] = "UI/StockItem/";
+    if (strncmp(path, prefix, sizeof prefix - 1)) {
+        for (int i = 0; i < rom_nfiles; i++)
+            if (!strcmp(rom_files[i].path, path)) return i;
+        return -1;
+    }
+    if (!R->icon_idx_) {
+        uint64_t t0 = plat_now_ns();
+        int n = 0, cap = 1024;
+        int *idx = malloc(sizeof *idx * cap);
+        for (int i = 0; idx && i < rom_nfiles; i++) {
+            if (strncmp(rom_files[i].path, prefix, sizeof prefix - 1)) continue;
+            if (n == cap) { int *t = realloc(idx, sizeof *idx * (cap *= 2)); if (!t) { free(idx); idx = NULL; break; } idx = t; }
+            idx[n++] = i;
+        }
+        if (!idx) return -1;
+        qsort(idx, n, sizeof *idx, icon_path_cmp);
+        R->icon_idx_ = idx, R->nicon_idx_ = n;
+        LOG("[fs] the UI's icon index: %d files in %.1f ms\n", n, (plat_now_ns() - t0) / 1e6);
+    }
+    int lo = 0, hi = R->nicon_idx_ - 1;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2, c = strcmp(rom_files[R->icon_idx_[mid]].path, path);
+        if (!c) return R->icon_idx_[mid];
+        if (c < 0) lo = mid + 1; else hi = mid - 1;
+    }
+    return -1;
+}
+uint8_t *fs_romfs_read_ex(const char *path, size_t *size, int *why) {
+    int dummy;
+    if (!why) why = &dummy;
+    *why = FS_ROMFS_NOT_READY;
+    if (pthread_mutex_trylock(&rom_ui_lock)) return NULL;  // (the game's thread is on the index: not now)
+    if (romfs_fd == -1 || !rom_gen) { pthread_mutex_unlock(&rom_ui_lock); return NULL; }
     RomImage *was = R;
     R = &img_game;
     uint8_t *out = NULL;
-    for (int i = 0; i < rom_nfiles; i++) {
-        if (strcmp(rom_files[i].path, path)) continue;
+    *why = FS_ROMFS_ABSENT;
+    int i = rom_find_ui(path);
+    if (i >= 0) {
         out = malloc(rom_files[i].size ? rom_files[i].size : 1);
-        if (romfs_read(romfs_fd, out, rom_files[i].size, rom_files[i].off) != (ssize_t)rom_files[i].size) free(out), out = NULL;
-        else *size = rom_files[i].size;
-        break;
+        if (!out || romfs_read(romfs_fd, out, rom_files[i].size, rom_files[i].off) != (ssize_t)rom_files[i].size)
+            free(out), out = NULL, *why = FS_ROMFS_IO;
+        else *size = rom_files[i].size, *why = FS_ROMFS_OK;
     }
     R = was;
+    pthread_mutex_unlock(&rom_ui_lock);
     return out;
 }
+uint8_t *fs_romfs_read(const char *path, size_t *size) { return fs_romfs_read_ex(path, size, NULL); }
+
+// The game's RomFS mount the reads above come from: 0 before the first, then a new number each time it is indexed
+uint32_t fs_romfs_generation(void) { return __atomic_load_n(&rom_gen, __ATOMIC_ACQUIRE); }
 
 // A file of the game's own RomFS (no mods, no overlay), whole, malloc'd: from the player's files themselves, so from any
 // thread, with the game running or not (coop_session.c: the save's format, read once). NULL: not there.
@@ -819,7 +1008,7 @@ static void storage(Service *s, IpcReq *req, IpcResp *resp) {
         if (size > b->size) size = b->size;
         plat_write_prepare(b->addr, size);  // (pread into pages write tracking made read-only: EFAULT)
         uint64_t bench_read_t = bench_clock();
-        ssize_t n = st->plain ? pread(st->fd, (uint8_t *)(uintptr_t)b->addr, size, (off_t)off)
+        ssize_t n = st->plain ? pread_guest(st->fd, (uint8_t *)(uintptr_t)b->addr, size, off)
                               : romfs_read(st->fd, (uint8_t *)(uintptr_t)b->addr, size, off);
         bench_io_done(BP_FILE_NS, BP_FILE_BYTES, bench_read_t, n > 0 ? (uint64_t)n : 0);
         if (n < 0) LOG("[fs] storage read failed at %llx: %s\n", off, strerror(errno));
@@ -857,9 +1046,12 @@ static Service *open_romfs_storage(void) {
             LOG("[fs] game data from %s in place: %.1f GB, its index made in %llu ms\n", g_romfs_link,
                 romfs_virtual_size(romfs_virt) / 1e9, (unsigned long long)((plat_now_ns() - t0) / 1000000));
         }
+        pthread_mutex_lock(&rom_ui_lock);
         romfs_fd = VIRT_FD;
         R = &img_game;
         rom_index(romfs_fd);
+        __atomic_store_n(&rom_gen, ++rom_gens, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&rom_ui_lock);
     }
     if (romfs_fd == -1) {  // (not VIRT_FD)
         char path[1024];
@@ -873,7 +1065,10 @@ static Service *open_romfs_storage(void) {
             FATAL("The game data (romfs.bin) is incomplete or damaged: %s. Set up the game files again (Settings > Files > "
                   "Set up game files), or copy romfs.bin again whole.\n", why);
         R = &img_game;
+        pthread_mutex_lock(&rom_ui_lock);
         rom_index(romfs_fd);
+        __atomic_store_n(&rom_gen, ++rom_gens, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&rom_ui_lock);
     }
     Storage *st = calloc(1, sizeof *st);
     st->fd = romfs_fd;
@@ -1052,7 +1247,7 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         if ((uint64_t)size > b->size) size = (int64_t)b->size;
         plat_write_prepare(b->addr, size);
         uint64_t bench_read_t = bench_clock();
-        ssize_t n = pread(f->fd, (void *)(uintptr_t)b->addr, (size_t)size, off);
+        ssize_t n = pread_guest(f->fd, (void *)(uintptr_t)b->addr, (size_t)size, (uint64_t)off);
         bench_io_done(BP_FILE_NS, BP_FILE_BYTES, bench_read_t, n > 0 ? (uint64_t)n : 0);
         save_read(f, off, size);
         if (strstr(f->path, "savedata")) {

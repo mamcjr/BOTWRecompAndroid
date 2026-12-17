@@ -29,10 +29,13 @@ int main(void) {
         {0, 5},   // stream 2: stride == 0 disables instance rate -> VERTEX rate, divisor 1
     };
 
-    vk_build_dyn_vi(0, 4, attribs, 3, streams, true, test_fmt_fn, &vi, 7);
+    VkDivisorCaps div_on = {VK_DIVISOR_EXT, 0xFFFFu, true, "test"};
+    VkDivisorCaps div_off = {VK_DIVISOR_NONE, 1, true, "test"};
+
+    vk_build_dyn_vi(0, 4, attribs, 3, streams, &div_on, test_fmt_fn, &vi, 7);
     assert(vi.gen == 7 && vi.na == 0 && vi.nb == 0 && vi.used_streams == 0);
 
-    vk_build_dyn_vi(0x1Fu, 4, attribs, 3, streams, true, test_fmt_fn, &vi, 8);
+    vk_build_dyn_vi(0x1Fu, 4, attribs, 3, streams, &div_on, test_fmt_fn, &vi, 8);
     assert(vi.gen == 8 && vi.na == 5 && vi.nb == 3);
     assert(vi.attr_mask == 0x1Fu && vi.stride[0] == 32 && vi.stride[1] == 16 && vi.stride[2] == 0);
     assert(vi.used_streams == ((1u << 0) | (1u << 1) | (1u << ZERO_BINDING)));
@@ -54,21 +57,21 @@ int main(void) {
     assert(vi.vb[2].binding == ZERO_BINDING && vi.vb[2].stride == 0 && vi.vb[2].inputRate == VK_VERTEX_INPUT_RATE_VERTEX && vi.vb[2].divisor == 1);
 
     // Without divisor extension: instance divisor > 1 clamps to 1
-    vk_build_dyn_vi(0x1Fu, 4, attribs, 3, streams, false, test_fmt_fn, &vi, 9);
+    vk_build_dyn_vi(0x1Fu, 4, attribs, 3, streams, &div_off, test_fmt_fn, &vi, 9);
     assert(vi.vb[1].inputRate == VK_VERTEX_INPUT_RATE_INSTANCE && vi.vb[1].divisor == 1 && vi.divisor[1] == 1);
 
     // have_divisor == true with stream[1][1] == 1 keeps divisor == 1
     streams[1][1] = 1;
-    vk_build_dyn_vi(0x1Fu, 4, attribs, 3, streams, true, test_fmt_fn, &vi, 10);
+    vk_build_dyn_vi(0x1Fu, 4, attribs, 3, streams, &div_on, test_fmt_fn, &vi, 10);
     assert(vi.vb[1].inputRate == VK_VERTEX_INPUT_RATE_INSTANCE && vi.vb[1].divisor == 1);
 
     // nattrib == 0, nstream == 0 -> all attrs map to ZERO_BINDING
-    vk_build_dyn_vi(0x7u, 0, NULL, 0, NULL, true, test_fmt_fn, &vi, 11);
+    vk_build_dyn_vi(0x7u, 0, NULL, 0, NULL, &div_on, test_fmt_fn, &vi, 11);
     assert(vi.na == 3 && vi.nb == 1 && vi.vb[0].binding == ZERO_BINDING && vi.vb[0].divisor == 1);
 
     // stream == nstream & stride == 0 -> VERTEX rate, divisor 1
     uint32_t edge_attrs[2] = {0x2Eu | (2u << 8), 0x2Eu | (3u << 8)};
-    vk_build_dyn_vi(0x3u, 2, edge_attrs, 3, streams, true, test_fmt_fn, &vi, 12);
+    vk_build_dyn_vi(0x3u, 2, edge_attrs, 3, streams, &div_on, test_fmt_fn, &vi, 12);
     assert(vi.nb == 2 && vi.vb[0].binding == 2 && vi.vb[0].inputRate == VK_VERTEX_INPUT_RATE_VERTEX && vi.vb[0].divisor == 1);
     assert(vi.vb[1].binding == 3 && vi.vb[1].stride == 0 && vi.vb[1].inputRate == VK_VERTEX_INPUT_RATE_VERTEX && vi.vb[1].divisor == 1);
 
@@ -81,7 +84,7 @@ int main(void) {
     }
     for (int i = 0; i < 32; i++)
         max_attrs[i] = (i == 31) ? (0x2Eu | (16u << 8)) : (0x2Eu | ((uint32_t)(i & 15) << 8));
-    vk_build_dyn_vi(0xFFFFFFFFu, 32, max_attrs, 16, max_streams, true, test_fmt_fn, &vi, 13);
+    vk_build_dyn_vi(0xFFFFFFFFu, 32, max_attrs, 16, max_streams, &div_on, test_fmt_fn, &vi, 13);
     assert(vi.na == 32 && vi.nb == 17 && vi.used_streams == 0x1FFFFu);
 
     // Driver allowlist policy: only Turnip and ARM proprietary Mali r49+ enable dyn_vi by default.

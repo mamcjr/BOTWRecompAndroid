@@ -1389,3 +1389,7 @@
  "Это не файл читов: в нём нужны строка [название] и строки с шестнадцатеричными кодами."},
 {"The game's build ID is not known yet.",
  "Build ID игры пока неизвестен."},
+{"Scaling to the screen",
+ "Масштабирование до экрана"},
+{"How Output resolution's image is scaled up to the screen. GPU: in the game's last pass, at the screen's resolution. Display: the screen's own hardware scales it, so the last pass and the menus are drawn with fewer pixels and the GPU has a little more room (about 3% on a Mali-G68 at 540p). The menus and touch controls look a little softer. Only applies when Output resolution has fewer lines than the screen.",
+ "Как изображение выходного разрешения растягивается до экрана. GPU: в последнем проходе игры, в разрешении экрана. Экран: его растягивает само оборудование экрана, поэтому последний проход и меню рисуются с меньшим числом пикселей, и у GPU остаётся немного больше запаса (около 3% на Mali-G68 при 540p). Меню и сенсорное управление выглядят чуть мягче. Действует, только если у выходного разрешения меньше строк, чем у экрана."},

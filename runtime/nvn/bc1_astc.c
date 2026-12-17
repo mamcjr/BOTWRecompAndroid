@@ -57,6 +57,18 @@ static uint8_t g_q48_sym[256], g_q48_unq[256];
 static uint8_t g_q64_sym[256], g_q64_unq[256];
 static uint8_t g_q192_sym[256], g_q192_unq[256];
 
+// Five BC1 texels have 10 index bits. They form one ASTC trit group for RGB,
+// or two complete groups when each texel also has an alpha weight.
+typedef struct {
+    uint8_t rgb[1024], last_rgb[4], last_rgba[4];
+    uint16_t rgba[1024];
+} WeightCodes;
+static WeightCodes g_weights[2];  // indexed by whether the endpoints were swapped
+
+static unsigned trit_index(const uint8_t *w) {
+    return w[0] + 3u * w[1] + 9u * w[2] + 27u * w[3] + 81u * w[4];
+}
+
 static const uint8_t k_cunq_48[48] = {
     0,255,16,239,32,223,48,207,65,190,81,174,97,158,113,142,5,250,21,234,38,217,54,201,
     70,185,86,169,103,152,119,136,11,244,27,228,43,212,59,196,76,179,92,163,108,147,124,131,
@@ -126,6 +138,25 @@ static void tables_init(void) {
     init_qmap(k_cunq_48, 48, g_q48_sym, g_q48_unq);
     init_qmap(k_cunq_64, 64, g_q64_sym, g_q64_unq);
     init_qmap(k_cunq_192, 192, g_q192_sym, g_q192_unq);
+    const uint8_t rgb[2][4] = {{0, 2, 1, 0}, {2, 0, 1, 0}};
+    for (unsigned swap = 0; swap < 2; swap++) {
+        WeightCodes *table = &g_weights[swap];
+        for (unsigned k = 0; k < 4; k++) {
+            unsigned alpha = k == 3 ? 0 : 2;
+            table->last_rgb[k] = g_trit_code[rgb[swap][k]] & 3;
+            table->last_rgba[k] = g_trit_code[rgb[swap][k] + 3 * alpha] & 15;
+        }
+        for (unsigned group = 0; group < 1024; group++) {
+            uint8_t color[5], both[10];
+            for (unsigned t = 0; t < 5; t++) {
+                unsigned k = (group >> (2 * t)) & 3;
+                color[t] = both[2 * t] = rgb[swap][k];
+                both[2 * t + 1] = k == 3 ? 0 : 2;
+            }
+            table->rgb[group] = g_trit_code[trit_index(color)];
+            table->rgba[group] = (uint16_t)(g_trit_code[trit_index(both)] | (unsigned)g_trit_code[trit_index(both + 5)] << 8);
+        }
+    }
 }
 static pthread_once_t g_tables_once = PTHREAD_ONCE_INIT;
 
@@ -232,6 +263,53 @@ static inline void bc1_one(const uint8_t *in, uint8_t *out) {
         put(&b, 128 - len - 2, 2, 3);  // (the second plane's component: alpha)
     }
     memcpy(out, b.w, 16);
+}
+
+// Word-at-a-time BC1 -> ASTC 4x4 (bit-identical to bc1_one, with precomputed 3-colour weight groups).
+static inline void bc1_one_fast(const uint8_t *in, uint8_t *out) {
+    uint32_t c0 = in[0] | in[1] << 8, c1 = in[2] | in[3] << 8;
+    uint32_t idx = in[4] | in[5] << 8 | in[6] << 16 | (uint32_t)in[7] << 24;
+    bool four = c0 > c1;
+    int e0[3], e1[3];
+    expand565(c0, e0);
+    expand565(c1, e1);
+    if (!four && ((idx & idx >> 1) & 0x55555555u)) {
+        int q0[3], q1[3], u0 = 0, u1 = 0;
+        for (int c = 0; c < 3; c++) {
+            q0[c] = q7(e0[c]), q1[c] = q7(e1[c]);
+            u0 += unq7(q0[c]), u1 += unq7(q1[c]);
+        }
+        bool swap = u1 < u0;
+        const int *a = swap ? q1 : q0, *z = swap ? q0 : q1;
+        uint64_t ep = (uint64_t)a[0] | (uint64_t)z[0] << 7 | (uint64_t)a[1] << 14 | (uint64_t)z[1] << 21 |
+                      (uint64_t)a[2] << 28 | (uint64_t)z[2] << 35 | 127ull << 49;
+        const WeightCodes *t = &g_weights[swap];
+        uint64_t seq = t->rgba[idx & 1023] | (uint64_t)t->rgba[(idx >> 10) & 1023] << 16 |
+                       (uint64_t)t->rgba[(idx >> 20) & 1023] << 32 | (uint64_t)t->last_rgba[idx >> 30] << 48;
+        uint64_t lo = 0x451u | 12u << 13 | ep << 17;
+        uint64_t hi = ep >> 47 | 3ull << 10 | bitrev64(seq);
+        memcpy(out, &lo, 8);
+        memcpy(out + 8, &hi, 8);
+        return;
+    }
+    bool swap = e1[0] + e1[1] + e1[2] < e0[0] + e0[1] + e0[2];
+    const int *a = swap ? e1 : e0, *z = swap ? e0 : e1;
+    uint64_t ep = (uint64_t)a[0] | (uint64_t)z[0] << 8 | (uint64_t)a[1] << 16 | (uint64_t)z[1] << 24 |
+                  (uint64_t)a[2] << 32 | (uint64_t)z[2] << 40;
+    uint64_t seq;
+    if (four) {
+        uint32_t lo = (idx ^ idx >> 1) & 0x55555555u, hi = (idx & 0x55555555u) << 1;
+        uint32_t q = lo | hi;
+        seq = swap ? (uint32_t)~q : q;
+    } else {
+        const WeightCodes *t = &g_weights[swap];
+        seq = t->rgb[idx & 1023] | (uint32_t)t->rgb[(idx >> 10) & 1023] << 8 |
+              (uint32_t)t->rgb[(idx >> 20) & 1023] << 16 | (uint32_t)t->last_rgb[idx >> 30] << 24;
+    }
+    uint64_t lo = (four ? 0x42u : 0x51u) | 8u << 13 | ep << 17;
+    uint64_t hi = ep >> 47 | bitrev64(seq);
+    memcpy(out, &lo, 8);
+    memcpy(out + 8, &hi, 8);
 }
 
 typedef struct {
@@ -486,9 +564,14 @@ static inline void bc5u_one(const uint8_t *in, uint8_t *out) {
     memcpy(out, b.w, 16);
 }
 
-void bc1_to_astc(const uint8_t *bc1, uint8_t *astc, uint64_t n) {
+void bc1_to_astc_ref(const uint8_t *bc1, uint8_t *astc, uint64_t n) {
     pthread_once(&g_tables_once, tables_init);
     for (uint64_t i = 0; i < n; i++) bc1_one(bc1 + 8 * i, astc + 16 * i);
+}
+
+void bc1_to_astc(const uint8_t *bc1, uint8_t *astc, uint64_t n) {
+    pthread_once(&g_tables_once, tables_init);
+    for (uint64_t i = 0; i < n; i++) bc1_one_fast(bc1 + 8 * i, astc + 16 * i);
 }
 
 void bc3_to_astc(const uint8_t *bc3, uint8_t *astc, uint64_t n) {

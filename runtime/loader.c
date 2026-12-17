@@ -1,8 +1,10 @@
 // NSO loading, relocation, and symbol resolution.
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 
 #include "codemods.h"
+#include "nso_load.h"
 #include "rt.h"
 
 Module g_modules[4];
@@ -18,41 +20,6 @@ typedef struct { uint64_t off, info; int64_t addend; } Elf64Rela;
 
 int g_game_version;
 uint8_t g_main_build_id[8];
-
-static size_t lz4_decompress(const uint8_t *src, size_t srclen, uint8_t *dst, size_t dstlen) {
-    const uint8_t *s = src, *se = src + srclen;
-    uint8_t *d = dst, *de = dst + dstlen;
-    while (s < se) {
-        uint8_t tok = *s++;
-        size_t lit = tok >> 4;
-        if (lit == 15) { uint8_t b; do { b = *s++; lit += b; } while (b == 255); }
-        if (d + lit > de || s + lit > se) break;
-        memcpy(d, s, lit);
-        d += lit; s += lit;
-        if (s >= se) break;
-        size_t off = s[0] | (s[1] << 8);
-        s += 2;
-        size_t ml = tok & 15;
-        if (ml == 15) { uint8_t b; do { b = *s++; ml += b; } while (b == 255); }
-        ml += 4;
-        uint8_t *m = d - off;
-        if (m < dst || d + ml > de) break;
-        while (ml--) *d++ = *m++;
-    }
-    return d - dst;
-}
-
-static uint8_t *read_file(const char *path, size_t *len) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    *len = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    uint8_t *p = malloc(*len);
-    fread(p, 1, *len, f);
-    fclose(f);
-    return p;
-}
 
 // Number of dynsym entries from a DT_GNU_HASH table: the end of its last chain. Newer SDK modules (sdk and subsdk0
 // of BOTW 1.8.2) have no DT_HASH, whose nchain says it directly. (From SavageWindRecomp, MIT.)
@@ -89,38 +56,69 @@ bool game_build_id_of_version(int version, uint8_t id[8]) {
     return false;
 }
 
+// (the loader's memory, for the log: the process's resident anonymous and file pages now and its peak, KB)
+static void mem_now(long *anon_kb, long *file_kb, long *hwm_kb) {
+    *anon_kb = *file_kb = *hwm_kb = -1;
+    FILE *f = fopen("/proc/self/status", "r");
+    if (!f) return;
+    char line[128];
+    while (fgets(line, sizeof line, f)) {
+        if (!strncmp(line, "RssAnon:", 8)) *anon_kb = atol(line + 8);
+        else if (!strncmp(line, "RssFile:", 8)) *file_kb = atol(line + 8);
+        else if (!strncmp(line, "VmHWM:", 6)) *hwm_kb = atol(line + 6);
+    }
+    fclose(f);
+}
+
+// LARECOMP_NSO_LOAD=mmap (default; read when the file does not map) | read | whole (file read whole first)
+// LARECOMP_NSO_COLD=1: drop file's cached pages first (cold-read test)
+static int nso_mode(void) {
+    const char *e = getenv("LARECOMP_NSO_LOAD");
+    return !e ? NSO_LOAD_MMAP : !strcmp(e, "read") ? NSO_LOAD_READ : !strcmp(e, "whole") ? NSO_LOAD_WHOLE : NSO_LOAD_MMAP;
+}
+
 static void load_nso(Module *m, const char *path, uint64_t base) {
-    size_t len;
-    uint8_t *raw = read_file(path, &len);
-    if (!raw || memcmp(raw, "NSO0", 4)) FATAL("cannot load %s\n", path);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    struct stat sb;
+    if (fd < 0 || fstat(fd, &sb) || !S_ISREG(sb.st_mode)) FATAL("cannot load %s\n", path);
+#ifdef POSIX_FADV_DONTNEED
+    if (getenv("LARECOMP_NSO_COLD")) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+    uint8_t hdr[NSO_HEADER];
+    NsoInfo info;
+    char why[256];
+    if (!nso_pread_all(fd, hdr, sizeof hdr, 0)) FATAL("cannot load %s: its header can't be read\n", path);
+    if (nso_parse(hdr, (uint64_t)sb.st_size, &info, why, sizeof why)) FATAL("cannot load %s: %s\n", path, why);
     if (base == MAIN_BASE) {  // (the game's version: g_game_version)
-        g_game_version = game_version_of_build(raw + 0x40);
-        memcpy(g_main_build_id, raw + 0x40, sizeof g_main_build_id);
-        LOG("[loader] main build %02x%02x%02x%02x...: game version %d\n", raw[0x40], raw[0x41], raw[0x42], raw[0x43],
-            g_game_version);
+        g_game_version = game_version_of_build(info.build_id);
+        memcpy(g_main_build_id, info.build_id, sizeof g_main_build_id);
+        LOG("[loader] main build %02x%02x%02x%02x...: game version %d\n", info.build_id[0], info.build_id[1],
+            info.build_id[2], info.build_id[3], g_game_version);
     }
-    uint32_t flags = *(uint32_t *)(raw + 0xC);
-    uint32_t seg[3][3];  // file_off, mem_off, size
-    for (int i = 0; i < 3; i++) memcpy(seg[i], raw + 0x10 + i * 0x10, 12);
-    uint32_t bss = *(uint32_t *)(raw + 0x3C);
-    uint64_t size = (seg[2][1] + seg[2][2] + bss + 0x3FFF) & ~0x3FFFull;
+    uint64_t size = info.image_size;
     plat_commit(base, size);  // inside the guest window: zero-filled, read/write
-    for (int i = 0; i < 3; i++) {
-        uint32_t csize = *(uint32_t *)(raw + 0x60 + i * 4);
-        uint8_t *dst = (uint8_t *)base + seg[i][1];
-        if (flags & (1 << i)) {
-            size_t got = lz4_decompress(raw + seg[i][0], csize, dst, seg[i][2]);
-            if (got != seg[i][2]) FATAL("lz4 %s seg %d: %zu != %u\n", path, i, got, seg[i][2]);
-        } else {
-            memcpy(dst, raw + seg[i][0], seg[i][2]);
-        }
-    }
-    free(raw);
+    long a0, f0, h0, a1, f1, h1;
+    mem_now(&a0, &f0, &h0);
+    struct rusage ru0, ru1;
+    getrusage(RUSAGE_SELF, &ru0);
+    int mode = nso_mode();
+    NsoStats st;
+    if (nso_load_segments(fd, &info, (uint8_t *)base, mode, &st, why, sizeof why)) FATAL("cannot load %s: %s\n", path, why);
+    close(fd);
+    getrusage(RUSAGE_SELF, &ru1);
+    mem_now(&a1, &f1, &h1);
+    LOG("[loader] %s: file %.1f MB, image %.1f MB, %s: own buffer %.1f MB (whole file: %.1f), read %.1f ms, LZ4 %.1f ms, "
+        "faults %ld minor %ld major, resident anon %+ld KB file %+ld KB, peak %ld KB (%+ld)\n",
+        m->name, sb.st_size / 1e6, size / 1e6, mode == NSO_LOAD_MMAP ? "mapped" : mode == NSO_LOAD_WHOLE ? "whole" : "read",
+        st.temp_bytes / 1e6, sb.st_size / 1e6, st.read_ns / 1e6, st.decode_ns / 1e6, ru1.ru_minflt - ru0.ru_minflt,
+        ru1.ru_majflt - ru0.ru_majflt, a1 - a0, f1 - f0, h1, h1 - h0);
+    const NsoSeg *seg = info.seg;
+    uint32_t bss = info.bss;
     m->base = base;
     m->size = size;
-    m->text_off = seg[0][1]; m->text_size = seg[0][2];
-    m->ro_off = seg[1][1];   m->ro_size = seg[1][2];
-    m->data_off = seg[2][1]; m->data_size = seg[2][2] + bss;
+    m->text_off = seg[0].mem_off; m->text_size = seg[0].size;
+    m->ro_off = seg[1].mem_off;   m->ro_size = seg[1].size;
+    m->data_off = seg[2].mem_off; m->data_size = seg[2].size + bss;
 
     uint32_t mod0 = *(uint32_t *)(base + 4);
     uint64_t mod = base + mod0;

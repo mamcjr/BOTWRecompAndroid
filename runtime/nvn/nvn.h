@@ -111,6 +111,9 @@ typedef struct {
     bool recording;
     uint64_t guest;  // the guest NVNcommandBuffer*
     uint64_t shadow_page, shadow_mem;  // (cmdbuf.c write_at) the shadow page its records last went to: no lookup per record
+    // nvnCommandBufferSetCopyRowStride / SetCopyImageStride: this command buffer's (0: tightly packed), baked into each
+    // buffer <-> texture copy it records (cmdbuf.c), as NVN does - not a state the replay carries from list to list
+    uint64_t copy_row_stride, copy_image_stride;
 } NvnCmdBuf;
 
 // One recorded command: header, the call's integer and float arguments, then copied data.

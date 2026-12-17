@@ -1389,3 +1389,7 @@
  "Dit is geen cheatbestand: het heeft een [naam]-regel en regels met hex-codes nodig."},
 {"The game's build ID is not known yet.",
  "De build-ID van het spel is nog niet bekend."},
+{"Scaling to the screen",
+ "Schalen naar het scherm"},
+{"How Output resolution's image is scaled up to the screen. GPU: in the game's last pass, at the screen's resolution. Display: the screen's own hardware scales it, so the last pass and the menus are drawn with fewer pixels and the GPU has a little more room (about 3% on a Mali-G68 at 540p). The menus and touch controls look a little softer. Only applies when Output resolution has fewer lines than the screen.",
+ "Hoe het beeld van de Uitvoerresolutie naar het scherm wordt opgeschaald. GPU: in de laatste stap van het spel, op de resolutie van het scherm. Weergave: de hardware van het scherm schaalt het zelf, dus de laatste stap en de menu's worden met minder pixels getekend en de GPU heeft wat meer ruimte (ongeveer 3% op een Mali-G68 bij 540p). Menu's en aanraakbediening zien er iets zachter uit. Geldt alleen als de Uitvoerresolutie minder lijnen heeft dan het scherm."},

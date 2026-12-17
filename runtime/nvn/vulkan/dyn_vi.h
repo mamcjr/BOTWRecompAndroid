@@ -12,6 +12,7 @@
 #endif
 
 #include "device_compat.h"
+#include "vk_divisor.h"
 
 #ifndef ZERO_BINDING
 #define ZERO_BINDING 16
@@ -21,19 +22,23 @@ typedef struct {
     uint64_t gen;
     uint32_t attr_mask, used_streams;
     uint32_t stride[17], divisor[17];
+    uint32_t want[17];               // the divisor NVN asked for (divisor: what Vulkan got - vk_divisor_map)
+    uint32_t div_mask, approx_mask;  // streams with a Vulkan divisor above 1 / drawn with another than asked
     uint32_t na, nb;
     VkVertexInputAttributeDescription2EXT va[32];
     VkVertexInputBindingDescription2EXT vb[17];
 } VkDynVi;
 
 static inline void vk_build_dyn_vi(uint32_t prog_attr_mask, int nattrib, const uint32_t *attrib,
-                                   int nstream, const uint32_t (*stream)[2], bool have_divisor,
+                                   int nstream, const uint32_t (*stream)[2], const VkDivisorCaps *div,
                                    VkFormat (*fmt_fn)(uint32_t), VkDynVi *out, uint64_t gen) {
     out->gen = gen;
     out->attr_mask = 0;
     out->used_streams = 0;
     memset(out->stride, 0, sizeof out->stride);
     memset(out->divisor, 0, sizeof out->divisor);
+    memset(out->want, 0, sizeof out->want);
+    out->div_mask = out->approx_mask = 0;
     out->na = 0;
     out->nb = 0;
 
@@ -67,8 +72,11 @@ static inline void vk_build_dyn_vi(uint32_t prog_attr_mask, int nattrib, const u
         if (!(out->used_streams & (1u << s))) continue;
         if (s < 16) {
             out->stride[s] = (int)s < nstream ? stream[s][0] : 0;
-            out->divisor[s] = ((int)s < nstream && out->stride[s]) ? stream[s][1] : 0;
-            if (out->divisor[s] > 1 && !have_divisor) out->divisor[s] = 1;
+            bool approx = false;
+            out->want[s] = ((int)s < nstream && out->stride[s]) ? stream[s][1] : 0;
+            out->divisor[s] = vk_divisor_map(div, out->want[s], &approx);
+            if (approx) out->approx_mask |= 1u << s;
+            if (out->divisor[s] > 1) out->div_mask |= 1u << s;
         }
         bool inst = out->divisor[s] != 0;
         out->vb[out->nb++] = (VkVertexInputBindingDescription2EXT){

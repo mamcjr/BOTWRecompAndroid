@@ -37,8 +37,10 @@ typedef struct {
     int res_mode;        // RES_MATCH, 1..4 (N x the Switch's docked 900p scene), RES_DYNAMIC, RES_Q75/50/25 (share of the display)
     int upscaler;        // UPSCALE_*: how a lower internal resolution reaches the window (MetalFX: macOS, FSR 1: Windows)
     int out_lines;       // Output resolution: the final image (scene + HUD) at most this many lines, scaled up to the
-                         // screen at the end (0: the screen's own; 1080 / 900 / 720; OUT_AUTO: 1080 on taller
+                         // screen at the end (0: the screen's own; 1080 / 900 / 720 / 540; OUT_AUTO: 1080 on taller
                          // screens, Android's default) - nvn/output_scale.c
+    bool out_display;    // Android: Output resolution's image scaled up to the screen by the display (the window images
+                         // at its size, the compositor scaling them) instead of the GPU's last pass - nvn/vulkan/device.c
     int scale_filter;    // SCALE_FILTER_*: Android: the GPU's resize of the final image to the window when it is smaller
                          // (not the 3D scene's upscale: upscaler)
     int antialias;       // AA_*: anti-aliasing of the game image before it is scaled to the window
