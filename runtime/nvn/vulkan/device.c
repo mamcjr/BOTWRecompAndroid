@@ -974,6 +974,7 @@ static void create_device(void) {
     b->textureCompressionBC = h->textureCompressionBC;
 #ifdef __ANDROID__
     b->textureCompressionASTC_LDR = h->textureCompressionASTC_LDR;  // (Adreno: the game's ASTC textures as they are)
+    b->textureCompressionETC2 = h->textureCompressionETC2;          // (Mali / EAC R11/RG11: LARECOMP_BC_EAC)
 #endif
     b->shaderInt64 = h->shaderInt64;
     g_vk.shader_int64 = h->shaderInt64;

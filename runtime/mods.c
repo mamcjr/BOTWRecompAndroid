@@ -10,16 +10,12 @@ bool mods_module_file(const char *f) {
     return !strncmp(f, "subsdk", 6) && f[6] >= '1' && f[6] <= '9' && !f[7];
 }
 
+static inline uint16_t be16(const uint8_t *p) { return (uint16_t)((uint16_t)p[0] << 8 | p[1]); }
 static inline uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
 static inline uint32_t le32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 
-// The file's first bytes (up to cap), Yaz0 undone: only the stream's start is decoded (a header is all that's needed)
-static inline size_t file_head(const char *host, uint8_t *out, size_t cap) {
-    uint8_t raw[1024];
-    FILE *f = fopen(host, "rb");
-    if (!f) return 0;
-    size_t n = fread(raw, 1, sizeof raw, f);
-    fclose(f);
+// Decode up to cap bytes of raw (Yaz0 undone when prefixed with "Yaz0").
+static inline size_t yaz0_head_mem(const uint8_t *raw, size_t n, uint8_t *out, size_t cap) {
     if (n < 16 || memcmp(raw, "Yaz0", 4)) {
         if (n > cap) n = cap;
         memcpy(out, raw, n);
@@ -44,10 +40,49 @@ static inline size_t file_head(const char *host, uint8_t *out, size_t cap) {
     return o;
 }
 
+// The file's first bytes (up to cap), Yaz0 undone: only the stream's start is decoded (a header is all that's needed)
+static inline size_t file_head(const char *host, uint8_t *out, size_t cap) {
+    uint8_t raw[1024];
+    FILE *f = fopen(host, "rb");
+    if (!f) return 0;
+    size_t n = fread(raw, 1, sizeof raw, f);
+    fclose(f);
+    return yaz0_head_mem(raw, n, out, cap);
+}
+
+// Switch BOTW's sead::SarcArchive handles big-endian SARC headers natively, so cross-platform parameter mods
+// (e.g. Infinite Durability's Weapon_*.sbactorpack, #793) work fine on Switch if every entry inside the BE SARC
+// is endian-neutral (AAMP parameter files, XML, or empty). Real Wii U packs holding BYML/FRES/Gfx2/Havok stay rejected.
+static bool be_sarc_all_portable(const uint8_t *h, size_t n) {
+    if (n < 32) return false;
+    uint16_t hdr_sz = be16(h + 4);
+    uint32_t data_off = be32(h + 12);
+    if (hdr_sz < 20 || (size_t)hdr_sz + 12 > n || memcmp(h + hdr_sz, "SFAT", 4)) return false;
+    uint16_t count = be16(h + hdr_sz + 6);
+    if (!count || (size_t)hdr_sz + 12 + (size_t)count * 16 > n) return false;
+    const uint8_t *nodes = h + hdr_sz + 12;
+    for (uint16_t i = 0; i < count; i++) {
+        uint32_t start = be32(nodes + (size_t)i * 16 + 8);
+        uint32_t end = be32(nodes + (size_t)i * 16 + 12);
+        if (end < start) return false;
+        if (end == start) continue;
+        size_t off = (size_t)data_off + start;
+        size_t len = end - start;
+        if (off > n || len > n - off) return false;
+        if (len >= 4 && !memcmp(h + off, "AAMP", 4)) continue;
+        if (len >= 5 && !memcmp(h + off, "<?xml", 5)) continue;
+        return false;
+    }
+    return true;
+}
+
 bool mods_wiiu_file(const char *rel, const uint8_t *h, size_t n) {
     size_t l = strlen(rel);
     if (l > 12 && (!strcasecmp(rel + l - 12, ".Tex1.sbfres") || !strcasecmp(rel + l - 12, ".Tex2.sbfres"))) return true;
-    if (n >= 8 && !memcmp(h, "SARC", 4)) return h[6] == 0xFE && h[7] == 0xFF;  // (BOM: the Switch's FF FE)
+    if (n >= 8 && !memcmp(h, "SARC", 4)) {
+        if (h[6] == 0xFE && h[7] == 0xFF) return !be_sarc_all_portable(h, n);  // (BOM: the Switch's FF FE)
+        return false;
+    }
     if (n >= 10 && !memcmp(h, "FRES", 4)) return memcmp(h + 4, "    ", 4) && h[8] == 0xFE && h[9] == 0xFF;
     if (n >= 4 && h[0] == 'B' && h[1] == 'Y' && h[2] == 0 && h[3] >= 1 && h[3] <= 4) return true;  // (BYML: the Switch's "YB")
     if (n >= 10 && (!memcmp(h, "MsgStdBn", 8) || !memcmp(h, "MsgPrjBn", 8))) return h[8] == 0xFE && h[9] == 0xFF;
@@ -229,6 +264,23 @@ static char wiiu_name[MODS_MAX][96];
 static bool wiiu_host(const char *rel, const char *host) {
     uint8_t h[64];
     size_t n = file_head(host, h, sizeof h);
+    if (n >= 8 && !memcmp(h, "SARC", 4) && h[6] == 0xFE && h[7] == 0xFF) {
+        // Inspect full BE SARC (up to 256 KB) to distinguish portable AAMP-only actor packs (#793) from Wii U packs
+        enum { MAX_RAW = 131072, MAX_DEC = 262144 };
+        FILE *f = fopen(host, "rb");
+        if (f) {
+            uint8_t *raw = malloc(MAX_RAW);
+            uint8_t *dec = raw ? malloc(MAX_DEC) : NULL;
+            if (dec) {
+                size_t rn = fread(raw, 1, MAX_RAW, f);
+                size_t dn = yaz0_head_mem(raw, rn, dec, MAX_DEC);
+                bool wiiu = mods_wiiu_file(rel, dec, dn);
+                free(dec), free(raw), fclose(f);
+                return wiiu;
+            }
+            free(raw), fclose(f);
+        }
+    }
     return mods_wiiu_file(rel, h, n);
 }
 

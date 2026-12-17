@@ -345,7 +345,7 @@ static const char *builtin_src(const char *name, int *stage) {
                "layout(set = 0, binding = 0) uniform sampler2D t;\n"
                "layout(location = 0) in vec2 uv;\n"
                "layout(location = 0) out vec4 o;\n"
-               "vec3 rd(float x, float y) { return texture(t, vec2(x, y)).rgb; }\n"
+               "vec3 rd(float x, float y) { return textureLod(t, vec2(x, y), 0.0).rgb; }\n"
                "void main() {\n"
                "  vec2 size = vec2(textureSize(t, 0)), inv = 1.0 / size;\n"
                "  vec2 p = uv * size - 0.5, c = floor(p), f = p - c;\n"
@@ -358,11 +358,12 @@ static const char *builtin_src(const char *name, int *stage) {
                "  vec3 r = (rd(a.x, a.y) * w0.x + rd(m.x, a.y) * w12.x + rd(b.x, a.y) * w3.x) * w0.y\n"
                "         + (rd(a.x, m.y) * w0.x + rd(m.x, m.y) * w12.x + rd(b.x, m.y) * w3.x) * w12.y\n"
                "         + (rd(a.x, b.y) * w0.x + rd(m.x, b.y) * w12.x + rd(b.x, b.y) * w3.x) * w3.y;\n"
-               "  ivec2 i = ivec2(c), hi = ivec2(size) - 1;\n"
-               "  vec3 t00 = texelFetch(t, clamp(i, ivec2(0), hi), 0).rgb;\n"
-               "  vec3 t10 = texelFetch(t, clamp(i + ivec2(1, 0), ivec2(0), hi), 0).rgb;\n"
-               "  vec3 t01 = texelFetch(t, clamp(i + ivec2(0, 1), ivec2(0), hi), 0).rgb;\n"
-               "  vec3 t11 = texelFetch(t, clamp(i + ivec2(1, 1), ivec2(0), hi), 0).rgb;\n"
+               // Exact texel centers via textureLod (no texelFetch + texture mixing and no implicit LOD derivatives across
+               // floor(p) jumps, which flickered on Mali-G720 r49p1 AFBC targets, #784)
+               "  vec2 hi = size - 1.0;\n"
+               "  vec2 c0 = (clamp(c, vec2(0.0), hi) + 0.5) * inv;\n"
+               "  vec2 c1 = (clamp(c + 1.0, vec2(0.0), hi) + 0.5) * inv;\n"
+               "  vec3 t00 = rd(c0.x, c0.y), t10 = rd(c1.x, c0.y), t01 = rd(c0.x, c1.y), t11 = rd(c1.x, c1.y);\n"
                "  o = vec4(clamp(r, min(min(t00, t10), min(t01, t11)), max(max(t00, t10), max(t01, t11))), 1.0);\n"
                "}\n";
     }
