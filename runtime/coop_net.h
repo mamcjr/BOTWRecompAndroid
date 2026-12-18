@@ -270,16 +270,16 @@ const char *coop_net_room_code(void);  // current host code for display, empty f
 int coop_net_local_join_port(void);  // host port reachable at 127.0.0.1, or 0
 bool coop_net_split_room(void);  // room created on demand for split screen
 const char *coop_net_error(void);  // the last start failure ("" none)
-// (BOTWRecompAndroid, 2026-12-04; 2026-12-11) PC compatibility mode: play with a PC running Savage Wind Co-op 0.6.x (protocol 125 or 126, answered in the PC's own; 0.5.8.2 and older are not spoken). On when
+// (BOTWRecompAndroid, 2026-12-04; 2026-12-11) PC compatibility mode: play with a PC running Savage Wind Co-op 0.6.x (protocol 125 .. 128, answered in the PC's own; 0.5.8.2 and older are not spoken). On when
 // the next coop_net_start is after coop_net_set_pc_mode(true) (the menu's "Play with PC") or with SAVAGEWIND_COOP_PC=1. Then:
-// protocol 125 / 126, plain datagrams, IPv4, two players, no LAN beacon / name refusal / invite codes / STUN / host's world, and
+// protocol 125 .. 128, plain datagrams, IPv4, two players, no LAN beacon / name refusal / invite codes / STUN / host's world, and
 // held items, name packets, armor names and events 10 / 27 / 30 / 39 / 40..55 are translated at the edges (coop_net.c, pc_out / pc_in).
 // SAVAGEWIND_COOP_PC_QUIRKS=1 (with PC mode; tools/coop_bot -P, tests): also send what only a PC sends (a held item's rotation,
 // a look index, the host options, an armor dye).
 void coop_net_set_pc_mode(bool on);
 bool coop_net_world_locked_by_pc(void);
 bool coop_net_pc_mode(void);  // the running (or last) network is in PC mode
-typedef struct { uint32_t looks, held_rot, dye, settings, revive_events, drops, ignored_events, boltwarn, blue_fire, tree_drops; } CoopPcSeen;  // (tests, tools/coop_bot) PC-only fields received
+typedef struct { uint32_t looks, held_rot, dye, settings, revive_events, drops, ignored_events, boltwarn, blue_fire, tree_drops, old_items; } CoopPcSeen;  // (tests, tools/coop_bot) PC-only fields received (old_items: rupees / keys held back from an older PC)
 void coop_net_pc_seen(CoopPcSeen *out);
 void coop_net_pc_host_settings(int *enemy_hp, int *revive);  // a PC host's enemy life percent per extra player and death mode (COOP_REVIVE_*): -1 not heard. The death mode is not applied here
 // (ENEMYHP, protocol 104; the PC's 101) Shared enemies' life percent added per extra player (0 off, max COOP_ENEMY_HP_MAX).
@@ -954,6 +954,11 @@ bool coop_pose_ok(const CoopPose *p);                          // (the receiver'
 // the flag and gets the items. area: crc32 of the sender's area text (as CoopState.area).
 #define COOP_EV_WORLD 1
 #define COOP_EV_ITEM 2
+// (Savage Wind Co-op 127 FOUNDRUPEES, 128 SMALLKEY) two COOP_EV_ITEM names that are not pouch items: a shared chest's rupees /
+// a quest's pay into the wallet (at most 999 each; more comes in several), and the map's small keys (a shrine / Divine Beast
+// chest's key, at most 9). Builds before them ignore both names (not an item kind they share).
+#define COOP_ITEM_RUPEES "CurrentRupee"
+#define COOP_ITEM_SMALLKEY "SmallKey"
 typedef struct {
     float pos[3];
     uint32_t hashid;  // the placed actor's map HashId (0: a named progress flag)
