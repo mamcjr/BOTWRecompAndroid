@@ -709,7 +709,9 @@ static void chest_watch_frame(Cpu *c, uint64_t now) {
         bool kick, in_chest_as = fig_there && idx && idx < (uint16_t)as_count && chest_as_name(as_names[idx], &kick);
         if (in_chest_as) chest_watch[i].calm_ns = 0;
         else if (!chest_watch[i].calm_ns) chest_watch[i].calm_ns = now;
-        uint64_t age = now - chest_watch[i].lock_ns;
+        // (a lock from this frame's events was stamped after `now`: age 0, not a wrapped 2^64 that freed it at once - seen
+        // 2026-12-18 with a PC partner: "opened it 18446744074 s ago", our copy openable while theirs was opening)
+        uint64_t age = now > chest_watch[i].lock_ns ? now - chest_watch[i].lock_ns : 0;
         bool calm = chest_watch[i].calm_ns && now - chest_watch[i].calm_ns >= CHEST_WATCH_CALM_NS;
         if (!(age >= CHEST_WATCH_MAX_NS || (age >= CHEST_WATCH_NS && calm))) continue;
         int pid = chest_watch[i].pid;
