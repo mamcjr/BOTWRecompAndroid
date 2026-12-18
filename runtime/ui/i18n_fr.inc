@@ -1389,3 +1389,7 @@
  "Ce n'est pas un fichier de cheats : il faut une ligne [nom] et des lignes de codes hexadécimaux."},
 {"The game's build ID is not known yet.",
  "L'ID de build du jeu n'est pas encore connu."},
+{"Scaling to the screen",
+ "Mise à l'échelle vers l'écran"},
+{"How Output resolution's image is scaled up to the screen. GPU: in the game's last pass, at the screen's resolution. Display: the screen's own hardware scales it, so the last pass and the menus are drawn with fewer pixels and the GPU has a little more room (about 3% on a Mali-G68 at 540p). The menus and touch controls look a little softer. Only applies when Output resolution has fewer lines than the screen.",
+ "Comment l'image de la Résolution de sortie est agrandie jusqu'à l'écran. GPU : dans la dernière passe du jeu, à la résolution de l'écran. Affichage : le matériel de l'écran l'agrandit lui-même, donc la dernière passe et les menus sont dessinés avec moins de pixels et le GPU a un peu plus de marge (environ 3 % sur un Mali-G68 en 540p). Les menus et les commandes tactiles sont un peu moins nets. Ne s'applique que si la Résolution de sortie a moins de lignes que l'écran."},

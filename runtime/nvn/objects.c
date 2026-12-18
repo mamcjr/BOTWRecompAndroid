@@ -8,6 +8,7 @@
 #include "../settings.h"
 #include "../framepace.h"
 #include "nvn.h"
+#include "vulkan/panvk_cs_hangs.h"
 #include "vulkan/watchdog.h"
 
 void renderer_sync(void);
@@ -331,8 +332,11 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
     // its screen is still up (framepace_on_title for a few frames), and each menu cost the next 300 frames their lag -
     // ~12 s at ~26 fps instead of 30 after every menu (#374 #439 #433, POCO F7 Ultra 2026-11-15). A load lasts seconds.
     if (lag > 0 && env_lag < 0) {
-        static int LAG_SETTLE = -1;  // (LARECOMP_LAG_SETTLE=<frames>: 300 as before)
-        if (LAG_SETTLE < 0) LAG_SETTLE = getenv("LARECOMP_LAG_SETTLE") ? atoi(getenv("LARECOMP_LAG_SETTLE")) : 30;
+        static int LAG_SETTLE = -1;  // (LARECOMP_LAG_SETTLE=<frames>: 300 on gcopy/Mali GPUs, 30 with heap import)
+        if (LAG_SETTLE < 0) {
+            extern bool vk_gcopy_mode(void);
+            LAG_SETTLE = nvn_sync_lag_settle_frames(vk_gcopy_mode(), getenv("LARECOMP_LAG_SETTLE"));
+        }
         static int lag_away = -1;  // (LARECOMP_LAG_AWAY=<frames>, 0: as before - an A/B)
         if (lag_away < 0) lag_away = getenv("LARECOMP_LAG_AWAY") ? atoi(getenv("LARECOMP_LAG_AWAY")) : 45;
         extern uint64_t vk_scene_frame(void), renderer_present_count(void);
@@ -354,8 +358,8 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
         if (!world_since || !world || now - world_since < (uint64_t)LAG_SETTLE) lag = 0;
         static bool was_on;
         if ((lag > 0) != was_on && (was_on = lag > 0))
-            LOG("[synclag] on at frame %llu (the world back since frame %llu)\n", (unsigned long long)now,
-                (unsigned long long)world_since);
+            LOG("[synclag] on at frame %llu (the world back since frame %llu, settle %d)\n", (unsigned long long)now,
+                (unsigned long long)world_since, (int)LAG_SETTLE);
     }
     extern int vk_ab(const char *what);
     int ab = vk_ab("synclag");
@@ -468,7 +472,13 @@ NVN(nvnMemoryPoolInitialize) {
     SET_HOST(A(0), p);
     RET(1);
 }
-NVN(nvnMemoryPoolFinalize) { free(HOST(NvnPool, A(0))); SET_HOST(A(0), 0); }
+NVN(nvnMemoryPoolFinalize) {
+    extern void vk_wb_forget(uint64_t lo, uint64_t hi) __attribute__((weak));  // (vulkan/exec.c: its queued write-backs)
+    NvnPool *p = HOST(NvnPool, A(0));
+    if (p && vk_wb_forget) vk_wb_forget(p->storage, p->storage + p->size);
+    free(p);
+    SET_HOST(A(0), 0);
+}
 NVN(nvnMemoryPoolSetDebugLabel) { (void)c; }
 NVN(nvnMemoryPoolMap) { RET(HOST(NvnPool, A(0))->storage); }
 NVN(nvnMemoryPoolGetBufferAddress) { RET(HOST(NvnPool, A(0))->storage); }  // GPU address == CPU address

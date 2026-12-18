@@ -602,7 +602,8 @@ static void create_device(void) {
 #define QUERY_OPTIONAL(name, feature) do { if (has_ext(ep, ne, name)) { \
         feature.pNext = optional.pNext; optional.pNext = &feature; } } while (0)
     QUERY_OPTIONAL(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, border_have);
-    QUERY_OPTIONAL(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME, divisor_have);
+    if (has_ext(ep, ne, VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME) || has_ext(ep, ne, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME))
+        divisor_have.pNext = optional.pNext, optional.pNext = &divisor_have;  // (KHR or EXT: one structure, the same sType)
     QUERY_OPTIONAL(VK_EXT_DEVICE_FAULT_EXTENSION_NAME, fault_have);
     QUERY_OPTIONAL(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, maintenance5_have);
     QUERY_OPTIONAL(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME, executable_have);
@@ -650,14 +651,31 @@ static void create_device(void) {
     }
 #endif
     if (g_vk.custom_border) ext[n_ext++] = VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME;
-    g_vk.divisor = has_ext(ep, ne, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
+    {   // Instance divisors above 1 (vk_divisor.h): KHR when listed, else EXT, with feature and reported limits.
+        VkDivisorQuery dq = {.has_ext = has_ext(ep, ne, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME),
+                             .env = getenv("LARECOMP_VK_DIVISOR")};
 #ifdef __ANDROID__
-    if (g_vk.divisor && !divisor_have.vertexAttributeInstanceRateDivisor) {
-        LOG("[vk-cap] instance divisor extension disabled: vertexAttributeInstanceRateDivisor unavailable\n");
-        g_vk.divisor = false;
-    }
+        dq.has_khr = has_ext(ep, ne, VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
+        dq.feature_known = true;
+        dq.feature = divisor_have.vertexAttributeInstanceRateDivisor;
+        VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR pk = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR};
+        VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT pe = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        if (dq.has_khr) pk.pNext = p2.pNext, p2.pNext = &pk;
+        if (dq.has_ext) pe.pNext = p2.pNext, p2.pNext = &pe;
+        if (p2.pNext) vkGetPhysicalDeviceProperties2(g_vk.phys, &p2);
+        dq.khr_max = pk.maxVertexAttribDivisor, dq.khr_nonzero_first = pk.supportsNonZeroFirstInstance;
+        dq.ext_max = pe.maxVertexAttribDivisor;
 #endif
-    if (g_vk.divisor) ext[n_ext++] = VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME;
+        g_vk.divisor_caps = vk_divisor_decide(&dq);
+        g_vk.divisor = g_vk.divisor_caps.path != VK_DIVISOR_NONE;
+        LOG("[vk-cap] instance divisor: %s - %s (KHR %s, EXT %s, feature %s, max %u, non-zero firstInstance %s)\n",
+            vk_divisor_path_name(g_vk.divisor_caps.path), g_vk.divisor_caps.reason, dq.has_khr ? "listed" : "no",
+            dq.has_ext ? "listed" : "no", !dq.feature_known ? "not queried" : dq.feature ? "yes" : "no",
+            g_vk.divisor_caps.max_divisor, g_vk.divisor_caps.nonzero_first ? "yes" : "no");
+        if (g_vk.divisor_caps.path == VK_DIVISOR_KHR) ext[n_ext++] = VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME;
+        if (g_vk.divisor_caps.path == VK_DIVISOR_EXT) ext[n_ext++] = VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME;
+    }
 #ifdef __ANDROID__
     // BOTW draws points (one draw a frame) from a vertex shader that writes no PointSize: their size is undefined without
     // maintenance5, and 1 with it. Mali-G925 draws 1 pixel either way (measured). LARECOMP_NO_MAINTENANCE5=1: not asked for.
@@ -956,6 +974,7 @@ static void create_device(void) {
     b->textureCompressionBC = h->textureCompressionBC;
 #ifdef __ANDROID__
     b->textureCompressionASTC_LDR = h->textureCompressionASTC_LDR;  // (Adreno: the game's ASTC textures as they are)
+    b->textureCompressionETC2 = h->textureCompressionETC2;          // (Mali / EAC R11/RG11: LARECOMP_BC_EAC)
 #endif
     b->shaderInt64 = h->shaderInt64;
     g_vk.shader_int64 = h->shaderInt64;
@@ -1078,8 +1097,9 @@ static void create_device(void) {
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f, .queueCreateInfoCount = 1,
                              .pQueueCreateInfos = &qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
 #ifdef __ANDROID__
+    g_vk.is_turnip = driver.driverID == VK_DRIVER_ID_MESA_TURNIP;
     extern void vk_gpu_floor_before(bool turnip), vk_gpu_floor_after(void);  // (gpu_floor.c: Turnip's kernel contexts)
-    vk_gpu_floor_before(driver.driverID == VK_DRIVER_ID_MESA_TURNIP);
+    vk_gpu_floor_before(g_vk.is_turnip);
 #endif
 #ifdef __ANDROID__
     uint64_t fpcr = vk_fp_host("vkCreateDevice");  // (the driver's threads made here inherit the FPCR)
@@ -1247,9 +1267,62 @@ static bool surface_lost;  // (android_surface_ready makes the surface and swapc
 
 // The surface went away under a swapchain being made (back from the background with the new window at the old one's
 // address, so it looked unchanged: issue #108's FATAL): no swapchain now; the next frame makes the surface again.
+// Pre-rotation (default on Mali; LARECOMP_PREROTATE=0 / 1): the surface is the panel's portrait one turned a quarter
+// (transform 90 / 270), and an unturned landscape swapchain is turned by the compositor - on some Mali phones as GPU
+// (CLIENT) composition every frame. With it the window images are portrait, made with that transform (scanned out as
+// they are); everything draws as before into landscape images of their own (g_vk.sc_images / sc_views, sc_extent),
+// turned into the window image at the frame's end (exec.c vk_present_rotate).
+static bool prerot;
+static int prerot_mode;  // (present.vert: 1 / 2)
+static VkExtent2D prerot_ext;
+static VkImage prerot_img[VK_MAX_SWAP_IMAGES];
+static VkImageView prerot_view[VK_MAX_SWAP_IMAGES];
+static VmaAllocation prerot_mem[VK_MAX_SWAP_IMAGES];
+static uint32_t prerot_n;
+
+static void prerot_release(void) {  // (after g_vk.sc_views are destroyed: the landscape images and the window images' views)
+    for (uint32_t i = 0; i < prerot_n; i++) {
+        vk_rp_forget_view(prerot_view[i]);
+        vkDestroyImageView(g_vk.dev, prerot_view[i], NULL);
+        vmaDestroyImage(g_vk.vma, g_vk.sc_images[i], prerot_mem[i]);
+    }
+    prerot_n = 0;
+}
+
+// Settings > Video > Output resolution's "Scaling to the screen: Display" (g_settings.out_display): the window images
+// at the final image's lines so the game draws its last pass and menus at that size and the display compositor scales
+// them up. LARECOMP_SWAP_H / LARECOMP_SWAP_AB / LARECOMP_SWAP_B_PREROTATE for in-run tests.
+static bool swap_ab(void) {
+    static int ab = -1;
+    if (ab < 0) { const char *e = getenv("LARECOMP_SWAP_AB"); ab = e ? atoi(e) : 0; }
+    return ab > 0;
+}
+static bool swap_b_now(void) {
+    static Uint64 t0;
+    if (!t0) t0 = SDL_GetTicks() | 1;
+    if (!swap_ab()) return true;
+    return (SDL_GetTicks() - t0) / 1000 / (Uint64)atoi(getenv("LARECOMP_SWAP_AB")) % 2 == 1;
+}
+static int swap_lines(int screen_h) {
+    static int env = -1;
+    if (env < 0) { const char *e = getenv("LARECOMP_SWAP_H"); env = e ? atoi(e) : 0; }
+    if (env > 0) return env;
+    if (!g_settings.out_display) return 0;
+    extern bool vk_low_ram(void);
+    int lines = g_settings.out_lines == OUT_AUTO ? (vk_low_ram() ? 720 : 1080) : g_settings.out_lines;
+    return lines > 0 && lines < screen_h ? lines : 0;
+}
+static void swap_size(int *w, int *h) {
+    int th = swap_lines(*h);
+    if (th <= 0 || th >= *h || !swap_b_now()) return;
+    *w = (int)((int64_t)*w * th / *h) & ~1;
+    *h = th;
+}
+
 static void swapchain_surface_lost(VkSwapchainKHR old) {
     LOG("[vk] window surface lost while making the swapchain: made again at the next frame\n");
     for (uint32_t i = 0; i < g_vk.sc_count; i++) vk_rp_forget_view(g_vk.sc_views[i]), vkDestroyImageView(g_vk.dev, g_vk.sc_views[i], NULL);
+    prerot_release();
     g_vk.sc_count = 0;
     if (old) vkDestroySwapchainKHR(g_vk.dev, old, NULL);
     g_vk.swapchain = VK_NULL_HANDLE;
@@ -1269,10 +1342,26 @@ static void create_swapchain(void) {
     int w, h;
     SDL_GetWindowSizeInPixels(window, &w, &h);
 #ifdef __ANDROID__
+    swap_size(&w, &h);
     // The surface reports the panel's own (portrait) orientation; the window is landscape: images of the window's
-    // size, turned by the compositor (pre-rotation in the app would spare it that: docs/las/ANDROID-PORT.md, Fase 3)
+    // size, turned by the compositor (or pre-rotated on Mali below)
     VkExtent2D ext = {(uint32_t)w, (uint32_t)h};
     VkSurfaceTransformFlagBitsKHR transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    VkExtent2D real_ext = ext;
+    const char *pre_e = getenv("LARECOMP_PREROTATE");
+    bool pre_want = pre_e ? atoi(pre_e) != 0 : g_vk.props.vendorID == 0x13B5;
+    const char *pre_b = getenv("LARECOMP_SWAP_B_PREROTATE");
+    if (pre_b && swap_b_now()) pre_want = atoi(pre_b) != 0;
+    if (swap_ab()) LOG("[vk] swapchain A/B: %s\n", swap_b_now() ? "B" : "A");
+    prerot = pre_want && (caps.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
+                          caps.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR);
+    if (prerot) {
+        transform = caps.currentTransform;
+        real_ext = (VkExtent2D){ext.height, ext.width};
+        prerot_mode = transform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ? 2 : 1;
+        if (env_on("LARECOMP_PREROTATE_FLIP")) prerot_mode ^= 3;
+        prerot_ext = real_ext;
+    }
     LOG("[vk] swapchain: surface %ux%u transform %#x, window %dx%d, present mode %d, images %u-%u\n", caps.currentExtent.width,
         caps.currentExtent.height, caps.currentTransform, w, h, present_mode(), caps.minImageCount, caps.maxImageCount);
 #else
@@ -1324,7 +1413,11 @@ static void create_swapchain(void) {
     VkSwapchainKHR old = g_vk.swapchain;
     VkSwapchainCreateInfoKHR ci = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = g_vk.surface, .minImageCount = count,
+#ifdef __ANDROID__
+        .imageFormat = sf.format, .imageColorSpace = sf.colorSpace, .imageExtent = real_ext, .imageArrayLayers = 1,
+#else
         .imageFormat = sf.format, .imageColorSpace = sf.colorSpace, .imageExtent = ext, .imageArrayLayers = 1,
+#endif
         .imageUsage = usage,
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, .preTransform = transform,
         .compositeAlpha = alpha, .presentMode = present_mode(), .clipped = VK_TRUE,
@@ -1337,6 +1430,9 @@ static void create_swapchain(void) {
     VK_CHECK(vkCreateSwapchainKHR(g_vk.dev, &ci, NULL, &g_vk.swapchain));
 #endif
     for (uint32_t i = 0; i < g_vk.sc_count; i++) vk_rp_forget_view(g_vk.sc_views[i]), vkDestroyImageView(g_vk.dev, g_vk.sc_views[i], NULL);
+#ifdef __ANDROID__
+    prerot_release();
+#endif
     if (old) vkDestroySwapchainKHR(g_vk.dev, old, NULL);
     g_vk.sc_format = sf.format;
     g_vk.sc_extent = ext;
@@ -1345,6 +1441,25 @@ static void create_swapchain(void) {
     if (g_vk.sc_count > VK_MAX_SWAP_IMAGES)
         FATAL("Driver created %u swapchain images; renderer supports at most %d.\n", g_vk.sc_count, VK_MAX_SWAP_IMAGES);
     VK_CHECK(vkGetSwapchainImagesKHR(g_vk.dev, g_vk.swapchain, &g_vk.sc_count, g_vk.sc_images));
+    if (prerot) {
+        for (uint32_t i = 0; i < g_vk.sc_count; i++) {
+            prerot_img[i] = g_vk.sc_images[i];
+            VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = prerot_img[i],
+                                        .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = sf.format,
+                                        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            VK_CHECK(vkCreateImageView(g_vk.dev, &vi, NULL, &prerot_view[i]));
+            VkImageCreateInfo ci2 = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = sf.format,
+                                     .extent = {ext.width, ext.height, 1}, .mipLevels = 1, .arrayLayers = 1,
+                                     .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                     .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+            VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+            VK_CHECK(vmaCreateImage(g_vk.vma, &ci2, &ai, &g_vk.sc_images[i], &prerot_mem[i], NULL));
+        }
+        prerot_n = g_vk.sc_count;
+        LOG("[vk] pre-rotation: window images %ux%u (transform %#x, turn %d), drawn at %ux%u\n", real_ext.width,
+            real_ext.height, transform, prerot_mode, ext.width, ext.height);
+    }
 #else
     g_vk.sc_count = VK_MAX_SWAP_IMAGES;
     vkGetSwapchainImagesKHR(g_vk.dev, g_vk.swapchain, &g_vk.sc_count, g_vk.sc_images);
@@ -1481,6 +1596,7 @@ static bool android_surface_ready(void) {  // false: no window to draw into now
     WdMark wd_mark = vk_wd_enter(WD_R_SWAPCHAIN, 1);  // (freeze watchdog)
     vkDeviceWaitIdle(g_vk.dev);
     for (uint32_t i = 0; i < g_vk.sc_count; i++) vk_rp_forget_view(g_vk.sc_views[i]), vkDestroyImageView(g_vk.dev, g_vk.sc_views[i], NULL);
+    prerot_release();
     g_vk.sc_count = 0;
     if (g_vk.swapchain) vkDestroySwapchainKHR(g_vk.dev, g_vk.swapchain, NULL);
     g_vk.swapchain = VK_NULL_HANDLE;
@@ -1546,8 +1662,17 @@ static bool frame_begin_timed(const float clear[4], uint64_t render_start) {
     if (!w || !h) return false;  // minimised
 #ifdef __ANDROID__
     if (!android_surface_ready()) return false;
+    int sw = w, sh = h;
+    swap_size(&sw, &sh);  // (out_display / LARECOMP_SWAP_H: the window images' own size)
+    static bool b_was;
+    bool b_flip = false;
+    if (swap_ab()) { bool b = swap_b_now(); b_flip = b != b_was; b_was = b; }
+#else
+    int sw = w, sh = h;
+    bool b_flip = false;
 #endif
-    if (!g_vk.swapchain || (uint32_t)w != g_vk.sc_extent.width || (uint32_t)h != g_vk.sc_extent.height) recreate_swapchain();
+    if (!g_vk.swapchain || b_flip || (uint32_t)sw != g_vk.sc_extent.width || (uint32_t)sh != g_vk.sc_extent.height)
+        recreate_swapchain();
     if (!g_vk.swapchain) return false;
     static int trace = -1;
     if (trace < 0) trace = getenv("LARECOMP_VK_TRACE") != NULL;
@@ -1754,8 +1879,28 @@ void vk_frame_end(const char *shot_path) {
     vk_end_rendering(cb);
     VkSpan shot = {0};
     if (shot_path) save_window_image(cb, &shot);
-    image_barrier(cb, g_vk.sc_images[cur_frame.image], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     uint32_t img = cur_frame.image;
+#ifdef __ANDROID__
+    if (prerot && img < prerot_n) {
+        image_barrier(cb, g_vk.sc_images[img], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        image_barrier(cb, prerot_img[img], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = prerot_view[img],
+                                        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                        .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+        VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, prerot_ext}, .layerCount = 1,
+                              .colorAttachmentCount = 1, .pColorAttachments = &ca};
+        vk_begin_rendering(cb, &ri, &g_vk.sc_format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT);
+        VkViewport vp = {0, 0, (float)prerot_ext.width, (float)prerot_ext.height, 0, 1};
+        VkRect2D sc = {{0, 0}, prerot_ext};
+        vkCmdSetViewport(cb, 0, 1, &vp);
+        vkCmdSetScissor(cb, 0, 1, &sc);
+        extern void vk_present_rotate(VkCommandBuffer cb, VkImageView src, int mode);
+        vk_present_rotate(cb, g_vk.sc_views[img], prerot_mode);
+        vk_end_rendering(cb);
+        image_barrier(cb, prerot_img[img], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    } else
+#endif
+    image_barrier(cb, g_vk.sc_images[img], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     if (!done_sem[img]) done_sem[img] = binary_semaphore();
     uint64_t seq = vk_pending_seq();
 #ifdef __ANDROID__
@@ -1923,6 +2068,10 @@ void backend_present(NvnTexture *t) {
     b->presented = true;
     vk_end_pass();
 #ifdef __ANDROID__
+    {
+        extern void tex_check_kick(void);
+        tex_check_kick();
+    }
     vk_bc_shadows_resolve(NULL, NULL, NULL, 0);  // (BC textures drawn into: decoded, as before anything outside a pass)
 #endif
     static const float black[4] = {0, 0, 0, 1};
@@ -1978,7 +2127,18 @@ void backend_present(NvnTexture *t) {
                 LOG("[widescreen] frame %llu: window %.0f x %.0f\n", (unsigned long long)total_frames, dw, dh);
             last_dw = dw, last_dh = dh;
         }
+#ifdef __ANDROID__
+        // (out_display / LARECOMP_SWAP_H: the game's sizes from the window's own, as without it - only where the image
+        // goes is scaled into the smaller window images)
+        int win_w = 0, win_h = 0;
+        SDL_GetWindowSizeInPixels(window, &win_w, &win_h);
+        double swap_k = win_h > 0 && dh < win_h ? dh / win_h : 1;
+        output_scale(swap_k < 1 ? win_w : dw, swap_k < 1 ? win_h : dh, widescreen_allowed(), SDL_GetTicksNS() / 1e9,
+                     vk_frame_gpu_ms(), &os);
+        if (swap_k < 1) os.vx *= swap_k, os.vy *= swap_k, os.vw *= swap_k, os.vh *= swap_k;
+#else
         output_scale(dw, dh, widescreen_allowed(), SDL_GetTicksNS() / 1e9, vk_frame_gpu_ms(), &os);
+#endif
         widescreen_set_shape((float)os.window_shape);  // (output_scale.c: LARECOMP_WIDE_TEST included)
 #ifdef __ANDROID__
         static int matrix_trace = -1;
@@ -2674,6 +2834,19 @@ bool vk_driver_is_turnip(void) {
     return t > 0;
 }
 
+// Arm's proprietary driver (Mali): its major revision (44 of "v1.r44p1-..."), -1 on others (exec.c cb1_opaque)
+int vk_driver_arm_major(void) {
+    static int r = -2;
+    if (r == -2) {
+        if (!g_vk.phys) return -1;
+        VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
+        r = d.driverID == VK_DRIVER_ID_ARM_PROPRIETARY ? vk_arm_driver_major(d.driverInfo) : -1;
+    }
+    return r;
+}
+
 // Mesa's PanVK (a user's driver on a Mali): textures.c decodes BC on the CPU under it
 bool vk_driver_is_panvk(void) {
     static int t = -1;
@@ -2684,6 +2857,21 @@ bool vk_driver_is_panvk(void) {
         t = d.driverID == VK_DRIVER_ID_MESA_PANVK;
     }
     return t > 0;
+}
+
+// Cached single-line driver version string (driverInfo, falling back to driverName) for keying driver-specific workarounds
+const char *vk_driver_info(void) {
+    static char info[256];
+    if (!info[0] && g_vk.phys) {
+        VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        if (g_driver_props) {
+            VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
+            vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
+        }
+        const char *src = d.driverInfo[0] ? d.driverInfo : d.driverName[0] ? d.driverName : g_vk.props.deviceName;
+        snprintf(info, sizeof info, "%s", src && *src ? src : "unknown");
+    }
+    return info[0] ? info : "unknown";
 }
 
 // Mesa's RADV (the Xclipse builds players load: radv-xclipse): the game's memory through its exported file broke the

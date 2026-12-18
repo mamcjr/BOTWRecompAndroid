@@ -7,6 +7,7 @@
 // ASTC's interpolation rounding, a step or two of 255); a transparent texel of the 3-colour mode keeps alpha 0, its
 // colour the darker endpoint's instead of black
 void bc1_to_astc(const uint8_t *bc1, uint8_t *astc, uint64_t n);
+void bc1_to_astc_ref(const uint8_t *bc1, uint8_t *astc, uint64_t n);
 
 // n BC3 blocks (16 bytes each) -> n ASTC 4x4 RGBA blocks (16 bytes each). RGB always uses 4-colour mode; alpha handles
 // both 8-level (a0 > a1) and 6-level + 0/255 cutout (a0 <= a1) modes.

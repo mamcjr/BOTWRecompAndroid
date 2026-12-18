@@ -232,13 +232,14 @@ VkShaderModule vk_compile_glsl(const char *src, int stage, const char *name) {
 enum { OP_TYPE_IMAGE = 25, OP_TYPE_SAMPLER = 26, OP_TYPE_SAMPLED_IMAGE = 27, OP_TYPE_ARRAY = 28, OP_TYPE_RUNTIME_ARRAY = 29,
        OP_TYPE_STRUCT = 30, OP_TYPE_POINTER = 32, OP_VARIABLE = 59, OP_DECORATE = 71 };
 enum { DEC_BLOCK = 2, DEC_BUFFER_BLOCK = 3, DEC_BINDING = 33, DEC_SET = 34 };
+enum { DIM_SUBPASS_DATA = 6 };  // (OpTypeImage's Dim: subpassInput, LARECOMP_FEEDBACK_INPUT_ATT)
 enum { SC_UNIFORM_CONSTANT = 0, SC_UNIFORM = 2, SC_STORAGE_BUFFER = 12 };
 
 int vk_reflect(const uint32_t *spv, size_t n, VkBindingInfo *out, int max) {
     if (n < 5 || spv[0] != 0x07230203) return 0;
     uint32_t bound = spv[3];
     int32_t *binding = malloc(bound * sizeof *binding), *set = malloc(bound * sizeof *set);
-    uint8_t *flags = calloc(bound, 1);    // 1 Block, 2 BufferBlock
+    uint8_t *flags = calloc(bound, 1);    // 1 Block, 2 BufferBlock, 4 image with Dim SubpassData
     uint32_t *op = calloc(bound, sizeof *op), *ref = calloc(bound, sizeof *ref), *sc = calloc(bound, sizeof *sc);
     for (uint32_t i = 0; i < bound; i++) binding[i] = set[i] = -1;
     for (size_t i = 5; i < n;) {
@@ -252,6 +253,7 @@ int vk_reflect(const uint32_t *spv, size_t n, VkBindingInfo *out, int max) {
             else if (w[2] == DEC_BUFFER_BLOCK) flags[w[1]] |= 2;
         } else if ((o == OP_TYPE_IMAGE || o == OP_TYPE_SAMPLER || o == OP_TYPE_SAMPLED_IMAGE || o == OP_TYPE_STRUCT) && wc >= 2 && w[1] < bound) {
             op[w[1]] = o;
+            if (o == OP_TYPE_IMAGE && wc >= 4 && w[3] == DIM_SUBPASS_DATA) flags[w[1]] |= 4;  // (subpassInput: an input attachment)
         } else if ((o == OP_TYPE_ARRAY || o == OP_TYPE_RUNTIME_ARRAY) && wc >= 3 && w[1] < bound) {
             op[w[1]] = o;
             ref[w[1]] = w[2];
@@ -274,7 +276,7 @@ int vk_reflect(const uint32_t *spv, size_t n, VkBindingInfo *out, int max) {
         VkDescriptorType dt;
         if (t >= bound) continue;
         if (op[t] == OP_TYPE_SAMPLED_IMAGE) dt = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        else if (op[t] == OP_TYPE_IMAGE) dt = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        else if (op[t] == OP_TYPE_IMAGE) dt = (flags[t] & 4) ? VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
         else if (op[t] == OP_TYPE_SAMPLER) dt = VK_DESCRIPTOR_TYPE_SAMPLER;
         else if (op[t] == OP_TYPE_STRUCT && (sc[id] == SC_STORAGE_BUFFER || (flags[t] & 2))) dt = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         else if (op[t] == OP_TYPE_STRUCT && sc[id] == SC_UNIFORM) dt = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -289,7 +291,10 @@ VkDescriptorSetLayout vk_set_layout(const VkBindingInfo *b, int n, uint32_t set,
     VkDescriptorSetLayoutBinding lb[96];
     uint32_t k = 0;
     for (int i = 0; i < n && k < 96; i++)
-        if (b[i].set == set) lb[k++] = (VkDescriptorSetLayoutBinding){b[i].binding, b[i].type, 1, stages, NULL};
+        if (b[i].set == set) {
+            VkShaderStageFlags sf = b[i].type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ? VK_SHADER_STAGE_FRAGMENT_BIT : stages;
+            lb[k++] = (VkDescriptorSetLayoutBinding){b[i].binding, b[i].type, 1, sf, NULL};
+        }
     VkDescriptorSetLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = k, .pBindings = lb};
     VkDescriptorSetLayout l;
     VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &ci, NULL, &l));
@@ -300,7 +305,8 @@ VkDescriptorSetLayout vk_set_layout(const VkBindingInfo *b, int n, uint32_t set,
 static const char *builtin_src(const char *name, int *stage) {
     if (!strcmp(name, "present.vert")) {
         *stage = STAGE_VERTEX;
-        // pv[0].x: flip (lower-left origin), pv[1]: uv crop (origin, size). Fullscreen triangle; Vulkan NDC y points down.
+        // pv[0].x: flip (lower-left origin), pv[0].y: turn a quarter (1: the window's right edge at the image's top, 2:
+        // its left: device.c pre-rotation), pv[1]: uv crop (origin, size). Fullscreen triangle; Vulkan NDC y points down.
         return "#version 450\n"
                "layout(push_constant) uniform P { vec4 a; vec4 crop; } pc;\n"
                "layout(location = 0) out vec2 uv;\n"
@@ -308,6 +314,7 @@ static const char *builtin_src(const char *name, int *stage) {
                "  vec2 p = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);\n"
                "  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
                "  vec2 u = vec2(p.x, pc.a.x > 0.5 ? 1.0 - p.y : p.y);\n"
+               "  if (pc.a.y > 1.5) u = vec2(u.y, 1.0 - u.x); else if (pc.a.y > 0.5) u = vec2(1.0 - u.y, u.x);\n"
                "  uv = pc.crop.xy + u * pc.crop.zw;\n"
                "}\n";
     }
@@ -338,7 +345,7 @@ static const char *builtin_src(const char *name, int *stage) {
                "layout(set = 0, binding = 0) uniform sampler2D t;\n"
                "layout(location = 0) in vec2 uv;\n"
                "layout(location = 0) out vec4 o;\n"
-               "vec3 rd(float x, float y) { return texture(t, vec2(x, y)).rgb; }\n"
+               "vec3 rd(float x, float y) { return textureLod(t, vec2(x, y), 0.0).rgb; }\n"
                "void main() {\n"
                "  vec2 size = vec2(textureSize(t, 0)), inv = 1.0 / size;\n"
                "  vec2 p = uv * size - 0.5, c = floor(p), f = p - c;\n"
@@ -351,11 +358,12 @@ static const char *builtin_src(const char *name, int *stage) {
                "  vec3 r = (rd(a.x, a.y) * w0.x + rd(m.x, a.y) * w12.x + rd(b.x, a.y) * w3.x) * w0.y\n"
                "         + (rd(a.x, m.y) * w0.x + rd(m.x, m.y) * w12.x + rd(b.x, m.y) * w3.x) * w12.y\n"
                "         + (rd(a.x, b.y) * w0.x + rd(m.x, b.y) * w12.x + rd(b.x, b.y) * w3.x) * w3.y;\n"
-               "  ivec2 i = ivec2(c), hi = ivec2(size) - 1;\n"
-               "  vec3 t00 = texelFetch(t, clamp(i, ivec2(0), hi), 0).rgb;\n"
-               "  vec3 t10 = texelFetch(t, clamp(i + ivec2(1, 0), ivec2(0), hi), 0).rgb;\n"
-               "  vec3 t01 = texelFetch(t, clamp(i + ivec2(0, 1), ivec2(0), hi), 0).rgb;\n"
-               "  vec3 t11 = texelFetch(t, clamp(i + ivec2(1, 1), ivec2(0), hi), 0).rgb;\n"
+               // Exact texel centers via textureLod (no texelFetch + texture mixing and no implicit LOD derivatives across
+               // floor(p) jumps, which flickered on Mali-G720 r49p1 AFBC targets, #784)
+               "  vec2 hi = size - 1.0;\n"
+               "  vec2 c0 = (clamp(c, vec2(0.0), hi) + 0.5) * inv;\n"
+               "  vec2 c1 = (clamp(c + 1.0, vec2(0.0), hi) + 0.5) * inv;\n"
+               "  vec3 t00 = rd(c0.x, c0.y), t10 = rd(c1.x, c0.y), t01 = rd(c0.x, c1.y), t11 = rd(c1.x, c1.y);\n"
                "  o = vec4(clamp(r, min(min(t00, t10), min(t01, t11)), max(max(t00, t10), max(t01, t11))), 1.0);\n"
                "}\n";
     }

@@ -22,7 +22,8 @@ int main(void) {
     assert(vk_pipe_cache_ctrl_driver_default(VK_DRIVER_ID_QUALCOMM_PROPRIETARY, "v1.r50p0") == false);
     assert(vk_pipe_cache_ctrl_driver_default(VK_DRIVER_ID_MESA_PANVK, "Mesa 25.0") == false);
     assert(vk_pipe_cache_ctrl_driver_default(VK_DRIVER_ID_SAMSUNG_PROPRIETARY, "Xclipse 940") == false);
-    assert(vk_pipe_cache_ctrl_driver_default(VK_DRIVER_ID_MESA_RADV, "RADV") == false);
+    assert(vk_pipe_cache_ctrl_driver_default(VK_DRIVER_ID_MESA_RADV, "RADV") == true);
+    assert(vk_pipe_cache_ctrl_driver_default(VK_DRIVER_ID_MESA_RADV, NULL) == true);
     assert(vk_pipe_cache_ctrl_driver_default(0, "v1.r50p0") == false);
     assert(vk_pipe_cache_ctrl_driver_default(VK_DRIVER_ID_ARM_PROPRIETARY, "") == false);
     assert(vk_pipe_cache_ctrl_driver_default(VK_DRIVER_ID_ARM_PROPRIETARY, "v1.r49x1") == false);

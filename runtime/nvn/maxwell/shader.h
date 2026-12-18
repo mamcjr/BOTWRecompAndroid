@@ -51,13 +51,18 @@ typedef struct {
     uint8_t glsl;           // emit Vulkan GLSL (see the contract above) instead of MSL
     bool gmem_linear_lookup;  // Qualcomm compute: cached linear GMap lookup avoids its compiler's binary-search failure
     bool emulate_linear_inputs;  // fragment GLSL: use perspective hardware for screen-linear varyings
-    uint8_t pad_[1];
+    uint8_t perf;           // MW_PERF_*: translator switches from MHGU's gu-native (1df350c1; 0 hashes as before)
     uint32_t linear_output_mask;  // vertex GLSL: preweight these outputs by clip W
     uint64_t soft_linear;        // bitmask of texture slots i needing software linear filtering (format lacks HW linear filter)
     uint64_t soft_linear_mip;    // subset of soft_linear using mipmapped min_filter (select LOD when >= 2)
     uint64_t soft_linear_rep_u;  // subset of soft_linear using REPEAT wrap on U (wrap[0] == 1; else CLAMP_TO_EDGE)
     uint64_t soft_linear_rep_v;  // subset of soft_linear using REPEAT wrap on V (wrap[1] == 1; else CLAMP_TO_EDGE)
 } ShaderKey;
+// ShaderKey.perf (gu-native, khorne-hub, 1df350c1):
+// NMINMAX fmin / fmax / saturate as GLSL.std.450 NMin / NMax / NClamp (one instruction each, NaN rules kept); IPA a
+// varying the shader multiplies by w and then by 1 / w read as it is; VSTRIM the vertex outputs the fragment shader
+// doesn't read become plain variables (maxwell_trim_outputs; the renderer calls it).
+enum { MW_PERF_NMINMAX = 1, MW_PERF_IPA = 2, MW_PERF_VSTRIM = 4 };
 
 typedef struct {
     uint32_t handle_offset;  // byte offset of the texture handle in the bound texture cbuf
@@ -138,10 +143,15 @@ extern bool maxwell_native_half;
 // the cbuf (index + 1, 0: none), .y its first row there, .z how many. The runtime binds such a buffer in place and
 // copies only the rows the game rewrites between draws (vulkan/exec.c cbwin_bind).
 extern bool maxwell_cb_window;
+// (GLSL) an indexed read of cbuf 1 - a jump table's, `idx << 2`, whose row is `>> 4` - with a zero the shader compiler
+// can't see added to its offset. Arm erratum 3787671 (Mali r42p0-r47p0): `(x << c0) >> c1` with literal c1 > c0 is wrong.
+extern bool maxwell_cb1_opaque;
 #define CBPATCH_BUFFER_INDEX 23
 // (GLSL) fmin / fmax / saturate as GLSL min / max / clamp: the GPU returns the non-NaN operand and saturates NaN to 0
 // (Adreno, as D3D requires) - what the NaN-testing helpers do. Set by the Android backend.
 extern bool maxwell_fast_minmax;
+// A vertex position with a NaN or an infinity in it moved out of the view before it is drawn (LARECOMP_FINITE_POSITION=1).
+extern bool maxwell_finite_position;
 // Debug: when translating the shader whose code starts at maxwell_dbg_code, output register
 // maxwell_dbg_reg as captured after the instruction at maxwell_dbg_pc (greyscale, all targets).
 extern const uint8_t *maxwell_dbg_code;
@@ -153,6 +163,8 @@ extern const uint8_t *maxwell_dbg_vs;
 
 // code: shader binary (with the 0x50-byte SPH header for graphics stages)
 ShaderInfo *maxwell_translate(const uint8_t *code, size_t max_size, int stage, const ShaderKey *key);
+// (MW_PERF_VSTRIM) A GLSL vertex shader's outputs not in keep (its fragment shader's attr_mask) become plain variables.
+void maxwell_trim_outputs(ShaderInfo *vs, uint32_t keep);
 // Screen-linear locations requested by a graphics SPH, before removing unused or flat inputs.
 uint32_t maxwell_screen_linear_mask(const uint8_t *blob, size_t max_size);
 // Constants immediately following code, with their actual readable byte count (zero disables table inspection).

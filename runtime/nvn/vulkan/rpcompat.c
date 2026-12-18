@@ -28,7 +28,8 @@ typedef struct {
     uint32_t load[FB_VIEWS], store[FB_VIEWS], sload, sstore;  // (index 8: depth; VkAttachmentLoadOp / StoreOp)
     VkImageLayout layout[FB_VIEWS];
     uint8_t depth, stencil;  // the depth / stencil attachment's aspects in use
-    uint8_t pad[2];          // explicit zero tail padding for exact byte-wise key comparisons/hashing
+    uint8_t inputs;          // (LARECOMP_FEEDBACK_INPUT_ATT) the game's passes: colour attachments declared as input attachments too
+    uint8_t pad[1];          // explicit zero tail padding for exact byte-wise key comparisons/hashing
 } RpKey;
 
 typedef struct { RpKey k; VkRenderPass rp; uint8_t used; } RpEnt;
@@ -50,9 +51,23 @@ static __thread bool begun;  // (this thread's vk_begin_rendering began a render
 
 static uint64_t mix(uint64_t h, uint64_t v) { return (h ^ v) * 0x100000001b3ull; }
 
+// LARECOMP_FEEDBACK_INPUT_ATT=1 (experimental, off by default): fragment shaders that read a colour target their own
+// render pass writes read it as an input attachment (subpassLoad) in the same subpass after a BY_REGION barrier.
+// Classic render passes only (no dynamic rendering).
+bool vk_feedback_input_att(void) {
+    static int env = -1;
+    if (env < 0) env = getenv("LARECOMP_FEEDBACK_INPUT_ATT") && atoi(getenv("LARECOMP_FEEDBACK_INPUT_ATT"));
+    if (!env || g_vk.dyn_render) return false;
+    static _Atomic bool logged;
+    if (!atomic_exchange_explicit(&logged, true, memory_order_relaxed))
+        LOG("[vk] colour targets a pass writes are read as input attachments where a draw would end the pass (LARECOMP_FEEDBACK_INPUT_ATT)\n");
+    return true;
+}
+
 static VkRenderPass make_rp(const RpKey *k) {
     VkAttachmentDescription a[FB_VIEWS];
-    VkAttachmentReference cr[8], dr = {VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_GENERAL};
+    VkAttachmentReference cr[8], ir[8], dr = {VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_GENERAL};
+    const bool input_att = k->inputs && vk_feedback_input_att();
     uint32_t n = 0;
     for (uint32_t i = 0; i < k->ncolor; i++) {
         cr[i] = (VkAttachmentReference){VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_GENERAL};
@@ -62,6 +77,16 @@ static VkRenderPass make_rp(const RpKey *k) {
                                          .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
                                          .initialLayout = k->layout[i], .finalLayout = k->layout[i]};
         cr[i] = (VkAttachmentReference){n++, k->layout[i]};
+    }
+    for (uint32_t i = 0; i < k->ncolor; i++) {
+        ir[i] = (VkAttachmentReference){VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_GENERAL};
+        if (input_att && cr[i].attachment != VK_ATTACHMENT_UNUSED) {
+            if (k->layout[i] == VK_IMAGE_LAYOUT_GENERAL) ir[i] = cr[i];
+            else {
+                static int logged;
+                if (logged++ < 4) LOG("[vk] input attachments: colour %u is in layout %d, not GENERAL: not an input attachment\n", i, (int)k->layout[i]);
+            }
+        }
     }
     if (k->ds != VK_FORMAT_UNDEFINED) {
         a[n] = (VkAttachmentDescription){.format = k->ds, .samples = k->samples,
@@ -74,6 +99,7 @@ static VkRenderPass make_rp(const RpKey *k) {
     }
     VkSubpassDescription sp = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = k->ncolor,
                                .pColorAttachments = cr, .pDepthStencilAttachment = &dr};
+    if (input_att) sp.inputAttachmentCount = k->ncolor, sp.pInputAttachments = ir;
     // (a barrier inside the pass needs one: the attachments' writes to the fragment work after them, per region)
     const VkPipelineStageFlags fb_stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
                                            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
@@ -83,6 +109,7 @@ static VkRenderPass make_rp(const RpKey *k) {
                                                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
                                                 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                                .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT};
+    if (input_att) dep.dstAccessMask |= VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
     VkRenderPassCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = n, .pAttachments = a,
                                  .subpassCount = 1, .pSubpasses = &sp, .dependencyCount = 1, .pDependencies = &dep};
     VkRenderPass rp = VK_NULL_HANDLE;
@@ -166,9 +193,14 @@ static VkRenderPass get_rp(const RpKey *k) {  // (lock held)
 }
 
 VkRenderPass vk_rp_compat(uint32_t ncolor, const VkFormat *colors, VkFormat depth, VkFormat stencil, VkSampleCountFlagBits samples) {
+    return vk_rp_compat_ex(ncolor, colors, depth, stencil, samples, false);
+}
+VkRenderPass vk_rp_compat_ex(uint32_t ncolor, const VkFormat *colors, VkFormat depth, VkFormat stencil, VkSampleCountFlagBits samples,
+                             bool inputs) {
     if (g_vk.dyn_render) return VK_NULL_HANDLE;
     RpKey k;
     memset(&k, 0, sizeof k);  // (padding too: keys compare as bytes)
+    k.inputs = inputs && vk_feedback_input_att();
     k.ncolor = ncolor > 8 ? 8 : ncolor;
     for (uint32_t i = 0; i < k.ncolor; i++) k.color[i] = colors ? colors[i] : VK_FORMAT_UNDEFINED;
     k.ds = depth != VK_FORMAT_UNDEFINED ? depth : stencil;
@@ -402,6 +434,10 @@ void vk_pass_ring_dump(void) {
 // ---- begin / end
 bool vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkFormat *colors, VkFormat ds_format,
                         VkSampleCountFlagBits samples) {
+    return vk_begin_rendering_ex(cb, ri, colors, ds_format, samples, false);
+}
+bool vk_begin_rendering_ex(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkFormat *colors, VkFormat ds_format,
+                           VkSampleCountFlagBits samples, bool inputs) {
     PassRec *rec = pass_ring_on() ? ring_record(ri, colors, ds_format, samples) : NULL;
     if (g_vk.dyn_render) {
         vkCmdBeginRendering(cb, ri);
@@ -410,6 +446,7 @@ bool vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkF
     }
     RpKey k;
     memset(&k, 0, sizeof k);
+    k.inputs = inputs && vk_feedback_input_att();
     k.ncolor = ri->colorAttachmentCount > 8 ? 8 : ri->colorAttachmentCount;
     k.samples = samples ? samples : VK_SAMPLE_COUNT_1_BIT;
     VkImageView views[FB_VIEWS];

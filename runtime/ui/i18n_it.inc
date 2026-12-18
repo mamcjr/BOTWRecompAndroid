@@ -1389,3 +1389,7 @@
  "Questo non è un file dei trucchi: servono una riga [nome] e righe di codici esadecimali."},
 {"The game's build ID is not known yet.",
  "L'ID di build del gioco non è ancora noto."},
+{"Scaling to the screen",
+ "Ridimensionamento allo schermo"},
+{"How Output resolution's image is scaled up to the screen. GPU: in the game's last pass, at the screen's resolution. Display: the screen's own hardware scales it, so the last pass and the menus are drawn with fewer pixels and the GPU has a little more room (about 3% on a Mali-G68 at 540p). The menus and touch controls look a little softer. Only applies when Output resolution has fewer lines than the screen.",
+ "Come l'immagine della Risoluzione di uscita viene ingrandita fino allo schermo. GPU: nell'ultimo passaggio del gioco, alla risoluzione dello schermo. Schermo: la ingrandisce l'hardware dello schermo stesso, quindi l'ultimo passaggio e i menu sono disegnati con meno pixel e la GPU ha un po' più di margine (circa il 3% su una Mali-G68 a 540p). Menu e comandi touch appaiono un po' meno nitidi. Vale solo quando la Risoluzione di uscita ha meno linee dello schermo."},

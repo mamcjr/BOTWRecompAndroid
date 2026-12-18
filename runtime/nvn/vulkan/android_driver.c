@@ -2,6 +2,7 @@
 // storage> (the activity sets it from the user's choice, e.g. Turnip): loaded through adrenotools, in a linker
 // namespace of its own (its hooks are in nativeLibraryDir, LARECOMP_NATIVE_LIB_DIR). Otherwise, or if that fails, the
 // system driver. volk then takes every Vulkan function from it (device.c: volkLoadInstance / volkLoadDevice).
+#include <SDL3/SDL_system.h>
 #include <adrenotools/driver.h>
 #include <dlfcn.h>
 #include <stdio.h>
@@ -53,6 +54,11 @@ void vk_android_load(void) {
     void *lib = NULL;
     const char *drv = getenv("LARECOMP_VK_DRIVER"), *hooks = getenv("LARECOMP_NATIVE_LIB_DIR");
     if (drv && *drv && hooks && *hooks) {
+        // Mesa's fallback on Android can be /data/.cache, outside the app's writable storage (PR #783).
+        if (!getenv("MESA_SHADER_CACHE_DIR") && !getenv("MESA_GLSL_CACHE_DIR") && !getenv("XDG_CACHE_HOME")) {
+            const char *cache = SDL_GetAndroidCachePath();
+            if (cache && *cache) setenv("MESA_SHADER_CACHE_DIR", cache, 0);
+        }
         const char *slash = strrchr(drv, '/');
         char dir[1024];
         if (slash && (size_t)snprintf(dir, sizeof dir, "%.*s/", (int)(slash - drv), drv) < sizeof dir)

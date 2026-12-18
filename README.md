@@ -14,7 +14,7 @@ It is built on the engine of **[LAS Recomp](https://github.com/peiikai/LASRecomp
 > [!WARNING]
 > **Beta.** Tested primarily on one phone (POCO F7 Ultra, Adreno 830, Mesa Turnip driver). Performance and compatibility
 > vary by device; expect bugs, especially on GPUs that have not been tested on physical hardware. See the
-> [0.8.0-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.8.0-beta) and the
+> [0.8.2-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.8.2-beta) and the
 > [development notes](docs/BOTW-PORT.md) (in Portuguese).
 
 ## Supported platform
@@ -157,6 +157,18 @@ Windows, Linux or macOS may still be used as development hosts with the Android 
   Co-op: Savage Wind Co-op 0.6.3 / 0.6.4 with a PC (hit kind, enemy weapons), the Divine Beast catch-up and avatar
   fixes of 0.6.4. **Import cheat file** in the Cheats tab (#735), folder mods with bigger files (#725), a game folder
   without System/Version.txt (#712), a Discord button. Recompiled mode builds the game code again once.
+- **0.8.1:** Android 11 custom-driver startup crash fixed (#790, #786); Mali-G720 bicubic scaling flicker fixed (#784);
+  portable Switch AAMP-only `.sbactorpack` mods accepted again (#793). Ported stability, memory and Mali/display
+  optimizations from TOTKDroid 0.5.6-beta: `mmap` NSO loader, 1 MB RomFS path arena + binary-search overlay & icon
+  index, LRU touch icon cache, fast BC1→ASTC 4×4 encoder, `stage_set_fast` on by default, Mali swapchain pre-rotation,
+  MHGU shader translator switches (`IPA+VSTRIM`), Arm r42–r47 erratum 3787671 workaround, `VK_KHR_vertex_attribute_divisor`
+  fallback, 540p output + Display compositor scaling, and Mesa Android shader cache in app cache (#783) plus #752/#789/#782.
+  Updating from 0.8.0-beta does not rebuild the game code.
+- **0.8.2:** Fixed milky white lakes/oceans on Mali and other GPUs without host heap import (PanVK, Arm Mali, Xclipse,
+  Maleoon) by keeping Sync lag settled for 300 frames after each load while keeping 30 frames on Turnip/Adreno.
+  Versioned `cache/panvk_cs_hangs.txt` by PanVK driver string so upgrading to newer PanVK (e.g. FristOneRR v4.0.1 /
+  Mesa 27.0) automatically clears stale compute-shader blocks instead of skipping working dispatches. Updating from
+  0.8.0-beta / 0.8.1-beta does not rebuild the game code.
 - **Known issues:** short grass appears only up close; water reflections can move with the camera; the pause menu
   background can be black on Qualcomm's stock driver; Link may flicker on the first hit in Native Mode; rain falls
   slower than on the console.
@@ -216,8 +228,8 @@ icons read from your game files. The game's menus keep the classic buttons.
    and choose **Choose driver** before launching the game.
 
 If you update from a version before 0.6.0-beta, the start screen asks you to build the game code again once.
-Updating to 0.8.0-beta in Recompiled mode asks to build the game code again once (new game-logic fixes); Native mode
-doesn't need it. Coming from 0.6.5-beta, shaders compile again once (the cache is now one per driver), so the first minutes may stutter. To report a problem, open an [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) with
+Updating to 0.8.0-beta in Recompiled mode asks to build the game code again once (new game-logic fixes); updating from
+0.8.0-beta / 0.8.1-beta to 0.8.2-beta does not rebuild it. Native mode doesn't need it. Coming from 0.6.5-beta, shaders compile again once (the cache is now one per driver), so the first minutes may stutter. To report a problem, open an [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) with
 your phone, GPU, driver, game version and a log from **Settings > Files > Save a log file**.
 
 ## Co-op (experimental)

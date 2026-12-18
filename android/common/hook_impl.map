@@ -1,0 +1,9 @@
+{
+  global:
+    AIBinder_Class_setTransactionCodeToFunctionNameMap;
+    init_hook_param;
+    init_gsl;
+    hook_*;
+  local:
+    *;
+};
