@@ -292,7 +292,7 @@ mantendo o dano já feito, e só volta a descer quando a sala acaba.
 
 **Com um PC:** até quatro jogadores no mesmo Wi-Fi com a versão 1.9.0 do jogo em todos os aparelhos.
 No PC, use [Savage Wind](https://github.com/Revivedx/SavageWindRecomp) 0.7.1-beta.1 com
-[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.6.4 (da 0.6.0 à 0.6.3 também conectam; a 0.5.8.2 e as anteriores não conectam mais).
+[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.6.9.1 (da 0.6.0 à 0.6.9 também conectam; a 0.5.8.2 e as anteriores não conectam mais).
 
 1. **Celular hospeda:** carregue um save, abra **Configurações > Multijogador > Criar sala** e use o endereço e o código
    exibidos para entrar pelo menu Co-op do PC. Se deixar o campo vazio, o app gera um código. Celulares entram pela

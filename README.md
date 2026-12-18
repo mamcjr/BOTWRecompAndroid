@@ -278,7 +278,7 @@ back down until the room ends.
 
 **With a PC:** up to four players on the same Wi-Fi, using game version 1.9.0 on every device. On PC, use
 [Savage Wind](https://github.com/Revivedx/SavageWindRecomp) 0.7.1-beta.1 with
-[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.6.4 (0.6.0 to 0.6.3 also connect; 0.5.8.2 and older no longer do).
+[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.6.9.1 (0.6.0 to 0.6.9 also connect; 0.5.8.2 and older no longer do).
 
 1. **Phone hosts:** load a save, go to **Settings > Multiplayer > Create room**, then enter the displayed address and
    room code in the PC's Co-op menu. Leave the field blank to generate a code. Phones can join from the room list or
