@@ -118,14 +118,16 @@ float px_per_dp(float target_h) {
     return v > 0.5f ? v : 0.5f;
 }
 
-bool add_fonts(ImFontAtlas *atlas, float pd) {
+bool add_fonts(ImFontAtlas *atlas, float pd, bool again) {
     Ctx *c = cur(true);
     if (!c) return false;
     // (a new context: the start screen makes one each time it shows, maybe where the last one was - nothing of the
-    // old one's, its textures went with its backend)
-    ImGuiContext *keep = c->ctx;
-    memset(c, 0, sizeof *c);
-    c->ctx = keep;
+    // old one's, its textures went with its backend; again: the same one, only its faces new)
+    if (!again) {
+        ImGuiContext *keep = c->ctx;
+        memset(c, 0, sizeof *c);
+        c->ctx = keep;
+    }
     c->baked_k = pd;
     // Latin with its accents, Latin Extended-A, dashes and quotes, the ellipsis, arrows, the check mark
     static const ImWchar ranges[] = {0x20, 0xFF, 0x100, 0x17F, 0x2010, 0x2027, 0x2030, 0x203A, 0x2190, 0x2193, 0x2713, 0x2713, 0};
