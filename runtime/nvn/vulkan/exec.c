@@ -7352,6 +7352,42 @@ static GaRes *gres_get(uint64_t lo, uint64_t hi, bool create) {
 static GcRange gl_learned[GL_MAX];
 static int gl_n;
 
+// (#607) The learned windows near a new one joined into one slot, so one table entry: a Mali-G615's lighting learned
+// ~20 windows of 320 KB in two clusters (0x97740000-0x97c10000, 0x9e4e0000-0x9ec30000), more than the 32 entries
+// left them with the draws' own ranges - some always out, the scene dark with only what glows, whichever were out.
+// [*lo, *hi) widened over the live learned slots within GL_JOIN_GAP of it, while the whole stays within GL_JOIN_SPAN
+// and covers no other resident slot (a range shaders store to stays as it is); gres_get then merges them. Each slot
+// is compared with guest memory once a frame (gres_sync), so the span is capped. LARECOMP_GL_JOIN=0: off (a test).
+// The number joined, 0: none.
+#define GL_JOIN_GAP (1ull << 20)
+#define GL_JOIN_SPAN (8ull << 20)
+static int gl_join(uint64_t *lo, uint64_t *hi) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("LARECOMP_GL_JOIN"); on = !e || atoi(e) != 0; }
+    if (!on) return 0;
+    int joined = 0;
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (int i = 0; i < ga_nres; i++) {
+            GaRes *e = &ga_res[i];
+            if (!e->live || !e->learned || (e->lo >= *lo && e->hi <= *hi)) continue;
+            uint64_t gap = e->hi <= *lo ? *lo - e->hi : e->lo >= *hi ? e->lo - *hi : 0;
+            uint64_t nlo = e->lo < *lo ? e->lo : *lo, nhi = e->hi > *hi ? e->hi : *hi;
+            if (gap > GL_JOIN_GAP || nhi - nlo > GL_JOIN_SPAN) continue;
+            bool other = false;  // (a slot not learned in between: left as it is)
+            for (int k = 0; k < ga_nres && !other; k++) {
+                GaRes *f = &ga_res[k];
+                other = f->live && !f->learned && f->lo < nhi && nlo < f->hi;
+            }
+            if (other) continue;
+            *lo = nlo, *hi = nhi;
+            joined++;
+            grew = true;
+        }
+    }
+    return joined;
+}
+
 static void gres_learn(uint32_t off) {
     for (int i = 0; i < gl_n; i++)
         if (gl_learned[i].lo <= off && off < gl_learned[i].hi) {
@@ -7386,8 +7422,23 @@ static void gres_learn(uint32_t off) {
             if (e->hi <= off && e->hi > lo) lo = e->hi;
             if (e->lo > off && e->lo < hi) hi = e->lo;
         }
-        if (hi <= lo || !(in = gres_get(lo, hi, true))) return;
+        if (hi <= lo) return;
+        uint64_t wlo = lo, whi = hi;
+        int joined = gl_join(&lo, &hi);
+        if (!(in = gres_get(lo, hi, true)) && joined) joined = 0, in = gres_get(wlo, whi, true);  // (no room for the whole: alone)
+        if (!in) return;
         in->learned = true;
+        in->spare = false;
+        if (joined) {  // (their entries: the one slot's now)
+            int k = 0;
+            for (int i = 0; i < gl_n; i++)
+                if (!(in->lo <= gl_learned[i].lo && gl_learned[i].hi <= in->hi)) gl_learned[k++] = gl_learned[i];
+            gl_n = k;
+            static unsigned logs;
+            if (logs++ < 40)
+                LOG("[vk] global memory: learned window at heap %x joined with %d near it - %llx+%llx, one table entry\n", off,
+                    joined, (unsigned long long)in->lo, (unsigned long long)(in->hi - in->lo));
+        }
     }
     if (gl_n == GL_MAX) {  // (the oldest out - its window a spare, if only learning made it: ga_res_alloc)
         for (int i = 0; i < ga_nres; i++) {
