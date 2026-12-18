@@ -80,6 +80,8 @@ static int32_t rupee_prev = -1;      // our wallet at the last look (-1: no base
 static int32_t rupee_buf_base = -1;  // (a gain just before a flag: the wallet before it)
 static uint64_t rupee_buf_ns;
 static int32_t keys_prev = -1;       // our map's small keys at the last look (-1: no baseline)
+static int32_t keys_pend;            // a partner's small keys we added that the count does not show yet
+static uint64_t keys_pend_ns;        // (when the last of them was added)
 // (chest_mine) the chest flag whose items went out at the pick-up: its own turning on later sends nothing
 static uint32_t chest_early_sent_crc;
 static uint64_t chest_early_sent_ns;
@@ -989,15 +991,16 @@ static bool share_item_ok(const char *name) {
 // our own diff (into the "before" values, as a pouch item goes into pouch_prev).
 static void share_found_give(Cpu *c, const char *name, int count) {
     if (!strcmp(name, COOP_ITEM_SMALLKEY)) {
-        int32_t before = -1, after = -1;
+        int32_t before = -1;
         if (count > 9 || !smallkey_call(c, 0, &before)) {
             LOG("[coop] share from the other player: small key x%d: we are not in a shrine / beast (or SMALLKEY off): not added\n", count);
             return;
         }
         smallkey_call(c, count, NULL);
-        smallkey_call(c, 0, &after);
-        if (keys_prev >= 0 && after > before) keys_prev += after - before;
-        LOG("[coop] share from the other player: got small key x%d (this map's keys %d -> %d)\n", count, (int)before, (int)after);
+        // (the count shows them only a moment later - the PC read "0 -> 0" right after its add, 2026-12-18, then had 1: the
+        // rise is taken out of our diff when share_frame sees it, else an open chest of ours would send them back)
+        keys_pend += count, keys_pend_ns = plat_now_ns();
+        LOG("[coop] share from the other player: got small key x%d (this map had %d)\n", count, (int)before);
         return;
     }
     int32_t before = 0;
@@ -1216,7 +1219,7 @@ static void world_flags(uint64_t now) {
     flag_n = (int)count;
 }
 
-static void share_flags_reset(void) { flag_n = 0, pouch_prev_n = -1, acq.open = false, rupee_prev = -1, rupee_buf_ns = 0, keys_prev = -1; }
+static void share_flags_reset(void) { flag_n = 0, pouch_prev_n = -1, acq.open = false, rupee_prev = -1, rupee_buf_ns = 0, keys_prev = -1, keys_pend = 0; }
 
 // A save load (coop_world.inc load_frame): the save's flags and the ones the game sets after it went out as just earned,
 // the save's whole pouch as a chest's items (POCO, 2026-11-29). Nothing is compared, sent or applied until it is over.
@@ -1410,6 +1413,11 @@ static void share_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
     {  // (SMALLKEY) our map's key count, diffed like the wallet (a chest's key comes in its opening scene)
         int32_t keys = -1;
         bool keys_ok = smallkey_call(c, 0, &keys);
+        if (keys_pend > 0 && keys_ok && keys_prev >= 0 && keys > keys_prev) {  // (a partner's, not ours)
+            int32_t theirs = keys - keys_prev < keys_pend ? keys - keys_prev : keys_pend;
+            keys_prev += theirs, keys_pend -= theirs;
+        }
+        if (!keys_ok || (now > keys_pend_ns && now - keys_pend_ns > 5000000000ull)) keys_pend = 0;
         if (keys_ok && keys_prev >= 0 && acq.open && keys > keys_prev && keys - keys_prev <= 9) {
             acq.keys += keys - keys_prev;
             acq.last_item_ns = now;
