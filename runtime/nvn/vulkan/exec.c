@@ -5164,6 +5164,28 @@ static bool is_attachment_entry(const NvnTexEntry *e) {
     return false;
 }
 
+#ifdef __ANDROID__
+// LARECOMP_VK_SNAPSHOT_COLOR=1: RADV on Xclipse 960 can use color compression for these copies
+// when the destination is attachment-capable. The copy, its format and its barriers stay unchanged.
+static bool snapshot_color_usage(const VkImageCreateInfo *ci, VkImageAspectFlags aspect) {
+    extern bool vk_driver_is_radv(void);
+    const char *e = getenv("LARECOMP_VK_SNAPSHOT_COLOR");
+    if (!e || strcmp(e, "1") || g_vk.props.vendorID != 0x144D || g_vk.props.deviceID != 0x04600200 ||
+        aspect != VK_IMAGE_ASPECT_COLOR_BIT || ci->samples != VK_SAMPLE_COUNT_1_BIT ||
+        ci->mipLevels != 1 || ci->arrayLayers != 1 || (uint64_t)ci->extent.width * ci->extent.height <= 512 * 512 ||
+        !vk_driver_is_radv()) return false;
+    switch (ci->format) {
+        case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB:
+        case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_B10G11R11_UFLOAT_PACK32: break;
+        default: return false;
+    }
+    VkImageFormatProperties p;
+    return vkGetPhysicalDeviceImageFormatProperties(g_vk.phys, ci->format, ci->imageType, ci->tiling,
+               ci->usage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, ci->flags, &p) == VK_SUCCESS &&
+           (p.sampleCounts & ci->samples) && ci->extent.width <= p.maxExtent.width && ci->extent.height <= p.maxExtent.height;
+}
+#endif
+
 static TexBackend *snapshot_image(NvnTexture *t, TexBackend *src) {
     Snap *s = NULL;
     for (int i = 0; i < nsnaps; i++) if (snaps[i].key == t) s = &snaps[i];
@@ -5201,7 +5223,21 @@ static TexBackend *snapshot_image(NvnTexture *t, TexBackend *src) {
                                 .samples = (VkSampleCountFlagBits)src->samples, .tiling = VK_IMAGE_TILING_OPTIMAL,
                                 .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-        VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL));
+#ifdef __ANDROID__
+        if (src->depth <= 1 && snapshot_color_usage(&ci, src->aspect)) ci.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+#endif
+        VkResult result = vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL);
+        if (ci.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) {
+            if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY ||
+                result == VK_ERROR_FORMAT_NOT_SUPPORTED) {
+                LOG("[vk] feedback copy: retrying without color attachment usage (%d)\n", result);
+                ci.usage &= ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+                result = vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL);
+            } else if (result == VK_SUCCESS) {
+                LOG("[vk] feedback copy: color attachment usage %ux%u fmt %d\n", src->width, src->height, src->format);
+            }
+        }
+        VK_CHECK(result);
         d->format = src->format; d->width = src->width; d->height = src->height; d->depth = 1; d->layers = nl; d->levels = nm;
         d->samples = src->samples; d->aspect = src->aspect; d->base_type = nl > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
 #ifdef __ANDROID__
