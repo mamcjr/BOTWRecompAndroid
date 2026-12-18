@@ -346,6 +346,7 @@ void menu_apply_window_requests(void *win) {
 
 // ------------------------------------------------------------------ render thread
 static bool g_inited, g_init_failed;
+static bool g_fonts_again;  // (letters the fonts lack were seen: the atlas built anew before the next frame - #791)
 float g_menu_init_h;
 static ImGuiContext *g_ctx;  // ours: the start screen (back to it after a reboot) has its own context
 static ImFont *g_font, *g_font_big;
@@ -420,20 +421,14 @@ static void style_init(void) {
 }
 
 
-#ifdef __APPLE__
-static void init(id<MTLDevice> dev) {
-#else
-static void init(void) {
-#endif
+// The menu context's fonts (again: built anew for new letters - a cheat file's names, #791; the old atlas cleared)
+static void fonts_build(ImGuiIO &io, bool again) {
     extern float g_menu_init_h;  // (the target's height: the v2 fonts are baked for its density)
-    IMGUI_CHECKVERSION();
-    g_ctx = ImGui::CreateContext();
-    ImGui::SetCurrentContext(g_ctx);
-    ImGuiIO &io = ImGui::GetIO();
-    io.ConfigDebugHighlightIdConflicts = false;  // (a message for programmers: not over a player's menu)
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
-    io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
-    io.IniFilename = NULL;
+    (void)again;
+    g_font = g_font_big = g_menu_font = g_menu_font_big = NULL;
+#ifdef __ANDROID__
+    g_overlay_font = NULL;
+#endif
     ImFontConfig cfg;
     cfg.OversampleH = 2;
     const char *paths[] = {"/System/Library/Fonts/Avenir Next.ttc", "/System/Library/Fonts/Helvetica.ttc",
@@ -456,7 +451,7 @@ static void init(void) {
         i18n_merge_fonts(io.Fonts, 72);
     }
 #ifdef __ANDROID__
-    ui::add_fonts(io.Fonts, ui::px_per_dp(g_menu_init_h));  // (the menu's Karla faces: ui/ui_theme.mm)
+    ui::add_fonts(io.Fonts, ui::px_per_dp(g_menu_init_h), again);  // (the menu's Karla faces: ui/ui_theme.mm)
     for (const char *p : {"/system/fonts/RobotoStatic-Regular.ttf", "/system/fonts/Roboto-Regular.ttf"}) {
         if (FILE *f = fopen(p, "rb")) fclose(f);
         else continue;
@@ -472,6 +467,22 @@ static void init(void) {
         io.Fonts->Clear();
         g_font = g_font_big = g_menu_font = g_menu_font_big = io.Fonts->AddFontDefault();
     } else io.Fonts->ClearInputData();  // (free per-face font file buffers once the atlas is built: CJK .ttc is ~20 MB each)
+}
+
+#ifdef __APPLE__
+static void init(id<MTLDevice> dev) {
+#else
+static void init(void) {
+#endif
+    IMGUI_CHECKVERSION();
+    g_ctx = ImGui::CreateContext();
+    ImGui::SetCurrentContext(g_ctx);
+    ImGuiIO &io = ImGui::GetIO();
+    io.ConfigDebugHighlightIdConflicts = false;  // (a message for programmers: not over a player's menu)
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+    io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+    io.IniFilename = NULL;
+    fonts_build(io, false);
     style_init();
 #ifdef __APPLE__
     ImGui_ImplMetal_Init(dev);
@@ -1090,6 +1101,7 @@ static void tab_cheats(void) {
         if (!usable) snprintf(d, sizeof d, tr("Can't run: %s"), why), opt_disable_next();
         else if (cheatvm_moved(i) == 2) snprintf(d, sizeof d, "%s", tr("Moved: the offsets inside objects it reaches through pointers were not checked."));
         ImGui::PushID(i);
+        if (i18n_want_glyphs(cheatvm_name(i))) g_fonts_again = true;  // (its letters: the fonts have only the menu's, #791)
         if (opt_toggle(cheatvm_name(i), &v, false, d)) cheatvm_set(i, v);
         ImGui::PopID();
     }
@@ -1761,6 +1773,17 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
         ImGui::GetStyle().ScaleAllSizes(scale);
         style_scale = scale;
     }
+#ifdef __ANDROID__
+    // (new letters: the atlas built again and uploaded - the backend waits for the queue, which only this, the render
+    // thread, submits to, before it frees the old texture; once per cheat file with new letters)
+    if (g_fonts_again) {
+        g_fonts_again = false;
+        io.Fonts->Clear();
+        fonts_build(io, true);
+        ImGui_ImplVulkan_CreateFontsTexture();
+        LOG("[ui] menu fonts built again for new letters\n");
+    }
+#endif
 #ifdef __APPLE__
     ImGui_ImplMetal_NewFrame(rp);
 #else

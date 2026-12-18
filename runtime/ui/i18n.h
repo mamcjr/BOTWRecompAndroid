@@ -13,3 +13,6 @@ std::string ui_upper(const char *s);
 // After a menu font is added to atlas: the letters it lacks for the menu language (Cyrillic, Japanese, Korean, Chinese)
 // merged into it from the phone's own fonts, at about the same height (size_px: the font's own)
 void i18n_merge_fonts(ImFontAtlas *atlas, float size_px);
+// Letters a menu is about to draw that its fonts were built without (a cheat file's names, #791): kept for the next build
+// of its atlas, their script's phone font merged too. true: something new - the atlas needs building again (Android)
+bool i18n_want_glyphs(const char *text);
