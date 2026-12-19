@@ -2,11 +2,13 @@
 #include "i18n.h"
 
 #include <ctype.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <unordered_map>
 
 #include "imgui.h"
+#include "imgui_internal.h"  // (ImTextCharFromUtf8)
 #ifdef __ANDROID__
 #include <vector>
 // (ImGui's own TrueType reader, a private copy: a phone font it can't read leaves the whole atlas empty - HyperOS's
@@ -113,45 +115,104 @@ std::string ui_upper(const char *s) {
     return t;
 }
 
-void i18n_merge_fonts(ImFontAtlas *atlas, float size_px) {
 #ifdef __ANDROID__
-    // The shipped Baloo 2 has Latin only: Russian, Japanese, Korean and Chinese come from the phone's own fonts, merged
-    // into the font just added, with the glyphs the menu language's table uses (a few hundred, not whole scripts: the
-    // atlas stays small)
-    const Table *t = menu_table();
-    if (!t) return;
-    const char *code = t->code;
-    bool cjk = !strcmp(code, "ja") || !strcmp(code, "ko") || !strncmp(code, "zh", 2);
-    if (!cjk && strcmp(code, "ru")) return;
-    static ImVector<ImWchar> ranges;
-    if (ranges.empty()) {
-        ImFontGlyphRangesBuilder b;
+// Letters drawn beyond the menu table's: a cheat file's names (#791: 耐久, 御, 矢 showed as "??"), added as the menu
+// sees them (i18n_want_glyphs), and their script's phone font merged even where the menu language has none. Each set is
+// kept: an atlas still to be built reads it (old ones are a few KB, left as they are)
+static pthread_mutex_t g_gl_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::string g_gl_extra;               // the letters seen, UTF-8
+static std::vector<bool> g_gl_have(0x10000);  // in the set: the table's letters and g_gl_extra's
+static bool g_gl_cjk, g_gl_cyr;              // g_gl_extra has Chinese / Japanese / Korean, Cyrillic
+static int g_gl_gen;                         // g_gl_extra's changes (the set built for g_gl_built)
+static int g_gl_built = -1;
+static ImVector<ImWchar> *g_gl_ranges;
+
+static bool cp_cjk(unsigned c) {
+    return (c >= 0x2E80 && c <= 0x9FFF) || (c >= 0xAC00 && c <= 0xD7AF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF00 && c <= 0xFFEF);
+}
+static bool cp_cyr(unsigned c) { return c >= 0x400 && c <= 0x52F; }
+// (the shipped Baloo 2 and Karla have these: ui_theme.mm's ranges)
+static bool cp_shipped(unsigned c) { return c < 0x180 || (c >= 0x2010 && c <= 0x203A) || (c >= 0x2190 && c <= 0x2193) || c == 0x2713; }
+
+static const char *utf8_next(const char *s, unsigned *out) {
+    int n = ImTextCharFromUtf8(out, s, NULL);
+    return s + (n > 0 ? n : 1);
+}
+
+// The set for the menu language's table and the letters seen; with g_gl_lock
+static const ImWchar *ranges_now(const Table *t) {
+    if (g_gl_built == g_gl_gen && g_gl_ranges) return g_gl_ranges->Data;
+    ImFontGlyphRangesBuilder b;
+    if (t)
         for (size_t i = 0; i < t->n; i++) b.AddText(t->rows[i][1]);
-        b.AddText("0123456789 %.,:;!?()[]/-+x");
-        b.BuildRanges(&ranges);
+    b.AddText("0123456789 %.,:;!?()[]/-+x");
+    b.AddText(g_gl_extra.c_str());
+    g_gl_ranges = new ImVector<ImWchar>();
+    b.BuildRanges(g_gl_ranges);
+    for (int i = 0; i + 1 < g_gl_ranges->Size && (*g_gl_ranges)[i]; i += 2)
+        for (unsigned c = (*g_gl_ranges)[i]; c <= (*g_gl_ranges)[i + 1] && c < 0x10000; c++) g_gl_have[c] = true;
+    g_gl_built = g_gl_gen;
+    return g_gl_ranges->Data;
+}
+#endif
+
+bool i18n_want_glyphs(const char *text) {
+#ifdef __ANDROID__
+    if (!text) return false;
+    // (a letter a phone font is merged for: any where the menu language has one, else Chinese, Japanese, Korean and
+    // Cyrillic - another script's would build the atlas again for nothing)
+    const Table *t = menu_table();
+    bool sys = t && (!strcmp(t->code, "ru") || !strcmp(t->code, "ja") || !strcmp(t->code, "ko") || !strncmp(t->code, "zh", 2));
+    bool added = false;
+    pthread_mutex_lock(&g_gl_lock);
+    for (const char *s = text; *s;) {
+        unsigned c;
+        const char *e = utf8_next(s, &c);
+        if (c && c < 0x10000 && !cp_shipped(c) && (sys || cp_cjk(c) || cp_cyr(c)) && !g_gl_have[c]) {
+            g_gl_extra.append(s, (size_t)(e - s));
+            g_gl_have[c] = true;
+            g_gl_cjk |= cp_cjk(c), g_gl_cyr |= cp_cyr(c);
+            added = true;
+        }
+        s = e;
     }
-    // Candidates, the language's own first: Xiaomi's MiSans (HyperOS), then Google's NotoSansCJK collection (Japanese,
-    // Korean, Simplified, Traditional Chinese faces in that order: Android's fonts.xml); each checked with ImGui's reader
-    // (font_ok) - variable CFF2 fonts it can't read
-    int face = !strcmp(code, "ko") ? 1 : !strcmp(code, "zh-Hans") ? 2 : !strcmp(code, "zh-Hant") ? 3 : 0;
-    static const char *const own[] = {"/system/fonts/MiSansJapaneseVF.ttf", "/system/fonts/MiSansKoreanVF.ttf",
-                                      "/system/fonts/MiSansVF.ttf", "/system/fonts/MiSansTCVF.ttf"};
-    const char *cjk_fonts[] = {cjk ? own[face] : "", "/system/fonts/NotoSansCJK-Regular.ttc",
-                               "/system/fonts/NotoSansCJK-Medium.ttc", "/system/fonts/NotoSerifCJK-Regular.ttc",
-                               "/system/fonts/DroidSansFallbackFull.ttf", "/system/fonts/DroidSansFallback.ttf"};
-    static const char *const cyr_fonts[] = {"/system/fonts/RobotoStatic-Medium.ttf", "/system/fonts/Roboto-Medium.ttf",
-                                            "/system/fonts/RobotoStatic-Regular.ttf", "/system/fonts/Roboto-Regular.ttf",
-                                            "/system/fonts/NotoSans-Regular.ttf"};
-    const char *const *list = cjk ? cjk_fonts : cyr_fonts;
-    size_t n = cjk ? sizeof cjk_fonts / sizeof *cjk_fonts : sizeof cyr_fonts / sizeof *cyr_fonts;
-    // a letter of the language the font must have (あ, 한, 中, 中, Я)
-    int probe = !strcmp(code, "ja") ? 0x3042 : !strcmp(code, "ko") ? 0xD55C : cjk ? 0x4E2D : 0x042F;
-    static int chosen = -2;  // (the same for every size: checked once)
-    static const char *chosen_path;
-    if (chosen == -2) {
-        chosen = -1;
-        for (size_t i = 0; i < n && chosen < 0; i++) {
-            FILE *f = *list[i] ? fopen(list[i], "rb") : NULL;  // (a missing file is an assertion in ImGui)
+    if (added) g_gl_gen++;
+    pthread_mutex_unlock(&g_gl_lock);
+    return added;
+#else
+    (void)text;
+    return false;
+#endif
+}
+
+#ifdef __ANDROID__
+enum { SCRIPT_CJK, SCRIPT_CYR };
+// The phone font for a script (checked once with ImGui's reader: variable CFF2 fonts it can't read): its path and its
+// face in a collection; false: none
+static bool script_font(int script, const char *code, const char **path, int *fno) {
+    static int chosen[2] = {-2, -2};
+    static const char *chosen_path[2];
+    if (chosen[script] == -2) {
+        chosen[script] = -1;
+        bool cjk = script == SCRIPT_CJK;
+        // Candidates, the language's own first: Xiaomi's MiSans (HyperOS), then Google's NotoSansCJK collection
+        // (Japanese, Korean, Simplified, Traditional Chinese faces in that order: Android's fonts.xml). A menu in
+        // another language (a cheat file's names): the Simplified Chinese face
+        int face = !strcmp(code, "ja") ? 0 : !strcmp(code, "ko") ? 1 : !strcmp(code, "zh-Hant") ? 3 : 2;
+        static const char *const own[] = {"/system/fonts/MiSansJapaneseVF.ttf", "/system/fonts/MiSansKoreanVF.ttf",
+                                          "/system/fonts/MiSansVF.ttf", "/system/fonts/MiSansTCVF.ttf"};
+        const char *cjk_fonts[] = {own[face], "/system/fonts/NotoSansCJK-Regular.ttc",
+                                   "/system/fonts/NotoSansCJK-Medium.ttc", "/system/fonts/NotoSerifCJK-Regular.ttc",
+                                   "/system/fonts/DroidSansFallbackFull.ttf", "/system/fonts/DroidSansFallback.ttf"};
+        static const char *const cyr_fonts[] = {"/system/fonts/RobotoStatic-Medium.ttf", "/system/fonts/Roboto-Medium.ttf",
+                                                "/system/fonts/RobotoStatic-Regular.ttf", "/system/fonts/Roboto-Regular.ttf",
+                                                "/system/fonts/NotoSans-Regular.ttf"};
+        const char *const *list = cjk ? cjk_fonts : cyr_fonts;
+        size_t n = cjk ? sizeof cjk_fonts / sizeof *cjk_fonts : sizeof cyr_fonts / sizeof *cyr_fonts;
+        // a letter of the script the font must have (あ, 한, 中, Я)
+        int probe = !cjk ? 0x042F : !strcmp(code, "ja") ? 0x3042 : !strcmp(code, "ko") ? 0xD55C : 0x4E2D;
+        for (size_t i = 0; i < n && chosen[script] < 0; i++) {
+            FILE *f = fopen(list[i], "rb");  // (a missing file is an assertion in ImGui)
             if (!f) continue;
             std::vector<unsigned char> data;
             fseek(f, 0, SEEK_END);
@@ -160,30 +221,48 @@ void i18n_merge_fonts(ImFontAtlas *atlas, float size_px) {
             if (size > 0) data.resize((size_t)size);
             bool read = size > 0 && fread(data.data(), 1, data.size(), f) == data.size();
             fclose(f);
-            int fno = strstr(list[i], ".ttc") ? face : 0, off = read ? stbtt_GetFontOffsetForIndex(data.data(), fno) : -1;
+            int fn = strstr(list[i], ".ttc") ? face : 0, off = read ? stbtt_GetFontOffsetForIndex(data.data(), fn) : -1;
             stbtt_fontinfo info;
             if (off >= 0 && stbtt_InitFont(&info, data.data(), off) && stbtt_FindGlyphIndex(&info, probe) != 0) {
-                chosen = fno;
-                chosen_path = list[i];
+                chosen[script] = fn;
+                chosen_path[script] = list[i];
             } else {
                 fprintf(stderr, "[ui] menus in %s: %s can't be used\n", code, list[i]);
             }
         }
+        if (chosen[script] >= 0) fprintf(stderr, "[ui] menus in %s: glyphs from %s\n", code, chosen_path[script]);
+        else fprintf(stderr, "[ui] menus in %s: no system font with its letters\n", code);
     }
-    if (chosen >= 0) {
+    *path = chosen_path[script];
+    *fno = chosen[script];
+    return chosen[script] >= 0;
+}
+#endif
+
+void i18n_merge_fonts(ImFontAtlas *atlas, float size_px) {
+#ifdef __ANDROID__
+    // The shipped Baloo 2 has Latin only: Russian, Japanese, Korean and Chinese come from the phone's own fonts, merged
+    // into the font just added, with the glyphs the menu language's table and the letters seen use (a few hundred, not
+    // whole scripts: the atlas stays small)
+    const Table *t = menu_table();
+    const char *code = t ? t->code : "en";
+    bool lang_cjk = !strcmp(code, "ja") || !strcmp(code, "ko") || !strncmp(code, "zh", 2), lang_ru = !strcmp(code, "ru");
+    pthread_mutex_lock(&g_gl_lock);
+    bool cjk = lang_cjk || g_gl_cjk, cyr = lang_ru || g_gl_cyr;
+    const ImWchar *ranges = cjk || cyr ? ranges_now(t) : NULL;
+    pthread_mutex_unlock(&g_gl_lock);
+    for (int script : {SCRIPT_CJK, SCRIPT_CYR}) {  // (a letter in both: the first font's)
+        const char *path;
+        int fno;
+        if (!(script == SCRIPT_CJK ? cjk : cyr) || !script_font(script, code, &path, &fno)) continue;
         ImFontConfig cfg;
         cfg.MergeMode = true;
-        cfg.FontNo = chosen;
-        const char *const path = chosen_path;
+        cfg.FontNo = fno;
         cfg.OversampleH = 1;  // (big CJK glyph sets: half the atlas of the default 2)
         cfg.PixelSnapH = true;
         // (Baloo 2 runs small for its size: the system fonts at ~60% of it match its letters' height)
-        atlas->AddFontFromFileTTF(path, size_px * 0.6f, &cfg, ranges.Data);
-        static bool logged;
-        if (!logged) logged = true, fprintf(stderr, "[ui] menus in %s: glyphs from %s\n", code, path);
-        return;
+        atlas->AddFontFromFileTTF(path, size_px * 0.6f, &cfg, ranges);
     }
-    fprintf(stderr, "[ui] menus in %s: no system font with its letters\n", code);
 #else
     (void)atlas, (void)size_px;
 #endif

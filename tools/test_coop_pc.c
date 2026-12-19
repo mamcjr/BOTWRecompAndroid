@@ -1,6 +1,6 @@
 // Unit tests of the PC compatibility mode inside runtime/coop_net.c (included, like test_coop_net_units.c): packets built the way
 // Savage Wind Co-op 0.3.5 builds them are accepted in PC mode and turned into ours (0.6.2, protocol 125: the same structs, the
-// additions in test_v125; 0.6.3, protocol 126, in test_v126); ours, sent in PC mode, pass the
+// additions in test_v125; 0.6.3, protocol 126, in test_v126; 0.6.7 / 0.6.9, protocols 127 / 128, in test_v128); ours, sent in PC mode, pass the
 // PC's validators (copied below from SavageWind-Coop 0.3.5, runtime/coop_net.c / coop_net.h, git 980c6a2); and with
 // PC mode off nothing changes. Run under sanitizers (tools/test_coop_pc.sh).
 #include "../runtime/coop_net.c"
@@ -150,7 +150,7 @@ static void test_version(void) {
     pc_mode = false;
     CHECK(COOP_VERSION_OWN == 104);
     pc_mode = true;
-    CHECK(COOP_VERSION_PC == 126 && COOP_VERSION_PC_OLD == 125);
+    CHECK(COOP_VERSION_PC == 128 && COOP_VERSION_PC_RUPEES == 127 && COOP_VERSION_PC_EWLOOSE == 126 && COOP_VERSION_PC_OLD == 125);
     pc_mode = false;
 }
 
@@ -794,7 +794,7 @@ static void test_version_order(void) {
     pc_mode = true;
     CoopNamePacket n = our_names(true);
     unsigned char w[2048];
-    for (int v = 99; v <= 127; v++) {
+    for (int v = 99; v <= 130; v++) {
         if (PC_VERSION(v)) continue;
         PcNamePacket pn;
         memcpy(&pn, &n, sizeof pn);
@@ -890,14 +890,16 @@ static void test_v126(void) {
     memset(&from, 0, sizeof from);
     from.sin_family = AF_INET, from.sin_addr.s_addr = htonl(0x0a000002), from.sin_port = htons(47000);
     pc_mode = true, host_mode = false;
-    // both PC versions are the PC dialect; their neighbours are not
+    // every PC version is the PC dialect; their neighbours are not
+    CHECK(dialect_allowed(128, COOP_MAGIC, (int)sizeof(CoopPacket), &from, -1));
+    CHECK(dialect_allowed(127, COOP_MAGIC, (int)sizeof(CoopPacket), &from, -1));
     CHECK(dialect_allowed(126, COOP_MAGIC, (int)sizeof(CoopPacket), &from, -1));
     CHECK(dialect_allowed(125, COOP_MAGIC, (int)sizeof(CoopPacket), &from, -1));
     CHECK(!dialect_allowed(124, COOP_MAGIC, (int)sizeof(CoopPacket), &from, -1));
-    CHECK(!dialect_allowed(127, COOP_MAGIC, (int)sizeof(CoopPacket), &from, -1));
+    CHECK(!dialect_allowed(129, COOP_MAGIC, (int)sizeof(CoopPacket), &from, -1));
     CHECK(!dialect_allowed(COOP_VERSION_OWN, COOP_MAGIC, (int)sizeof(CoopPacket), &from, -1));
     // a state packet in either version is taken by pc_in
-    for (int v = 125; v <= 126; v++) {
+    for (int v = 125; v <= 128; v++) {
         CoopPacket pcp;
         memset(&pcp, 0, sizeof pcp);
         pcp.magic = COOP_MAGIC, pcp.version = (uint8_t)v, pcp.session = 9, pcp.area = 1, pcp.flags = COOP_FLAG_IN_WORLD;
@@ -909,10 +911,17 @@ static void test_v126(void) {
         memcpy(&got, w, sizeof got);
         CHECK(got.aim_flags == COOP_AIM_ON);  // (translated: BOLTWARN cleared)
     }
-    // a guest's first datagrams to a PC host: 126 and 125 in turn; then the version the host answered in
+    // a guest's first datagrams to a PC host: 128, 127, 126 and 125 in turn; then the version the host answered in
     memset(pc_ver, 0, sizeof pc_ver), pc_ver_last = 0;
-    uint8_t a = pc_version_to(&from), b = pc_version_to(&from);
-    CHECK(a != b && PC_VERSION(a) && PC_VERSION(b));
+    {
+        bool seen[4] = {0};
+        for (int i = 0; i < 4; i++) {
+            uint8_t v = pc_version_to(&from);
+            CHECK(PC_VERSION(v));
+            if (PC_VERSION(v)) seen[v - COOP_VERSION_PC_OLD] = true;
+        }
+        CHECK(seen[0] && seen[1] && seen[2] && seen[3]);
+    }
     pc_ver[0] = 125;
     for (int i = 0; i < 4; i++) CHECK(pc_version_to(&from) == 125);
     pc_ver[0] = 126;
@@ -924,7 +933,7 @@ static void test_v126(void) {
     pc_ver_last = 126;
     CHECK(pc_version_to(&from) == 126);
     pc_ver_last = 0;
-    for (int i = 0; i < 3; i++) CHECK(pc_version_to(&from) == COOP_VERSION_PC);  // (nothing heard: 126, no turns)
+    for (int i = 0; i < 3; i++) CHECK(pc_version_to(&from) == COOP_VERSION_PC);  // (nothing heard: 128, no turns)
     host_mode = false, pc_mode = true;
     memset(pc_ver, 0, sizeof pc_ver), pc_ver_last = 0;
     // EWLOOSE: event 55, the 68-byte CoopEnemyWeaponRest, taken as it is (ours too)
@@ -970,22 +979,65 @@ static void test_v126(void) {
         w.slot = 0, memcpy(w.name, "Item_Apple", 10);
         CHECK(!coop_enemy_weapon_ok(&w));
     }
-    // "SWCK" chunks in 125 and 126 are joined; 127 is not ours
+    // "SWCK" chunks in 125 .. 128 are joined; 129 is not ours
     {
         unsigned char big[1300], c0[16 + 650], c1[16 + 650];
         for (int i = 0; i < (int)sizeof big; i++) big[i] = (unsigned char)i;
         memcpy(big, "XXXX", 4);
-        for (int v = 125; v <= 127; v++) {
+        for (int v = 125; v <= 129; v++) {
             PcFragHdr h = {PC_FRAG_MAGIC, (uint8_t)v, 0, 2, 0, (uint16_t)(80 + v), sizeof big, 650};
             memcpy(c0, &h, 16), memcpy(c0 + 16, big, 650);
             h.part_idx = 1;
             memcpy(c1, &h, 16), memcpy(c1 + 16, big + 650, 650);
             uint32_t j0 = pc_frag_joined;
             bool took = pc_chunk_in(c0, sizeof c0, from) && pc_chunk_in(c1, sizeof c1, from);
-            CHECK(v == 127 ? !took && pc_frag_joined == j0 : took && pc_frag_joined == j0 + 1);
+            CHECK(v == 129 ? !took && pc_frag_joined == j0 : took && pc_frag_joined == j0 + 1);
         }
     }
     pc_mode = false;
+}
+
+// (2026-12-18) Savage Wind Co-op 0.6.7 (127 FOUNDRUPEES) and 0.6.9 (128 SMALLKEY): no struct changed; a shared chest's EV_ITEM
+// may name "CurrentRupee" (wallet rupees) or "SmallKey" (the map's small keys). Those go only to a PC whose version knows
+// them; an older one (or one not heard yet) would put them in the pouch. Other items go to every version.
+static void test_v128(void) {
+    pc_mode = true, host_mode = false, pc_only = 0;
+    uint8_t pad[COOP_EVENT_DATA];
+    CoopEvItem rupees = {500, COOP_ITEM_RUPEES}, key = {1, COOP_ITEM_SMALLKEY}, apple = {2, "Item_Apple"};
+    struct { uint8_t ver; bool rupees, key; } want[] = {{0, false, false}, {125, false, false}, {126, false, false},
+                                                       {127, true, false}, {128, true, true}};
+    for (size_t i = 0; i < sizeof want / sizeof *want; i++) {
+        pc_ver[0] = want[i].ver;
+        const void *data = &rupees;
+        int len = (int)sizeof rupees;
+        CoopPcSeen n0, n1;
+        coop_net_pc_seen(&n0);
+        CHECK(pc_event_out(0, 0, COOP_EV_ITEM, &data, &len, pad) == want[i].rupees && data == &rupees);
+        data = &key, len = (int)sizeof key;
+        CHECK(pc_event_out(0, 0, COOP_EV_ITEM, &data, &len, pad) == want[i].key && data == &key);
+        data = &apple, len = (int)sizeof apple;
+        CHECK(pc_event_out(0, 0, COOP_EV_ITEM, &data, &len, pad) && data == &apple && len == (int)sizeof apple);
+        coop_net_pc_seen(&n1);
+        CHECK(n1.old_items == n0.old_items + !want[i].rupees + !want[i].key);
+    }
+    // a host: by the PC's own link's version
+    pc_mode = false, host_mode = true;
+    memset(pc_ver, 0, sizeof pc_ver), pc_ver[1] = 128, pc_ver[2] = 126;
+    const void *data = &key;
+    int len = (int)sizeof key;
+    CHECK(pc_event_out(1, 0, COOP_EV_ITEM, &data, &len, pad));
+    data = &key, len = (int)sizeof key;
+    CHECK(!pc_event_out(2, 0, COOP_EV_ITEM, &data, &len, pad));
+    // SAVAGEWIND_COOP_PC_ONLY (the test bot): its version
+    host_mode = false, pc_mode = true, pc_only = 127;
+    memset(pc_ver, 0, sizeof pc_ver);
+    data = &rupees, len = (int)sizeof rupees;
+    CHECK(pc_event_out(0, 0, COOP_EV_ITEM, &data, &len, pad));
+    data = &key, len = (int)sizeof key;
+    CHECK(!pc_event_out(0, 0, COOP_EV_ITEM, &data, &len, pad));
+    pc_only = 0, pc_mode = false;
+    memset(pc_ver, 0, sizeof pc_ver);
+    CHECK(strlen(COOP_ITEM_RUPEES) < sizeof rupees.name && strlen(COOP_ITEM_SMALLKEY) < sizeof key.name);
 }
 
 static void test_v125(void) {
@@ -1097,6 +1149,7 @@ int main(void) {
     test_mixed_events();
     test_v125();
     test_v126();
+    test_v128();
     test_hitkind();
     printf("%d checks, %d failed\n", checks, fails);
     printf(fails ? "FAIL\n" : "PASS\n");

@@ -30,6 +30,7 @@
 // Sessions (coop_session.h: a guest playing in the host's world): a world flag is everybody's, wherever they are - the
 // host takes the flags of guests too far away to share, and sends all that turn on to them (the flag only, no items).
 #include "coop_session.h"
+#include "cheats.h"  // (FOUNDRUPEES: the "Rupees don't run out" cheat's gains are not found rupees)
 #define A_GDT_MGR 0x7001e3b188ull
 #define A_GDT_SET_BOOL_EX 0x7000bc162cull
 #define A_GDT_SET_S32_EX 0x7000d3b46cull
@@ -65,7 +66,22 @@ static struct {
     EvItem items[ACQ_ITEMS];
     int n;
     bool early;  // (chest_mine: our chest's items, sent as soon as they reached the pouch)
+    int32_t rupees;    // (FOUNDRUPEES) what our wallet gained with it (a chest's rupee, a quest's pay)
+    bool rupee_seen;   // (FOUNDRUPEES) its first wallet look done
+    int32_t keys;      // (SMALLKEY) the small keys our map's count gained with it
 } acq;
+// (Savage Wind Co-op 0.6.7 FOUNDRUPEES, GitHub #131 there; 0.6.9 SMALLKEY, #31 there; reference runtime/coop/gate.inc) A
+// chest's rupees and a quest's pay go to the wallet, not the pouch, and a shrine / Divine Beast chest's small key to the
+// map's key counter: neither was seen by the pouch diff, so a partner got an empty chest (and could not open their own
+// copy either). Both are diffed like the pouch while an acquisition is open and sent after its items as EV_ITEM
+// COOP_ITEM_RUPEES (parts of at most 999) / COOP_ITEM_SMALLKEY; the receiver adds them to its wallet / key count.
+// SAVAGEWIND_COOP_FOUNDRUPEES=0, _SMALLKEY=0: off (each side).
+static int32_t rupee_prev = -1;      // our wallet at the last look (-1: no baseline)
+static int32_t rupee_buf_base = -1;  // (a gain just before a flag: the wallet before it)
+static uint64_t rupee_buf_ns;
+static int32_t keys_prev = -1;       // our map's small keys at the last look (-1: no baseline)
+static int32_t keys_pend;            // a partner's small keys we added that the count does not show yet
+static uint64_t keys_pend_ns;        // (when the last of them was added)
 // (chest_mine) the chest flag whose items went out at the pick-up: its own turning on later sends nothing
 static uint32_t chest_early_sent_crc;
 static uint64_t chest_early_sent_ns;
@@ -419,6 +435,40 @@ static bool gdt_set_s32(Cpu *c, const char *name, int32_t val) {
     return gdt_set_ex(c, A_GDT_SET_S32_EX, name, (uint64_t)(uint32_t)val);
 }
 
+// (FOUNDRUPEES) Our wallet: the game flag CurrentRupee, set through the game's own s32 setter (so a save keeps it: the
+// reference's RUPEESAVE, 0.6.9.1). The read buffer shows a set a frame later, so the caller counts what it set as given.
+// With "Rupees don't run out" on, the cheat puts spent rupees back: such a gain is not found rupees, so none are counted.
+static bool foundrupees_on(void) { return share_sw("SAVAGEWIND_COOP_FOUNDRUPEES"); }
+static bool wallet_now(int32_t *out) {
+    return foundrupees_on() && !rt_cheat_on(CHEAT_RUPEES) && gdt_get_s32(COOP_ITEM_RUPEES, out) && *out >= 0 && *out <= 999999;
+}
+// (SMALLKEY) the game's own key counter of the current map (0x70012082f8: its name; 0x7000d39620 get(name, 0); 0x7000d39960
+// add(name, delta, 0): +1 when a key is picked up, -1 when a KeyLockedShutter takes one). Only in a shrine or a beast.
+#define A_MAP_NAME_NOW 0x70012082f8ull
+#define A_SMALLKEY_GET 0x7000d39620ull
+#define A_SMALLKEY_ADD 0x7000d39960ull
+static bool smallkey_call(Cpu *c, int32_t delta, int32_t *out) {  // (out: the count; else: add delta)
+    char area[96];
+    share_area(area, sizeof area);
+    if (!share_sw("SAVAGEWIND_COOP_SMALLKEY") || (strncmp(area, "CDungeon/", 9) && strncmp(area, "MainFieldDungeon/Remains", 24)))
+        return false;
+    Cpu saved = *c;
+    guest_call(c, G(A_MAP_NAME_NOW));
+    uint64_t name = c->x[0];
+    bool ok = in_window(name + 16) && in_window(LD64(name + 8));
+    if (ok && out) {
+        c->x[0] = name, c->x[1] = 0;
+        guest_call(c, G(A_SMALLKEY_GET));
+        *out = (int32_t)c->x[0];
+        ok = *out >= 0 && *out < 1000;
+    } else if (ok) {
+        c->x[0] = name, c->x[1] = (uint64_t)(uint32_t)delta, c->x[2] = 0;
+        guest_call(c, G(A_SMALLKEY_ADD));
+    }
+    *c = saved;
+    return ok;
+}
+
 static void acq_send(void) {
     if (!acq.open) return;
     acq.open = false;
@@ -427,8 +477,18 @@ static void acq_send(void) {
     char list[256] = "";
     for (int i = 0; i < acq.n; i++)
         snprintf(list + strlen(list), sizeof list - strlen(list), " %s x%d", acq.items[i].name, acq.items[i].count);
+    for (int32_t left = acq.rupees; left > 0 && ok; left -= 999) {  // (FOUNDRUPEES: the receiver takes at most 999 an item)
+        EvItem r = {left > 999 ? 999 : left, COOP_ITEM_RUPEES};
+        ok = coop_net_send_event(EV_ITEM, &r, sizeof r);
+    }
+    if (acq.rupees > 0) snprintf(list + strlen(list), sizeof list - strlen(list), " rupees x%d", (int)acq.rupees);
+    if (acq.keys > 0 && ok) {  // (SMALLKEY)
+        EvItem k = {acq.keys > 9 ? 9 : acq.keys, COOP_ITEM_SMALLKEY};
+        ok = coop_net_send_event(EV_ITEM, &k, sizeof k);
+        snprintf(list + strlen(list), sizeof list - strlen(list), " small keys x%d", (int)acq.keys);
+    }
     LOG("[coop] share: %s at %.1f %.1f %.1f, items:%s%s\n", acq.w.flag, acq.w.pos[0], acq.w.pos[1], acq.w.pos[2],
-        acq.n ? list : " none", ok ? "" : " (NOT sent: no peer or queue full)");
+        list[0] ? list : " none", ok ? "" : " (NOT sent: no peer or queue full)");
     coop_session_world_flag(&acq.w, 0);  // (after it: the items of those nearby go first)
 }
 
@@ -651,7 +711,9 @@ static void chest_watch_frame(Cpu *c, uint64_t now) {
         bool kick, in_chest_as = fig_there && idx && idx < (uint16_t)as_count && chest_as_name(as_names[idx], &kick);
         if (in_chest_as) chest_watch[i].calm_ns = 0;
         else if (!chest_watch[i].calm_ns) chest_watch[i].calm_ns = now;
-        uint64_t age = now - chest_watch[i].lock_ns;
+        // (a lock from this frame's events was stamped after `now`: age 0, not a wrapped 2^64 that freed it at once - seen
+        // 2026-12-18 with a PC partner: "opened it 18446744074 s ago", our copy openable while theirs was opening)
+        uint64_t age = now > chest_watch[i].lock_ns ? now - chest_watch[i].lock_ns : 0;
         bool calm = chest_watch[i].calm_ns && now - chest_watch[i].calm_ns >= CHEST_WATCH_CALM_NS;
         if (!(age >= CHEST_WATCH_MAX_NS || (age >= CHEST_WATCH_NS && calm))) continue;
         int pid = chest_watch[i].pid;
@@ -925,6 +987,35 @@ static bool share_item_ok(const char *name) {
     return false;
 }
 
+// (FOUNDRUPEES / SMALLKEY) a partner's chest rupees into our wallet, its small keys into this map's key count; kept out of
+// our own diff (into the "before" values, as a pouch item goes into pouch_prev).
+static void share_found_give(Cpu *c, const char *name, int count) {
+    if (!strcmp(name, COOP_ITEM_SMALLKEY)) {
+        int32_t before = -1;
+        if (count > 9 || !smallkey_call(c, 0, &before)) {
+            LOG("[coop] share from the other player: small key x%d: we are not in a shrine / beast (or SMALLKEY off): not added\n", count);
+            return;
+        }
+        smallkey_call(c, count, NULL);
+        // (the count shows them only a moment later - the PC read "0 -> 0" right after its add, 2026-12-18, then had 1: the
+        // rise is taken out of our diff when share_frame sees it, else an open chest of ours would send them back)
+        keys_pend += count, keys_pend_ns = plat_now_ns();
+        LOG("[coop] share from the other player: got small key x%d (this map had %d)\n", count, (int)before);
+        return;
+    }
+    int32_t before = 0;
+    if (!foundrupees_on() || !gdt_get_s32(COOP_ITEM_RUPEES, &before) || before < 0) {
+        LOG("[coop] share from the other player: rupees x%d: our wallet is not readable (or FOUNDRUPEES off): not added\n", count);
+        return;
+    }
+    int32_t target = before + count > 999999 ? 999999 : before + count, got = target - before;
+    bool ok = gdt_set_s32(c, COOP_ITEM_RUPEES, target);
+    if (ok && rupee_prev >= 0) rupee_prev += got;
+    if (ok && rupee_buf_ns) rupee_buf_base += got;
+    LOG("[coop] share from the other player: got rupees x%d (wallet %d -> %d)%s\n", count, (int)before, (int)target,
+        ok ? "" : ": the game refused it");
+}
+
 // ---- a peer's event (game thread)
 static void share_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int origin) {
     if (origin < 0 || origin >= COOP_MAX_PLAYERS) return;
@@ -1058,7 +1149,12 @@ static void share_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int
         EvItem it;
         memcpy(&it, data, sizeof it);
         it.name[sizeof it.name - 1] = 0;
-        if (!peer_w[origin].taken || it.count <= 0 || it.count > 999 || ++peer_w[origin].items > ACQ_ITEMS) return;
+        if (!peer_w[origin].taken || it.count <= 0 || it.count > 999) return;
+        if (!strcmp(it.name, COOP_ITEM_RUPEES) || !strcmp(it.name, COOP_ITEM_SMALLKEY)) {  // (not pouch items: their own count)
+            share_found_give(c, it.name, it.count);
+            return;
+        }
+        if (++peer_w[origin].items > ACQ_ITEMS) return;
         if (!share_item_ok(it.name)) {
             static unsigned logs;
             if (logs++ < 20) LOG("[coop] share: player %d sent an item name that is not one: ignored\n", origin);
@@ -1123,7 +1219,7 @@ static void world_flags(uint64_t now) {
     flag_n = (int)count;
 }
 
-static void share_flags_reset(void) { flag_n = 0, pouch_prev_n = -1, acq.open = false; }
+static void share_flags_reset(void) { flag_n = 0, pouch_prev_n = -1, acq.open = false, rupee_prev = -1, rupee_buf_ns = 0, keys_prev = -1, keys_pend = 0; }
 
 // A save load (coop_world.inc load_frame): the save's flags and the ones the game sets after it went out as just earned,
 // the save's whole pouch as a chest's items (POCO, 2026-11-29). Nothing is compared, sent or applied until it is over.
@@ -1284,11 +1380,53 @@ static void share_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
     // came with no item after it). So during a scene (and 2 s after it) the "before" snapshot stays the one from before
     // the scene: a flag turning on at the scene's end still gets the items the scene gave. The window also stays open
     // while a scene runs (at most 40 s) and closes 1 s after the scene or the last item.
+    // (FOUNDRUPEES) the wallet, diffed like the pouch. A gain with no acquisition open is kept 2 s (a quest's pay can come
+    // just before its Finish flag); the first look of an acquisition takes the gain since then (or since the held "before"),
+    // later looks what came on top.
+    int32_t wallet = -1;
+    bool wallet_ok = wallet_now(&wallet);
+    if (wallet_ok && rupee_prev >= 0) {
+        if (!acq.open && wallet > rupee_prev) {
+            if (!rupee_buf_ns || now - rupee_buf_ns > 2000000000ull) rupee_buf_base = rupee_prev;
+            rupee_buf_ns = now;
+        } else if (acq.open) {
+            int32_t from = rupee_prev;
+            if (!acq.rupee_seen && rupee_buf_ns && now - rupee_buf_ns <= 2000000000ull && rupee_buf_base >= 0 && rupee_buf_base < from)
+                from = rupee_buf_base;
+            if (!acq.rupee_seen) rupee_buf_ns = 0;
+            acq.rupee_seen = true;
+            if (wallet > from && wallet - from <= 99999) {
+                acq.rupees += wallet - from;
+                acq.last_item_ns = now;
+                LOG("[coop] share: %s: our wallet +%d (%d -> %d): shared with it\n", acq.w.flag, (int)(wallet - from), (int)from,
+                    (int)wallet);
+            }
+        }
+    }
     static uint64_t event_end_ns;
     if (framepace_in_event()) event_end_ns = now;
     bool scene_recent = now - event_end_ns < 2000000000ull;
     if (cn >= 0 && (acq.open || !scene_recent || pouch_prev_n < 0))
         memcpy(pouch_prev, cur, sizeof *cur * (size_t)cn), pouch_prev_n = cn;
+    if (!wallet_ok) rupee_prev = -1;
+    else if (acq.open || !scene_recent || rupee_prev < 0 || wallet < rupee_prev) rupee_prev = wallet;  // (less: spent)
+    {  // (SMALLKEY) our map's key count, diffed like the wallet (a chest's key comes in its opening scene)
+        int32_t keys = -1;
+        bool keys_ok = smallkey_call(c, 0, &keys);
+        if (keys_pend > 0 && keys_ok && keys_prev >= 0 && keys > keys_prev) {  // (a partner's, not ours)
+            int32_t theirs = keys - keys_prev < keys_pend ? keys - keys_prev : keys_pend;
+            keys_prev += theirs, keys_pend -= theirs;
+        }
+        if (!keys_ok || (now > keys_pend_ns && now - keys_pend_ns > 5000000000ull)) keys_pend = 0;
+        if (keys_ok && keys_prev >= 0 && acq.open && keys > keys_prev && keys - keys_prev <= 9) {
+            acq.keys += keys - keys_prev;
+            acq.last_item_ns = now;
+            LOG("[coop] share: %s: our small keys +%d (%d -> %d): shared with it\n", acq.w.flag, (int)(keys - keys_prev),
+                (int)keys_prev, (int)keys);
+        }
+        if (!keys_ok) keys_prev = -1;
+        else if (acq.open || !scene_recent || keys_prev < 0 || keys < keys_prev) keys_prev = keys;  // (less: used)
+    }
     bool quiet = now - event_end_ns > ACQ_SETTLE_NS;
     if (acq.open && acq.early && acq.last_item_ns && now - acq.last_item_ns >= 200000000ull)
         acq_send();  // (our chest's item: at the pop-up, not after the scene)
