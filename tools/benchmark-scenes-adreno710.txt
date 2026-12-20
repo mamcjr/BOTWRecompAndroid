@@ -1,0 +1,40 @@
+# Adreno 710 focused performance baseline
+# Game 1.9.0. Representative workloads: town/CPU, open field, dense foliage/overdraw.
+# Uses scratch save copies only; the player's save is not modified.
+# Keep the same driver, graphics settings, battery/thermal state and game area for A/B runs.
+format = 1
+repeats = 3
+target_fps = 30
+warmup_s = 25
+calm_s = 20
+warmup_max_s = 180
+window_s = 60
+thermal_max = 0
+thermal_wait_s = 300
+
+# Kakariko: NPCs, buildings, foliage and busy scene submission.
+[scene]
+name = kakariko-adreno710
+pos = 1822 219.0 991
+time = 135
+weather = 0
+yaw = 100
+pitch = 0
+
+# Hyrule Field: open view, grass and distant geometry.
+[scene]
+name = field-adreno710
+pos = 42 133.9 1037
+time = 195
+weather = 0
+yaw = -150
+pitch = 0
+
+# Faron: dense canopy and alpha overdraw, useful for stressing the GPU.
+[scene]
+name = faron-adreno710
+pos = 1563.82 166.49 3338.38
+time = 180
+weather = 0
+yaw = 0
+pitch = 0
