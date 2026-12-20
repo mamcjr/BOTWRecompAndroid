@@ -26,14 +26,29 @@
 // Dynamic resolution: a factor on the Match display scale, 0.5 .. 1 in 0.05 steps.
 static double g_dyn = 1.0;
 static double g_dyn_gpu_sum, g_dyn_dt_sum, g_last_t;
+static bool g_dyn_have_time;
 static int g_dyn_n, g_dyn_gpu_n, g_dyn_good;
 static double g_dyn_cool_until, g_dyn_probe_wait = 5.0, g_dyn_probe_at;
 static double g_dyn_last_raise = -100;
 
 static void dyn_update(double now, double gpu_ms) {
-    double dt = g_last_t > 0 ? (now - g_last_t) * 1000.0 : 16.7;
+    // The caller uses a monotonic clock. Ignore invalid samples instead of allowing one bad timestamp
+    // (or a driver timing sentinel such as NaN) to poison the moving averages for the rest of the session.
+    if (!isfinite(now) || now < 0) return;
+    if (g_dyn_have_time && now <= g_last_t) {
+        g_dyn_dt_sum = g_dyn_gpu_sum = 0;
+        g_dyn_n = g_dyn_gpu_n = 0;
+        g_last_t = now;
+        return;
+    }
+    double dt = g_dyn_have_time ? (now - g_last_t) * 1000.0 : 16.7;
     g_last_t = now;
-    if (dt > 250) return;  // (loading, menus, a stall: not the GPU's steady state)
+    g_dyn_have_time = true;
+    if (!isfinite(dt) || dt <= 0 || dt > 250) {
+        g_dyn_dt_sum = g_dyn_gpu_sum = 0;
+        g_dyn_n = g_dyn_gpu_n = 0;
+        return;  // (loading, menus, a stall, or a discontinuous clock: not the GPU's steady state)
+    }
     double want = framepace_on() && framepace_target() > 0 ? 1000.0 / framepace_target() : 1000.0 / 30;  // (ms a frame)
 #ifdef __ANDROID__
     // the frame rate it keeps: 60 with Frame rate at 60 fps, else 30 - Auto's 60 comes by itself where the GPU has room.
@@ -42,7 +57,7 @@ static void dyn_update(double now, double gpu_ms) {
 #endif
     g_dyn_dt_sum += dt;
     g_dyn_n++;
-    if (gpu_ms >= 0) { g_dyn_gpu_sum += gpu_ms; g_dyn_gpu_n++; }
+    if (isfinite(gpu_ms) && gpu_ms >= 0 && gpu_ms <= 250) { g_dyn_gpu_sum += gpu_ms; g_dyn_gpu_n++; }
     if (g_dyn_n < 30) return;  // decide every ~half second
     double avg_dt = g_dyn_dt_sum / g_dyn_n, avg_gpu = g_dyn_gpu_n ? g_dyn_gpu_sum / g_dyn_gpu_n : -1;
     g_dyn_dt_sum = g_dyn_gpu_sum = 0;

@@ -48,6 +48,13 @@ int main(void) {
     double cpu_bound = output_scale_dynamic_factor();
     assert(fabs(cpu_bound - gpu_bound) < 0.0001);
 
+    // Invalid timestamps and GPU timer samples must not poison the controller's moving averages.
+    output_scale(2400, 1080, false, NAN, 30.0, &(OutScale){0});
+    assert(fabs(output_scale_dynamic_factor() - cpu_bound) < 0.0001);
+    for (int i = 1; i <= 30; i++)
+        output_scale(2400, 1080, false, 2.2 + i / 30.0, NAN, &(OutScale){0});
+    assert(fabs(output_scale_dynamic_factor() - cpu_bound) < 0.0001);
+
     puts("output scale and dynamic-resolution checks PASS");
     return 0;
 }
