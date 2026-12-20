@@ -17,3 +17,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build and run output-scale tests
         run: sh tools/test_output_scale.sh
+      - name: Install Vulkan headers
+        run: sudo apt-get update && sudo apt-get install -y libvulkan-dev
+      - name: Build and run Vulkan compatibility checks
+        run: |
+          clang -std=c11 -O2 -Wall -Wextra -Werror -Iruntime/nvn/vulkan tools/test_device_compat.c -o /tmp/test_device_compat
+          /tmp/test_device_compat
