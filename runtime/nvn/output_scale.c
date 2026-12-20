@@ -51,7 +51,10 @@ static void dyn_update(double now, double gpu_ms) {
     double prev = g_dyn;
     // With the GPU's time: slow frames lower the scale only while the GPU is busy most of them - else the CPU holds
     // them, and a smaller image doesn't help (on the POCO 36 ms frames with 25 ms of GPU kept lowering it)
-    bool slow = avg_gpu >= 0 ? avg_gpu > want * 0.87 || (avg_dt > want * 1.08 && avg_gpu > want * 0.7)
+    // Leave a little more GPU headroom on Android: Adreno 7xx devices can lose frame time quickly
+    // when clocks or thermals shift. Start reducing the scene before the GPU consumes almost the
+    // entire frame budget; keep the recovery threshold lower so resolution changes do not oscillate.
+    bool slow = avg_gpu >= 0 ? avg_gpu > want * 0.82 || (avg_dt > want * 1.08 && avg_gpu > want * 0.7)
                              : avg_dt > want * 1.04;
     if (slow) {
         g_dyn = fmax(0.5, g_dyn - (avg_dt > want * 1.3 ? 0.1 : 0.05));
