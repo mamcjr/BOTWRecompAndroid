@@ -2554,19 +2554,11 @@ bool vk_turnip_path_on(int setting) { return setting < 0 ? vk_adreno_8xx(g_vk.pr
 // after; with CPU copies, 2 hours without a crash, text and all, and 13-16 fps instead of 10-14 (#520). The 7xx also
 // has a Turnip heap-addressing compatibility issue (Adreno 735 glyphs read as zeros, above); CPU copies on 7xx have
 // not yet been benchmarked, so this conservative RAM guard favors stability on 8 GB devices. On stays on by hand.
-static int adreno_number(const char *name) {
-    const char *a = name ? strstr(name, "Adreno") : NULL;
-    if (!a) return 0;
-    while (*a && (*a < '0' || *a > '9')) a++;
-    return atoi(a);
-}
 bool vk_turnip_heap_ram_off(void) {  // (also the start screen's note under the setting)
-    int n = adreno_number(g_vk.props.deviceName);
-    if (n < 600 || n >= 800) return false;
     extern bool vk_low_ram_auto(long *total_mb);
     long total_mb = 0;
     vk_low_ram_auto(&total_mb);
-    return total_mb && total_mb < 9 * 1024;  // (8 GB phones report ~7.3-7.7 GB, 12 GB ones ~11)
+    return vk_backend_turnip_heap_ram_guard(g_vk.props.deviceName, total_mb);
 }
 bool vk_turnip_heap_on(int setting) {
     if (setting >= 0 || vk_adreno_8xx(g_vk.props.deviceName)) return vk_turnip_path_on(setting);

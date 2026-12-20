@@ -65,6 +65,15 @@ int main(void) {
     assert(vk_arm_driver_major("r38p1")==38);
     assert(vk_arm_driver_major("driver49p1")==-1);
     assert(vk_arm_driver_major(NULL)==-1);
+    assert(vk_backend_adreno_number("Adreno (TM) 710")==710);
+    assert(vk_backend_adreno_number("Adreno830v2")==830);
+    assert(vk_backend_adreno_number("Mali-G610")==0);
+    assert(vk_backend_turnip_heap_ram_guard("Adreno (TM) 710",7500));
+    assert(vk_backend_turnip_heap_ram_guard("Adreno 640",7400));
+    assert(!vk_backend_turnip_heap_ram_guard("Adreno (TM) 710",10000));
+    assert(!vk_backend_turnip_heap_ram_guard("Adreno (TM) 830",7500));
+    assert(!vk_backend_turnip_heap_ram_guard("Mali-G610",7400));
+    assert(!vk_backend_turnip_heap_ram_guard("Adreno 710",0));
 
     const char *why=NULL;
     assert(!vk_dyn_render_want(true,VK_DRIVER_ID_ARM_PROPRIETARY,"v1.r49p1",true,NULL,-1,&why));

@@ -58,6 +58,19 @@ static inline const char *vk_missing_backend_feature(const VkPhysicalDeviceVulka
     return 0;
 }
 
+// The Turnip guest heap commits about 3.1 GB at once. Keep it off automatically on Adreno 6xx/7xx
+// devices with 8 GB physical RAM or less (Android reports roughly 7.3-7.7 GiB as MemTotal).
+static inline int vk_backend_adreno_number(const char *name) {
+    const char *a = name ? strstr(name, "Adreno") : NULL;
+    if (!a) return 0;
+    while (*a && (*a < '0' || *a > '9')) a++;
+    return atoi(a);
+}
+static inline bool vk_backend_turnip_heap_ram_guard(const char *name, long total_mb) {
+    int n = vk_backend_adreno_number(name);
+    return n >= 600 && n < 800 && total_mb > 0 && total_mb < 9L * 1024;
+}
+
 static inline bool vk_compat_is_digit(char c) { return c >= '0' && c <= '9'; }
 static inline bool vk_compat_is_alnum(char c) {
     return vk_compat_is_digit(c) || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
