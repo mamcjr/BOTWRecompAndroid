@@ -725,7 +725,7 @@ extern "C" void android_log_file(bool on);
 extern "C" bool vk_adreno_8xx(const char *name);  // (Driver compatibility's Automatic: runtime/nvn/vulkan/device.c)
 extern "C" bool vk_adreno_7xx(const char *name);  // (the present mode's Automatic, #367)
 extern "C" bool vk_turnip_heap_on(int setting);
-extern "C" bool vk_turnip_heap_ram_off(void);  // (an Adreno 6xx with 8 GB or less: #520)
+extern "C" bool vk_turnip_heap_ram_off(void);  // (an Adreno 6xx/7xx with 8 GB or less: #520)
 extern "C" bool vk_lrz_at_start(void);
 extern "C" bool vk_dyn_render_supported(void);
 extern "C" bool vk_dyn_render_auto(void);
@@ -2019,7 +2019,7 @@ static void prelaunch_tab(float sc) {
                                 "wherever Turnip can map it - without it an Adreno 7xx shows no text. Applies when the "
                                 "game starts.");
         if (vk_driver_is_turnip() && vk_turnip_heap_ram_off())  // (vulkan/device.c: #520)
-            heap_d += std::string("\n\n") + tr("Automatic is off on this phone: an Adreno 6xx with 8 GB of RAM or less runs out of "
+            heap_d += std::string("\n\n") + tr("Automatic is off on this phone: an Adreno 6xx/7xx with 8 GB of RAM or less runs out of "
                                                "GPU memory with it after a few minutes, and the game closes.");
         changed |= tri("Game memory on the GPU (Turnip)", &g_settings.gpu_heap, vk_turnip_heap_on(-1), heap_d.c_str());  // (any Turnip that places it)
         std::string file_d = tr("For GPUs where the option above can't work (Mali, Xclipse): the game's memory is shared "
