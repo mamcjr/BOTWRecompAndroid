@@ -55,6 +55,20 @@ int main(void) {
         output_scale(2400, 1080, false, 2.2 + i / 30.0, NAN, &(OutScale){0});
     assert(fabs(output_scale_dynamic_factor() - cpu_bound) < 0.0001);
 
+    // Driver timer sentinels and implausible query spans are not valid GPU-busy measurements.
+    for (int i = 1; i <= 30; i++)
+        output_scale(2400, 1080, false, 3.2 + i / 30.0, 300.0, &(OutScale){0});
+    assert(fabs(output_scale_dynamic_factor() - cpu_bound) < 0.0001);
+    for (int i = 1; i <= 30; i++)
+        output_scale(2400, 1080, false, 4.2 + i / 30.0, INFINITY, &(OutScale){0});
+    assert(fabs(output_scale_dynamic_factor() - cpu_bound) < 0.0001);
+
+    // A non-monotonic clock must clear the partial window rather than mixing two timelines.
+    output_scale(2400, 1080, false, 1.0, 30.0, &(OutScale){0});
+    for (int i = 1; i <= 30; i++)
+        output_scale(2400, 1080, false, 1.0 + i / 30.0, 10.0, &(OutScale){0});
+    assert(fabs(output_scale_dynamic_factor() - cpu_bound) < 0.0001);
+
     puts("output scale and dynamic-resolution checks PASS");
     return 0;
 }
