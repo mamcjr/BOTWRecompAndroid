@@ -98,8 +98,8 @@ Settings g_settings = {
     .pipe_prewarm = false,      // (an experiment: vulkan/pipeline_prewarm.inc)
     .core_turns = false,        // (an experiment for #401: kernel.c core0_init)
     .sync_lag = true,           // (a few more fps; the CPU's reads of GPU results a frame old: nvn/objects.c nvnSyncWait)
-    .out_lines = OUT_AUTO,      // (POCO F7 Ultra, 3200x1440, 1.8.2's Great Plateau: GPU 22.8 ms a frame at the screen's,
-                                // 18.6 at 1080 lines with a larger scene - the final image's passes over 2.2x the pixels)
+    .out_lines = 720,           // (Android performance default: render the scene + HUD at 720 lines before upscaling;
+                                // reduces scene and post-processing pixel cost on mid-range Adreno GPUs)
     .scale_filter = SCALE_FILTER_BILINEAR,  // (the present's bilinear sampling, as it always was)
 #else
     .upscaler = UPSCALE_SHARP,  // (MetalFX on macOS, AMD FSR 1 on Windows)
