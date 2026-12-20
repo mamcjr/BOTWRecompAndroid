@@ -12,6 +12,7 @@ permissions:
 jobs:
   output-scale:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - name: Build and run output-scale tests
