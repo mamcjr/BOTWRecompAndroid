@@ -87,7 +87,7 @@ Settings g_settings = {
     .fps_mode = 1,  // (30: the game's own choice dropped the overworld to 20, where the GPU's clocks settled low)
     .gpu_floor = 0,  // (vulkan/gpu_floor.c: off - the GPU clock dominates the watts)
     .thermal_cap = true,  // (hle/framepace.c: 60 / 45 fps drop to 30 while the phone is too hot)
-    .res_mode = 1,  // (1x: the Switch's 900p scene, the HUD at the screen's resolution - Match display drew the scene at
+    .res_mode = RES_DYNAMIC,  // (start at the Switch's 900p scene; lower it only when GPU time shows the frame is GPU-bound)
                     // 2560x1440 on the POCO F7 Ultra: 22 fps)
 #else
     .show_fps = false,
