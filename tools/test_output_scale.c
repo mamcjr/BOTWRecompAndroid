@@ -8,8 +8,9 @@
 #include "../runtime/framepace.h"
 
 Settings g_settings;
+static int test_target = 120;
 bool framepace_on(void) { return true; }
-int framepace_target(void) { return 120; }
+int framepace_target(void) { return test_target; }
 int fps_mode_now(void) { return 5; }
 bool vk_low_ram(void) { return false; }
 
@@ -31,6 +32,22 @@ int main(void) {
     check(2, 0, true, 3900, 1800, 3120, 1440);
     check(2, 1080, true, 3900, 1800, 2340, 1080);
     check(2, 0, false, 3200, 1800, 2560, 1440);
-    puts("output scale PASS");
+    // Adreno 710 regression checks for the dynamic-resolution controller:
+    // GPU-bound frames must lower internal resolution, while CPU-bound frames
+    // must not lower it further just because total frame time is high.
+    test_target = 30;
+    g_settings.res_mode = RES_DYNAMIC;
+    g_settings.out_lines = 720;
+    for (int i = 1; i <= 30; i++)
+        output_scale(2400, 1080, false, i / 30.0, 30.0, &(OutScale){0});
+    double gpu_bound = output_scale_dynamic_factor();
+    assert(gpu_bound < 1.0 && gpu_bound >= 0.5);
+
+    for (int i = 1; i <= 30; i++)
+        output_scale(2400, 1080, false, 1.0 + i * 0.04, 10.0, &(OutScale){0});
+    double cpu_bound = output_scale_dynamic_factor();
+    assert(fabs(cpu_bound - gpu_bound) < 0.0001);
+
+    puts("output scale and dynamic-resolution checks PASS");
     return 0;
 }
