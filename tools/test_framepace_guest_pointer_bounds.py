@@ -5,6 +5,16 @@ from pathlib import Path
 source = (Path(__file__).resolve().parents[1] / "runtime/hle/framepace.c").read_text(encoding="utf-8")
 
 checks = {
+    "Havok world class range is validated before pointer formation":
+        "if (!guest_span(world, classes_end)) return 1;" in source and
+        source.index("if (!guest_span(world, classes_end)) return 1;") < source.index("float *m = (float *)(uintptr_t)(world + PHYS_CLASSES"),
+    "Havok class range includes the complete sixth class":
+        "PHYS_CLASSES + 5 * 0x20 + 8 + 2 * sizeof(float)" in source,
+    "solver info subtraction is guarded against underflow":
+        "solver_info < PHYS_SOLVER_INFO" in source,
+    "solver-derived world address is range-checked":
+        "uint64_t world = solver_info - PHYS_SOLVER_INFO;" in source and
+        "PhysWorld *p = phys_world(world, false);" in source,
     "keyframed quaternion pointer is range-checked before dereference":
         "if (!guest_span(q, 4 * sizeof(float))) return 0.0f;" in source,
     "keyframed quaternion components reject non-finite values":
