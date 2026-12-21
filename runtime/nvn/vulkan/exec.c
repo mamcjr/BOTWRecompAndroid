@@ -1552,8 +1552,11 @@ VkSpan vk_readback(uint64_t size) {
     static uint8_t *ptr;
     static uint64_t cap;
     if (size > cap) {
+        const uint64_t granularity = 16ull << 20;
+        if (size > UINT64_MAX - (granularity - 1))
+            FATAL("[vk] readback allocation size overflows while rounding (%llu)\\n", (unsigned long long)size);
         if (buf) { vk_wait_seq(submit_seq); vmaDestroyBuffer(g_vk.vma, buf, rb_mem); }
-        cap = (size + (16 << 20) - 1) & ~((16ull << 20) - 1);
+        cap = (size + granularity - 1) & ~(granularity - 1);
         VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = cap, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
                                       .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
