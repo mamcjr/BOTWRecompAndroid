@@ -14,6 +14,7 @@ checks = {
     "feedback cache uses acquire/release publication": "atomic_load_explicit(&env, memory_order_acquire)" in feedback and "memory_order_acq_rel" in feedback,
     "feedback option is parsed once without a racy sentinel": "atomic_compare_exchange_strong_explicit(&env" in feedback and "if (env < 0)" not in feedback,
     "feedback runtime restrictions remain intact": "!enabled || g_vk.dyn_render" in feedback,
+    "deferred framebuffer overflow diagnostic uses a real newline": "deferred destroy queue size overflow\\n" in source and "deferred destroy queue size overflow\\\\n" not in source,
     "pass-ring option cache is atomic": "static _Atomic int ring_on = -1" in ring,
     "pass-ring publication uses compare-exchange": "atomic_compare_exchange_strong_explicit(&ring_on" in ring,
     "pass-ring diagnostic is emitted only by publishing thread": "if (published && enabled)" in ring,
