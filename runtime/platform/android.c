@@ -1218,12 +1218,13 @@ void plat_render_thread_pin(void) {
 }
 
  
-// Background-only pipeline prewarming should not compete with the game and Vulkan render thread for the fastest
-// cluster. Keep this low-priority worker on the slowest allowed cluster when Android exposes per-core max frequencies.
-// A single-cluster device, unreadable sysfs, or LARECOMP_WARM_LITTLE=0 leaves normal scheduler placement unchanged.
+// Optional experiment: keep background pipeline prewarming on the slowest allowed cluster. A warm-lane job can
+// become needed by a draw while it is already running, so pinning it to LITTLE cores could increase that draw's wait.
+// Keep this opt-in until device benchmarks show a net frame-time benefit. A single-cluster device or unreadable
+// per-core frequency data leaves normal scheduler placement unchanged.
 void plat_warm_thread_pin(void) {
     const char *e = getenv("LARECOMP_WARM_LITTLE");
-    if (e && !atoi(e)) return;
+    if (!e || !atoi(e)) return;
     cpu_set_t allowed, set;
     if (sched_getaffinity(0, sizeof allowed, &allowed)) return;
     long slowest = 0, fastest = 0, mhz[CPU_SETSIZE] = {0};
