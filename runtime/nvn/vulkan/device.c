@@ -618,17 +618,21 @@ static void pick_device(void) {
     free(pd);
     vkGetPhysicalDeviceProperties(g_vk.phys, &g_vk.props);
     uint32_t nq = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nq, NULL);
-    VkQueueFamilyProperties *qp = calloc(nq, sizeof *qp);
-    vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nq, qp);
+    VkQueueFamilyProperties *qp = NULL;
+    if (!queue_family_properties(g_vk.phys, &qp, &nq))
+        FATAL("could not query Vulkan queue information safely (allocation failed or driver count changed).\n");
     g_vk.qfam = UINT32_MAX;
     for (uint32_t i = 0; i < nq; i++) {
         VkBool32 present = VK_FALSE;
-        vkGetPhysicalDeviceSurfaceSupportKHR(g_vk.phys, i, g_vk.surface, &present);
-        if ((qp[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && (qp[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && present) { g_vk.qfam = i; break; }
+        VkResult result = vkGetPhysicalDeviceSurfaceSupportKHR(g_vk.phys, i, g_vk.surface, &present);
+        if (result != VK_SUCCESS) {
+            LOG("[vk-cap] queue %u surface query failed: %d\n", i, result);
+            continue;
+        }
+        if (vk_backend_queue_supported(&qp[i], result, present)) { g_vk.qfam = i; break; }
     }
     free(qp);
-    if (g_vk.qfam == UINT32_MAX) FATAL("no graphics+present queue\n");
+    if (g_vk.qfam == UINT32_MAX) FATAL("no graphics+compute queue can present to the screen.\n");
     LOG("[vk] using %s\n", g_vk.props.deviceName);
 }
 #endif
