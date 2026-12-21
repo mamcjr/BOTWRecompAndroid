@@ -229,7 +229,7 @@
 {"Vertical sensitivity", "الحساسية الرأسية"},
 {"Sticks only while touched", "إظهار العصي أثناء اللمس فقط"},
 {"Larger stick areas", "مناطق عصي أكبر"},
-{"\\n\\nChosen: ", "\\n\\nالمحدد: "},
+{"\n\nChosen: ", "\n\nالمحدد: "},
 {"%s is now %s; %s moved to %s (swapped).", "أصبح %s الآن %s؛ وتم تبديل %s إلى %s."},
 {". Used from the next game start.", ". يُستخدم ابتداءً من تشغيل اللعبة التالي."},
 {"Closes BOTWRecompAndroid.%s", "يغلق BOTWRecompAndroid.%s"},
