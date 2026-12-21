@@ -21,7 +21,7 @@ checks = {
 
 rpcompat = (Path(__file__).resolve().parents[1] / "runtime/nvn/vulkan/rpcompat.c").read_text()
 rp_start = rpcompat.index("void vk_rp_collect(uint64_t done)")
-rp_end = rpcompat.index("\\n}", rp_start) + 2
+rp_end = rpcompat.index("\n}", rp_start) + 2
 rp_body = rpcompat[rp_start:rp_end]
 
 checks.update({
