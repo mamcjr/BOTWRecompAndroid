@@ -3764,34 +3764,41 @@ static void init_trans_env(void) {
 
 // (Arm erratum 3787671, Mali r42-r47: shader.h maxwell_cb1_opaque) hide `(x << c0) >> c1` in cbuf 1 jump-table reads.
 // On by default on Arm proprietary r42-r47; LARECOMP_CB1_OPAQUE=0/1 overrides on any GPU.
-static bool cb1_opaque_on(void) {
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("LARECOMP_CB1_OPAQUE");
-        if (e && *e) on = atoi(e) != 0;
-        else {
+static pthread_once_t cb1_opaque_once = PTHREAD_ONCE_INIT;
+static bool cb1_opaque_cached;
+static void init_cb1_opaque(void) {
+    const char *e = getenv("LARECOMP_CB1_OPAQUE");
+    if (e && *e) cb1_opaque_cached = atoi(e) != 0;
+    else {
 #ifdef __ANDROID__
-            extern int vk_driver_arm_major(void);
-            int r = vk_driver_arm_major();
-            on = r >= 42 && r <= 47;
+        extern int vk_driver_arm_major(void);
+        int r = vk_driver_arm_major();
+        cb1_opaque_cached = r >= 42 && r <= 47;
 #else
-            on = 0;
+        cb1_opaque_cached = false;
 #endif
-        }
-        if (on) LOG("[vk] Mali r42-r47 erratum 3787671 workaround: cbuf 1 offsets opaque (%s)\n", e && *e ? "LARECOMP_CB1_OPAQUE" : "driver default");
     }
-    return on != 0;
+    if (cb1_opaque_cached)
+        LOG("[vk] Mali r42-r47 erratum 3787671 workaround: cbuf 1 offsets opaque (%s)\n",
+            e && *e ? "LARECOMP_CB1_OPAQUE" : "driver default");
+}
+static bool cb1_opaque_on(void) {
+    pthread_once(&cb1_opaque_once, init_cb1_opaque);
+    return cb1_opaque_cached;
 }
 
 // (maxwell_finite_position, shader.h) LARECOMP_FINITE_POSITION=1: on (any GPU). Off by default.
+static pthread_once_t finite_position_once = PTHREAD_ONCE_INIT;
+static bool finite_position_cached;
+static void init_finite_position(void) {
+    const char *e = getenv("LARECOMP_FINITE_POSITION");
+    finite_position_cached = e && atoi(e) != 0;
+    if (finite_position_cached)
+        LOG("[vk] shaders: vertex positions with a NaN moved out of the view (LARECOMP_FINITE_POSITION)\n");
+}
 static bool finite_position_on(void) {
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("LARECOMP_FINITE_POSITION");
-        on = e ? atoi(e) != 0 : 0;
-        if (on) LOG("[vk] shaders: vertex positions with a NaN moved out of the view (LARECOMP_FINITE_POSITION)\n");
-    }
-    return on != 0;
+    pthread_once(&finite_position_once, init_finite_position);
+    return finite_position_cached;
 }
 
 static uint32_t current_trans_flags(int stage) {
@@ -5020,15 +5027,17 @@ static void build_pipeline(void *arg) {
 
 // A draw skipped because its pipeline or program is still queued moves that job to the head of its queue (at most
 // once every 15 frames per object; Mali by default, LARECOMP_BUILD_BUMP=1/0 overrides, LARECOMP_AB=<n>:bump).
+static pthread_once_t build_bump_once = PTHREAD_ONCE_INIT;
+static bool build_bump_cached;
+static void init_build_bump(void) {
+    const char *e = getenv("LARECOMP_BUILD_BUMP");
+    build_bump_cached = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x13B5;
+}
 static bool build_bump_on(void) {
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("LARECOMP_BUILD_BUMP");
-        on = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x13B5;
-    }
+    pthread_once(&build_bump_once, init_build_bump);
     extern int vk_ab(const char *what);
     int ab = vk_ab("bump");
-    return ab >= 0 ? ab == 1 : on;
+    return ab >= 0 ? ab == 1 : build_bump_cached;
 }
 static bool bump_due(uint32_t *bump_frame) {
     uint32_t f = (uint32_t)renderer_present_count();
