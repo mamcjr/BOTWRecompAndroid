@@ -19,6 +19,8 @@ jobs:
         run: sh tools/test_output_scale.sh
       - name: Validate Arabic launcher translations
         run: python3 tools/test_i18n_ar.py
+      - name: Check Android Arabic UI C++ syntax
+        run: sh tools/test_i18n_ar_cpp.sh
       - name: Install Vulkan headers
         run: sudo apt-get update && sudo apt-get install -y libvulkan-dev
       - name: Build and run Vulkan compatibility checks
