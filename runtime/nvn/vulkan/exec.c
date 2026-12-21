@@ -1759,8 +1759,16 @@ static VkSpan gmap_copy(void) {
     static struct { uint64_t seq; uint32_t tab[(GMAP_MAX + 1) * 4]; VkSpan span; } c[8];
     static int next;
     uint64_t seq = vk_pending_seq();
-    for (int i = 0; i < 8; i++)
-        if (c[i].seq == seq && !memcmp(c[i].tab, gmap_tab, sizeof c[i].tab)) return c[i].span;
+    // The most recently inserted table is commonly reused by consecutive draws.
+    // Check it first, then probe the other seven entries without changing cache policy.
+    int recent = (next + 7) & 7;
+    if (c[recent].seq == seq && !memcmp(c[recent].tab, gmap_tab, sizeof c[recent].tab))
+        return c[recent].span;
+    for (int i = 0; i < 7; i++) {
+        int slot = (recent - 1 - i) & 7;
+        if (c[slot].seq == seq && !memcmp(c[slot].tab, gmap_tab, sizeof c[slot].tab))
+            return c[slot].span;
+    }
     VkSpan sp = vk_transient_copy(gmap_tab, sizeof c[0].tab, 256);
     c[next].seq = seq;
     memcpy(c[next].tab, gmap_tab, sizeof c[next].tab);
