@@ -160,32 +160,34 @@ static uint64_t stub_svc(uint32_t *s, uint64_t at, uint64_t site, uint32_t imm) 
 }
 // mrs xN, tpidr_el0 / tpidrro_el0 (load) or msr tpidr_el0, xN (store): xN <-> [Cpu + off], the Cpu from g_native_tab
 static uint64_t stub_tls(uint32_t *s, uint64_t at, uint64_t site, int n, int off, bool store) {
-    int t[3], k = 0;  // (three temporaries, none of them xN)
-    for (int r = 14; r <= 17 && k < 3; r++)
+    int t[4], k = 0;  // four temporaries, none of them xN
+    for (int r = 13; r <= 17 && k < 4; r++)
         if (r != n) t[k++] = r;
-    int a = t[0], b = t[1], c = t[2];
+    int a = t[0], b = t[1], c = t[2], d = t[3];
     s[0] = enc_stp_pre(a, b, SP, -32);
-    s[1] = enc_str(c, SP, 16);
-    s[2] = MRS_TPIDR | a;                                        // mrs xa, tpidr_el0 (the host's: the key)
-    s[3] = 0xCA400000u | (a << 16) | (12 << 10) | (a << 5) | b;  // eor xb, xa, xa, lsr #12
-    s[4] = 0xD3400000u | (12 << 16) | (23 << 10) | (b << 5) | b;  // ubfx xb, xb, #12, #12
-    s[5] = enc_ldr_lit(c, at + 20, at + 72);                    // ldr xc, =g_native_tab
-    s[6] = 0x8B000000u | (b << 16) | (4 << 10) | (c << 5) | b;   // add xb, xc, xb, lsl #4
-    s[7] = enc_ldr(c, b, 0);                                    // 1: ldr xc, [xb] (the slot's thread)
-    s[8] = 0xCA000000u | (a << 16) | (c << 5) | c;              // eor xc, xc, xa
-    s[9] = 0xB4000000u | (3 << 5) | c;                          // cbz xc, 2f (+12)
-    s[10] = 0x91004000u | (b << 5) | b;                         // add xb, xb, #16
-    s[11] = 0x17FFFFFCu;                                        // b 1b (-16)
-    s[12] = enc_ldr(a, b, 8);                                   // 2: ldr xa, [xb, #8] (the Cpu)
-    s[13] = store ? enc_str(n, a, off) : enc_ldr(n, a, off);
-    s[14] = enc_ldr(c, SP, 16);
-    s[15] = enc_ldp_post(a, b, SP, 32);
-    s[16] = enc_b(at + 64, site + 4);
-    s[17] = 0xD503201Fu;                                        // nop (the literal 8-aligned)
-    memcpy(&s[18], &(uint64_t){(uint64_t)(uintptr_t)g_native_tab}, 8);
-    return 80;
+    s[1] = enc_stp(c, d, SP, 16);
+    s[2] = MRS_TPIDR | a;
+    s[3] = 0xCA400000u | (a << 16) | (12 << 10) | (a << 5) | b;
+    s[4] = 0xD3400000u | (12 << 16) | (23 << 10) | (b << 5) | b;
+    s[5] = enc_ldr_lit(c, at + 20, at + 84);
+    s[6] = 0x8B000000u | (b << 16) | (4 << 10) | (c << 5) | b;
+    s[7] = 0xD2800000u | (64u << 5) | d;                       // movz xd, #64
+    s[8] = enc_ldr(c, b, 0);
+    s[9] = 0xCA000000u | (a << 16) | (c << 5) | c;
+    s[10] = 0xB4000000u | (5 << 5) | c;                        // cbz xc, match
+    s[11] = 0x91004000u | (b << 5) | b;
+    s[12] = 0xD1000400u | (d << 5) | d;                        // sub xd, xd, #1; NZCV unchanged
+    s[13] = 0xB5FFFF60u | d;                                   // cbnz xd, lookup
+    s[14] = 0xD4200000u;                                       // brk #0: no slot in 64 probes
+    s[15] = enc_ldr(a, b, 8);
+    s[16] = enc_ldp(c, d, SP, 16);
+    s[17] = enc_ldp_post(a, b, SP, 32);
+    s[18] = store ? enc_str(n, a, off) : enc_ldr(n, a, off);
+    s[19] = enc_b(at + 76, site + 4);
+    s[20] = 0xD503201Fu;
+    memcpy(&s[21], &(uint64_t){(uint64_t)(uintptr_t)g_native_tab}, 8);
+    return 92;
 }
-
 // ---- the Switch's tick rate. The game counts the system counter at 19.2 MHz (the sdk reads it inline, svc
 // GetSystemTick answers it: rt_ticks). Snapdragon's counter runs at that rate, MediaTek's at 13 MHz (POCO X8 Pro Max's
 // Dimensity, 2026-11-13 log): read as they are, every span the game measured came out 0.68 of its length. Where the
@@ -878,7 +880,7 @@ static void prepare_module(Module *m) {
     }
     bool is_main = m->base == MAIN_BASE;
     uint64_t nfix = sizeof fixes / sizeof *fixes;
-    uint64_t asize = (nsites * 80 + nfix * 128 + 0x3FFF) & ~0x3FFFull;
+    uint64_t asize = (nsites * 96 + nfix * 128 + 0x3FFF) & ~0x3FFFull;
     if (!asize) asize = 0x4000;
     // After the module - and after code mods' modules, which sit right after main (runtime/codemods.h) - and clear of
     // the areas already placed this boot
