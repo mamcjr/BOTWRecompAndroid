@@ -159,7 +159,8 @@ static uint64_t pw_record_hash(const PwRecord *r) {
 
 static int pw_find_record(const PwRecord *r, uint64_t key) {
     unsigned b = (unsigned)((key ^ (key >> 32)) & (PW_IDX_BUCKETS - 1));
-    while (pw_rec_set[b].slot_plus_1) {
+    for (unsigned probes = 0; probes < PW_IDX_BUCKETS; probes++) {
+        if (!pw_rec_set[b].slot_plus_1) return -1;
         if (pw_rec_set[b].key == key) {
             unsigned idx = pw_rec_set[b].slot_plus_1 - 1;
             if (idx < pw_count && memcmp(&pw_records[idx], r, sizeof *r) == 0)
@@ -167,37 +168,44 @@ static int pw_find_record(const PwRecord *r, uint64_t key) {
         }
         b = (b + 1) & (PW_IDX_BUCKETS - 1);
     }
-    return -1;
+    return -1;  // Corrupt/full index: never let a lookup spin forever.
 }
 
 static void pw_index_append(const PwRecord *r) {
-    if (!prewarm_ensure_storage() || pw_count >= pw_alloc_cap) return;
-    unsigned idx = pw_count;
-    pw_records[idx] = *r;
-
+    if (!prewarm_ensure_storage() || pw_count >= pw_alloc_cap || pw_count >= PW_MAX_CAP) return;
     uint64_t key = pw_record_hash(r);
-    unsigned b = (unsigned)((key ^ (key >> 32)) & (PW_IDX_BUCKETS - 1));
-    while (pw_rec_set[b].slot_plus_1) b = (b + 1) & (PW_IDX_BUCKETS - 1);
-    pw_rec_set[b].key = key;
-    pw_rec_set[b].slot_plus_1 = (uint16_t)(idx + 1);
+    unsigned rb = (unsigned)((key ^ (key >> 32)) & (PW_IDX_BUCKETS - 1));
+    unsigned rp;
+    for (rp = 0; rp < PW_IDX_BUCKETS && pw_rec_set[rb].slot_plus_1; rp++)
+        rb = (rb + 1) & (PW_IDX_BUCKETS - 1);
+    if (rp == PW_IDX_BUCKETS) return;
 
     unsigned pb = (unsigned)((r->prog.vs_h ^ (r->prog.vs_h >> 32)) & (PW_IDX_BUCKETS - 1));
-    while (pw_prog_idx[pb].vs_h && pw_prog_idx[pb].vs_h != r->prog.vs_h)
+    unsigned pp;
+    for (pp = 0; pp < PW_IDX_BUCKETS && pw_prog_idx[pb].vs_h && pw_prog_idx[pb].vs_h != r->prog.vs_h; pp++)
         pb = (pb + 1) & (PW_IDX_BUCKETS - 1);
+    if (pp == PW_IDX_BUCKETS) return;
+
+    // Reserve both index positions before publishing any part of the record.
+    unsigned idx = pw_count;
+    pw_records[idx] = *r;
+    pw_rec_set[rb].key = key;
+    pw_rec_set[rb].slot_plus_1 = (uint16_t)(idx + 1);
     pw_prog_idx[pb].vs_h = r->prog.vs_h;
     pw_next_plus_1[idx] = pw_prog_idx[pb].head_plus_1;
     pw_prog_idx[pb].head_plus_1 = (uint16_t)(idx + 1);
     pw_count = idx + 1;
-    atomic_store_explicit(&pw_published, pw_count, memory_order_release);  // (after the record is complete)
+    atomic_store_explicit(&pw_published, pw_count, memory_order_release);  // (after the record and both indexes are complete)
 }
 
 static uint16_t pw_find_prog_head(uint64_t vs_h) {
     unsigned b = (unsigned)((vs_h ^ (vs_h >> 32)) & (PW_IDX_BUCKETS - 1));
-    while (pw_prog_idx[b].vs_h) {
+    for (unsigned probes = 0; probes < PW_IDX_BUCKETS; probes++) {
+        if (!pw_prog_idx[b].vs_h) return 0;
         if (pw_prog_idx[b].vs_h == vs_h) return pw_prog_idx[b].head_plus_1;
         b = (b + 1) & (PW_IDX_BUCKETS - 1);
     }
-    return 0;
+    return 0;  // Corrupt/full index: skip prewarming rather than spin.
 }
 
 static bool prewarm_valid_record(const PwRecord *r) {
