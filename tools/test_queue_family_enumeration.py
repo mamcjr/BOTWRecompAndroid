@@ -16,6 +16,8 @@ checks = {
     "count checked before publishing array": "if (written <= capacity)" in helper,
     "array freed on retry": "free(items);" in helper,
     "caller uses safe helper": "queue_family_properties(pd[i], &qp, &nq)" in source,
+    "present-mode result clamped": "if (n > sizeof m / sizeof *m) n = sizeof m / sizeof *m;" in source,
+    "surface-format result clamped": "if (nf > sizeof fmts / sizeof *fmts) nf = sizeof fmts / sizeof *fmts;" in source,
 }
 for name, ok in checks.items():
     if not ok:
