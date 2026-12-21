@@ -443,7 +443,15 @@ static pthread_once_t cmd_hist_once = PTHREAD_ONCE_INIT;
 static int cmd_hist_enabled_value;
 static void cmd_hist_init(void) {
     const char *e = getenv("LARECOMP_CMD_HIST");
-    cmd_hist_enabled_value = e && atoi(e) != 0;
+    if (!e || !*e) return;
+    errno = 0;
+    char *end = NULL;
+    long value = strtol(e, &end, 10);
+    while (end && (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) end++;
+    if (errno != ERANGE && end != e && end && !*end && (value == 0 || value == 1))
+        cmd_hist_enabled_value = (int)value;
+    else
+        LOG("[vk] invalid LARECOMP_CMD_HIST (expected 0 or 1); command history disabled\\n");
 }
 static bool cmd_hist_enabled(void) {
     pthread_once(&cmd_hist_once, cmd_hist_init);
