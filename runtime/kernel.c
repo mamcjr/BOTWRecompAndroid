@@ -794,18 +794,19 @@ static void thread_start(KThread *t) {
     int rc = pthread_attr_init(&attr);
     if (rc != 0)
         FATAL("[kernel] cannot initialize host thread attributes: %d\n", rc);
-    // Guest recursion runs on the host stack. Do not publish started until the
-    // stack configuration and pthread creation have both succeeded.
+    // Guest recursion runs on the host stack. Publish the intent before pthread_create:
+    // the new thread may run immediately, before pthread_create returns. Creation failure is
+    // fatal, so no live process can observe a permanently-started but uncreated thread.
     rc = pthread_attr_setstacksize(&attr, 256ull << 20);
     if (rc != 0) {
         pthread_attr_destroy(&attr);
         FATAL("[kernel] cannot set host thread stack size: %d\n", rc);
     }
+    __atomic_store_n(&t->started, true, __ATOMIC_RELEASE);
     rc = pthread_create(&t->host, &attr, thread_main, t);
     pthread_attr_destroy(&attr);
     if (rc != 0)
         FATAL("[kernel] cannot start guest host thread: %d\n", rc);
-    __atomic_store_n(&t->started, true, __ATOMIC_RELEASE);
 }
 
 KThread *kernel_create_main_thread(uint64_t entry, uint64_t stack_size, int prio) {
