@@ -37,6 +37,32 @@
 #ifdef __ANDROID__
 #include "bc_astc_policy.h"
 #endif
+// Environment options are immutable for a process lifetime. These accessors make lazy
+// first-use initialization safe when game and render threads reach the same hot path.
+static int env_present_cached(_Atomic int *cache, const char *name) {
+    int value = atomic_load_explicit(cache, memory_order_acquire);
+    if (value < 0) {
+        int selected = getenv(name) != NULL;
+        int expected = -1;
+        atomic_compare_exchange_strong_explicit(cache, &expected, selected,
+                                                memory_order_release, memory_order_acquire);
+        value = atomic_load_explicit(cache, memory_order_acquire);
+    }
+    return value;
+}
+static int env_bool_cached(_Atomic int *cache, const char *name, int default_value) {
+    int value = atomic_load_explicit(cache, memory_order_acquire);
+    if (value < 0) {
+        const char *e = getenv(name);
+        int selected = e ? atoi(e) != 0 : default_value;
+        int expected = -1;
+        atomic_compare_exchange_strong_explicit(cache, &expected, selected,
+                                                memory_order_release, memory_order_acquire);
+        value = atomic_load_explicit(cache, memory_order_acquire);
+    }
+    return value;
+}
+
 // Parse numeric environment overrides without accepting signs, trailing junk or overflow.
 static bool env_u64(const char *name, uint64_t *value, bool allow_zero) {
     if (!name || !value) return false;
@@ -590,7 +616,7 @@ void vk_pace_frame(void) {
         uint64_t v = 0;
         if ((v = vk_completed_seq())) wb_apply(v);
     }
-    if (pace_on < 0) { const char *e = getenv("LARECOMP_PACE"); pace_on = !e || atoi(e) != 0; }
+    (void)env_bool_cached(&pace_on, "LARECOMP_PACE", 1);
     static uint64_t last, last_wait;
     static uint8_t over[60];
     static int idx, nover, calm;
@@ -635,12 +661,12 @@ void vk_pace_frame(void) {
 #ifdef __ANDROID__
     // (ADPF: clocks for 60 fps even in the 30 fps mode - with that mode's 33 ms as the target, a 21 ms frame looked
     // comfortable, the clocks stayed low and so did the mode)
-    static int follow = -1;  // LARECOMP_ADPF_FOLLOW=1: the old target (the mode's own)
-    if (follow < 0) follow = getenv("LARECOMP_ADPF_FOLLOW") != NULL;
+    static _Atomic int follow = -1;  // LARECOMP_ADPF_FOLLOW=1: the old target (the mode's own)
+    (void)env_present_cached(&follow, "LARECOMP_ADPF_FOLLOW");
     {   // LARECOMP_ADPF_GPU=1 (a test): the GPU's time too (API 35+), so its governor would raise its clock for 60 fps
         // as well. Accepted on the Snapdragon 8 Elite (2026-10-16) but nothing measurable changed: off by default.
-        static int no_gpu = -1;
-        if (no_gpu < 0) no_gpu = getenv("LARECOMP_ADPF_GPU") == NULL;
+        static _Atomic int no_gpu = -1;
+        int gpu_hint_disabled = !env_present_cached(&no_gpu, "LARECOMP_ADPF_GPU");
         static uint64_t last_busy;
         uint64_t total = gpu_busy_total, gpu = total - last_busy;
         last_busy = total;
@@ -663,9 +689,14 @@ void vk_pace_frame(void) {
                           : (follow && pace_slow) || fixed30 ? 25000000ull
                           : fps_mode_now() == 5 ? 8333333ull : 16666667ull;  // (Frame rate 120: 120 fps's)
         static double budget30 = -1;  // (LARECOMP_ADPF30_MS=<ms>, a test: the 30 fps budget instead of 25 ms)
-        if (budget30 < 0) budget30 = getenv("LARECOMP_ADPF30_MS") ? atof(getenv("LARECOMP_ADPF30_MS")) : 0;
+        static _Atomic int budget30_ready;
+        if (!atomic_load_explicit(&budget30_ready, memory_order_acquire)) {
+            double selected = getenv("LARECOMP_ADPF30_MS") ? atof(getenv("LARECOMP_ADPF30_MS")) : 0;
+            budget30 = selected;
+            atomic_store_explicit(&budget30_ready, 1, memory_order_release);
+        }
         if (budget30 > 0 && budget == 25000000ull) budget = (uint64_t)(budget30 * 1e6);
-        plat_frame_work_gpu((uint64_t)(hint_busy * 1e6), no_gpu ? 0 : gpu, budget, (uint64_t)(game_busy * 1e6));
+        plat_frame_work_gpu((uint64_t)(hint_busy * 1e6), gpu_hint_disabled ? 0 : gpu, budget, (uint64_t)(game_busy * 1e6));
     }
 #endif
 #ifdef __ANDROID__
@@ -675,9 +706,9 @@ void vk_pace_frame(void) {
     // alone the game kept 60 in 96% of its frames, forced 32% were at 30). Only a 1-step frame over 16.2 ms is slow
     // motion; the average is per step. LARECOMP_PACE_PER_FRAME=1: as before.
     extern int g_present_interval;
-    static int per_frame = -1;
-    if (per_frame < 0) per_frame = getenv("LARECOMP_PACE_PER_FRAME") != NULL;
-    int steps = per_frame || g_present_interval < 1 ? 1 : g_present_interval;
+    static _Atomic int per_frame = -1;
+    int per_frame_enabled = env_present_cached(&per_frame, "LARECOMP_PACE_PER_FRAME");
+    int steps = per_frame_enabled || g_present_interval < 1 ? 1 : g_present_interval;
     double step_busy = busy / steps;
     avg = avg ? avg + (step_busy - avg) * 0.05 : step_busy;
 #else
@@ -691,9 +722,9 @@ void vk_pace_frame(void) {
         g_work_ms = g_work_ms > 0 ? g_work_ms + (work - g_work_ms) * 0.1 : work;
     }
 #endif
-    static int log = -1;  // LARECOMP_LOG_PACE=1: each frame's period, vsync wait and busy time
-    if (log < 0) log = getenv("LARECOMP_LOG_PACE") != NULL;
-    if (log) {  // (with LARECOMP_VK_PROF also the frame's command translation and, of it, texture checks / uploads)
+    static _Atomic int log = -1;  // LARECOMP_LOG_PACE=1: each frame's period, vsync wait and busy time
+    int log_enabled = env_present_cached(&log, "LARECOMP_LOG_PACE");
+    if (log_enabled) {  // (with LARECOMP_VK_PROF also the frame's command translation and, of it, texture checks / uploads)
         static uint64_t le, lu;
 #ifdef __ANDROID__
         extern int g_present_interval;
@@ -713,9 +744,8 @@ void vk_pace_frame(void) {
     int o = steps == 1 && (busy > 16.2 || p > 20000000ull);
     // Low-volume diagnostics: distinguish real work from a late presentation without per-frame logcat traffic.
     // Deliberately independent of ADPF and of the decision below.
-    static int trace = -1;
-    if (trace < 0) { const char *e = getenv("LARECOMP_PACE_TRACE"); trace = e && atoi(e) != 0; }
-    if (trace) {
+    static _Atomic int trace = -1;
+    if (env_bool_cached(&trace, "LARECOMP_PACE_TRACE", 0)) {
         static uint64_t since;
         static int n, one, late_only, work_over, slow_n;
         static double game_sum, render_sum, period_sum, blocked_sum, busy_max;
@@ -2155,9 +2185,8 @@ static void wait_built_job(_Atomic int *state, _Atomic int *urgent_flag, void *s
 #endif
 }
 static bool rt_is_persistent(NvnTexture *t) {
-    static int on = -1;
-    if (on < 0) on = !getenv("LARECOMP_WAIT_PERSISTENT") || atoi(getenv("LARECOMP_WAIT_PERSISTENT"));
-    return on && t && (t->levels > 1 || (t->target != 1 && t->target != 5 && t->target != 7));  // (not 2D / 2D MS / rect)
+    static _Atomic int on = -1;
+    return env_bool_cached(&on, "LARECOMP_WAIT_PERSISTENT", 1) && t && (t->levels > 1 || (t->target != 1 && t->target != 5 && t->target != 7));  // (not 2D / 2D MS / rect)
 }
 // So is a target drawn into now and then - not in the frame before: the pause menu's background, the world captured
 // and blurred once as the menu opens (1280x720 -> 640x360 blur -> colour LUT -> 320x180), its shaders used for the
@@ -2167,10 +2196,9 @@ static bool rt_is_persistent(NvnTexture *t) {
 // a loading screen too, and all of their draws waiting there added ~0.4 s of shaders the first time - the menu's chain,
 // the LUT and post-processing have no depth. LARECOMP_WAIT_ONE_OFF=0: skip there too (as before).
 static bool rt_one_off(NvnTexture *t, uint64_t frame) {
-    static int on = -1;
-    if (on < 0) on = !getenv("LARECOMP_WAIT_ONE_OFF") || atoi(getenv("LARECOMP_WAIT_ONE_OFF"));
+    static _Atomic int on = -1;
     TexBackend *b = t ? (TexBackend *)t->backend : NULL;
-    if (!on || !t) return false;
+    if (!env_bool_cached(&on, "LARECOMP_WAIT_ONE_OFF", 1) || !t) return false;
     if (!b) return true;  // (never drawn into yet)
     if (b->rt_frame != frame + 1) {  // its first draw this frame: was it drawn into the frame before?
         b->rt_oneoff = b->rt_frame != frame;
@@ -2183,9 +2211,8 @@ static bool rt_one_off(NvnTexture *t, uint64_t frame) {
 // flashes on new ground (2026-10-25; the first use of each such shader waits once, then the caches have it).
 // LARECOMP_WAIT_NO_DEPTH=0: only the one-off ones, as before.
 static bool wait_no_depth(void) {
-    static int on = -1;
-    if (on < 0) on = !getenv("LARECOMP_WAIT_NO_DEPTH") || atoi(getenv("LARECOMP_WAIT_NO_DEPTH"));
-    return on;
+    static _Atomic int on = -1;
+    return env_bool_cached(&on, "LARECOMP_WAIT_NO_DEPTH", 1) != 0;
 }
 
 // ================================================================== state
