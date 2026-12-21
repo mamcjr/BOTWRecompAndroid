@@ -80,6 +80,7 @@ static bool pw_read, pw_dirty, pw_saw_title, pw_loading, pw_prev_menu;
 static bool pw_logged_loaded;
 static unsigned pw_logged_loads;
 static uint64_t pw_frame = UINT64_MAX, pw_reset_frame, pw_load_start_ns, pw_first_dirty_ns;
+static size_t pw_prog_scan;  // (spread the opportunistic cache scan over frames)
 static unsigned pw_queued_load, pw_queued_boot, pw_seen_boot, pw_ready_boot;
 
 static uint64_t prewarm_scene_frame(void) {
@@ -521,7 +522,12 @@ static void prewarm_tick(void) {
         return;
     }
 
-    for (size_t j = 0; j < prog_cache.capacity; j++) {
+    // Bound render-thread bookkeeping: a full cache walk can itself hitch on large program caches.
+    // The rotating cursor eventually visits every slot without monopolizing one frame.
+    const size_t scan_cap = prog_cache.capacity < 64 ? prog_cache.capacity : 64;
+    for (size_t scanned = 0; scanned < scan_cap; scanned++) {
+        size_t j = (pw_prog_scan + scanned) % prog_cache.capacity;
+        pw_prog_scan = (j + 1) % prog_cache.capacity;
         Prog *pr = prog_cache.entries[j].object;
         if (!pr || atomic_load(&pr->state) != 1 || !pr->pw_id.vs_h || !pr->layout) continue;
         for (uint16_t cur = pw_find_prog_head(pr->pw_id.vs_h); cur; cur = pw_next_plus_1[cur - 1]) {
