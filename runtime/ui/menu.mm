@@ -69,6 +69,27 @@ int g_screen_h_px = 0;
 
 static void push(const QEvent &e) {
     pthread_mutex_lock(&q_lock);
+    // Keep only the newest adjacent pointer/axis sample. Never cross a button,
+    // key, text or other event: their ordering is part of the input semantics.
+    if (!q_events.empty()) {
+        QEvent &last = q_events.back();
+        if (e.kind == QEvent::MOUSE_POS && last.kind == QEvent::MOUSE_POS && last.touch == e.touch) {
+            last = e;
+            pthread_mutex_unlock(&q_lock);
+            return;
+        }
+        if (e.kind == QEvent::ANALOG && last.kind == QEvent::ANALOG && last.key == e.key) {
+            last = e;
+            pthread_mutex_unlock(&q_lock);
+            return;
+        }
+        if (e.kind == QEvent::WHEEL && last.kind == QEvent::WHEEL) {
+            last.x += e.x;
+            last.y += e.y;
+            pthread_mutex_unlock(&q_lock);
+            return;
+        }
+    }
     q_events.push_back(e);
     pthread_mutex_unlock(&q_lock);
 }
