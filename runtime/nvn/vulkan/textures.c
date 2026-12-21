@@ -457,7 +457,7 @@ static int cached_env_flag(int *cache, const char *name, int default_value, bool
     int value = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
     if (value < 0) {
         const char *e = getenv(name);
-        int selected = presence_only ? (e != NULL) : (env_int_value(e, default_value) != 0);
+        int selected = presence_only ? (e != NULL) : (e ? env_int_value(e, 0) != 0 : default_value);
         int expected = -1;
         __atomic_compare_exchange_n(cache, &expected, selected, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
         value = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
