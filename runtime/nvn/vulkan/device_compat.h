@@ -66,8 +66,15 @@ static inline const char *vk_missing_backend_feature(const VkPhysicalDeviceVulka
 static inline int vk_backend_adreno_number(const char *name) {
     const char *a = name ? strstr(name, "Adreno") : NULL;
     if (!a) return 0;
-    while (*a && (*a < '0' || *a > '9')) a++;
-    if (!*a) return 0;
+    a += sizeof("Adreno") - 1;
+    while (*a == ' ' || (*a >= '\\t' && *a <= '\\r')) a++;
+    if (!strncmp(a, "(TM)", 4)) {
+        a += 4;
+        while (*a == ' ' || (*a >= '\\t' && *a <= '\\r')) a++;
+    }
+    // Only accept a model number immediately after the brand/optional trademark.
+    // Scanning arbitrary later digits can misread driver versions as GPU model IDs.
+    if (*a < '0' || *a > '9') return 0;
     // Device/driver strings are external input. Parse with saturation rather than atoi(),
     // whose out-of-range conversion is not defined by the C standard.
     int number = 0;
