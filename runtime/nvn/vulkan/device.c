@@ -1279,41 +1279,68 @@ static void create_device(void) {
 
 void vk_pipeline_cache_save(void) {
     if (!g_vk.pcache) return;
-    size_t sz = 0;
-    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS || !sz) return;
+    size_t capacity = 0;
+    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &capacity, NULL) != VK_SUCCESS || !capacity) return;
     // The loader rejects larger files too. Avoid a large temporary allocation under memory pressure.
-    if (sz > VK_BACKEND_PIPELINE_CACHE_MAX) {
+    if (capacity > VK_BACKEND_PIPELINE_CACHE_MAX) {
         static bool told;
-        if (!told) { told = true; LOG("[vk-cache] save skipped: %zu bytes exceeds the cache file limit\n", sz); }
+        if (!told) { told = true; LOG("[vk-cache] save skipped: %zu bytes exceeds the cache file limit\n", capacity); }
         return;
     }
-    void *data = malloc(sz);
-    if (!data) {
-        LOG("[vk-cache] save skipped: cannot allocate %zu bytes\n", sz);
-        return;
-    }
-    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data) == VK_SUCCESS) {
-        mkdir("cache", 0755);
-        char tmp[128];
-        snprintf(tmp, sizeof tmp, "%s.tmp", PCACHE_FILE);
-        FILE *f = fopen(tmp, "wb");
-        if (f) {
-            bool ok = fwrite(data, 1, sz, f) == sz;
-            if (fflush(f) != 0) ok = false;
-            if (fclose(f) != 0) ok = false;
-            // Rename within the same directory replaces the old snapshot atomically on POSIX.
-            // Never unlink the last known-good cache before the new file is safely written.
-            if (ok && rename(tmp, PCACHE_FILE) == 0) {
-#ifdef __ANDROID__
-                remove("cache/vk_pipelines.bin");  // (the old single file: this driver's own is written now)
-#endif
-            } else {
-                remove(tmp);
-                LOG("[vk-cache] save skipped: could not commit cache snapshot\n");
-            }
+
+    void *data = NULL;
+    size_t sz = 0;
+    VkResult cache_result = VK_INCOMPLETE;
+    // The cache can grow between the size query and data retrieval (another render thread may
+    // create pipelines). Retry a bounded number of times, resizing only to the driver's reported
+    // requirement and never beyond the same limit enforced by the loader.
+    for (unsigned attempt = 0; attempt < 3; attempt++) {
+        void *next = realloc(data, capacity);
+        if (!next) {
+            free(data);
+            LOG("[vk-cache] save skipped: cannot allocate %zu bytes\n", capacity);
+            return;
         }
+        data = next;
+        sz = capacity;
+        cache_result = vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data);
+        if (cache_result == VK_SUCCESS && sz <= capacity) break;
+        if (cache_result != VK_INCOMPLETE || sz <= capacity || sz > VK_BACKEND_PIPELINE_CACHE_MAX) {
+            cache_result = VK_ERROR_UNKNOWN;
+            break;
+        }
+        capacity = sz;
     }
+    if (cache_result != VK_SUCCESS || !sz || sz > capacity) {
+        free(data);
+        LOG("[vk-cache] save skipped: pipeline cache changed during snapshot\n");
+        return;
+    }
+
+    mkdir("cache", 0755);
+    char tmp[128];
+    snprintf(tmp, sizeof tmp, "%s.tmp", PCACHE_FILE);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) {
+        free(data);
+        LOG("[vk-cache] save skipped: cannot open temporary cache file\n");
+        return;
+    }
+    bool ok = fwrite(data, 1, sz, f) == sz;
+    if (fflush(f) != 0) ok = false;
+    if (fclose(f) != 0) ok = false;
     free(data);
+
+    // Rename within the same directory replaces the old snapshot atomically on POSIX.
+    // Never unlink the last known-good cache before the new file is safely written.
+    if (ok && rename(tmp, PCACHE_FILE) == 0) {
+#ifdef __ANDROID__
+        remove("cache/vk_pipelines.bin");  // (the old single file: this driver's own is written now)
+#endif
+    } else {
+        remove(tmp);
+        LOG("[vk-cache] save skipped: could not commit cache snapshot\n");
+    }
 }
 
 // ================================================================== swapchain
