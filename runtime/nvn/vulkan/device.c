@@ -1560,8 +1560,23 @@ static bool swap_b_now(void) {
 }
 static int swap_lines(int screen_h) {
     static int env = -1;
-    if (env < 0) { const char *e = getenv("LARECOMP_SWAP_H"); env = e ? atoi(e) : 0; }
-    if (env > 0) return env;
+    int selected = __atomic_load_n(&env, __ATOMIC_ACQUIRE);
+    if (selected < 0) {
+        const char *e = getenv("LARECOMP_SWAP_H");
+        selected = 0;
+        if (e && *e) {
+            errno = 0;
+            char *end = NULL;
+            long parsed = strtol(e, &end, 10);
+            while (end && *end && isspace((unsigned char)*end)) end++;
+            if (errno != ERANGE && end != e && end && !*end && parsed > 0 && parsed <= 32768)
+                selected = (int)parsed;
+        }
+        int expected = -1;
+        __atomic_compare_exchange_n(&env, &expected, selected, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        selected = __atomic_load_n(&env, __ATOMIC_ACQUIRE);
+    }
+    if (selected > 0) return selected;
     if (!g_settings.out_display) return 0;
     extern bool vk_low_ram(void);
     int lines = g_settings.out_lines == OUT_AUTO ? (vk_low_ram() ? 720 : 1080) : g_settings.out_lines;
