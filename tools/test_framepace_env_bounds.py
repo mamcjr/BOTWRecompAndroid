@@ -29,6 +29,12 @@ checks = {
     "physics tick remains gated by frame pacing and high-FPS fixes":
         "fixes_on() && framepace_on() &&" in source and
         'env_int_cached(&g_phys_tick, "LARECOMP_PHYS_TICK", 1)' in source,
+    "shared frame ratio is an atomic float":
+        "static _Atomic float g_frame_ratio = 1.0f;" in source,
+    "frame ratio reads use standard atomic loads":
+        "atomic_load_explicit(&g_frame_ratio, memory_order_relaxed)" in source,
+    "frame ratio writes use standard atomic stores":
+        source.count("atomic_store_explicit(&g_frame_ratio") == 2,
 }
 
 failed = [name for name, ok in checks.items() if not ok]
