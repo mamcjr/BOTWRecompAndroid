@@ -12,6 +12,7 @@ checks = {
     "last slot is thread-local": "static __thread uint32_t last_slot = ~0u;" in body,
     "cached slot is range-checked before indexing": "if (last_slot < VC_TAB)" in body,
     "cached entry must still own a live buffer": "if (last->buf && last->lo == lo && last->hi == hi)" in body,
+    "matching last-slot lookup precedes hash calculation and probing": body.index("if (last->buf && last->lo == lo && last->hi == hi)") < body.index("uint64_t h = (lo * 0x9E3779B97F4A7C15ull)") < body.index("for (int probe = 0; probe < 16"),
     "cache miss retains the original bounded 16-slot probe": "for (int probe = 0; probe < 16; probe++, slot = (slot + 1) & (VC_TAB - 1))" in body,
     "newly found or allocated entry refreshes the thread-local slot": "last_slot = (uint32_t)(e - vc_tab);" in body,
     "GPU-written page epoch validation remains active": "if (e->epoch != vc_epoch)" in body and "if (e->gpu) { prof_vc_bypass++; return false; }" in body,
