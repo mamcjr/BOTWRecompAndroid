@@ -29,6 +29,10 @@
 #include "../renderer.h"
 
 static size_t g_pcache_loaded_bytes;  // (the pipeline cache file read at start: the autosave's first size to grow from)
+#ifdef __ANDROID__
+// Serialize autosave-thread snapshots with lifecycle/background saves that share the same .tmp path.
+static pthread_mutex_t g_pcache_save_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
 
 VkG g_vk;
 #ifdef __ANDROID__
@@ -1277,7 +1281,7 @@ static void create_device(void) {
     free(data);
 }
 
-void vk_pipeline_cache_save(void) {
+static void vk_pipeline_cache_save_impl(void) {
     if (!g_vk.pcache) return;
     size_t capacity = 0;
     if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &capacity, NULL) != VK_SUCCESS || !capacity) return;
@@ -1352,6 +1356,16 @@ void vk_pipeline_cache_save(void) {
         remove(tmp);
         LOG("[vk-cache] save skipped: could not commit cache snapshot\n");
     }
+}
+
+void vk_pipeline_cache_save(void) {
+#ifdef __ANDROID__
+    pthread_mutex_lock(&g_pcache_save_lock);
+#endif
+    vk_pipeline_cache_save_impl();
+#ifdef __ANDROID__
+    pthread_mutex_unlock(&g_pcache_save_lock);
+#endif
 }
 
 // ================================================================== swapchain
