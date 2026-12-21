@@ -1728,7 +1728,7 @@ void kernel_stop_threads(void (*idle)(void)) {
         if (now - logged > 3000000000ull) {  // (a thread that never reaches a safe point: who and where)
             logged = now;
             LOG("[reboot] still waiting for %d guest threads after %llums:\n", live, (unsigned long long)((now - t0) / 1000000));
-            for (KThread *t = g_threads; t; t = t->anext)
+            for (KThread *t = thread_list_head(); t; t = t->anext)
                 if (thread_started(t) && !t->finished)
                     LOG("[reboot]   thread %llu (entry %llx) pc %llx lr %llx wait %d sync %d\n", (unsigned long long)t->id,
                         (unsigned long long)t->entry, (unsigned long long)t->cpu.pc, (unsigned long long)t->cpu.x[30],
@@ -1738,7 +1738,7 @@ void kernel_stop_threads(void (*idle)(void)) {
         usleep(2000);
     }
     int n = 0;
-    for (KThread *t = g_threads; t; t = t->anext)
+    for (KThread *t = thread_list_head(); t; t = t->anext)
         if (thread_started(t)) { pthread_join(t->host, NULL); n++; }
     LOG("[reboot] %d guest threads stopped in %llums\n", n, (unsigned long long)((plat_now_ns() - t0) / 1000000));
 }
