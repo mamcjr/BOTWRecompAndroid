@@ -6794,9 +6794,9 @@ static void copy_buffer_(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, uint32_
     for (uint32_t i = 0; i < n; i++)
         if (!regions[i].size) {
             if ((size_t)n > SIZE_MAX / sizeof(VkBufferCopy))
-                FATAL("Vulkan buffer-copy region count overflow (%u).\\n", n);
+                FATAL("Vulkan buffer-copy region count overflow (%u).\n", n);
             VkBufferCopy *kept = malloc((size_t)n * sizeof(*kept));
-            if (!kept) FATAL("Out of memory filtering empty Vulkan buffer-copy regions (%u).\\n", n);
+            if (!kept) FATAL("Out of memory filtering empty Vulkan buffer-copy regions (%u).\n", n);
             uint32_t k = vk_copies_nonempty(regions, n, kept);
             static int told;
             if (told++ < 8) LOG("[vk] %u of %u buffer copy regions empty (exec.c:%d)\n", n - k, n, line);
