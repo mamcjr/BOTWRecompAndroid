@@ -39,6 +39,12 @@ checks = {
     "page-watch options are lazily cached":
         'cached_env_flag(&watch, "LARECOMP_VK_TEX_WATCH"' in watch and
         'cached_env_flag(&watch_full, "LARECOMP_TEX_WATCH_FULL"' in watch,
+    "linear texture sampling policy is lazily cached":
+        'cached_env_flag(&lin_every, "LARECOMP_LIN_STAGGER"' in source and
+        'getenv("LARECOMP_LIN_STAGGER")' not in source,
+    "full texture hashing policy is lazily cached":
+        'cached_env_flag(&always_full, "LARECOMP_TEX_FULLHASH"' in source and
+        'getenv("LARECOMP_TEX_FULLHASH")' not in source,
     "BC policy is initialized only once":
         "if (value < 0)" in bc and 'getenv("LARECOMP_NO_BC")' in bc and
         "__atomic_compare_exchange_n(&off" in bc,
