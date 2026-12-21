@@ -172,7 +172,7 @@ static uint64_t stub_tls(uint32_t *s, uint64_t at, uint64_t site, int n, int off
     s[5] = enc_ldr_lit(c, at + 20, at + 84);
     s[6] = 0x8B000000u | (b << 16) | (4 << 10) | (c << 5) | b;
     s[7] = 0xD2800000u | (64u << 5) | d;                       // movz xd, #64
-    s[8] = enc_ldr(c, b, 0);
+    s[8] = 0xC8DFFC00u | (b << 5) | c;                       // ldar xc, [xb] (acquire the published key)
     s[9] = 0xCA000000u | (a << 16) | (c << 5) | c;
     s[10] = 0xB4000000u | (5 << 5) | c;                        // cbz xc, match
     s[11] = 0x91004000u | (b << 5) | b;
