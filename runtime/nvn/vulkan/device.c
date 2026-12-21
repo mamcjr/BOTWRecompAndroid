@@ -485,6 +485,30 @@ static bool physical_devices(VkPhysicalDevice **out, uint32_t *count) {
     return false;
 }
 
+// Queue-family counts are queried separately from their properties. Retry if the count grows
+// between calls; never iterate a driver-reported count beyond the allocated array.
+static bool queue_family_properties(VkPhysicalDevice pd, VkQueueFamilyProperties **out, uint32_t *count) {
+    if (!out || !count) return false;
+    *out = NULL;
+    *count = 0;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        uint32_t capacity = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(pd, &capacity, NULL);
+        if (!capacity) return true;
+        VkQueueFamilyProperties *items = calloc(capacity, sizeof *items);
+        if (!items) return false;
+        uint32_t written = capacity;
+        vkGetPhysicalDeviceQueueFamilyProperties(pd, &written, items);
+        if (written <= capacity) {
+            *out = items;
+            *count = written;
+            return true;
+        }
+        free(items);
+    }
+    return false;
+}
+
 static void pick_device(void) {
     uint32_t n = 0;
     VkPhysicalDevice *pd = NULL;
@@ -510,10 +534,9 @@ static void pick_device(void) {
         }
         have_api = true;
         uint32_t nq = 0, present_queue = UINT32_MAX;
-        vkGetPhysicalDeviceQueueFamilyProperties(pd[i], &nq, NULL);
-        VkQueueFamilyProperties *qp = calloc(nq, sizeof *qp);
-        if (nq && !qp) FATAL("could not allocate Vulkan queue information\n");
-        vkGetPhysicalDeviceQueueFamilyProperties(pd[i], &nq, qp);
+        VkQueueFamilyProperties *qp = NULL;
+        if (!queue_family_properties(pd[i], &qp, &nq))
+            FATAL("could not query Vulkan queue information safely\\n");
         for (uint32_t q = 0; q < nq; q++) {
             VkBool32 present = VK_FALSE;
             VkResult result = vkGetPhysicalDeviceSurfaceSupportKHR(pd[i], q, g_vk.surface, &present);
