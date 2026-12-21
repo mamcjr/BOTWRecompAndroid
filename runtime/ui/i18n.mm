@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unordered_map>
+#include <utility>
 
 #ifdef __ANDROID__
 #include <SDL3/SDL.h>
@@ -89,9 +90,14 @@ static std::string arabic_shape_bidi(const char *text) {
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
     if (!env) return text;
     jclass shaping = env->FindClass("android/icu/text/ArabicShaping");
-    jclass bidi = env->FindClass("android/icu/text/Bidi");
-    if (!shaping || !bidi || env->ExceptionCheck()) {
+    if (!shaping || env->ExceptionCheck()) {
         if (env->ExceptionCheck()) env->ExceptionClear();
+        return text;
+    }
+    jclass bidi = env->FindClass("android/icu/text/Bidi");
+    if (!bidi || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(shaping);
         return text;
     }
     jmethodID ctor = env->GetMethodID(shaping, "<init>", "(I)V");
