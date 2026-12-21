@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""Static regression checks for bounded Vulkan queue-family enumeration."""
+from pathlib import Path
+
+source = (Path(__file__).resolve().parents[1] / "runtime/nvn/vulkan/device.c").read_text()
+start = source.index("static bool queue_family_properties(")
+end = source.index("static void pick_device(void)", start)
+helper = source[start:end]
+
+checks = {
+    "bounded retries": "attempt < 3" in helper,
+    "null output validation": "!out || !count" in helper,
+    "outputs initialized": "*out = NULL;" in helper and "*count = 0;" in helper,
+    "allocation checked": "if (!items) return false;" in helper,
+    "capacity passed to second query": "uint32_t written = capacity;" in helper,
+    "count checked before publishing array": "if (written <= capacity)" in helper,
+    "array freed on retry": "free(items);" in helper,
+    "caller uses safe helper": "queue_family_properties(pd[i], &qp, &nq)" in source,
+}
+for name, ok in checks.items():
+    if not ok:
+        raise SystemExit(f"FAIL: {name}")
+print(f"{len(checks)} queue-family enumeration source checks passed")
