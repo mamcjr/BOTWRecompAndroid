@@ -11,6 +11,11 @@ reset_end = source.index("uint64_t vk_completed_seq(", reset_start)
 reset = source[reset_start:reset_end]
 
 checks = {
+    "sequence thread override uses checked cached boolean parser": 'env_bool_cached(&seq_thread_env, "LARECOMP_SEQ_THREAD", automatic)' in init,
+    "sequence fence override uses checked cached boolean parser": 'env_bool_cached(&seq_fences_env, "LARECOMP_SEQ_FENCES", 1)' in init,
+    "sequence option caches are atomic": "static _Atomic int seq_thread_env = -1;" in source and
+        "static _Atomic int seq_fences_env = -1;" in source,
+    "legacy atoi parsing removed from sequence initialization": "atoi(e)" not in init and "atoi(f)" not in init,
     "fence creation count tracked": "int made = 0;" in init and "made < SEQ_FENCES" in init,
     "partial fence creation disables fence mode": "seq_fences_on = false;" in init and
         "vkCreateFence(g_vk.dev, &fi, NULL, &seq_fence[made])" in init,
