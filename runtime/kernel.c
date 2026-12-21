@@ -1229,6 +1229,54 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc);
 static _Atomic uint64_t svc_wait_ns[32][0x80], svc_calls[32][0x80];
 static int prof_svc = -1;
 
+/* Optional SVC profiler filters are shared by all guest threads. Resolve them once. */
+static pthread_once_t prof_svc_config_once = PTHREAD_ONCE_INIT;
+static long prof_svc_watch_tid = -1, prof_svc_watch_tid2 = -1;
+static uint64_t prof_svc_start_ns, prof_svc_from_ns, prof_svc_watch_key;
+static void prof_svc_config_init(void) {
+    prof_svc_start_ns = plat_now_ns();
+    const char *e = ENV("LARECOMP_PROF_SVC_TID");
+    if (e && *e) {
+        errno = 0;
+        char *end = NULL;
+        long first = strtol(e, &end, 10);
+        if (errno != ERANGE && end != e) {
+            prof_svc_watch_tid = first;
+            if (*end == '+') {
+                char *second_end = NULL;
+                errno = 0;
+                long second = strtol(end + 1, &second_end, 10);
+                while (second_end && *second_end && isspace((unsigned char)*second_end)) second_end++;
+                if (errno != ERANGE && second_end != end + 1 && second_end && !*second_end)
+                    prof_svc_watch_tid2 = second;
+            } else {
+                while (*end && isspace((unsigned char)*end)) end++;
+                if (*end) prof_svc_watch_tid = -1;
+            }
+        }
+    }
+    e = ENV("LARECOMP_PROF_SVC_FROM");
+    if (e && *e) {
+        errno = 0;
+        char *end = NULL;
+        unsigned long long seconds = strtoull(e, &end, 10);
+        while (end && *end && isspace((unsigned char)*end)) end++;
+        if (errno != ERANGE && end != e && end && !*end && seconds <= UINT64_MAX / 1000000000ull)
+            prof_svc_from_ns = (uint64_t)seconds * 1000000000ull;
+    }
+    e = ENV("LARECOMP_PROF_SVC_KEY");
+    if (e && *e) {
+        errno = 0;
+        char *end = NULL;
+        unsigned long long key = strtoull(e, &end, 16);
+        while (end && *end && isspace((unsigned char)*end)) end++;
+        if (errno != ERANGE && end != e && end && !*end)
+            prof_svc_watch_key = key;
+    }
+    if (prof_svc_from_ns > UINT64_MAX - prof_svc_start_ns)
+        prof_svc_from_ns = UINT64_MAX - prof_svc_start_ns;
+}
+
 static void svc_entry(Cpu *c, uint32_t imm, uint64_t pc);
 
 /* GetInfo memory/core overrides are read by guest threads concurrently. Parse once and
@@ -1369,19 +1417,11 @@ static void svc_entry(Cpu *c, uint32_t imm, uint64_t pc) {
         svc_impl(c, imm, pc);
         uint64_t dt = plat_now_ns() - t0;
         static _Atomic int nslow;
-        static long watch_tid = -2, watch_tid2 = -1;  // LARECOMP_PROF_SVC_TID=<id>[+<id>]: those threads' every SVC
-        if (watch_tid == -2) {
-            const char *e = ENV("LARECOMP_PROF_SVC_TID");
-            watch_tid = e ? strtol(e, (char **)&e, 10) : -1;
-            if (e && *e == '+') watch_tid2 = atol(e + 1);
-        }
-        static uint64_t from = ~0ull;  // LARECOMP_PROF_SVC_FROM=<s>: the watched threads from that many seconds in
-        if (from == ~0ull) from = t0 + (ENV("LARECOMP_PROF_SVC_FROM") ? (uint64_t)atol(ENV("LARECOMP_PROF_SVC_FROM")) * 1000000000ull : 0);
-        bool watched = t_cur && ((long)t_cur->id == watch_tid || (long)t_cur->id == watch_tid2) && t0 >= from;
-        static uint64_t watch_key = ~0ull;  // LARECOMP_PROF_SVC_KEY=<hex>: who signals that condition variable key
-        if (watch_key == ~0ull) watch_key = ENV("LARECOMP_PROF_SVC_KEY") ? strtoull(ENV("LARECOMP_PROF_SVC_KEY"), NULL, 16) : 0;
-        bool sig = watch_key && imm == 0x1d && a0 == watch_key;
-        if ((watched || sig || (watch_tid < 0 && !watch_key && dt > 10000000 && imm != 0x0b && imm != 0x1c)) && nslow < 20000) {
+        pthread_once(&prof_svc_config_once, prof_svc_config_init);
+        bool watched = t_cur && ((long)t_cur->id == prof_svc_watch_tid || (long)t_cur->id == prof_svc_watch_tid2) &&
+                       t0 >= prof_svc_start_ns + prof_svc_from_ns;
+        bool sig = prof_svc_watch_key && imm == 0x1d && a0 == prof_svc_watch_key;
+        if ((watched || sig || (prof_svc_watch_tid < 0 && !prof_svc_watch_key && dt > 10000000 && imm != 0x0b && imm != 0x1c)) && nslow < 20000) {
             nslow++;
             uint64_t st[4] = {0}, fp = c->x[29];  // (callers: the frame pointer chain, 4 deep)
             for (int k = 0; k < 4 && fp >= GUEST_LO && fp < GUEST_HI && !(fp & 7); k++) {
