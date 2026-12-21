@@ -1182,37 +1182,39 @@ static void uclamp_min_thread(void) {
         LOG("[android] uclamp.min %d for the game's threads: %s\n", want, r ? strerror(errno) : "ok");
 }
 
-// The render thread (vulkan/async.c, ours: no part of the game's job system that LARECOMP_PIN broke) on the fastest
-// cores. Left to the scheduler on a Galaxy Tab A9+ (Snapdragon 695: 2 x A78, 6 x A55) it sat on a little core,
-// 90 ms a frame translating the world, while the game's thread had a big one (2026-11-08). Default: on low RAM
-// (vulkan/exec.c vk_low_ram - the weak phones); LARECOMP_RENDER_BIG=1 / 0.
+// The Vulkan render thread does not run the game's job system, so it can use the fastest CPU cluster without
+// pinning or serializing the guest workers. On heterogeneous phones the scheduler may otherwise leave command
+// translation on a LITTLE core while the game thread runs on a big core (90 ms world translation on a Snapdragon
+// 695 was observed). Default on: use the fastest cores allowed to this app; LARECOMP_RENDER_BIG=0 opts out.
+// Intersect with the app's cpuset: including an unavailable CPU in sched_setaffinity would reject the whole mask.
 void plat_render_thread_pin(void) {
     const char *e = getenv("LARECOMP_RENDER_BIG");
-    extern bool vk_low_ram(void);
-    if (e ? !atoi(e) : !vk_low_ram()) return;
-    long best = 0, mhz[64] = {0};
+    if (e && !atoi(e)) return;
+    cpu_set_t allowed, set;
+    if (sched_getaffinity(0, sizeof allowed, &allowed)) return;
+    long best = 0, mhz[CPU_SETSIZE] = {0};
     int n = 0;
-    for (int c = 0; c < 64; c++) {
+    for (int c = 0; c < CPU_SETSIZE; c++) {
+        if (!CPU_ISSET(c, &allowed)) continue;
         char path[96];
         snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
         FILE *f = fopen(path, "re");
         if (!f) continue;
-        if (fscanf(f, "%ld", &mhz[c]) != 1) mhz[c] = 0;
+        if (fscanf(f, "%ld", &mhz[c]) != 1 || mhz[c] < 0) mhz[c] = 0;
         fclose(f);
         if (mhz[c] > best) best = mhz[c];
-        n = c + 1;
+        n++;
     }
-    cpu_set_t set;
     CPU_ZERO(&set);
     int k = 0;
-    for (int c = 0; c < n; c++)
-        if (mhz[c] == best) {
+    for (int c = 0; c < CPU_SETSIZE; c++)
+        if (CPU_ISSET(c, &allowed) && mhz[c] == best && best > 0) {
             CPU_SET(c, &set);
             k++;
         }
     if (!best || k == 0 || k == n) return;
     int r = sched_setaffinity(0, sizeof set, &set);
-    LOG("[android] render thread on the %d fastest cores (%ld MHz): %s\n", k, best / 1000, r ? strerror(errno) : "ok");
+    LOG("[android] render thread on the %d fastest allowed cores (%ld MHz): %s\\n", k, best / 1000, r ? strerror(errno) : "ok");
 }
 
 void plat_thread_unpin(void) {
