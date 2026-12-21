@@ -8540,7 +8540,7 @@ static int vc_pend_cmp(const void *a, const void *b) {
 // ~64 pages: ranges closer than that share one) - and their copies into the cache, ahead of the draws.
 void vc_flush(void) {
     if (!vc_npend) return;
-    qsort(vc_pend, (size_t)vc_npend, sizeof vc_pend[0], vc_pend_cmp);
+    if (vc_npend > 1) qsort(vc_pend, (size_t)vc_npend, sizeof vc_pend[0], vc_pend_cmp);
     uint32_t g = ++vc_gen;
     static uint64_t pages[4096];
     uint64_t t0 = SDL_GetTicksNS();
