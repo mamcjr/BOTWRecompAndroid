@@ -3460,7 +3460,14 @@ static VkPipeline clear_pipeline(int index, int kind, uint32_t mask, bool depth,
         pi.pNext = rinfo.pNext, pi.renderPass = crp;
     }
     VkPipeline p = VK_NULL_HANDLE;
-    if (vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p) != VK_SUCCESS) LOG("[vk] clear pipeline failed\n");
+#ifdef __ANDROID__
+    vk_pipeline_cache_host_lock();
+#endif
+    VkResult cache_pipeline_result = vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p);
+#ifdef __ANDROID__
+    vk_pipeline_cache_host_unlock();
+#endif
+    if (cache_pipeline_result != VK_SUCCESS) LOG("[vk] clear pipeline failed\n");
     if (!p) return VK_NULL_HANDLE;
     clear_tab[slot].key = key;
     clear_tab[slot].pipe = p;
@@ -4879,7 +4886,13 @@ static bool build_pipeline_ex(Pipe *pp, bool cache_only) {
 #endif
     long long mg0 = vk_mnow();
     VkPipeline pipe = VK_NULL_HANDLE;
+#ifdef __ANDROID__
+    vk_pipeline_cache_host_lock();
+#endif
     VkResult r = vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &pipe);
+#ifdef __ANDROID__
+    vk_pipeline_cache_host_unlock();
+#endif
     if (cache_only && r != VK_SUCCESS) {
         if (pipe != VK_NULL_HANDLE) vkDestroyPipeline(g_vk.dev, pipe, NULL);
         return false;
@@ -8913,7 +8926,13 @@ static void build_compute(void *arg) {
 #ifdef __ANDROID__
     if (hang_h) vk_wd_job_note(t_wd_slot, hang_h);  // (a compile that doesn't come back: vk_job_stuck)
 #endif
+#ifdef __ANDROID__
+    vk_pipeline_cache_host_lock();
+#endif
     VkResult r = vkCreateComputePipelines(g_vk.dev, g_vk.pcache, 1, &ci, NULL, &cp->pipe);
+#ifdef __ANDROID__
+    vk_pipeline_cache_host_unlock();
+#endif
 #ifdef __ANDROID__
     if (hang_h) vk_wd_job_note(t_wd_slot, 0);
 #endif
@@ -11089,7 +11108,14 @@ static VkPipeline present_pipeline_fs(VkFormat fmt, const char *fs) {
         pi.pNext = ri.pNext, pi.renderPass = crp;
     }
     VkPipeline p = VK_NULL_HANDLE;
-    if (vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p) != VK_SUCCESS || !p) {
+#ifdef __ANDROID__
+    vk_pipeline_cache_host_lock();
+#endif
+    VkResult cache_pipeline_result = vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p);
+#ifdef __ANDROID__
+    vk_pipeline_cache_host_unlock();
+#endif
+    if (cache_pipeline_result != VK_SUCCESS || !p) {
         LOG("[vk] present pipeline failed\n");
         return VK_NULL_HANDLE;
     }
@@ -11162,7 +11188,14 @@ static VkPipeline post_pipeline(const char *fs, VkFormat fmt) {
         pi.pNext = ri.pNext, pi.renderPass = crp;
     }
     VkPipeline p = VK_NULL_HANDLE;
-    if (vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p) != VK_SUCCESS || !p) {
+#ifdef __ANDROID__
+    vk_pipeline_cache_host_lock();
+#endif
+    VkResult cache_pipeline_result = vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p);
+#ifdef __ANDROID__
+    vk_pipeline_cache_host_unlock();
+#endif
+    if (cache_pipeline_result != VK_SUCCESS || !p) {
         LOG("[vk] post pipeline failed\n");
         return VK_NULL_HANDLE;
     }
