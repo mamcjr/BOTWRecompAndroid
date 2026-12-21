@@ -45,7 +45,7 @@ static int kernel_env_cached(int *cache, const char *name, int default_value, bo
                 selected = (int)parsed;
         }
         int expected = -1;
-        __atomic_compare_exchange_n(cache, &expected, selected, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
+        __atomic_compare_exchange_n(cache, &expected, selected, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
         value = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
     }
     return value;
