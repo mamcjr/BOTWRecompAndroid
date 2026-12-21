@@ -6876,14 +6876,17 @@ static void gfast_prepare(VkCommandBuffer cb) {
 #endif
     VkBufferCopy cp[16];
     uint64_t off = 0;
+    if (m > GMAP_MAX) return;  // (too much: the heap as before)
     for (int i = 0; i < m; i++) {
         uint64_t len = r[i].hi - r[i].lo;
-        if (m > GMAP_MAX || off + len > GFAST_SIZE) return;  // (too much: the heap as before)
+        if (len > UINT64_MAX - 255ull) return;
+        uint64_t padded = (len + 255ull) & ~255ull;
+        if (off > GFAST_SIZE || len > GFAST_SIZE - off || padded > GFAST_SIZE - off) return;
         cp[i] = (VkBufferCopy){r[i].lo, off, len};
         gmap_tab[i * 4 + 0] = (uint32_t)r[i].lo;
         gmap_tab[i * 4 + 1] = (uint32_t)len;
         gmap_tab[i * 4 + 2] = (uint32_t)(off >> 2);
-        off += (len + 255) & ~255ull;
+        off += padded;
     }
     if (!m) return;
     if (getenv("LARECOMP_LOG_GFAST")) {  // (debug) =<shader code address hex>: that shader's first tables
