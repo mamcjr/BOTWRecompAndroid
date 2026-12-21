@@ -6606,7 +6606,7 @@ static bool cbwin_wanted(void) {
         int selected = cur >= 0 ? (cur && (gp || gc)) : cbwin_default;
         int expected = -2;
         atomic_compare_exchange_strong_explicit(&cbwin_policy, &expected, selected,
-                                                memory_order_release, memory_order_acquire);
+                                                memory_order_acq_rel, memory_order_acquire);
         on = atomic_load_explicit(&cbwin_policy, memory_order_acquire);
     }
     if (on) atomic_store_explicit(&cbwin_retire_armed, true, memory_order_release);
