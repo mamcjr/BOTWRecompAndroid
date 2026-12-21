@@ -37,7 +37,7 @@ checks = {
     "Android save calls are serialized": "pthread_mutex_lock(&g_pcache_save_lock)" in wrapper and
         "pthread_mutex_unlock(&g_pcache_save_lock)" in wrapper,
     "autosaver only advances its saved watermark after a committed snapshot":
-        "if (!vk_pipeline_cache_save_serialized()) return;\\n    pcs_saved = sz;" in source,
+        "if (!vk_pipeline_cache_save_serialized()) return;\n    pcs_saved = sz;" in source,
 }
 for label, passed in checks.items():
     if not passed:
