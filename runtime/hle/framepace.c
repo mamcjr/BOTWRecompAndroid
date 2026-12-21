@@ -409,7 +409,8 @@ void framepace_presented(uint64_t t, bool on_grid) {
 
 // The frame's length in console frames (VFR's interval ratio as rt_vfr_update sets it: 1 at 30 fps, 0.5 at 60, 0.25
 // at 120; slow motion left out; the last frame played, not a paused one's)
-static volatile float g_frame_ratio = 1;
+static _Atomic float g_frame_ratio = 1.0f;
+static inline float frame_ratio_raw(void) { return __atomic_load_n(&g_frame_ratio, __ATOMIC_RELAXED); }
 static uint64_t g_game_frames;  // rt_vfr_update calls: the game's frames
 
 static int fixes_on(void) {
@@ -423,7 +424,7 @@ static int fixes_on(void) {
     }
     return value;
 }
-static float frame_ratio(void) { return fixes_on() ? g_frame_ratio : 1.0f; }
+static float frame_ratio(void) { return fixes_on() ? frame_ratio_raw() : 1.0f; }
 
 // Arrows (#144): once in their fall, an arrow's velocity is its last direction x its speed plus a gravity vector,
 // added once per update with no time step: above 30 fps arrows fell 2 or 4 times as fast a second and landed short.
@@ -432,7 +433,7 @@ float rt_arrow_gravity(uint64_t arrow, float g) {
     static int log = INT_MIN;
     if (env_int_cached(&log, "LARECOMP_LOG_ARROW", 0) > 0)
         LOG("[arrow] %.3f s %#llx ratio %.3f gravity %.2f velocity %.2f %.2f %.2f\n", plat_now_ns() / 1e9,
-            (unsigned long long)arrow, g_frame_ratio, g, VF(float, arrow, 0x110), VF(float, arrow, 0x114),
+            (unsigned long long)arrow, frame_ratio_raw(), g, VF(float, arrow, 0x110), VF(float, arrow, 0x114),
             VF(float, arrow, 0x118));
     return g * frame_ratio();
 }
@@ -521,7 +522,7 @@ int rt_phys_tick(uint64_t world) {
     if (!guest_span(world, classes_end)) return 1;
     PhysWorld *p = phys_world(world, true);
     if (!p) return 1;
-    float r = g_frame_ratio;
+    float r = frame_ratio_raw();
     if (!(r > 0) || r > 1) r = 1;  // (a frame of 1/30 s or longer: the game's values, as on the console)
     p->frames += r;
     int tick = p->frames >= 0.999f;
@@ -567,7 +568,7 @@ float rt_rail_point_radius(float radius) { return fixes_on() && radius < 1.0f ? 
 // The sound system's frame (#145): the game hands it the delta frame, at least 0.5 (a 60 fps frame), and every sound
 // timer and fade steps by it: above 60 fps the sound's clock ran ahead (x2 at 120) and the field battle music started
 // each segment while the last one still played. The floor is 0.5 x the frame's length: 0.5 at 30 and 60 fps.
-float rt_snd_frame_floor(void) { return fixes_on() && framepace_on() ? 0.5f * g_frame_ratio : 0.5f; }
+float rt_snd_frame_floor(void) { return fixes_on() && framepace_on() ? 0.5f * frame_ratio_raw() : 0.5f; }
 
 // The GUI's speed: every frame the game stores its integer interval x 0.5 (1 at 30 fps, 0.5 at 60 and never lower) as
 // the GUI speed, so the HUD's and menus' animations ran twice as fast at 120 fps (and slow at 40 / 45). It becomes the
@@ -594,7 +595,7 @@ static void surf_takeoff_log(const char *event) {
     static int log = INT_MIN;
     if (env_int_cached(&log, "LARECOMP_LOG_SURF", 0))
         LOG("[surf] %s controller %#llx frame %llu ratio %.4f grace %.4f\n", event,
-            (unsigned long long)surf_takeoff.controller, (unsigned long long)surf_takeoff.frame, g_frame_ratio,
+            (unsigned long long)surf_takeoff.controller, (unsigned long long)surf_takeoff.frame, frame_ratio_raw(),
             surf_takeoff.remaining);
 }
 
@@ -607,7 +608,7 @@ void rt_surf_contact(uint64_t controller, unsigned flags) {
             surf_takeoff.remaining = 0;
             surf_takeoff_log("airborne");
         } else {
-            surf_takeoff.remaining -= g_frame_ratio;
+            surf_takeoff.remaining -= frame_ratio_raw();
             if (surf_takeoff.remaining <= 0) surf_takeoff_log("timeout");
         }
     }
@@ -622,7 +623,8 @@ int rt_surf_takeoff_pending(uint64_t controller) {
 
 int rt_surf_jump_request(uint64_t controller) {
     if (rt_surf_takeoff_pending(controller)) return 0;
-    if (surf_takeoff_on() && g_frame_ratio > 0 && g_frame_ratio < 0.30f) {
+    float current_ratio = frame_ratio_raw();
+    if (surf_takeoff_on() && current_ratio > 0 && current_ratio < 0.30f) {
         surf_takeoff.controller = controller;
         surf_takeoff.frame = __atomic_load_n(&g_game_frames, __ATOMIC_RELAXED);
         surf_takeoff.remaining = 1;
@@ -669,7 +671,7 @@ void rt_vfr_update(uint64_t vfr) {
     }
     __atomic_fetch_add(&g_game_frames, 1, __ATOMIC_RELAXED);
     if (!framepace_on()) {
-        g_frame_ratio = VF(float, vfr, VFR_RATIO);
+        __atomic_store_n(&g_frame_ratio, VF(float, vfr, VFR_RATIO), __ATOMIC_RELAXED);
         touch_cam_frame(VF(float, vfr, VFR_RATIO));
         return;
     }
@@ -797,7 +799,7 @@ void rt_vfr_update(uint64_t vfr) {
     }
     VF(float, vfr, VFR_RATIO) = ratio;
     VF(float, vfr, VFR_NEW_RATIO) = ratio;
-    if (!paused) g_frame_ratio = ratio;  // (the high frame rate fixes above)
+    if (!paused) __atomic_store_n(&g_frame_ratio, ratio, __ATOMIC_RELAXED);  // (the high frame rate fixes above)
     touch_cam_frame(ratio);
     VF(uint32_t, vfr, VFR_INTERVAL) = iv;
     VF(uint8_t, vfr, VFR_CHANGED) = last_iv && iv != last_iv;
