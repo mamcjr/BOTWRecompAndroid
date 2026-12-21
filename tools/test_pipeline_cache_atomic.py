@@ -45,21 +45,21 @@ checks = {
         len(re.findall(r"vkCreate(?:Graphics|Compute)Pipelines\(g_vk\.dev,\s*g_vk\.pcache", exec_source)) == 5 and
         "vk_pipeline_cache_host_lock()" not in exec_source and
         "vk_pipeline_cache_host_unlock()" not in exec_source,
-    "cache mutex macros are portable off Android":
-        "#define PCACHE_HOST_LOCK() ((void)0)" in source and
-        "#define PCACHE_HOST_UNLOCK() ((void)0)" in source,
+    "cache-query mutex macros are portable off Android":
+        "#define PCACHE_QUERY_LOCK() ((void)0)" in source and
+        "#define PCACHE_QUERY_UNLOCK() ((void)0)" in source,
     "cache memory allocation is outside the host lock":
         fn.index("void *next = realloc(data, capacity);") <
-        fn.index("PCACHE_HOST_LOCK();\n        sz = capacity;"),
-    "driver data query is protected by host lock":
-        fn.index("PCACHE_HOST_LOCK();\n        sz = capacity;") <
+        fn.index("PCACHE_QUERY_LOCK();\n        sz = capacity;"),
+    "driver data query is protected by query lock":
+        fn.index("PCACHE_QUERY_LOCK();\n        sz = capacity;") <
         fn.index("vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data)") <
-        fn.index("PCACHE_HOST_UNLOCK();\n\n        if (result"),
+        fn.index("PCACHE_QUERY_UNLOCK();\n\n        if (result"),
     "cache lock is released before file I/O":
-        fn.rfind("PCACHE_HOST_UNLOCK();", 0, fn.index("if (!got_data || !sz || sz > capacity)")) <
+        fn.rfind("PCACHE_QUERY_UNLOCK();", 0, fn.index("if (!got_data || !sz || sz > capacity)")) <
         fn.index('fopen(tmp, "wb")'),
-    "size query is protected by cache mutex":
-        "pthread_mutex_lock(&g_pcache_save_lock)" in source[
+    "size query is protected by query mutex":
+        "pthread_mutex_lock(&g_pcache_query_lock)" in source[
             source.index("static bool vk_pipeline_cache_size_serialized(size_t *size)"):
             source.index("static bool vk_pipeline_cache_save_serialized(void)")],
     "autosaver only advances watermark after committed snapshot":
