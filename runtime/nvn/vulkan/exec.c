@@ -7442,7 +7442,13 @@ static uint64_t ga_res_alloc(uint64_t len) {
         for (int i = 0; i < ga_nres; i++) {
             GaRes *e = &ga_res[i];
             if (!e->live && !e->shadow) continue;
-            uint64_t eo = e->off, ee = e->off + ((e->hi - e->lo + 255) & ~255ull);
+            if (e->hi < e->lo) return ~0ull;
+            uint64_t span = e->hi - e->lo;
+            if (span > UINT64_MAX - 255) return ~0ull;
+            span = (span + 255) & ~255ull;
+            if (e->off > UINT64_MAX - span) return ~0ull;
+            uint64_t eo = e->off, ee = e->off + span;
+            if (eo > cap || ee > cap) return ~0ull;
             if (ee > at && eo < next) next = eo, end = ee;
         }
         if (next == ~0ull) {  // (nothing in use from here on: up to the resident part's end)
