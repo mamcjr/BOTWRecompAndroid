@@ -19,7 +19,7 @@ checks = {
     "override respects surface minimum": "requested >= caps.minImageCount" in block,
     "override respects renderer maximum": "requested <= VK_MAX_SWAP_IMAGES" in block,
     "override respects surface maximum": "!caps.maxImageCount || requested <= caps.maxImageCount" in block,
-    "final count validated on every platform": "count > VK_MAX_SWAP_IMAGES" in block and "caps.maxImageCount && count > caps.maxImageCount" in block,
+    "final count validated before platform-specific usage": "count > VK_MAX_SWAP_IMAGES" in block and "caps.maxImageCount && count > caps.maxImageCount" in block and block.index("count > VK_MAX_SWAP_IMAGES") < block.index("VkImageUsageFlags usage"),
     "unsafe atoi override removed": "atoi(sc_env)" not in block,
 }
 for name, ok in checks.items():
