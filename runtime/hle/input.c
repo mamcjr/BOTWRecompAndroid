@@ -507,8 +507,16 @@ void input_handle_event(const SDL_Event *e) {
         break;
     case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP:
         if (e->type == SDL_EVENT_KEY_DOWN && e->key.scancode == SDL_SCANCODE_F9 && !e->key.repeat) g_debug_frame_request = 1;
-        if (e->key.scancode < SDL_SCANCODE_COUNT) keys_down[e->key.scancode] = e->type == SDL_EVENT_KEY_DOWN;
-        recompute_keyboard();
+        if (e->key.scancode < SDL_SCANCODE_COUNT) {
+            uint8_t down = e->type == SDL_EVENT_KEY_DOWN;
+            // SDL may deliver repeated key-down events while a key is held. The
+            // binding state is unchanged in that case, so avoid rebuilding the
+            // complete keyboard pad snapshot for every repeat.
+            if (keys_down[e->key.scancode] != down) {
+                keys_down[e->key.scancode] = down;
+                recompute_keyboard();
+            }
+        }
         break;
     case SDL_EVENT_GAMEPAD_ADDED:
         pad_open(e->gdevice.which);
