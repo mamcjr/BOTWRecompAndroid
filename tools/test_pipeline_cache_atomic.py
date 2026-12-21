@@ -77,7 +77,10 @@ checks = {
         fn.rfind("PCACHE_QUERY_UNLOCK();", 0, fn.index("if (!got_data || !sz || sz > capacity)")) <
         fn.index('fopen(tmp, "wb")'),
     "size query is protected by query mutex":
-        "pthread_mutex_lock(&g_pcache_query_lock)" in source[
+        "PCACHE_QUERY_LOCK();" in source[
+            source.index("static bool vk_pipeline_cache_size_serialized(size_t *size)"):
+            source.index("static bool vk_pipeline_cache_save_serialized(void)")] and
+        "PCACHE_QUERY_UNLOCK();" in source[
             source.index("static bool vk_pipeline_cache_size_serialized(size_t *size)"):
             source.index("static bool vk_pipeline_cache_save_serialized(void)")],
     "autosaver only advances watermark after committed snapshot":
