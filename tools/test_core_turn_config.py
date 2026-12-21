@@ -60,6 +60,12 @@ checks = {
         "pthread_mutex_lock(&g_klock);" in source[source.index("static void thread_start"):source.index("KThread *kernel_create_main_thread")] and
         "if (g_rt_unwind)" in source[source.index("static void thread_start"):source.index("KThread *kernel_create_main_thread")] and
         "pthread_create(&t->host, &attr, thread_main, t)" in source[source.index("static void thread_start"):source.index("KThread *kernel_create_main_thread")],
+    "kernel reboot unwind flag uses atomic publication":
+        "__atomic_store_n(&g_rt_unwind, 1, __ATOMIC_RELEASE)" in source and
+        "__atomic_store_n(&g_rt_unwind, 0, __ATOMIC_RELEASE)" in source and
+        "__atomic_load_n(&g_rt_unwind, __ATOMIC_ACQUIRE)" in source,
+    "kernel reboot unwind flag has no plain runtime reads":
+        "if (g_rt_unwind)" not in source and "!g_rt_unwind" not in source,
     "watchdog signal handler installation is serialized":
         "pthread_once(&c0_where_once, c0_where_install)" in source and
         "static bool c0_where_installed;" in source,
