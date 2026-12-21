@@ -178,6 +178,28 @@ static const char *rejected_note(void) {
 }
 static char g_compat_missing[640];  // (what a rejected GPU lacked: the fatal message names it all)
 
+// Query device extensions defensively: drivers can fail enumeration, report changing counts,
+// or the process can be under memory pressure. Never pass a null allocation to has_ext().
+static bool device_extensions(VkPhysicalDevice pd, VkExtensionProperties **out, uint32_t *count) {
+    if (!out || !count) return false;
+    *out = NULL;
+    *count = 0;
+    VkResult r = vkEnumerateDeviceExtensionProperties(pd, NULL, count, NULL);
+    if (r != VK_SUCCESS) return false;
+    if (!*count) return true;
+    VkExtensionProperties *items = calloc(*count, sizeof *items);
+    if (!items) return false;
+    uint32_t written = *count;
+    r = vkEnumerateDeviceExtensionProperties(pd, NULL, &written, items);
+    if (r != VK_SUCCESS) {
+        free(items);
+        return false;
+    }
+    *out = items;
+    *count = written;
+    return true;
+}
+
 // Whether a device below 1.3 has every extension it needs (missing ones logged)
 static bool compat_ok(VkPhysicalDevice pd, uint32_t api) {
     if (api < VK_API_VERSION_1_1) {
@@ -185,9 +207,11 @@ static bool compat_ok(VkPhysicalDevice pd, uint32_t api) {
         return false;
     }
     uint32_t ne = 0;
-    vkEnumerateDeviceExtensionProperties(pd, NULL, &ne, NULL);
-    VkExtensionProperties *ep = calloc(ne ? ne : 1, sizeof *ep);
-    vkEnumerateDeviceExtensionProperties(pd, NULL, &ne, ep);
+    VkExtensionProperties *ep = NULL;
+    if (!device_extensions(pd, &ep, &ne)) {
+        snprintf(g_compat_missing, sizeof g_compat_missing, "device extension query failed");
+        return false;
+    }
     bool ok = true;
     g_compat_missing[0] = 0;  // (every one missing, so a report names them all at once)
     for (size_t i = 0; i < N_COMPAT_EXT; i++)
@@ -581,9 +605,9 @@ static bool dyn_render_maleoon_off(const char *no_dr_env, int setting) {
 
 static void create_device(void) {
     uint32_t ne = 0;
-    vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
-    VkExtensionProperties *ep = calloc(ne, sizeof *ep);
-    vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, ep);
+    VkExtensionProperties *ep = NULL;
+    if (!device_extensions(g_vk.phys, &ep, &ne))
+        FATAL("Vulkan device extension query failed or ran out of memory. Check the selected driver.\\n");
     if (getenv("LARECOMP_VK_LIST_EXT"))  // (=1: the driver's device extensions, for comparing drivers)
         for (uint32_t i = 0; i < ne; i++) LOG("[vk] device extension %s %u\n", ep[i].extensionName, ep[i].specVersion);
 #ifdef __ANDROID__
