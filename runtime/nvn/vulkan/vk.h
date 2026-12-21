@@ -25,6 +25,10 @@
 #include "vk_divisor.h"
 
 void vk_device_fault_report(void);
+#ifdef __ANDROID__
+void vk_pipeline_cache_host_lock(void);
+void vk_pipeline_cache_host_unlock(void);
+#endif
 #include "watchdog.h"
 #ifdef __ANDROID__
 void vk_android_load(void);  // android_driver.c: the Vulkan driver (adrenotools / system) into volk
