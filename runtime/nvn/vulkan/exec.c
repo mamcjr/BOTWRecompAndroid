@@ -9091,12 +9091,16 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
             if (!gmem_buf && b->binding != GFAST_BUFFER_INDEX && b->binding != GMISS_BUFFER_INDEX) {  // (diagnostic: global memory without the heap import)
                 static const void *seen[256];
                 static int nseen;
-                bool known = false;
-                for (int k = 0; k < nseen && !known; k++) known = seen[k] == si;
-                if (!known && nseen < 256) {
-                    seen[nseen++] = si;
-                    LOG("[vk] gmem off: stage %d shader %p %s (%d such shaders)\n", stage, (const void *)si,
-                        si->uses_gmem_store ? "STORES" : "loads", nseen);
+                // Once the bounded diagnostic table is full, no new shader can be
+                // recorded; skip the repeated scan on subsequent draws.
+                if (nseen < 256) {
+                    bool known = false;
+                    for (int k = 0; k < nseen && !known; k++) known = seen[k] == si;
+                    if (!known) {
+                        seen[nseen++] = si;
+                        LOG("[vk] gmem off: stage %d shader %p %s (%d such shaders)\\n", stage, (const void *)si,
+                            si->uses_gmem_store ? "STORES" : "loads", nseen);
+                    }
                 }
             }
 #endif
