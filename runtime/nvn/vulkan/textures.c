@@ -2610,9 +2610,16 @@ static VkSampler make_sampler(const NvnSamplerDesc *d, bool compare, bool force_
 static pthread_mutex_t sampler_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 
 VkSampler vk_sampler(NvnSamplerDesc *d) {
+    // Descriptor slots are immutable between registrations (which drain queued draws).
+    // A published sampler is therefore a lock-free cache hit; serialize only first creation.
+    VkSampler s = (VkSampler)__atomic_load_n(&d->backend, __ATOMIC_ACQUIRE);
+    if (s) return s;
     pthread_mutex_lock(&sampler_cache_lock);
-    if (!d->backend) d->backend = (void *)make_sampler(d, true, false);
-    VkSampler s = (VkSampler)d->backend;
+    s = (VkSampler)__atomic_load_n(&d->backend, __ATOMIC_RELAXED);
+    if (!s) {
+        s = make_sampler(d, true, false);
+        __atomic_store_n(&d->backend, (void *)s, __ATOMIC_RELEASE);
+    }
     pthread_mutex_unlock(&sampler_cache_lock);
     return s;
 }
