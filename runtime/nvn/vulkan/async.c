@@ -428,7 +428,8 @@ static uint8_t *snap_list(uint64_t handle, Snap *s) {
     if (need > s->cap) s->b = snap_buf_grow(s->b, s->cap = need);
     if (pool) {  // (the next list: about this one's size)
         pthread_mutex_lock(&snap_pool_lock);
-        snap_hint = need + need / 4;
+        // Keep the reuse hint bounded; the actual list can still grow on demand.
+        snap_hint = need >= SNAP_KEEP_MAX - SNAP_KEEP_MAX / 4 ? SNAP_KEEP_MAX : need + need / 4;
         pthread_mutex_unlock(&snap_pool_lock);
     }
     memset(s->b + s->n, 0, sizeof(CmdRec));  // CMD_END
