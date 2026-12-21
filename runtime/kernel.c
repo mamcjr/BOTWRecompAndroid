@@ -110,10 +110,10 @@ static void tick_scale_init(void) {
     double value = strtod(e, &end);
     while (end && *end && isspace((unsigned char)*end)) end++;
     // Keep the diagnostic scale finite and bounded; malformed values leave the normal clock untouched.
-    if (errno != ERANGE && end != e && end && !*end && value >= 0.0 && value <= 1000.0)
+    if (errno != ERANGE && end != e && end && !*end && value >= 0.01 && value <= 1000.0)
         tick_scale_value = value;
     else
-        LOG("[kernel] invalid LARECOMP_TICK_SCALE (expected a finite value from 0 to 1000); using the normal clock\n");
+        LOG("[kernel] invalid LARECOMP_TICK_SCALE (expected a finite value from 0.01 to 1000); using the normal clock\n");
 }
 uint64_t rt_ticks(void) {
     // 19.2 MHz system tick (running the game's own code: the counter its rewritten reads see, native.c)
