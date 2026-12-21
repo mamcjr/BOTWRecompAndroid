@@ -461,6 +461,10 @@ static PhysWorld *phys_world(uint64_t world, bool add) {
 int rt_phys_tick(uint64_t world) {
     if (g_phys_tick < 0) g_phys_tick = fixes_on() && framepace_on() && env_int("LARECOMP_PHYS_TICK", 1) != 0;
     if (!g_phys_tick) return 1;
+    // Six Havok deactivation classes are read and written below. Validate the
+    // entire last class before forming any guest pointer into the world.
+    const size_t classes_end = PHYS_CLASSES + 5 * 0x20 + 8 + 2 * sizeof(float);
+    if (!guest_span(world, classes_end)) return 1;
     PhysWorld *p = phys_world(world, true);
     if (!p) return 1;
     float r = g_frame_ratio;
@@ -484,7 +488,11 @@ int rt_phys_tick(uint64_t world) {
 
 // A body's deactivation check (handed the world's solver info): whether its world's step completes a console frame
 int rt_phys_ticked(uint64_t solver_info) {
-    PhysWorld *p = g_phys_tick > 0 ? phys_world(solver_info - PHYS_SOLVER_INFO, false) : NULL;
+    if (g_phys_tick <= 0 || solver_info < PHYS_SOLVER_INFO) return 1;
+    uint64_t world = solver_info - PHYS_SOLVER_INFO;
+    const size_t classes_end = PHYS_CLASSES + 5 * 0x20 + 8 + 2 * sizeof(float);
+    if (!guest_span(world, classes_end)) return 1;
+    PhysWorld *p = phys_world(world, false);
     return !p || p->tick;
 }
 
