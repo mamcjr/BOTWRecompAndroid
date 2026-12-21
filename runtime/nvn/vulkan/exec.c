@@ -1387,7 +1387,7 @@ static int nchunks, active = -1;
 
 static int new_chunk(uint64_t size) {
     Chunk *grown = realloc(chunks, ((size_t)nchunks + 1) * sizeof *chunks);
-    if (!grown) FATAL("[vk] cannot allocate transient ring metadata for chunk %d\\n", nchunks + 1);
+    if (!grown) FATAL("[vk] cannot allocate transient ring metadata for chunk %d\n", nchunks + 1);
     chunks = grown;
     Chunk *c = &chunks[nchunks];
     memset(c, 0, sizeof *c);
