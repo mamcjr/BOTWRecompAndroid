@@ -1554,7 +1554,7 @@ VkSpan vk_readback(uint64_t size) {
     if (size > cap) {
         const uint64_t granularity = 16ull << 20;
         if (size > UINT64_MAX - (granularity - 1))
-            FATAL("[vk] readback allocation size overflows while rounding (%llu)\\n", (unsigned long long)size);
+            FATAL("[vk] readback allocation size overflows while rounding (%llu)\n", (unsigned long long)size);
         if (buf) { vk_wait_seq(submit_seq); vmaDestroyBuffer(g_vk.vma, buf, rb_mem); }
         cap = (size + granularity - 1) & ~(granularity - 1);
         VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = cap, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
