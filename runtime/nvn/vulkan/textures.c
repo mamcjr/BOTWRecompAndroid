@@ -654,6 +654,7 @@ void vk_image_init_layout(VkCommandBuffer cb, VkImage img, VkImageAspectFlags as
 typedef struct { VkImage img; VmaAllocation mem; VkImageView view; uint64_t seq; } Dead;
 static Dead *dead;
 static int ndead, cap_dead;
+static int dead_scan_cursor;  // (rotate bounded collection work across the deferred list)
 static void views_forget(TexBackend *b);
 #ifdef __ANDROID__
 // (the render thread (vulkan/async.c) collects and defers too, the game thread meanwhile: the list grew under a
@@ -696,22 +697,26 @@ bool vk_view_is_dead(VkImageView v) {
 }
 
 void vk_collect_dead(void) {
-    // Destroying Vulkan objects can enter the driver and take time. Keep it outside dead_lock,
-    // which is also used by the game thread when it defers newly released resources.
-    enum { DEAD_COLLECT_BUDGET = 64 };
+    // Bound both driver destruction and the list scan: a long level with many deferred
+    // resources must not turn every submission into an O(n) render-thread critical section.
+    enum { DEAD_COLLECT_BUDGET = 64, DEAD_SCAN_BUDGET = 256 };
     Dead ready[DEAD_COLLECT_BUDGET];
     int nready = 0;
     uint64_t done = vk_completed_seq();
     DEAD_LOCK();
-    int k = 0;
-    for (int i = 0; i < ndead; i++) {
-        if (dead[i].seq > done || nready == DEAD_COLLECT_BUDGET) {
-            dead[k++] = dead[i];
-            continue;
+    int scan_limit = ndead < DEAD_SCAN_BUDGET ? ndead : DEAD_SCAN_BUDGET;
+    for (int scanned = 0; scanned < scan_limit && ndead > 0 && nready < DEAD_COLLECT_BUDGET; scanned++) {
+        if (dead_scan_cursor >= ndead) dead_scan_cursor = 0;
+        Dead d = dead[dead_scan_cursor];
+        if (d.seq <= done) {
+            ready[nready++] = d;
+            dead[dead_scan_cursor] = dead[--ndead];
+            if (dead_scan_cursor >= ndead) dead_scan_cursor = 0;
+        } else {
+            dead_scan_cursor++;
+            if (dead_scan_cursor >= ndead) dead_scan_cursor = 0;
         }
-        ready[nready++] = dead[i];
     }
-    ndead = k;
     DEAD_UNLOCK();
 
     for (int i = 0; i < nready; i++) {
