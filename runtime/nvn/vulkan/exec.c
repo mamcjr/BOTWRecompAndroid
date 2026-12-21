@@ -76,6 +76,27 @@ static int env_int_cached(_Atomic int *cache, const char *name, int default_valu
     return value;
 }
 
+static int env_bool01_cached(_Atomic int *cache, const char *name, int default_value) {
+    int value = atomic_load_explicit(cache, memory_order_acquire);
+    if (value < 0) {
+        const char *e = getenv(name);
+        int selected = default_value;
+        if (e && *e) {
+            errno = 0;
+            char *end = NULL;
+            long parsed = strtol(e, &end, 10);
+            while (end && *end && isspace((unsigned char)*end)) end++;
+            if (errno != ERANGE && end != e && end && !*end && (parsed == 0 || parsed == 1))
+                selected = (int)parsed;
+        }
+        int expected = -1;
+        atomic_compare_exchange_strong_explicit(cache, &expected, selected,
+                                                memory_order_acq_rel, memory_order_acquire);
+        value = atomic_load_explicit(cache, memory_order_acquire);
+    }
+    return value;
+}
+
 // Parse numeric environment overrides without accepting signs, trailing junk or overflow.
 static bool env_u64(const char *name, uint64_t *value, bool allow_zero) {
     if (!name || !value) return false;
@@ -8030,9 +8051,8 @@ static int gcopy_ranges(unsigned stage_mask, bool store, GcRange *r);
 // instead, ~95 draws a frame took the plain copies and the light flashed every other frame on Mali.
 // LARECOMP_GRES_PREMERGE=0: off.
 static void gres_premerge(unsigned stage_mask) {
-    static int on = -1;
-    if (on < 0) on = !getenv("LARECOMP_GRES_PREMERGE") || atoi(getenv("LARECOMP_GRES_PREMERGE"));
-    if (!on || !gres_init()) return;
+    static _Atomic int on = -1;
+    if (!env_bool01_cached(&on, "LARECOMP_GRES_PREMERGE", 1) || !gres_init()) return;
     GcRange r[6 * 16];
     int m = gcopy_ranges(stage_mask, true, r);
     for (int i = 0; i < m; i++) {
