@@ -13,7 +13,7 @@ info_end = source.index("\n// Compute dispatches that use global memory", info_s
 info_body = source[info_start:info_end]
 
 heap_start = source.index("bool vk_heap_place(uint64_t size)")
-heap_end = source.index("\\n#undef NOT_PLACED", heap_start)
+heap_end = source.index("\n#undef NOT_PLACED", heap_start)
 heap_body = source[heap_start:heap_end]
 
 bind_check = "if (vkBindBufferMemory(g_vk.dev, buf, mem, 0) != VK_SUCCESS)"
