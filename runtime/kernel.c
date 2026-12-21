@@ -766,7 +766,7 @@ static void *thread_main(void *arg) {
     if (!setjmp(t->unwind)) guest_call(&t->cpu, t->entry);
 #endif
     pthread_mutex_lock(&g_klock);
-    t->finished = true;
+    __atomic_store_n(&t->finished, true, __ATOMIC_RELEASE);
     kernel_signal(&t->obj);
     pthread_mutex_unlock(&g_klock);
     t_cur = NULL;
@@ -827,6 +827,9 @@ static uint32_t thread_set_core_mask(KThread *t, int ideal, uint64_t mask) {
 
 static bool thread_started(const KThread *t) {
     return __atomic_load_n(&t->started, __ATOMIC_ACQUIRE);
+}
+static bool thread_finished(const KThread *t) {
+    return __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE);
 }
 
 static void thread_start(KThread *t) {
@@ -1224,7 +1227,7 @@ void kernel_log_threads(uint64_t svc_ns) {
     uint64_t now = plat_now_ns();
     LOG("[watchdog] threads:\n");
     for (KThread *t = thread_list_head(); t; t = t->anext) {
-        if (t->finished) continue;
+        if (thread_finished(t)) continue;
         uint32_t n = t->svc_now;
 #ifdef __ANDROID__
         char c0[24] = "";
@@ -1714,7 +1717,7 @@ void kernel_stop_threads(void (*idle)(void)) {
         int live = 0;
         pthread_mutex_lock(&g_klock);
         for (KThread *t = thread_list_head(); t; t = t->anext)
-            if (thread_started(t) && !t->finished) { live++; wake(t); }
+            if (thread_started(t) && !thread_finished(t)) { live++; wake(t); }
         pthread_once(&g_nothread_once, nothread_cond_init);
         pthread_cond_broadcast(&g_nothread_cond);
         pthread_mutex_unlock(&g_klock);
@@ -1729,7 +1732,7 @@ void kernel_stop_threads(void (*idle)(void)) {
             logged = now;
             LOG("[reboot] still waiting for %d guest threads after %llums:\n", live, (unsigned long long)((now - t0) / 1000000));
             for (KThread *t = thread_list_head(); t; t = t->anext)
-                if (thread_started(t) && !t->finished)
+                if (thread_started(t) && !thread_finished(t))
                     LOG("[reboot]   thread %llu (entry %llx) pc %llx lr %llx wait %d sync %d\n", (unsigned long long)t->id,
                         (unsigned long long)t->entry, (unsigned long long)t->cpu.pc, (unsigned long long)t->cpu.x[30],
                         t->wait_kind, t->in_sync_wait);
