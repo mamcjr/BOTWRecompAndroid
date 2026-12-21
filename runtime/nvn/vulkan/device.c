@@ -607,7 +607,7 @@ static void create_device(void) {
     uint32_t ne = 0;
     VkExtensionProperties *ep = NULL;
     if (!device_extensions(g_vk.phys, &ep, &ne))
-        FATAL("Vulkan device extension query failed or ran out of memory. Check the selected driver.\\n");
+        FATAL("Vulkan device extension query failed or ran out of memory. Check the selected driver.\n");
     if (getenv("LARECOMP_VK_LIST_EXT"))  // (=1: the driver's device extensions, for comparing drivers)
         for (uint32_t i = 0; i < ne; i++) LOG("[vk] device extension %s %u\n", ep[i].extensionName, ep[i].specVersion);
 #ifdef __ANDROID__
