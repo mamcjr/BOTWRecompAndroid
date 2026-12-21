@@ -27,6 +27,15 @@
 #endif
 #include "texture_trace.h"
 
+#ifdef __ANDROID__
+static pthread_once_t bc_keep_f4_once = PTHREAD_ONCE_INIT;
+static bool bc_keep_f4;
+static void bc_keep_f4_init(void) {
+    const char *e = getenv("LARECOMP_BC_KEEP_FLAG4");
+    bc_keep_f4 = e && *e && strtol(e, NULL, 10) != 0;
+}
+#endif
+
 static bool texture_trace_on(void);
 static TtState tt_state;
 static pthread_mutex_t tt_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -746,13 +755,15 @@ static VkFormat resolve_tex_format(const NvnTexture *t, VkFormat *bc_vf_out, uin
         const FormatInfo *fi = t->layout.fmt;
 #ifdef __ANDROID__
         uint32_t bpp;
-        static int keep_f4 = -1;
-        if (keep_f4 < 0) {
-            keep_f4 = getenv("LARECOMP_BC_KEEP_FLAG4") && atoi(getenv("LARECOMP_BC_KEEP_FLAG4"));
-            if (keep_f4) LOG("[vk] BC textures with image flag 0x4 kept compressed as EAC too (LARECOMP_BC_KEEP_FLAG4)\n");
+        pthread_once(&bc_keep_f4_once, bc_keep_f4_init);
+        if (bc_keep_f4) {
+            static atomic_bool keep_f4_logged;
+            bool expected = false;
+            if (!quiet && atomic_compare_exchange_strong(&keep_f4_logged, &expected, true))
+                LOG("[vk] BC textures with image flag 0x4 kept compressed as EAC too (LARECOMP_BC_KEEP_FLAG4)\n");
         }
         bool allow_astc = !(t->flags & 8) && t->target != 0 && t->target != 2 && t->target != 3 && t->samples <= 1;
-        bool allow_eac = allow_astc && (keep_f4 || !(t->flags & 4));
+        bool allow_eac = allow_astc && (bc_keep_f4 || !(t->flags & 4));
         VkFormat target_vf = is_bc(vf) ? bc_target_ex(vf, allow_astc, allow_eac, &bpp, &bc_am) : VK_FORMAT_UNDEFINED;
         if (is_bc(vf) && fi && (fi->bpb == 8 || fi->bpb == 16) && fi->bw == 4 && fi->bh == 4 &&
             format_supports(target_vf, need)) {
