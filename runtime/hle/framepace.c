@@ -192,21 +192,24 @@ const char *framepace_event_name(void) {
 // the others are 30 or less already, or the game's own choice. LARECOMP_THERMAL_CAP=1 / 0 over the setting.
 // (2026-12-11) At 120 fps the step is two: 60 first, then 30 if the phone is still too hot a minute (60 readings) later -
 // 120 straight to 30 was a jump from the smoothest mode to the plainest for a phone a little hot.
-static volatile int g_thermal_hot;  // (1: capped now - 120 fps: to 60; 2: to 30)
+static _Atomic int g_thermal_hot;  // (1: capped now - 120 fps: to 60; 2: to 30)
 static int thermal_cap_on(void) {
-    static int env = -2;
-    if (env == -2) {
+    static _Atomic int env = -2;
+    int value = atomic_load_explicit(&env, memory_order_acquire);
+    if (value == -2) {
         const char *e = getenv("LARECOMP_THERMAL_CAP");
+        int selected = -1;
         if (e && *e) {
-            int value = env_int("LARECOMP_THERMAL_CAP", -1);
-            if (value == 0 || value == 1) env = value;
-            else {
-                env = -1;
-                LOG("[framepace] invalid LARECOMP_THERMAL_CAP (expected 0 or 1); using the saved setting\n");
-            }
-        } else env = -1;
+            int parsed = env_int("LARECOMP_THERMAL_CAP", -1);
+            if (parsed == 0 || parsed == 1) selected = parsed;
+            else LOG("[framepace] invalid LARECOMP_THERMAL_CAP (expected 0 or 1); using the saved setting\n");
+        }
+        int expected = -2;
+        atomic_compare_exchange_strong_explicit(&env, &expected, selected,
+                                                memory_order_acq_rel, memory_order_acquire);
+        value = atomic_load_explicit(&env, memory_order_acquire);
     }
-    return env >= 0 ? env : g_settings.thermal_cap;
+    return value >= 0 ? value : g_settings.thermal_cap;
 }
 void framepace_thermal_sample(int thermal, float headroom) {
     // Android may report an unavailable/invalid thermal headroom on some vendors. Treat
@@ -233,20 +236,25 @@ void framepace_thermal_sample(int thermal, float headroom) {
     }
     bool hot = thermal >= 3 || headroom >= 1.0f;
     bool cold = thermal >= 0 && thermal < 3 && (headroom < 0 || headroom < 0.9f);
+    int hot_state = atomic_load_explicit(&g_thermal_hot, memory_order_acquire);
     if (gap) cool = 0, still = 0;
     if (hot) {
         cool = 0;
-        if (!g_thermal_hot) {
-            g_thermal_hot = 1, still = 0;
+        if (!hot_state) {
+            hot_state = 1;
+            atomic_store_explicit(&g_thermal_hot, hot_state, memory_order_release);
+            still = 0;
             LOG("[framepace] the phone is too hot (thermal status %d, headroom %.2f): %d fps until it cools%s\n", thermal,
                 headroom, g_settings.fps_mode == 5 ? 60 : 30, thermal_cap_on() ? "" : " (cap off in the settings: not applied)");
-        } else if (g_thermal_hot == 1 && ++still >= 60) {
-            g_thermal_hot = 2;
+        } else if (hot_state == 1 && ++still >= 60) {
+            hot_state = 2;
+            atomic_store_explicit(&g_thermal_hot, hot_state, memory_order_release);
             if (g_settings.fps_mode == 5)
                 LOG("[framepace] still too hot at 60 (thermal status %d, headroom %.2f): 30 fps until it cools\n", thermal, headroom);
         }
-    } else if (cold && g_thermal_hot && ++cool >= 30) {
-        g_thermal_hot = 0, cool = 0, still = 0;
+    } else if (cold && hot_state && ++cool >= 30) {
+        atomic_store_explicit(&g_thermal_hot, 0, memory_order_release);
+        cool = 0, still = 0;
         LOG("[framepace] the phone has cooled (thermal status %d, headroom %.2f): the chosen frame rate again\n", thermal, headroom);
     }
 }
@@ -288,7 +296,8 @@ bool framepace_120_ok(void) {
 int fps_mode_now(void) {
     int m = g_settings.fps_mode;
     if (m == 5 && !framepace_120_ok()) m = 2;
-    if (g_thermal_hot && (m == 2 || m == 4 || m == 5) && thermal_cap_on()) return m == 5 && g_thermal_hot == 1 ? 2 : 1;
+    int hot_state = atomic_load_explicit(&g_thermal_hot, memory_order_acquire);
+    if (hot_state && (m == 2 || m == 4 || m == 5) && thermal_cap_on()) return m == 5 && hot_state == 1 ? 2 : 1;
     return m;
 }
 int fps_mode_fps(void) {
@@ -298,7 +307,7 @@ int fps_mode_fps(void) {
 }
 bool framepace_thermal_capped(void) {
     int m = g_settings.fps_mode;
-    return g_thermal_hot && thermal_cap_on() && (m == 2 || m == 4 || m == 5);
+    return atomic_load_explicit(&g_thermal_hot, memory_order_acquire) && thermal_cap_on() && (m == 2 || m == 4 || m == 5);
 }
 
 static int env_fps(const char *name, int def);
