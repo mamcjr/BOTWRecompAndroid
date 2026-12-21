@@ -44,7 +44,7 @@ static pthread_mutex_t q_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t q_more = PTHREAD_COND_INITIALIZER, q_less = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t p_lock = PTHREAD_MUTEX_INITIALIZER;  // producers: an id, its list's fences and its push together
 pthread_t g_vk_render_thread;  // (also read by device.c renderer_present_count, many times a draw)
-bool g_vk_render_started;
+_Atomic bool g_vk_render_started;
 static int on = -1;
 
 // The game's thread may run this many frames ahead of the render thread (the translation of one frame overlaps the
@@ -95,7 +95,7 @@ bool vk_async_on(void) {
     return on;
 }
 
-bool vk_async_is_render_thread(void) { return g_vk_render_started && pthread_equal(pthread_self(), g_vk_render_thread); }
+bool vk_async_is_render_thread(void) { return atomic_load_explicit(&g_vk_render_started, memory_order_acquire) && pthread_equal(pthread_self(), g_vk_render_thread); }
 
 // Thread CPU time excludes GPU fences, swapchain acquisition and time descheduled by Android.
 static uint64_t render_cpu_ns(void) {
@@ -162,7 +162,7 @@ static void *render_main(void *arg) {
 
 static uint64_t push(int type, uint64_t a, void *p) {
     pthread_mutex_lock(&q_lock);
-    if (!g_vk_render_started) {
+    if (!atomic_load_explicit(&g_vk_render_started, memory_order_acquire)) {
         int create_rc = pthread_create(&g_vk_render_thread, NULL, render_main, NULL);
         if (create_rc != 0) {
             // Do not publish a started renderer when no consumer exists: every
@@ -170,7 +170,7 @@ static uint64_t push(int type, uint64_t a, void *p) {
             pthread_mutex_unlock(&q_lock);
             FATAL("[vk] cannot start async render thread: %d\\n", create_rc);
         }
-        g_vk_render_started = true;
+        atomic_store_explicit(&g_vk_render_started, true, memory_order_release);
     }
     if (q_tail - q_head >= QN || (type == REQ_PRESENT && q_presents >= ahead)) {
         // Snapshot while holding q_lock: q_head/q_tail are producer-consumer state,
@@ -212,7 +212,7 @@ static uint64_t push(int type, uint64_t a, void *p) {
 // does): a texture destroyed or registered drains the queue on the game's thread, and with core 0 kept, a core-0 thread
 // whose sleep ended waited behind it for the render thread's whole backlog (#497: a 100 ms sleep 10 s long).
 void vk_async_wait_id(uint64_t id) {
-    if (!id || !g_vk_render_started || vk_async_is_render_thread()) return;
+    if (!id || !atomic_load_explicit(&g_vk_render_started, memory_order_acquire) || vk_async_is_render_thread()) return;
     pthread_mutex_lock(&q_lock);
     bool done = q_done >= id;
     pthread_mutex_unlock(&q_lock);
@@ -511,7 +511,7 @@ void vk_async_present(NvnTexture *t) {
 void vk_async_call(void (*fn)(void *), void *arg) {
     pthread_mutex_lock(&p_lock);
     pthread_mutex_lock(&q_lock);
-    bool idle = !g_vk_render_started || q_done == q_tail;
+    bool idle = !atomic_load_explicit(&g_vk_render_started, memory_order_acquire) || q_done == q_tail;
     pthread_mutex_unlock(&q_lock);
     if (idle || vk_async_is_render_thread()) {
         fn(arg);
