@@ -327,20 +327,36 @@ static VkFence seq_fence_for(uint64_t seq) {
     return f;
 }
 
+// Parse the optional timeline-query cache interval once. Reject negative, malformed and
+// overflowing values; cap it at one second so a typo cannot leave GPU completion stale
+// for an unbounded time. The default remains zero (query every time).
+static uint64_t seq_cache_interval_ns(void) {
+    const char *e = getenv("LARECOMP_SEQ_CACHE_US");
+    if (!e) return 0;
+    while (isspace((unsigned char)*e)) e++;
+    if (!*e || *e == '-') return 0;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long us = strtoull(e, &end, 10);
+    if (errno == ERANGE || end == e) return 0;
+    while (isspace((unsigned char)*end)) end++;
+    if (*end || !us) return 0;
+    if (us > 1000000ull) us = 1000000ull;
+    return (uint64_t)us * 1000ull;
+}
+
 uint64_t vk_completed_seq(void) {
     if (seq_thread_on()) return atomic_load_explicit(&done_cached, memory_order_acquire);
     static int64_t every = -1;
-    if (every < 0) {
-        const char *e = getenv("LARECOMP_SEQ_CACHE_US");
-        every = (e ? atoll(e) : 0) * 1000;
-    }
+    if (every < 0) every = (int64_t)seq_cache_interval_ns();
     uint64_t now = 0;
     if (every) {
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
         now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
         uint64_t at = atomic_load_explicit(&done_asked, memory_order_relaxed);
-        if (at && now - at < (uint64_t)every) return atomic_load_explicit(&done_cached, memory_order_acquire);
+        if (at && now >= at && now - at < (uint64_t)every)
+            return atomic_load_explicit(&done_cached, memory_order_acquire);
     }
     uint64_t v = 0;
     vkGetSemaphoreCounterValue(g_vk.dev, g_vk.timeline, &v);
