@@ -74,6 +74,14 @@ int main(void) {
     assert(!vk_backend_turnip_heap_ram_guard("Adreno (TM) 830",7500));
     assert(!vk_backend_turnip_heap_ram_guard("Mali-G610",7400));
     assert(!vk_backend_turnip_heap_ram_guard("Adreno 710",0));
+    // Guard boundaries: Adreno 6xx/7xx only, and Android's reported RAM must be below 9 GiB.
+    assert(!vk_backend_turnip_heap_ram_guard("Adreno 599",8192));
+    assert(vk_backend_turnip_heap_ram_guard("Adreno 600",8192));
+    assert(vk_backend_turnip_heap_ram_guard("Adreno 799",8192));
+    assert(!vk_backend_turnip_heap_ram_guard("Adreno 800",8192));
+    assert(vk_backend_turnip_heap_ram_guard("Adreno 710",9215));
+    assert(!vk_backend_turnip_heap_ram_guard("Adreno 710",9216));
+    assert(!vk_backend_turnip_heap_ram_guard("Adreno 710",-1));
 
     const char *why=NULL;
     assert(!vk_dyn_render_want(true,VK_DRIVER_ID_ARM_PROPRIETARY,"v1.r49p1",true,NULL,-1,&why));
