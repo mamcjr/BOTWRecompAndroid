@@ -512,8 +512,8 @@ static PhysWorld *phys_world(uint64_t world, bool add) {
 
 // A world's step (its deactivation counter's update): whether it completes a console frame
 int rt_phys_tick(uint64_t world) {
-    int phys_tick = env_int_cached(&g_phys_tick, "LARECOMP_PHYS_TICK",
-                                   fixes_on() && framepace_on() ? 1 : 0);
+    int phys_tick = fixes_on() && framepace_on() &&
+                     env_int_cached(&g_phys_tick, "LARECOMP_PHYS_TICK", 1) != 0;
     if (!phys_tick) return 1;
     // Six Havok deactivation classes are read and written below. Validate the
     // entire last class before forming any guest pointer into the world.
