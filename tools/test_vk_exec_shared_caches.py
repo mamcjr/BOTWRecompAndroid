@@ -13,6 +13,7 @@ cq = section("static void cq_resolve(int i)", "void cq_resolve_done")
 submit = section("uint64_t renderer_fence_seq(void)", "VkDescriptorSet vk_alloc_set")
 state = section("static _Atomic int ss_on", "// ---- write-backs:")
 writeback = section("static bool wb_on(void)", "static bool wb_eligible")
+adpf = section("static double budget30;", "plat_frame_work_gpu(")
 checks = {
     "presence cache uses acquire/release atomics": "atomic_load_explicit(cache, memory_order_acquire)" in helpers and "memory_order_acq_rel" in helpers,
     "GPU idle and counter logging caches are atomic": "static _Atomic int keep_idle" in cq and "static _Atomic int log" in cq and "env_present_cached" in cq,
@@ -24,6 +25,9 @@ checks = {
     "state-filter option is initialized atomically": "static _Atomic int ss_on" in state and "env_bool_cached(&ss_on, " in state,
     "state-filter draw paths do not read an uninitialized cache": "if (ss_on &&" not in source and "ss_enabled()" in source,
     "write-back policy cache is atomic": "static _Atomic int on" in writeback and "env_present_cached(&on, " in writeback,
+    "ADPF frame-budget override uses checked parsing": "strtod(e, &end)" in adpf and "errno != ERANGE" in adpf,
+    "ADPF frame-budget override rejects invalid or unbounded values": "parsed >= 0.0 && parsed <= 1000.0" in adpf and "using the default frame budget" in adpf,
+    "ADPF frame-budget default and atomic publication remain": "budget30 = 0;" in adpf and "atomic_store_explicit(&budget30_state, 2, memory_order_release)" in adpf,
 }
 failed = [name for name, ok in checks.items() if not ok]
 for name, ok in checks.items():
