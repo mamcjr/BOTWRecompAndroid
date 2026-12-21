@@ -56,9 +56,17 @@ static uint64_t mix(uint64_t h, uint64_t v) { return (h ^ v) * 0x100000001b3ull;
 // render pass writes read it as an input attachment (subpassLoad) in the same subpass after a BY_REGION barrier.
 // Classic render passes only (no dynamic rendering).
 bool vk_feedback_input_att(void) {
-    static int env = -1;
-    if (env < 0) env = getenv("LARECOMP_FEEDBACK_INPUT_ATT") && atoi(getenv("LARECOMP_FEEDBACK_INPUT_ATT"));
-    if (!env || g_vk.dyn_render) return false;
+    static _Atomic int env = -1;
+    int enabled = atomic_load_explicit(&env, memory_order_acquire);
+    if (enabled < 0) {
+        const char *e = getenv("LARECOMP_FEEDBACK_INPUT_ATT");
+        int selected = e && *e && atoi(e) != 0;
+        int expected = -1;
+        atomic_compare_exchange_strong_explicit(&env, &expected, selected,
+                                                memory_order_acq_rel, memory_order_acquire);
+        enabled = atomic_load_explicit(&env, memory_order_acquire);
+    }
+    if (!enabled || g_vk.dyn_render) return false;
     static _Atomic bool logged;
     if (!atomic_exchange_explicit(&logged, true, memory_order_relaxed))
         LOG("[vk] colour targets a pass writes are read as input attachments where a draw would end the pass (LARECOMP_FEEDBACK_INPUT_ATT)\n");
@@ -374,17 +382,23 @@ typedef struct {
 static __thread PassRec ring[8];
 static __thread uint64_t ring_no;
 static __thread struct { uint32_t dup_null; int8_t nfb, ninpl; bool set; } ring_next;
-static int ring_on = -1;
+static _Atomic int ring_on = -1;
 
 static bool pass_ring_on(void) {
-    if (ring_on < 0) {
+    int enabled = atomic_load_explicit(&ring_on, memory_order_acquire);
+    if (enabled < 0) {
         const char *e = getenv("LARECOMP_PASS_RING");
         // (on by default for Maleoon, and for Mali on render passes: the G52 crashed in vkCmdBeginRenderPass after the map,
         // "accessing 0x28" like the Maleoon's, #707)
-        ring_on = e && *e ? atoi(e) != 0 : g_vk.props.vendorID == 0x19e5 || (g_vk.props.vendorID == 0x13b5 && !g_vk.dyn_render);
-        if (ring_on) LOG("[vk] pass ring on: a crash report names the last 8 passes each thread began\n");
+        int selected = e && *e ? atoi(e) != 0 : g_vk.props.vendorID == 0x19e5 || (g_vk.props.vendorID == 0x13b5 && !g_vk.dyn_render);
+        int expected = -1;
+        bool published = atomic_compare_exchange_strong_explicit(&ring_on, &expected, selected,
+                                                                  memory_order_acq_rel, memory_order_acquire);
+        enabled = atomic_load_explicit(&ring_on, memory_order_acquire);
+        if (published && enabled)
+            LOG("[vk] pass ring on: a crash report names the last 8 passes each thread began\n");
     }
-    return ring_on > 0;
+    return enabled > 0;
 }
 
 void vk_pass_ring_note(uint32_t dup_null, int nfeedback, int ninplace) {
