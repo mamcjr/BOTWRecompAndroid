@@ -253,8 +253,11 @@ static void mark_fences(uint64_t p, uint64_t id, int depth) {
             mark_fence(r, id);
         }
         if (!r->size) return;
+        if (p > UINT64_MAX - r->size)
+            FATAL("vk: fence-list address overflow\\n");
         p += r->size;
     }
+    FATAL("vk: fence-list traversal exceeded its record limit (possible cycle)\\n");
 }
 
 // A copy of a submitted list, the lists it calls inlined: NVN reads the lists (in control memory) when they are
@@ -414,6 +417,7 @@ static void snap_add(Snap *s, uint64_t p, int depth) {
             FATAL("vk: command list address overflow\n");
         p += r->size;
     }
+    FATAL("vk: command list traversal exceeded its record limit (possible cycle)\\n");
 }
 static uint8_t *snap_list(uint64_t handle, Snap *s) {
     static int hist = -1;
