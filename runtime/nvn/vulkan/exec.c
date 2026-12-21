@@ -1748,7 +1748,7 @@ VkSpan vk_transient_copy(const void *data, uint64_t size, uint64_t align) {
 
 // Per-draw constants that usually repeat the previous draw's (scale table, tint, driver constants): reuse that copy
 // while it's identical, within one submission. slot: one per kind of data.
-enum { DEDUPE_RSCALE_V, DEDUPE_RSCALE_F, DEDUPE_TINT, DEDUPE_DRV_V, DEDUPE_DRV_F, DEDUPE_DRV_C, DEDUPE_ZERO, DEDUPE_SLOTS };
+enum { DEDUPE_RSCALE_V, DEDUPE_RSCALE_F, DEDUPE_TINT, DEDUPE_DRV_V, DEDUPE_DRV_F, DEDUPE_DRV_C, DEDUPE_ZERO, DEDUPE_GMEM_ZERO, DEDUPE_SLOTS };
 #ifdef __ANDROID__
 // This draw's gmap table (gmap_tab) in transient memory, shared with the draws of the submission that have the same
 // one (the last 8 kept): the copy mode gives every draw that reaches global memory a table, and a new copy each time
@@ -1779,7 +1779,7 @@ static VkSpan gmap_copy(void) {
 #endif
 
 static VkSpan copy_dedupe(int slot, const void *data, uint64_t size, uint64_t align) {
-    static struct { uint64_t seq, size; uint8_t data[0x800]; VkSpan span; } last[DEDUPE_SLOTS];
+    static struct { uint64_t seq, size; uint8_t data[0x1000]; VkSpan span; } last[DEDUPE_SLOTS];
     uint64_t seq = vk_pending_seq();
     if (size > sizeof last[0].data) return vk_transient_copy(data, size, align);
     if (last[slot].seq == seq && last[slot].size == size && !memcmp(last[slot].data, data, size)) return last[slot].span;
@@ -6998,7 +6998,7 @@ static VkDescriptorBufferInfo gmem_info(void) {
     // Avoid querying and aligning the guest heap size on every descriptor build in that case.
     if (off && !gmem_buf) {
         static uint32_t zero[1024];
-        VkSpan s = vk_transient_copy(zero, sizeof zero, 256);
+        VkSpan s = copy_dedupe(DEDUPE_GMEM_ZERO, zero, sizeof zero, 256);
         return (VkDescriptorBufferInfo){s.buf, s.off, sizeof zero};
     }
     uint64_t want = (kernel_heap_size() + 0xFFFF) & ~0xFFFFull;
@@ -7015,7 +7015,7 @@ static VkDescriptorBufferInfo gmem_info(void) {
 #endif
     if (gmem_buf) return (VkDescriptorBufferInfo){gmem_buf, 0, gmem_size};
     static uint32_t zero[1024];
-    VkSpan s = vk_transient_copy(zero, sizeof zero, 256);
+    VkSpan s = copy_dedupe(DEDUPE_GMEM_ZERO, zero, sizeof zero, 256);
     return (VkDescriptorBufferInfo){s.buf, s.off, sizeof zero};
 }
 
