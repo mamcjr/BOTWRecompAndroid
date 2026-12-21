@@ -2705,28 +2705,41 @@ bool vk_format_filters_linear(VkFormat f) {
     // Format capabilities are immutable for the lifetime of the Vulkan device.
     // Keep the last few formats per worker: texture binds often alternate among
     // color, depth-compatible and compressed formats within the same frame.
-    static __thread struct { VkFormat f; bool ok; } recent[8];
+    static __thread struct { VkFormat f; bool ok, valid; } recent[8];
     static __thread unsigned recent_next;
     for (unsigned i = 0; i < 8; i++)
-        if (recent[i].f == f) return recent[i].ok;
+        if (recent[i].valid && recent[i].f == f) return recent[i].ok;
     static struct { VkFormat f; bool ok; } cache[64];
     static int n;
+    static pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&cache_lock);
     for (int i = 0; i < n; i++) if (cache[i].f == f) {
+        bool ok = cache[i].ok;
+        pthread_mutex_unlock(&cache_lock);
         unsigned slot = recent_next++ & 7;
-        recent[slot].f = f; recent[slot].ok = cache[i].ok;
-        return cache[i].ok;
+        recent[slot].f = f; recent[slot].ok = ok; recent[slot].valid = true;
+        return ok;
     }
+    pthread_mutex_unlock(&cache_lock);
     bool ok = format_supports(f, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) || getenv("LARECOMP_NO_FILTER_FALLBACK");
     if (!ok) {
         if (!vk_format_is_int(f)) atomic_fetch_or_explicit(&g_any_no_linear, 3, memory_order_relaxed);
         LOG("[vk] format %d can't be filtered linearly on this GPU: its textures sampled nearest\n", f);
     }
-    if (n < 64) cache[n].f = f, cache[n].ok = ok, n++;
+    pthread_mutex_lock(&cache_lock);
+    // Another worker may have completed the same immutable capability query.
+    bool found = false;
+    for (int i = 0; i < n; i++) if (cache[i].f == f) {
+        ok = cache[i].ok;
+        found = true;
+        break;
+    }
+    if (!found && n < 64) cache[n].f = f, cache[n].ok = ok, n++;
+    pthread_mutex_unlock(&cache_lock);
     unsigned slot = recent_next++ & 7;
-    recent[slot].f = f; recent[slot].ok = ok;
+    recent[slot].f = f; recent[slot].ok = ok; recent[slot].valid = true;
     return ok;
 }
-
 static VkSampler make_sampler_nearest(const NvnSamplerDesc *d, bool compare);
 VkSampler vk_sampler_nearest(NvnSamplerDesc *d, bool compare) {
     static struct { const NvnSamplerDesc *d; bool compare; VkSampler s; } tab[256];
