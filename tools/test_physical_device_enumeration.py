@@ -30,6 +30,21 @@ def main() -> None:
     assert "end != v" in env and "*end == '\\0'" in env
     assert "parsed != 0" in env
     assert "atoi(v)" not in env
+    value_on = function_body(SOURCE, "static bool env_value_on(const char *v)")
+    assert "strtol(v, &end, 10)" in value_on
+    assert "errno != ERANGE" in value_on
+    assert "isspace((unsigned char)*end)" in value_on
+    assert "parsed != 0" in value_on
+    assert "atoi(" not in value_on
+    for checked in ("LARECOMP_VK_GUEST_FPCR", "LARECOMP_VK_HOST_IMPORT", "LARECOMP_PACE_VSYNC",
+                    "LARECOMP_VB_COMPACT", "LARECOMP_PREROTATE", "LARECOMP_SWAP_B_PREROTATE",
+                    "LARECOMP_PCACHE_SAVE_THREAD"):
+        assert checked in SOURCE
+    assert "atoi(e)" not in SOURCE
+    assert "atoi(pv)" not in SOURCE
+    assert "atoi(vbc)" not in SOURCE
+    assert "atoi(pre_e)" not in SOURCE
+    assert "atoi(pre_b)" not in SOURCE
     gpu = function_body(SOURCE, "static int requested_gpu(void)")
     assert "strtol(e, &end, 10)" in gpu
     assert "errno == ERANGE" in gpu
