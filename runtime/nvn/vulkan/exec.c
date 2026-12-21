@@ -9244,9 +9244,9 @@ static void compute_warm_tick(void) {
         left++;
         if (pick < 0) pick = (int)i;
     }
-    unsigned cap = 128;
-    const char *ce = getenv("LARECOMP_CS_WARM_MAX");
-    if (ce && *ce) cap = (unsigned)strtoul(ce, NULL, 10);
+    uint64_t cap_override = 0;
+    unsigned cap = env_u64("LARECOMP_CS_WARM_MAX", &cap_override, true) && cap_override <= 1000000u
+                       ? (unsigned)cap_override : 128u;
     if (pick >= 0 && atomic_load(&cw_made) + atomic_load(&cw_had) + atomic_load(&cw_failed) >= cap) pick = -1;
     if (pick >= 0 && (!prewarm_workers_idle() || warm_lane_busy() || warm_mem_avail_mb() < warm_mem_floor_mb())) pick = -1;
     if (pick >= 0) cw_ent[pick].state = 1;
