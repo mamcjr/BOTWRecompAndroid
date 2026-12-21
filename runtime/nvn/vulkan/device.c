@@ -3087,51 +3087,67 @@ const char *vk_driver_desc(void) {
 
 // Qualcomm's own driver (not Turnip): its shader compiler crashed on the structured control flow (vulkan/exec.c)
 bool vk_driver_is_qualcomm(void) {
-    static int q = -1;
-    if (q < 0 && g_vk.phys) {
+    static _Atomic int q = -1;
+    int value = atomic_load_explicit(&q, memory_order_acquire);
+    if (value < 0 && g_vk.phys) {
         VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
         VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
         vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
-        q = d.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY;
+        int selected = d.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY;
+        int expected = -1;
+        atomic_compare_exchange_strong_explicit(&q, &expected, selected, memory_order_acq_rel, memory_order_acquire);
+        value = atomic_load_explicit(&q, memory_order_acquire);
     }
-    return q > 0;
+    return value > 0;
 }
 
 // Mesa's Turnip (Adreno): where reads of a target a pass also writes were tested (exec.c resolve_feedback)
 bool vk_driver_is_turnip(void) {
-    static int t = -1;
-    if (t < 0 && g_vk.phys) {
+    static _Atomic int t = -1;
+    int value = atomic_load_explicit(&t, memory_order_acquire);
+    if (value < 0 && g_vk.phys) {
         VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
         VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
         vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
-        t = d.driverID == VK_DRIVER_ID_MESA_TURNIP;
+        int selected = d.driverID == VK_DRIVER_ID_MESA_TURNIP;
+        int expected = -1;
+        atomic_compare_exchange_strong_explicit(&t, &expected, selected, memory_order_acq_rel, memory_order_acquire);
+        value = atomic_load_explicit(&t, memory_order_acquire);
     }
-    return t > 0;
+    return value > 0;
 }
 
 // Arm's proprietary driver (Mali): its major revision (44 of "v1.r44p1-..."), -1 on others (exec.c cb1_opaque)
 int vk_driver_arm_major(void) {
-    static int r = -2;
-    if (r == -2) {
+    static _Atomic int r = -2;
+    int value = atomic_load_explicit(&r, memory_order_acquire);
+    if (value == -2) {
         if (!g_vk.phys) return -1;
         VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
         VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
         vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
-        r = d.driverID == VK_DRIVER_ID_ARM_PROPRIETARY ? vk_arm_driver_major(d.driverInfo) : -1;
+        int selected = d.driverID == VK_DRIVER_ID_ARM_PROPRIETARY ? vk_arm_driver_major(d.driverInfo) : -1;
+        int expected = -2;
+        atomic_compare_exchange_strong_explicit(&r, &expected, selected, memory_order_acq_rel, memory_order_acquire);
+        value = atomic_load_explicit(&r, memory_order_acquire);
     }
-    return r;
+    return value;
 }
 
 // Mesa's PanVK (a user's driver on a Mali): textures.c decodes BC on the CPU under it
 bool vk_driver_is_panvk(void) {
-    static int t = -1;
-    if (t < 0 && g_vk.phys) {
+    static _Atomic int t = -1;
+    int value = atomic_load_explicit(&t, memory_order_acquire);
+    if (value < 0 && g_vk.phys) {
         VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
         VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
         vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
-        t = d.driverID == VK_DRIVER_ID_MESA_PANVK;
+        int selected = d.driverID == VK_DRIVER_ID_MESA_PANVK;
+        int expected = -1;
+        atomic_compare_exchange_strong_explicit(&t, &expected, selected, memory_order_acq_rel, memory_order_acquire);
+        value = atomic_load_explicit(&t, memory_order_acquire);
     }
-    return t > 0;
+    return value > 0;
 }
 
 // Cached single-line driver version string (driverInfo, falling back to driverName) for keying driver-specific workarounds
@@ -3152,14 +3168,18 @@ const char *vk_driver_info(void) {
 // Mesa's RADV (the Xclipse builds players load: radv-xclipse): the game's memory through its exported file broke the
 // game's first access to it (exec.c vk_heap_file_asked)
 bool vk_driver_is_radv(void) {
-    static int r = -1;
-    if (r < 0 && g_vk.phys) {
+    static _Atomic int r = -1;
+    int value = atomic_load_explicit(&r, memory_order_acquire);
+    if (value < 0 && g_vk.phys) {
         VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
         VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
         vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
-        r = d.driverID == VK_DRIVER_ID_MESA_RADV;
+        int selected = d.driverID == VK_DRIVER_ID_MESA_RADV;
+        int expected = -1;
+        atomic_compare_exchange_strong_explicit(&r, &expected, selected, memory_order_acq_rel, memory_order_acquire);
+        value = atomic_load_explicit(&r, memory_order_acquire);
     }
-    return r > 0;
+    return value > 0;
 }
 
 // ARM Mali proprietary driver (or vendor 0x13B5 when driverID is unset, e.g. Vulkan 1.1). ARM's vendor id too: Huawei's
