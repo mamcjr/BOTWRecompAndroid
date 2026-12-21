@@ -9416,8 +9416,13 @@ static void debug_draw(Prog *pr, CmdRec *r, bool indexed);
 
 // Quads / fans / polygons as a 32-bit triangle index list.
 static uint32_t *expand_indices(uint32_t mode, uint32_t count, const void *indices, int itype, uint32_t first, uint32_t *out_count) {
-    uint32_t tris = mode == 7 ? count / 4 * 2 : count >= 3 ? count - 2 : 0;
-    uint32_t *out = malloc(tris * 3 * 4 + 4);
+    if (!out_count || (indices && itype != 0 && itype != 1 && itype != 2)) return NULL;
+    uint64_t tris = mode == 7 ? (uint64_t)(count / 4) * 2 : count >= 3 ? (uint64_t)count - 2 : 0;
+    uint64_t index_count = tris * 3;
+    if (index_count > UINT32_MAX || index_count > SIZE_MAX / sizeof(uint32_t) - 1) return NULL;
+    size_t bytes = ((size_t)index_count + 1) * sizeof(uint32_t);
+    uint32_t *out = malloc(bytes);
+    if (!out) return NULL;
     uint32_t n = 0;
 #define IDX(i) (indices ? (itype == 0 ? ((const uint8_t *)indices)[i] : itype == 1 ? ((const uint16_t *)indices)[i] : ((const uint32_t *)indices)[i]) : first + (i))
     if (mode == 7) {
@@ -10485,6 +10490,7 @@ static void draw_(CmdRec *r, bool indexed) {
         max_index = first + count;
         if (!native) {
             uint32_t *e = expand_indices(mode, count, NULL, 0, first, &icount);
+            if (!e) FATAL("[vk] cannot expand non-indexed primitive indices (%u vertices)\n", count);
             ib = vk_transient_copy(e, (uint64_t)icount * 4 + 4, 4);
             free(e);
         }
@@ -10526,6 +10532,7 @@ static void draw_(CmdRec *r, bool indexed) {
             icount = count;
         } else {
             uint32_t *e = expand_indices(mode, count, src, (int)itype, 0, &icount);
+            if (!e) FATAL("[vk] cannot expand indexed primitive indices (%u indices)\n", count);
             for (uint32_t i = 0; i < icount; i++) if (e[i] > max_index) max_index = e[i];
             ib = vk_transient_copy(e, (uint64_t)icount * 4 + 4, 4);
             free(e);
