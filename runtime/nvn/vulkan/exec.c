@@ -112,10 +112,11 @@ typedef VkSpan CbwinSpan;
 #include "../../settings.h"
 #include "../../paths.h"
 
-// LARECOMP_AB (vk_ab, below): AB() costs no call while it is not set - it is asked per constant buffer and per pass
-static int ab_n = -1;  // (LARECOMP_AB's frame count; 0: no A/B)
+// LARECOMP_AB (vk_ab, below): keep the disabled fast path to one atomic load; the
+// configuration string is initialized once because both guest and render threads may ask.
+static _Atomic int ab_n = -1;  // (LARECOMP_AB's frame count; 0: no A/B)
 int vk_ab(const char *what);
-#define AB(what) (ab_n == 0 ? -1 : vk_ab(what))
+#define AB(what) (__atomic_load_n(&ab_n, __ATOMIC_RELAXED) == 0 ? -1 : vk_ab(what))
 static uint64_t hash_words(uint64_t h, const void *p, size_t n);
 
 static uint64_t stat_draws, stat_skipped, stat_passes, stat_dispatches, stat_wait_ns, stat_flushes, stat_feedback_copies;
@@ -11758,16 +11759,26 @@ void renderer_save_texture_tex(TexBackend *b, const char *path) {
 // read in place), sgsr (Snapdragon GSR 1 for the scene instead of the setting's upscaler), nobarrier (no barrier at
 // the start of a pass: unsafe, what they cost), copy (feedback copies instead of in-place reads), chunk (submissions
 // every 0.5 ms of translation instead of LARECOMP_VK_CHUNK_US). -1: not under test.
-int vk_ab(const char *what) {
-    int n = ab_n;
-    static char w[32];
-    if (n < 0) {
-        const char *e = getenv("LARECOMP_AB"), *c = e ? strchr(e, ':') : NULL;
-        n = e ? atoi(e) : 0;
-        snprintf(w, sizeof w, "%s", c ? c + 1 : "");
-        ab_n = n > 0 ? n : 0;
+static pthread_once_t ab_once = PTHREAD_ONCE_INIT;
+static char ab_what[32];
+static void ab_init(void) {
+    const char *e = getenv("LARECOMP_AB");
+    const char *c = e ? strchr(e, ':') : NULL;
+    int n = 0;
+    if (e && *e) {
+        errno = 0;
+        char *end = NULL;
+        long parsed = strtol(e, &end, 10);
+        if (errno != ERANGE && end != e && (!*end || *end == ':') && parsed > 0 && parsed <= INT_MAX)
+            n = (int)parsed;
     }
-    if (n <= 0 || (what && strcmp(what, w))) return -1;
+    snprintf(ab_what, sizeof ab_what, "%s", c ? c + 1 : "");
+    atomic_store_explicit(&ab_n, n, memory_order_release);
+}
+int vk_ab(const char *what) {
+    pthread_once(&ab_once, ab_init);
+    int n = atomic_load_explicit(&ab_n, memory_order_acquire);
+    if (n <= 0 || (what && strcmp(what, ab_what))) return -1;
     return (int)((renderer_present_count() / (uint64_t)n) & 1);
 }
 
