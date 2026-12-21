@@ -19,7 +19,7 @@ checks = {
     "boolean implementation has no void returns": "return;" not in fn,
     "oversize cache is rejected": "capacity > VK_BACKEND_PIPELINE_CACHE_MAX" in fn,
     "incomplete result triggers fresh size query":
-        "result != VK_INCOMPLETE" not in fn and
+        "if (result == VK_INCOMPLETE)" in fn and
         "vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &required, NULL)" in fn,
     "retry size remains capped": "required > VK_BACKEND_PIPELINE_CACHE_MAX" in fn and
         "capacity > VK_BACKEND_PIPELINE_CACHE_MAX / 2" in fn and
