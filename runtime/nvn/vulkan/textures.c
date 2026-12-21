@@ -1463,12 +1463,18 @@ static void *tcheck_main(void *arg) {
     }
     return NULL;
 }
+static pthread_once_t tcheck_on_once = PTHREAD_ONCE_INIT;
+static bool tcheck_on_default;
+static void tcheck_on_init(void) {
+    const char *e = getenv("LARECOMP_TEX_CHECK_THREAD");
+    // Preserve the default-on behavior; only an explicit numeric zero disables it.
+    tcheck_on_default = !e || !*e || (strtol(e, NULL, 10) != 0);
+}
 static bool tex_check_thread_on(void) {
-    static int on = -1;
-    if (on < 0) on = !getenv("LARECOMP_TEX_CHECK_THREAD") || atoi(getenv("LARECOMP_TEX_CHECK_THREAD"));
+    pthread_once(&tcheck_on_once, tcheck_on_init);
     extern int vk_ab(const char *what);
     int ab = vk_ab("texhelper");
-    return ab >= 0 ? ab == 1 : on;
+    return ab >= 0 ? ab == 1 : tcheck_on_default;
 }
 static bool tex_check_queue(TexBackend *b, const uint8_t *mem, uint64_t size, uint64_t expect) {  // false: full queue
     pthread_mutex_lock(&tcheck_lock);
