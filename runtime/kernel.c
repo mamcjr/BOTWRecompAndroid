@@ -260,7 +260,7 @@ static KThread *thread_list_head(void) {
 }
 
 void rt_unwind_point(void) {
-    if (__builtin_expect(g_rt_unwind, 0) && t_cur) longjmp(t_cur->unwind, 1);
+    if (__builtin_expect(__atomic_load_n(&g_rt_unwind, __ATOMIC_RELAXED), 0) && t_cur) longjmp(t_cur->unwind, 1);
 }
 
 #ifdef __ANDROID__
@@ -510,7 +510,7 @@ static void core0_acquire(KThread *t) {
         } else cq_insert(core, t);
         uint64_t t0 = plat_now_ns();
         while ((cq[core].holder || cq[core].head != t) && __atomic_load_n(&t->core, __ATOMIC_ACQUIRE) == core &&
-               !g_rt_unwind)
+               !__atomic_load_n(&g_rt_unwind, __ATOMIC_ACQUIRE))
             pthread_cond_wait(&c0_cv, &c0_m);
         uint64_t now = plat_now_ns(), w = now - t0;
         g_blocked_ns += w;
@@ -530,7 +530,7 @@ static void core0_acquire(KThread *t) {
         *p = t->core0_next;
         if (cq[core].tail == t) cq[core].tail = prev;
         t->core0_next = NULL;
-        if (g_rt_unwind) {
+        if (__atomic_load_n(&g_rt_unwind, __ATOMIC_ACQUIRE)) {
             pthread_cond_broadcast(&c0_cv);
             break;
         }
@@ -969,7 +969,7 @@ static uint32_t block_current(int64_t timeout_ns) {
         if (spin_ns > 0 && (timeout_ns < 0 || timeout_ns > spin_ns) && vk_ab("kspin") != 0) {
             pthread_mutex_unlock(&g_klock);
             for (uint64_t end = plat_now_ns() + (uint64_t)spin_ns; plat_now_ns() < end;) {
-                if (__atomic_load_n(&t->wait_kind, __ATOMIC_ACQUIRE) != kind0 || g_rt_unwind) break;
+                if (__atomic_load_n(&t->wait_kind, __ATOMIC_ACQUIRE) != kind0 || __atomic_load_n(&g_rt_unwind, __ATOMIC_ACQUIRE)) break;
                 __asm__ volatile("yield");
             }
             pthread_mutex_lock(&g_klock);
@@ -1199,7 +1199,7 @@ static uint32_t svc_wait_synchronization(uint64_t handles_ptr, int32_t count, in
             if (o->signaled) { *index = i; r = R_OK; goto out; }
         }
         if (t->cancel) { t->cancel = false; r = R_CANCELLED; goto out; }
-        if (g_rt_unwind) { r = R_CANCELLED; goto out; }
+        if (__atomic_load_n(&g_rt_unwind, __ATOMIC_ACQUIRE)) { r = R_CANCELLED; goto out; }
         if (timeout == 0) { r = R_TIMEOUT; goto out; }
         t->in_sync_wait = true;
         t->snext = g_syncwaiters;
@@ -1552,7 +1552,7 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
             sched_yield();
             break;
         }
-        for (uint64_t end = plat_now_ns() + (uint64_t)ns, now; !g_rt_unwind && (now = plat_now_ns()) < end;) {
+        for (uint64_t end = plat_now_ns() + (uint64_t)ns, now; !__atomic_load_n(&g_rt_unwind, __ATOMIC_ACQUIRE) && (now = plat_now_ns()) < end;) {
             uint64_t d = end - now < 50000000 ? end - now : 50000000;
             struct timespec ts = {(time_t)(d / 1000000000), (long)(d % 1000000000)};
             nanosleep(&ts, NULL);
@@ -1781,7 +1781,7 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
 
 // Reboot, step 1: stop every guest thread (see rt_unwind_point) and join it. `idle` keeps the window responsive.
 void kernel_stop_threads(void (*idle)(void)) {
-    g_rt_unwind = 1;
+    __atomic_store_n(&g_rt_unwind, 1, __ATOMIC_RELEASE);
     uint64_t t0 = plat_now_ns(), logged = t0;
     for (;;) {
         int live = 0;
@@ -1845,7 +1845,7 @@ void kernel_reset(void) {
     heap_size = 0;
     tls_next = TLS_BASE;
     next_thread_id = 0x50;
-    g_rt_unwind = 0;
+    __atomic_store_n(&g_rt_unwind, 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_klock);
 }
 
