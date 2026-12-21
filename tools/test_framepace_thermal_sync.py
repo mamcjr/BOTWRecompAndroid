@@ -22,6 +22,7 @@ checks = {
     "cooldown threshold remains 30 samples": "++cool >= 30" in thermal,
     "thermal override uses atomic one-time publication": "static _Atomic int env = -2" in thermal and "atomic_compare_exchange_strong_explicit(&env" in thermal,
     "thermal setting still falls back to user setting": "value >= 0 ? value : g_settings.thermal_cap" in thermal,
+    "title diagnostic flag is cached outside the frame path": "static int log_title = INT_MIN" in source and "env_int_cached(&log_title, \"LARECOMP_LOG_TITLE\", 0)" in source and "getenv(\"LARECOMP_LOG_TITLE\")" not in source,
 }
 failed = [name for name, ok in checks.items() if not ok]
 for name, ok in checks.items():
