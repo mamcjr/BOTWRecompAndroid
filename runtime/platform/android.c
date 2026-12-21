@@ -1214,7 +1214,7 @@ void plat_render_thread_pin(void) {
         }
     if (!best || k == 0 || k == n) return;
     int r = sched_setaffinity(0, sizeof set, &set);
-    LOG("[android] render thread on the %d fastest allowed cores (%ld MHz): %s\\n", k, best / 1000, r ? strerror(errno) : "ok");
+    LOG("[android] render thread on the %d fastest allowed cores (%ld MHz): %s\n", k, best / 1000, r ? strerror(errno) : "ok");
 }
 
 void plat_thread_unpin(void) {
