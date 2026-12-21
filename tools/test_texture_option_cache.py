@@ -52,6 +52,13 @@ checks = {
         "if (value < 0)" in periodic and "vk_low_ram()" in periodic,
     "discard mode low-RAM decision is initialized only once":
         "if (value < 0)" in discard and "vk_low_ram()" in discard,
+    "view death checking option is atomically cached":
+        'cached_env_flag(&dv_on, "LARECOMP_CHECK_VIEWS"' in source,
+    "view cleanup scan option is atomically cached":
+        'cached_env_flag(&check, "LARECOMP_VIEWS_CHECK"' in source,
+    "texture diagnostic options are atomically cached":
+        'cached_env_flag(&on, "LARECOMP_LOG_TEX_MISS"' in source and
+        'cached_env_flag(&on, "LARECOMP_LOG_STALE_UPLOAD"' in source,
     "discard diagnostic counter is atomic":
         "__atomic_fetch_add(&n, 1, __ATOMIC_RELAXED)" in source,
 }
