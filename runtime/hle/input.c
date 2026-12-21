@@ -688,7 +688,16 @@ static uint64_t g_pad_obj;
 volatile int g_inject_plus;  // frames to hold Plus for the game (movie.c: A/B skip a skippable movie)
 RT_ON_RESET(input_reboot_reset) { g_pad_obj = 0; g_inject_plus = 0; }  // (reboot: the controller object was guest memory)
 void input_frame(uint64_t frame) {
-    if (g_pad_obj && getenv("LARECOMP_DUMP_PAD") && frame % 600 == 0) {
+    // Runtime configuration is supplied before the game starts and is not mutated afterwards.
+    // Resolve these diagnostic/test switches once instead of searching the process environment every frame.
+    static bool env_checked;
+    static const char *dump_pad, *input_spec;
+    if (!env_checked) {
+        dump_pad = getenv("LARECOMP_DUMP_PAD");
+        input_spec = getenv("LARECOMP_INPUT");
+        env_checked = true;
+    }
+    if (g_pad_obj && dump_pad && frame % 600 == 0) {
         const uint8_t *m = (const uint8_t *)(uintptr_t)(g_pad_obj - 0x98);
         LOG("[pad] mgr %llx 4e0=%u 4e4=%u 4e8=%u 548=%#x 54c..=%02x %02x %02x 56c=%02x\n", g_pad_obj - 0x98,
             *(uint32_t *)(m + 0x4e0), *(uint32_t *)(m + 0x4e4), *(uint32_t *)(m + 0x4e8), *(uint32_t *)(m + 0x548),
@@ -713,7 +722,7 @@ void input_frame(uint64_t frame) {
         script_buttons = b, script_lx = lx, script_ly = ly, script_rx = rx, script_ry = ry;
         return;
     }
-    const char *spec = getenv("LARECOMP_INPUT");
+    const char *spec = input_spec;
     if (!spec) return;
     static const char *const names[] = {"A", "B", "X", "Y", "LSTICK", "RSTICK", "L", "R", "ZL", "ZR", "PLUS",
                                         "MINUS", "LEFT", "UP", "RIGHT", "DOWN"};
