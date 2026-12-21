@@ -409,7 +409,9 @@ float rt_solver_steps(float delta_frame, float per_frame) {
 // quaternion, which reads turns under about a milliradian - a Divine Beast's floor over one 120 fps frame - as none: the
 // floor stood still a few steps and caught up at once, and Link on it hopped. 2 atan2(|xyz|, |w|): the same angle.
 float rt_kf_angle(uint64_t q) {
+    if (!guest_span(q, 4 * sizeof(float))) return 0.0f;
     const float *v = (const float *)(uintptr_t)q;
+    if (!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2]) || !isfinite(v[3])) return 0.0f;
     float w = fabsf(v[3]);
     if (!fixes_on()) return w >= 1.0f ? 0.0f : 2.0f * acosf(w);
     return 2.0f * atan2f(sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]), w);
