@@ -39,6 +39,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #include "../hle.h"
@@ -410,7 +411,7 @@ void framepace_presented(uint64_t t, bool on_grid) {
 // The frame's length in console frames (VFR's interval ratio as rt_vfr_update sets it: 1 at 30 fps, 0.5 at 60, 0.25
 // at 120; slow motion left out; the last frame played, not a paused one's)
 static _Atomic float g_frame_ratio = 1.0f;
-static inline float frame_ratio_raw(void) { return __atomic_load_n(&g_frame_ratio, __ATOMIC_RELAXED); }
+static inline float frame_ratio_raw(void) { return atomic_load_explicit(&g_frame_ratio, memory_order_relaxed); }
 static uint64_t g_game_frames;  // rt_vfr_update calls: the game's frames
 
 static int fixes_on(void) {
@@ -671,7 +672,7 @@ void rt_vfr_update(uint64_t vfr) {
     }
     __atomic_fetch_add(&g_game_frames, 1, __ATOMIC_RELAXED);
     if (!framepace_on()) {
-        __atomic_store_n(&g_frame_ratio, VF(float, vfr, VFR_RATIO), __ATOMIC_RELAXED);
+        atomic_store_explicit(&g_frame_ratio, VF(float, vfr, VFR_RATIO), memory_order_relaxed);
         touch_cam_frame(VF(float, vfr, VFR_RATIO));
         return;
     }
@@ -799,7 +800,7 @@ void rt_vfr_update(uint64_t vfr) {
     }
     VF(float, vfr, VFR_RATIO) = ratio;
     VF(float, vfr, VFR_NEW_RATIO) = ratio;
-    if (!paused) __atomic_store_n(&g_frame_ratio, ratio, __ATOMIC_RELAXED);  // (the high frame rate fixes above)
+    if (!paused) atomic_store_explicit(&g_frame_ratio, ratio, memory_order_relaxed);  // (the high frame rate fixes above)
     touch_cam_frame(ratio);
     VF(uint32_t, vfr, VFR_INTERVAL) = iv;
     VF(uint8_t, vfr, VFR_CHANGED) = last_iv && iv != last_iv;
