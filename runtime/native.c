@@ -201,7 +201,7 @@ static void tick_init(void) {
             f = (uint64_t)value;
             forced = true;
         } else {
-            LOG("[native] invalid LARECOMP_TICK_HZ; using the device counter frequency\\n");
+            LOG("[native] invalid LARECOMP_TICK_HZ; using the device counter frequency\n");
         }
     }
     g_tick_mul = forced || (f && f != SWITCH_HZ) ? (uint64_t)(((__uint128_t)SWITCH_HZ << 32) / (f ? f : SWITCH_HZ)) : 0;
