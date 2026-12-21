@@ -442,6 +442,18 @@ static VkBcPool g_bc_pool;
 // and PanVK unless LARECOMP_NO_BC=0 - (2026-12-12, from TOTKDroid 60ec7423) PanVK faux123 v1.1.8 / v1.1.9 on a
 // Mali-G68 lists BC, but the game's draws into its BC textures hang the GPU at the boot logo; decoded on the CPU
 // there, as on Arm's own driver, which has no BC
+// Publish lazily initialized process-wide option caches without racing texture work on
+// the game and render threads. The selected value is immutable after first publication.
+static int cached_setting(int *cache, int unset, int selected) {
+    int value = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
+    if (value == unset) {
+        int expected = unset;
+        __atomic_compare_exchange_n(cache, &expected, selected, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
+        value = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
+    }
+    return value;
+}
+
 static bool bc_off(void) {
     static int off = -1;
     if (off < 0) {
@@ -576,8 +588,8 @@ static bool rs_stale(const TexBackend *b) {
 // exposure chains (sampled with normalized coordinates, they work at any size). LARECOMP_NO_SCALE=1: none scaled.
 static uint8_t tex_scale_group(const NvnTexture *t) {
     static int on = -1;
-    if (on < 0) on = getenv("LARECOMP_NO_SCALE") == NULL;
-    if (!on) return RS_NONE;
+    int enabled = cached_setting(&on, -1, getenv("LARECOMP_NO_SCALE") == NULL);
+    if (!enabled) return RS_NONE;
     if ((t->target != 1 && t->target != 4) || t->samples > 1 || !(t->flags & 9) || t->width < 32 || t->height < 16) return RS_NONE;
     float a = (float)t->width / (float)t->height;
     if (a < 1.74f || a > 1.81f) return RS_NONE;
@@ -612,10 +624,10 @@ void vk_level_change_check(void) {
 // frame to frame, as on the Switch, where nothing clears them: opt-in, LARECOMP_FRAME_CLEAR=1.)
 bool renderer_texture_frame_fresh(NvnTexture *t) {
     static int on = -1;
-    if (on < 0) on = getenv("LARECOMP_FRAME_CLEAR") != NULL;
+    int enabled = cached_setting(&on, -1, getenv("LARECOMP_FRAME_CLEAR") != NULL);
     TexBackend *b = t ? (TexBackend *)t->backend : NULL;
     uint64_t total_frames = renderer_present_count();
-    if (!on || !b || !b->scalable || b->frame_cleared == total_frames + 1) return false;
+    if (!enabled || !b || !b->scalable || b->frame_cleared == total_frames + 1) return false;
     b->frame_cleared = total_frames + 1;
     return true;
 }
@@ -623,8 +635,8 @@ bool renderer_texture_frame_fresh(NvnTexture *t) {
 bool renderer_texture_level_fresh(NvnTexture *t) {
     TexBackend *b = t ? (TexBackend *)t->backend : NULL;
     static int keep = -1;
-    if (keep < 0) keep = getenv("LARECOMP_KEEP_TARGETS") != NULL;
-    if (!b || keep || b->level_gen == g_level_gen) return false;
+    int preserve = cached_setting(&keep, -1, getenv("LARECOMP_KEEP_TARGETS") != NULL);
+    if (!b || preserve || b->level_gen == g_level_gen) return false;
     if (!b->scalable) { b->level_gen = g_level_gen; return false; }
     bool fresh = b->level_gen != 0;
     b->level_gen = g_level_gen;
