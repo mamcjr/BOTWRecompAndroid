@@ -62,13 +62,18 @@ int main(void) {
         output_scale(2400, 1080, false, i * 0.045, NAN, &(OutScale){0});
     assert(fabs(output_scale_dynamic_factor() - 1.0) < 0.0001);
 
+    // One valid GPU sample in a 30-frame window is insufficient evidence of a GPU bottleneck.
     for (int i = 1; i <= 30; i++)
-        output_scale(2400, 1080, false, 1.4 + i / 30.0, 30.0, &(OutScale){0});
+        output_scale(2400, 1080, false, 1.4 + i / 30.0, i == 1 ? 30.0 : NAN, &(OutScale){0});
+    assert(fabs(output_scale_dynamic_factor() - 1.0) < 0.0001);
+
+    for (int i = 1; i <= 30; i++)
+        output_scale(2400, 1080, false, 2.5 + i / 30.0, 30.0, &(OutScale){0});
     double gpu_bound = output_scale_dynamic_factor();
     assert(gpu_bound < 1.0 && gpu_bound >= 0.5);
 
     for (int i = 1; i <= 30; i++)
-        output_scale(2400, 1080, false, 2.4 + i * 0.04, 10.0, &(OutScale){0});
+        output_scale(2400, 1080, false, 3.6 + i * 0.04, 10.0, &(OutScale){0});
     double cpu_bound = output_scale_dynamic_factor();
     assert(fabs(cpu_bound - gpu_bound) < 0.0001);
 
@@ -76,15 +81,15 @@ int main(void) {
     output_scale(2400, 1080, false, NAN, 30.0, &(OutScale){0});
     assert(fabs(output_scale_dynamic_factor() - cpu_bound) < 0.0001);
     for (int i = 1; i <= 30; i++)
-        output_scale(2400, 1080, false, 3.6 + i / 30.0, NAN, &(OutScale){0});
+        output_scale(2400, 1080, false, 4.9 + i / 30.0, NAN, &(OutScale){0});
     assert(fabs(output_scale_dynamic_factor() - cpu_bound) < 0.0001);
 
     // Driver timer sentinels and implausible query spans are not valid GPU-busy measurements.
     for (int i = 1; i <= 30; i++)
-        output_scale(2400, 1080, false, 4.6 + i / 30.0, 300.0, &(OutScale){0});
+        output_scale(2400, 1080, false, 5.9 + i / 30.0, 300.0, &(OutScale){0});
     assert(fabs(output_scale_dynamic_factor() - cpu_bound) < 0.0001);
     for (int i = 1; i <= 30; i++)
-        output_scale(2400, 1080, false, 5.6 + i / 30.0, INFINITY, &(OutScale){0});
+        output_scale(2400, 1080, false, 7.0 + i / 30.0, INFINITY, &(OutScale){0});
     assert(fabs(output_scale_dynamic_factor() - cpu_bound) < 0.0001);
 
     // A non-monotonic clock must clear the partial window rather than mixing two timelines.
