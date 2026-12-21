@@ -13,6 +13,10 @@ checks = {
         "if (max_index == UINT32_MAX)" in draw and "max_index += 1;" in draw,
     "positive base vertex checked before addition":
         "(uint32_t)base_vertex > UINT32_MAX - max_index" in draw and draw.index("(uint32_t)base_vertex > UINT32_MAX - max_index") < draw.index("max_index += (uint32_t)base_vertex"),
+    "deferred direct-index scan rejects UINT32_MAX before increment":
+        "if (max_index == UINT32_MAX)" in draw and draw.count("if (max_index == UINT32_MAX)") >= 2,
+    "deferred direct-index scan checks positive base-vertex addition":
+        draw.count("(uint32_t)base_vertex > UINT32_MAX - max_index") >= 2,
     "failures report the unsafe draw range":
         "non-indexed draw vertex range overflows" in draw and "indexed draw base vertex overflows" in draw,
 }
