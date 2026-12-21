@@ -639,13 +639,18 @@ static void c0_where_handler(int sig, siginfo_t *si, void *ctx) {
 
 // Core 0's holder (id, for how long) and the threads queued for it; false when nobody holds it.
 bool kernel_core0_info(uint64_t *id, uint64_t *held_ns, uint64_t *waiters, int max, int *nwaiters) {
+    pthread_mutex_lock(&c0_m);
     KThread *h = c0_holder;
     *nwaiters = 0;
     for (KThread *w = c0_head; w && *nwaiters < max; w = w->core0_next) waiters[(*nwaiters)++] = w->id;
-    if (!h) return false;
+    if (!h) {
+        pthread_mutex_unlock(&c0_m);
+        return false;
+    }
     *id = h->id;
     uint64_t since = c0_since, now = plat_now_ns();
     *held_ns = now > since ? now - since : 0;
+    pthread_mutex_unlock(&c0_m);
     return true;
 }
 
@@ -653,7 +658,10 @@ bool kernel_core0_info(uint64_t *id, uint64_t *held_ns, uint64_t *waiters, int m
 // within ~200 ms (a thread stuck in the kernel with signals blocked).
 static bool thread_where(KThread *h, uint64_t *pc, uint64_t *lr, uint64_t *frames, int max, int *nframes);
 bool kernel_core0_where(uint64_t *pc, uint64_t *lr, uint64_t *frames, int max, int *nframes) {
-    return thread_where(c0_holder, pc, lr, frames, max, nframes);
+    pthread_mutex_lock(&c0_m);
+    KThread *holder = c0_holder;
+    pthread_mutex_unlock(&c0_m);
+    return thread_where(holder, pc, lr, frames, max, nframes);
 }
 
 // The threads that run but stand still (in a host function, or holding a core's turn) and aren't core 0's holder
@@ -663,11 +671,16 @@ bool kernel_core0_where(uint64_t *pc, uint64_t *lr, uint64_t *frames, int max, i
 void kernel_log_stuck_stacks(void (*fmt)(char *out, size_t cap, uint64_t a)) {
     extern const char *hle_slot_name(uint64_t pc);
     for (KThread *t = g_threads; t; t = t->anext) {
-        if (!thread_started(t) || t->finished || t == c0_holder) continue;
+        if (!thread_started(t) || t->finished) continue;
+        pthread_mutex_lock(&c0_m);
+        bool is_holder = t == c0_holder;
+        bool holds_turn = t->core0_held;
+        pthread_mutex_unlock(&c0_m);
+        if (is_holder) continue;
         uint32_t n = t->svc_now;
         bool in_host = hle_slot_name(t->cpu.pc) != NULL;
         if (n && !in_host) continue;  // (in an svc: the thread list says which)
-        if (!in_host && !t->core0_held) continue;
+        if (!in_host && !holds_turn) continue;
         uint64_t pc = 0, lr = 0, fr[16];
         int nf = 0;
         if (!thread_where(t, &pc, &lr, fr, 16, &nf)) {
