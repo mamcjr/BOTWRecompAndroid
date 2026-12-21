@@ -1217,6 +1217,44 @@ void plat_render_thread_pin(void) {
     LOG("[android] render thread on the %d fastest allowed cores (%ld MHz): %s\n", k, best / 1000, r ? strerror(errno) : "ok");
 }
 
+ 
+// Background-only pipeline prewarming should not compete with the game and Vulkan render thread for the fastest
+// cluster. Keep this low-priority worker on the slowest allowed cluster when Android exposes per-core max frequencies.
+// A single-cluster device, unreadable sysfs, or LARECOMP_WARM_LITTLE=0 leaves normal scheduler placement unchanged.
+void plat_warm_thread_pin(void) {
+    const char *e = getenv("LARECOMP_WARM_LITTLE");
+    if (e && !atoi(e)) return;
+    cpu_set_t allowed, set;
+    if (sched_getaffinity(0, sizeof allowed, &allowed)) return;
+    long slowest = 0, fastest = 0, mhz[CPU_SETSIZE] = {0};
+    int n = 0;
+    for (int c = 0; c < CPU_SETSIZE; c++) {
+        if (!CPU_ISSET(c, &allowed)) continue;
+        char path[96];
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
+        FILE *f = fopen(path, "re");
+        if (!f) continue;
+        if (fscanf(f, "%ld", &mhz[c]) != 1 || mhz[c] <= 0) mhz[c] = 0;
+        fclose(f);
+        if (!mhz[c]) continue;
+        if (!slowest || mhz[c] < slowest) slowest = mhz[c];
+        if (mhz[c] > fastest) fastest = mhz[c];
+        n++;
+    }
+    if (!slowest || slowest == fastest || n < 2) return;
+    CPU_ZERO(&set);
+    int k = 0;
+    for (int c = 0; c < CPU_SETSIZE; c++)
+        if (CPU_ISSET(c, &allowed) && mhz[c] == slowest) {
+            CPU_SET(c, &set);
+            k++;
+        }
+    if (!k || k == n) return;
+    int r = sched_setaffinity(0, sizeof set, &set);
+    LOG("[android] background warm thread on %d efficiency cores (%ld MHz): %s\\n",
+        k, slowest / 1000, r ? strerror(errno) : "ok");
+}
+
 void plat_thread_unpin(void) {
     if (g_pinned) sched_setaffinity(0, sizeof g_all_cores, &g_all_cores);
     uclamp_min_thread();
