@@ -9,6 +9,8 @@
 struct ImFontAtlas;
 
 const char *tr(const char *en);
+// True when the Android app menu language is right-to-left (currently Arabic).
+bool i18n_is_rtl(void);
 // In capitals (section titles, row labels): ASCII, the accented Latin-1 letters and Cyrillic in UTF-8 (á -> Á, я -> Я)
 std::string ui_upper(const char *s);
 // After a menu font is added to atlas: the letters it lacks for the menu language (Cyrillic, Japanese, Korean, Chinese)
