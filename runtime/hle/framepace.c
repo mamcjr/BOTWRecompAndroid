@@ -73,15 +73,30 @@ bool framepace_on(void) {
     return on;
 }
 
+// Guest pointers read from game-owned managers can be stale while screens/events are being replaced.
+// Check the complete byte range before dereferencing; GUEST_HI is exclusive.
+static bool guest_span(uint64_t addr, size_t size) {
+    return addr >= GUEST_LO && addr <= GUEST_HI && size <= GUEST_HI - addr;
+}
+
 // ------------------------------------------------------------------ the frame rate
 // The menus: the game is paused (pause menu, map), or the title screen's menu is up (screen 1 in the UI screen
 // manager [0x7001c05d88]: +0x28 count, +0x30 screens by id).
+static uint64_t ui_screen_manager(void) {
+    if (!KNOWN_GLOBALS) return 0;
+    uint64_t holder = *(uint64_t *)(uintptr_t)UI_SCREENS;
+    if (!guest_span(holder, sizeof(uint64_t))) return 0;
+    uint64_t mgr = *(uint64_t *)(uintptr_t)holder;
+    return guest_span(mgr, 0x38) ? mgr : 0;
+}
+
 static bool in_menu(void) {
     if (!KNOWN_GLOBALS) return false;
     if (*(uint32_t *)(uintptr_t)PAUSE_STATE) return true;
-    uint64_t mgr = *(uint64_t *)(uintptr_t)*(uint64_t *)(uintptr_t)UI_SCREENS;
-    return mgr && VF(uint32_t, mgr, 0x28) > 1 && VF(uint64_t, mgr, 0x30) &&
-           *(uint64_t *)(uintptr_t)(VF(uint64_t, mgr, 0x30) + 8);
+    uint64_t mgr = ui_screen_manager();
+    if (!mgr || VF(uint32_t, mgr, 0x28) <= 1) return false;
+    uint64_t screens = VF(uint64_t, mgr, 0x30);
+    return guest_span(screens, 16) && *(uint64_t *)(uintptr_t)(screens + 8);
 }
 
 // (widescreen.c: the HUD stays in place in the menus)
@@ -94,10 +109,10 @@ bool framepace_menu_screens_only(void) { return g_game_version >= 182 && !*(uint
 // (widescreen.c) the title screen's menu is up - screen 1 in the UI screen manager, as in_menu - and the game isn't paused
 bool framepace_on_title(void) {
     if (g_game_version < 182) return false;
-    uint64_t holder = *(uint64_t *)(uintptr_t)UI_SCREENS;
-    uint64_t mgr = holder ? *(uint64_t *)(uintptr_t)holder : 0;
-    bool on = mgr && !*(uint32_t *)(uintptr_t)PAUSE_STATE && VF(uint32_t, mgr, 0x28) > 1 && VF(uint64_t, mgr, 0x30) &&
-              *(uint64_t *)(uintptr_t)(VF(uint64_t, mgr, 0x30) + 8);
+    uint64_t mgr = ui_screen_manager();
+    uint64_t screens = mgr ? VF(uint64_t, mgr, 0x30) : 0;
+    bool on = mgr && !*(uint32_t *)(uintptr_t)PAUSE_STATE && VF(uint32_t, mgr, 0x28) > 1 &&
+              guest_span(screens, 16) && *(uint64_t *)(uintptr_t)(screens + 8);
     static int last = -1;
     if (getenv("LARECOMP_LOG_TITLE") && on != last) {
         last = on;
@@ -108,22 +123,24 @@ bool framepace_on_title(void) {
 
 // An event is running: a cutscene, a talk, an item fanfare (ksys::evt::Manager [0x7001cd8db8]: its active event at
 // +0x1d2b8). Some of their waits count frames: the new game's opening gave Link control 2 s early at 60 fps.
-static bool in_event(void) {
-    if (!KNOWN_GLOBALS) return false;
-    uint64_t evt = *(uint64_t *)(uintptr_t)GV(0x7001cd8db8ull, 0x7001e3a638ull);
-    return evt && *(uint64_t *)(uintptr_t)(evt + 0x1d2b8);
+static uint64_t active_event(void) {
+    if (!KNOWN_GLOBALS) return 0;
+    uint64_t manager = *(uint64_t *)(uintptr_t)GV(0x7001cd8db8ull, 0x7001e3a638ull);
+    if (!guest_span(manager, 0x1d2c0)) return 0;
+    uint64_t event = *(uint64_t *)(uintptr_t)(manager + 0x1d2b8);
+    return guest_span(event, sizeof(uint64_t)) ? event : 0;
 }
+static bool in_event(void) { return active_event() != 0; }
 
 bool framepace_in_event(void) { return g_game_version >= 182 && in_event(); }  // (hle/benchmark.c)
 
 // The active event's name ("Demo011_0"; 1.9.0): a char pointer at +0x68 of the event (coop_world.inc; the layout is
 // SavageWind-Coop's). "" when there is none or it isn't readable text.
 const char *framepace_event_name(void) {
-    if (g_game_version != 190 || !in_event()) return "";
-    uint64_t evt = *(uint64_t *)(uintptr_t)GV(0x7001cd8db8ull, 0x7001e3a638ull);
-    uint64_t ev = *(uint64_t *)(uintptr_t)(evt + 0x1d2b8), s = 0;
-    if (ev < GUEST_LO || ev + 0x70 >= GUEST_HI) return "";
-    s = *(uint64_t *)(uintptr_t)(ev + 0x68);
+    if (g_game_version != 190) return "";
+    uint64_t ev = active_event();
+    if (!guest_span(ev, 0x70)) return "";
+    uint64_t s = *(uint64_t *)(uintptr_t)(ev + 0x68);
     if (s < GUEST_LO || s + 32 >= GUEST_HI) return "";
     const char *p = (const char *)(uintptr_t)s;
     size_t n = 0;
