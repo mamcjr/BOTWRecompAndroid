@@ -86,6 +86,16 @@ int main(void) {
         output_scale(2400, 1080, false, 1.0 + i / 30.0, 10.0, &(OutScale){0});
     assert(fabs(output_scale_dynamic_factor() - cpu_bound) < 0.0001);
 
+    // Negative timestamps and a long clock discontinuity must not contaminate the next sample window.
+    output_scale(2400, 1080, false, -1.0, 30.0, &(OutScale){0});
+    assert(fabs(output_scale_dynamic_factor() - cpu_bound) < 0.0001);
+    output_scale(2400, 1080, false, 3.0, 30.0, &(OutScale){0});  // >250 ms gap: discard this sample window
+    assert(fabs(output_scale_dynamic_factor() - cpu_bound) < 0.0001);
+    for (int i = 1; i <= 30; i++)
+        output_scale(2400, 1080, false, 3.0 + i / 30.0, 30.0, &(OutScale){0});
+    double after_stall = output_scale_dynamic_factor();
+    assert(after_stall < cpu_bound && after_stall >= 0.5);
+
     puts("output scale and dynamic-resolution checks PASS");
     return 0;
 }
