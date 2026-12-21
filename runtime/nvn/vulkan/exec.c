@@ -55,7 +55,14 @@ static int env_bool_cached(_Atomic int *cache, const char *name, int default_val
     int value = atomic_load_explicit(cache, memory_order_acquire);
     if (value < 0) {
         const char *e = getenv(name);
-        int selected = e ? atoi(e) != 0 : default_value;
+        int selected = default_value;
+        if (e) {
+            errno = 0;
+            char *end = NULL;
+            long parsed = strtol(e, &end, 10);
+            while (end && *end && isspace((unsigned char)*end)) end++;
+            selected = errno == ERANGE || end == e || !end || *end ? 0 : parsed != 0;
+        }
         int expected = -1;
         atomic_compare_exchange_strong_explicit(cache, &expected, selected,
                                                 memory_order_acq_rel, memory_order_acquire);
@@ -67,7 +74,15 @@ static int env_int_cached(_Atomic int *cache, const char *name, int default_valu
     int value = atomic_load_explicit(cache, memory_order_acquire);
     if (value < 0) {
         const char *e = getenv(name);
-        int selected = e ? atoi(e) : default_value;
+        int selected = default_value;
+        if (e) {
+            errno = 0;
+            char *end = NULL;
+            long parsed = strtol(e, &end, 10);
+            while (end && *end && isspace((unsigned char)*end)) end++;
+            if (errno != ERANGE && end != e && end && !*end && parsed >= INT_MIN && parsed <= INT_MAX)
+                selected = (int)parsed;
+        }
         int expected = -1;
         atomic_compare_exchange_strong_explicit(cache, &expected, selected,
                                                 memory_order_acq_rel, memory_order_acquire);
