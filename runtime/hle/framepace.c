@@ -404,7 +404,7 @@ static float g_step = 1;   // the last frame's length between presents, in conso
 static float g_present_step = 1;  // ... in real time, averaged over about 4 (g_step follows the grid)
 static int g_grid_streak;  // presents in a row that kept the pace
 
-void framepace_presented(uint64_t t, bool on_grid) {
+void framepace_presented(uint64_t t, uint64_t real_t, bool on_grid) {
     if (!framepace_on()) return;
     static uint64_t prev;
     static double smooth;
@@ -419,9 +419,10 @@ void framepace_presented(uint64_t t, bool on_grid) {
     // a game held at ~65 fps by its CPU had g_step at 0.25, a quarter, for frames half a console frame long.
     static uint64_t prev_real;
     static double real_smooth;
-    uint64_t now = plat_now_ns();
-    double r = prev_real && now > prev_real ? (now - prev_real) / 1e9 : 1.0 / 30;
-    prev_real = now;
+    // Use the timestamp captured immediately after the present wait. Besides avoiding another
+    // clock read on every frame, this measures real present cadence rather than function-entry time.
+    double r = prev_real && real_t > prev_real ? (real_t - prev_real) / 1e9 : 1.0 / 30;
+    prev_real = real_t;
     if (r > 0.25) r = 0.25;
     real_smooth = real_smooth > 0 ? real_smooth + (r - real_smooth) * 0.25 : r;
     float real_step = (float)(real_smooth * 30);
