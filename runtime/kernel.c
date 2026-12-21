@@ -911,6 +911,23 @@ static void waitlist_remove(KThread *t) {
         if (*p == t) { *p = t->wnext; return; }
 }
 
+#ifdef __ANDROID__
+// Parse the optional short kernel-wait spin once: several guest threads can enter block_current together.
+// Keep the opt-in bounded to 1 ms so malformed or extreme values cannot turn waits into sustained CPU burn.
+static pthread_once_t kwait_spin_once = PTHREAD_ONCE_INIT;
+static long kwait_spin_ns;
+static void kwait_spin_init(void) {
+    const char *e = getenv("LARECOMP_KWAIT_SPIN_US");
+    if (!e || !*e) return;
+    errno = 0;
+    char *end = NULL;
+    long us = strtol(e, &end, 10);
+    while (end && *end && isspace((unsigned char)*end)) end++;
+    if (errno != ERANGE && end != e && end && !*end && us > 0 && us <= 1000)
+        kwait_spin_ns = us * 1000;
+}
+#endif
+
 // Block until wait_kind is cleared by a waker, timeout, or cancel. Caller holds g_klock.
 static uint32_t block_current(int64_t timeout_ns) {
     KThread *t = t_cur;
@@ -924,8 +941,8 @@ static uint32_t block_current(int64_t timeout_ns) {
         // futex and maybe a sleeping core brought back. A/B in one run (LARECOMP_AB=<n>:kspin), 1.9.0 with FSR 1 +
         // FXAA (GPU-bound near 20 ms): 50 us +4%, +1.4%, +0.4% in three runs, 150 us nothing. Off by default: with the
         // default settings the frame sits at the 60 fps cap with the GPU as the limit, where a spin is only CPU heat.
-        static long spin_ns = -1;
-        if (spin_ns < 0) { const char *e = getenv("LARECOMP_KWAIT_SPIN_US"); spin_ns = (e ? atol(e) : 0) * 1000; }
+        pthread_once(&kwait_spin_once, kwait_spin_init);
+        long spin_ns = kwait_spin_ns;
         extern int vk_ab(const char *what);
         if (spin_ns > 0 && (timeout_ns < 0 || timeout_ns > spin_ns) && vk_ab("kspin") != 0) {
             pthread_mutex_unlock(&g_klock);
