@@ -46,6 +46,7 @@ static struct { VkImageView v; uint32_t n; } vset[VSET_MAX];
 static struct { VkFramebuffer fb; uint64_t seq; } *late;  // framebuffers to destroy once the GPU is past them
 static _Atomic int nlate;
 static int cap_late;
+static int late_scan_cursor;
 static bool vset_full;  // (a view didn't fit: a gone view's framebuffers are looked for in the whole table)
 static __thread bool begun;  // (this thread's vk_begin_rendering began a render pass)
 
@@ -322,15 +323,28 @@ void vk_rp_forget_view(VkImageView v) {
 // The framebuffers dropped with a full table, destroyed once the GPU is past them (textures.c vk_collect_dead)
 void vk_rp_collect(uint64_t done) {
     if (g_vk.dyn_render || !atomic_load_explicit(&nlate, memory_order_acquire)) return;
+    enum { LATE_SCAN_BUDGET = 256, LATE_DESTROY_BUDGET = 64 };
+    VkFramebuffer ready[LATE_DESTROY_BUDGET];
+    int nready = 0;
     pthread_mutex_lock(&lock);
     int n = atomic_load_explicit(&nlate, memory_order_relaxed);
-    int k = 0;
-    for (int i = 0; i < n; i++) {
-        if (late[i].seq > done) { late[k++] = late[i]; continue; }
-        vkDestroyFramebuffer(g_vk.dev, late[i].fb, NULL);
+    int scan_limit = n < LATE_SCAN_BUDGET ? n : LATE_SCAN_BUDGET;
+    for (int scanned = 0; scanned < scan_limit && n > 0 && nready < LATE_DESTROY_BUDGET; scanned++) {
+        if (late_scan_cursor >= n) late_scan_cursor = 0;
+        if (late[late_scan_cursor].seq <= done) {
+            ready[nready++] = late[late_scan_cursor].fb;
+            late[late_scan_cursor] = late[--n];
+            if (late_scan_cursor >= n) late_scan_cursor = 0;
+        } else {
+            late_scan_cursor++;
+            if (late_scan_cursor >= n) late_scan_cursor = 0;
+        }
     }
-    atomic_store_explicit(&nlate, k, memory_order_release);
+    atomic_store_explicit(&nlate, n, memory_order_release);
     pthread_mutex_unlock(&lock);
+
+    for (int i = 0; i < nready; i++)
+        vkDestroyFramebuffer(g_vk.dev, ready[i], NULL);
 }
 
 // ---- the last passes begun (vk.h vk_pass_ring_dump): a crash inside the driver's begin names only the driver's own
