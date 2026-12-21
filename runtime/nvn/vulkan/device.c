@@ -283,7 +283,14 @@ static bool compat_group(VkExtensionProperties *ep, uint32_t ne, uint32_t api, i
     return true;
 }
 
-static bool env_on(const char *name) { const char *v = getenv(name); return v && atoi(v); }
+static bool env_on(const char *name) {
+    const char *v = getenv(name);
+    if (!v || !*v) return false;
+    errno = 0;
+    char *end = NULL;
+    long parsed = strtol(v, &end, 10);
+    return errno != ERANGE && end != v && end && *end == '\0' && parsed != 0;
+}
 
 // LARECOMP_GPU selects an enumerated physical-device index. Reject partial, overflowing,
 // and negative values rather than letting atoi silently turn malformed input into GPU 0.
