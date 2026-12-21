@@ -7465,6 +7465,9 @@ static uint64_t ga_res_alloc(uint64_t len) {
 
 // The live resident entry covering heap [lo, hi); create: else a new one for it (and any it overlaps)
 static GaRes *gres_get(uint64_t lo, uint64_t hi, bool create) {
+    // All callers pass offsets into the guest heap; reject empty or out-of-heap ranges
+    // before unioning ranges or deriving allocation sizes.
+    if (hi <= lo || hi > HEAP_MAX) return NULL;
     for (int i = 0; i < ga_nres; i++)
         if (ga_res[i].live && ga_res[i].lo <= lo && hi <= ga_res[i].hi) return &ga_res[i];
     if (!create) return NULL;
