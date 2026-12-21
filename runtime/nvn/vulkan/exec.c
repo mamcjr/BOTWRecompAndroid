@@ -6799,7 +6799,7 @@ static void copy_buffer_(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, uint32_
             if (!kept) FATAL("Out of memory filtering empty Vulkan buffer-copy regions (%u).\\n", n);
             uint32_t k = vk_copies_nonempty(regions, n, kept);
             static int told;
-            if (told++ < 8) LOG("[vk] %u of %u buffer copy regions empty (exec.c:%d)\\n", n - k, n, line);
+            if (told++ < 8) LOG("[vk] %u of %u buffer copy regions empty (exec.c:%d)\n", n - k, n, line);
             if (k) vkCmdCopyBuffer(cb, src, dst, k, kept);
             free(kept);
             return;
