@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+"""Source-level regression checks for frame-pacing guest-pointer validation."""
+from pathlib import Path
+
+source = (Path(__file__).resolve().parents[1] / "runtime/hle/framepace.c").read_text(encoding="utf-8")
+
+checks = {
+    "guest span rejects addresses below the guest window":
+        "addr >= GUEST_LO" in source,
+    "guest span checks the exclusive upper bound before subtraction":
+        "addr <= GUEST_HI && size <= GUEST_HI - addr" in source,
+    "UI screen holder is validated before dereference":
+        "if (!guest_span(holder, sizeof(uint64_t))) return 0;" in source,
+    "UI manager is validated before reading fields":
+        "return guest_span(mgr, 0x38) ? mgr : 0;" in source,
+    "screen array range is validated before reading screen slot":
+        "guest_span(screens, 16) && *(uint64_t *)(uintptr_t)(screens + 8)" in source,
+    "title detection uses the shared guarded manager lookup":
+        "uint64_t mgr = ui_screen_manager();" in source,
+    "event manager range covers the active-event offset":
+        "if (!guest_span(manager, 0x1d2c0)) return 0;" in source,
+    "active event pointer is validated before use":
+        "return guest_span(event, sizeof(uint64_t)) ? event : 0;" in source,
+    "event-name read validates the full field span":
+        "if (!guest_span(ev, 0x70)) return \"\";" in source,
+    "event and menu predicates share guarded accessors":
+        "static bool in_event(void) { return active_event() != 0; }" in source
+        and "static bool in_menu(void)" in source,
+}
+
+for name, ok in checks.items():
+    print(("PASS" if ok else "FAIL") + ": " + name)
+
+if not all(checks.values()):
+    raise SystemExit(1)
+print(f"{len(checks)}/{len(checks)} source checks passed")
