@@ -186,7 +186,7 @@ static int thermal_cap_on(void) {
             if (value == 0 || value == 1) env = value;
             else {
                 env = -1;
-                LOG("[framepace] invalid LARECOMP_THERMAL_CAP (expected 0 or 1); using the saved setting\\n");
+                LOG("[framepace] invalid LARECOMP_THERMAL_CAP (expected 0 or 1); using the saved setting\n");
             }
         } else env = -1;
     }
