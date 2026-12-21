@@ -216,7 +216,14 @@ static const ImWchar *ranges_now(const Table *t) {
     if (g_gl_built == g_gl_gen && g_gl_ranges) return g_gl_ranges->Data;
     ImFontGlyphRangesBuilder b;
     if (t)
-        for (size_t i = 0; i < t->n; i++) b.AddText(t->rows[i][1]);
+        for (size_t i = 0; i < t->n; i++) {
+            if (!strcmp(t->code, "ar")) {
+                std::string shaped = arabic_shape_bidi(t->rows[i][1]);
+                b.AddText(shaped.c_str()); // include the presentation-form glyphs actually drawn by ImGui
+            } else {
+                b.AddText(t->rows[i][1]);
+            }
+        }
     b.AddText("0123456789 %.,:;!?()[]/-+x");
     b.AddText(g_gl_extra.c_str());
     g_gl_ranges = new ImVector<ImWchar>();
