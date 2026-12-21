@@ -348,18 +348,10 @@ static VkFence seq_fence_for(uint64_t seq) {
 // overflowing values; cap it at one second so a typo cannot leave GPU completion stale
 // for an unbounded time. The default remains zero (query every time).
 static uint64_t seq_cache_interval_ns(void) {
-    const char *e = getenv("LARECOMP_SEQ_CACHE_US");
-    if (!e) return 0;
-    while (isspace((unsigned char)*e)) e++;
-    if (!*e || *e == '-') return 0;
-    errno = 0;
-    char *end = NULL;
-    unsigned long long us = strtoull(e, &end, 10);
-    if (errno == ERANGE || end == e) return 0;
-    while (isspace((unsigned char)*end)) end++;
-    if (*end || !us) return 0;
+    uint64_t us = 0;
+    if (!env_u64("LARECOMP_SEQ_CACHE_US", &us, false)) return 0;
     if (us > 1000000ull) us = 1000000ull;
-    return (uint64_t)us * 1000ull;
+    return us * 1000ull;
 }
 
 uint64_t vk_completed_seq(void) {
