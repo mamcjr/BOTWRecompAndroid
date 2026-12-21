@@ -154,6 +154,15 @@ const char *tr(const char *en) {
 #endif
 }
 
+bool i18n_is_rtl(void) {
+#ifdef __ANDROID__
+    const Table *t = menu_table();
+    return t && !strcmp(t->code, "ar");
+#else
+    return false;
+#endif
+}
+
 std::string ui_upper(const char *s) {
     std::string t = s ? s : "";
     for (size_t i = 0; i < t.size(); i++) {
