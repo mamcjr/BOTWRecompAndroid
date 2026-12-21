@@ -48,7 +48,7 @@ int rt_jobq_mode(void) {
             char *end = NULL;
             long value = strtol(e, &end, 10);
             if (errno == ERANGE || end == e || *end || value < 0 || value > 3) {
-                LOG("[jobq] invalid LARECOMP_JOBQ_WAIT (expected 0..3); using 1\\n");
+                LOG("[jobq] invalid LARECOMP_JOBQ_WAIT (expected 0..3); using 1\n");
             } else m = (int)value;
         }
     }
