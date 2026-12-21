@@ -59,6 +59,10 @@ checks = {
     "watchdog signal handler installation is serialized":
         "pthread_once(&c0_where_once, c0_where_install)" in source and
         "static bool c0_where_installed;" in source,
+    "core holder stack capture is protected from reset":
+        "bool kernel_core0_where" in source and
+        "pthread_mutex_lock(&g_thread_log_lock)" in
+        source[source.index("bool kernel_core0_where"):source.index("// The threads that run but stand still")],
 }
 
 for name, ok in checks.items():
