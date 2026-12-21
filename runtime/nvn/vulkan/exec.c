@@ -2676,6 +2676,12 @@ static uint64_t wb_max(void) {
     pthread_once(&wb_max_once, wb_max_init);
     return wb_max_value;
 }
+
+static uint64_t wb_size_mul(uint64_t a, uint64_t b, const char *what) {
+    if (b && a > UINT64_MAX / b)
+        FATAL("[vk] write-back %s size overflows\\n", what);
+    return a * b;
+}
 #define WB_MAX wb_max()
 // Linear render targets (NVN flag 0x40, rows nvn_linear_rt_pitch apart; or 0x10, at the texture's stride) are
 // written back whatever their size up to a slot: BOTW's terrain height tiles (8 levels of 256x256 R16) are drawn on
@@ -2759,7 +2765,14 @@ static void wb_queue(NvnTexture *t) {
     // (the slot by the copy's size: a small one when it fits WB_MAX, a big one else)
     const FormatInfo *qfi = t->layout.fmt;
     LevelLayout ql = tegra_level(&t->layout, 0);  // (wb_apply reads the level's padded blocks: the larger of the two)
-    uint64_t qbpb = qfi ? qfi->bpb : 16, need = (uint64_t)t->width * t->height * qbpb, padded = (uint64_t)ql.wb * ql.hb * qbpb;
+    if (!qfi || !qfi->bpb || !t->width || !t->height || !ql.wb || !ql.hb)
+        FATAL("[vk] write-back has an invalid texture layout\\n");
+    uint64_t qbpb = qfi->bpb;
+    uint64_t need = wb_size_mul(wb_size_mul(t->width, t->height, "image"), qbpb, "image");
+    uint64_t padded = wb_size_mul(wb_size_mul(ql.wb, ql.hb, "padded image"), qbpb, "padded image");
+    if (need > WB_SLOT || padded > WB_SLOT)
+        FATAL("[vk] write-back image exceeds its bounded slot (image %llu, padded %llu, slot %llu)\\n",
+              (unsigned long long)need, (unsigned long long)padded, (unsigned long long)WB_SLOT);
     bool small = (need > padded ? need : padded) <= WB_MAX;
     int *next = small ? &wb_next_small : &wb_next_big;
     int base = small ? 0 : WB_SMALL, count = small ? WB_SMALL : WB_BIG;
@@ -2791,8 +2804,8 @@ static void wb_queue(NvnTexture *t) {
     int slot = *next;
     *next = (*next + 1) % count;
     uint64_t off = small ? (uint64_t)slot * WB_MAX : (uint64_t)WB_MAX * WB_SMALL + (uint64_t)slot * WB_SLOT;
-    const FormatInfo *fi = t->layout.fmt;
-    LevelLayout l = tegra_level(&t->layout, 0);
+    const FormatInfo *fi = qfi;
+    LevelLayout l = ql;
     extern uint64_t nvn_linear_rt_pitch(uint64_t row_bytes);
     *e = (WbEntry){.seq = submit_seq + 1, .addr = t->addr, .wb = l.wb, .hb = l.hb, .bpb = fi->bpb,
                    .pitch = (t->flags & 0x10) ? t->stride : (t->flags & 0x40) ? nvn_linear_rt_pitch((uint64_t)l.wb * fi->bpb) : 0,
