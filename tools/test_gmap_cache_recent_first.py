@@ -21,7 +21,7 @@ if end < 0:
     raise SystemExit("FAIL: gmap_copy body unterminated")
 body = source[opening + 1:end - 1]
 checks = {
-    "cache remains bounded to eight submission-local entries": "} c[8];" in source[max(0, start - 400):start],
+    "cache remains bounded to eight submission-local entries": "} c[8];" in body,
     "newest inserted slot is selected from the next-write cursor": "int recent = (next + 7) & 7;" in body,
     "newest slot is checked before the fallback scan": body.index("c[recent].seq == seq") < body.index("for (int i = 0; i < 7; i++)"),
     "fallback visits the other seven slots": "int slot = (recent - 1 - i) & 7;" in body,
