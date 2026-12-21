@@ -30,6 +30,8 @@ checks = {
         "free(data);" in loader and "data = NULL;" in loader,
     "cache loader is not Android-only": "#ifdef __ANDROID__" not in loader and
         "#else" not in loader,
+    "rejected cache does not seed autosave watermark": "pc.initialDataSize = 0;\n        sz = 0;" in create and
+        "g_pcache_loaded_bytes = sz;" in source,
     "rejected cache retry clears initial data": "pc.pInitialData = NULL;" in create and
         "pc.initialDataSize = 0;" in create and
         "cache_create_result != VK_SUCCESS" in create,
