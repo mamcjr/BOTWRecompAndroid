@@ -2527,18 +2527,12 @@ static void quick_exit_handler(void) {
 // fastest paths on the Adreno 8xx GPUs they were made on, the compatible ones elsewhere (an Adreno 750 drew LAS's text
 // and colors wrong with them). name: Vulkan's "Adreno (TM) 830v1" or the kernel's "Adreno830v2".
 bool vk_adreno_8xx(const char *name) {
-    const char *a = name ? strstr(name, "Adreno") : NULL;
-    if (!a) return false;
-    while (*a && (*a < '0' || *a > '9')) a++;
-    int n = atoi(a);
+    int n = vk_backend_adreno_number(name);
     return n >= 800 && n < 900;
 }
 // An Adreno 7xx (the present mode's Automatic: present_mode, #367)
 bool vk_adreno_7xx(const char *name) {
-    const char *a = name ? strstr(name, "Adreno") : NULL;
-    if (!a) return false;
-    while (*a && (*a < '0' || *a > '9')) a++;
-    int n = atoi(a);
+    int n = vk_backend_adreno_number(name);
     return n >= 700 && n < 800;
 }
 // A Turnip path's setting (-1 Automatic, 1 on, 0 off) for this GPU
