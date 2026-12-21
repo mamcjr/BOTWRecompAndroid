@@ -28,6 +28,7 @@ checks = {
     "slot lookup fast path remains before mutex": body.index("tab_find(tp)") < body.index("pthread_mutex_lock(&tab_lock)"),
     "publication-race rationale is documented": "slot publication" in body,
     "TLS stubs reserve four non-guest temporaries": "int t[4]" in native and "for (int r = 13; r <= 17 && k < 4; r++)" in native,
+    "TLS lookup acquires the published thread key": "0xC8DFFC00u | (b << 5) | c" in native,
     "TLS lookup is bounded to 64 probes": "64u << 5" in native and "0xB5FFFF60u | d" in native,
     "TLS lookup traps when no matching slot exists": "0xD4200000u;                                       // brk #0: no slot in 64 probes" in native,
     "TLS stub preserves all four temporary registers": "enc_stp(c, d, SP, 16)" in native and "enc_ldp(c, d, SP, 16)" in native,
