@@ -4,7 +4,7 @@ import json
 import re
 from pathlib import Path
 
-PAIR = re.compile(r'\{"((?:\\\\.|[^"\\\\])*)",\s*"((?:\\\\.|[^"\\\\])*)"\},', re.S)
+PAIR = re.compile(r'\{"((?:\\.|[^"\\])*)",\s*"((?:\\.|[^"\\])*)"\},', re.S)
 PLACEHOLDER = re.compile(r'%(?:\d+\$)?[-+#0 \'\d]*(?:\.\d+)?[hljztL]*[diuoxXfFeEgGaAcspn%]')
 
 def pairs(path):
