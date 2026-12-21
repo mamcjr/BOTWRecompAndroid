@@ -1286,8 +1286,8 @@ static void dump_tex_init(void) {
     long d = strtol(p, &end, 10);
     if (errno == ERANGE || end == p || d <= 0 || d > INT_MAX || *end != ',') return;
     p = end + 1;
-    while (*p == ' ' || *p == '\\t') p++;
-    size_t n = strcspn(p, " \\t\\r\\n");
+    while (*p == ' ' || *p == '\t') p++;
+    size_t n = strcspn(p, " \t\r\n");
     if (!n || n >= sizeof dump_tex_prefix) return;
     memcpy(dump_tex_prefix, p, n);
     dump_tex_prefix[n] = 0;
