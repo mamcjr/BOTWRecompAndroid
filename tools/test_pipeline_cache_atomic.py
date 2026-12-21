@@ -38,19 +38,12 @@ checks = {
     "failed commit is reported": "could not commit cache snapshot" in fn,
     "Android save file writes are serialized": "pthread_mutex_lock(&g_pcache_file_lock)" in wrapper and
         "pthread_mutex_unlock(&g_pcache_file_lock)" in wrapper,
-    "all Android graphics and compute pipeline-cache calls are serialized":
-        len(re.findall(
-            r"#ifdef __ANDROID__\s+vk_pipeline_cache_host_lock\(\);\s+#endif\s+"
-            r"(?:VkResult\s+\w+\s*=\s*)?vkCreate(?:Graphics|Compute)Pipelines"
-            r"\(g_vk\.dev,\s*g_vk\.pcache,[^;]*;\s+#ifdef __ANDROID__\s+"
-            r"vk_pipeline_cache_host_unlock\(\);\s+#endif",
-            exec_source, re.S)) == 5 and
-        len(re.findall(r"vkCreate(?:Graphics|Compute)Pipelines\(g_vk\.dev,\s*g_vk\.pcache", exec_source)) == 5,
-    "cache host-lock API is declared only for Android":
-        "#ifdef __ANDROID__\nvoid vk_pipeline_cache_host_lock(void);\nvoid vk_pipeline_cache_host_unlock(void);\n#endif" in header,
-    "cache host-lock API uses the shared cache mutex":
-        "void vk_pipeline_cache_host_lock(void) { pthread_mutex_lock(&g_pcache_save_lock); }" in source and
-        "void vk_pipeline_cache_host_unlock(void) { pthread_mutex_unlock(&g_pcache_save_lock); }" in source,
+    "pipeline cache is not marked externally synchronized":
+        "VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT" not in source,
+    "pipeline creation remains internally synchronized and concurrent":
+        len(re.findall(r"vkCreate(?:Graphics|Compute)Pipelines\\(g_vk\\.dev,\\s*g_vk\\.pcache", exec_source)) == 5 and
+        "vk_pipeline_cache_host_lock()" not in exec_source and
+        "vk_pipeline_cache_host_unlock()" not in exec_source,
     "cache mutex macros are portable off Android":
         "#define PCACHE_HOST_LOCK() ((void)0)" in source and
         "#define PCACHE_HOST_UNLOCK() ((void)0)" in source,
