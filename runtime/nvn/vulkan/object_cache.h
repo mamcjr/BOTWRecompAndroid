@@ -14,6 +14,17 @@ static inline size_t vk_object_bucket(uint64_t key, size_t capacity) {
 }
 
 static inline VkObjectEntry *vk_object_slot(VkObjectCache *cache, uint64_t key) {
+    // Probe before considering growth: once the table reaches its load threshold,
+    // cache hits must remain allocation-free. The old order rehashed the whole
+    // index on the first lookup after the threshold, even when that lookup hit.
+    if (cache->capacity) {
+        size_t slot = vk_object_bucket(key, cache->capacity);
+        while (cache->entries[slot].key && cache->entries[slot].key != key)
+            slot = (slot + 1) & (cache->capacity - 1);
+        if (cache->entries[slot].key == key)
+            return &cache->entries[slot];
+    }
+
     if (!cache->capacity || cache->count >= cache->capacity * 3 / 4) {
         size_t capacity = cache->capacity ? cache->capacity * 2 : 1024;
         if (capacity < cache->capacity || capacity > SIZE_MAX / sizeof(VkObjectEntry)) abort();
