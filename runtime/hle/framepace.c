@@ -148,11 +148,9 @@ bool framepace_on_title(void) {
     uint64_t screens = mgr ? VF(uint64_t, mgr, 0x30) : 0;
     bool on = mgr && !game_paused() && VF(uint32_t, mgr, 0x28) > 1 &&
               guest_span(screens, 16) && *(uint64_t *)(uintptr_t)(screens + 8);
-    static int last = -1;
-    if (getenv("LARECOMP_LOG_TITLE") && on != last) {
-        last = on;
+    static _Atomic int last = -1;
+    if (getenv("LARECOMP_LOG_TITLE") && on != atomic_exchange_explicit(&last, on, memory_order_relaxed))
         LOG("[framepace] title screen %d (screens %u, menu %d)\n", on, mgr ? VF(uint32_t, mgr, 0x28) : 0, in_menu());
-    }
     return on;
 }
 
@@ -261,18 +259,28 @@ void framepace_thermal_sample(int thermal, float headroom) {
 bool framepace_120_ok(void) {
     if (g_game_version && g_game_version < 182) return false;
 #ifdef __ANDROID__
-    static float hz = -1;
-    static uint64_t next;
-    if (hz <= 0) {  // (0: not known yet - asked again a second later; a rate once known stays)
+    // fps_mode_now() is queried from more than one guest/render thread. Publish the
+    // refresh-rate probe atomically and let only one caller perform each 1 s retry.
+    static _Atomic float hz;
+    static _Atomic uint64_t next;
+    float known = atomic_load_explicit(&hz, memory_order_acquire);
+    if (known <= 0) {
         uint64_t now = plat_now_ns();
-        if (now >= next) {
+        uint64_t due = atomic_load_explicit(&next, memory_order_relaxed);
+        if (now >= due && atomic_compare_exchange_strong_explicit(&next, &due, now + 1000000000ull,
+                                                                  memory_order_acq_rel, memory_order_relaxed)) {
             extern float plat_max_refresh_hz(void);
-            next = now + 1000000000ull;
-            hz = plat_max_refresh_hz();
-            if (hz > 0) LOG("[framepace] the screen offers up to %.0f Hz: 120 fps %s\n", hz, hz >= 110 ? "offered" : "not offered");
+            float measured = plat_max_refresh_hz();
+            if (measured > 0) {
+                atomic_store_explicit(&hz, measured, memory_order_release);
+                LOG("[framepace] the screen offers up to %.0f Hz: 120 fps %s\n", measured,
+                    measured >= 110 ? "offered" : "not offered");
+                known = measured;
+            }
         }
     }
-    return hz >= 110;
+    if (known <= 0) known = atomic_load_explicit(&hz, memory_order_acquire);
+    return known >= 110;
 #else
     return true;
 #endif
