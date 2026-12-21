@@ -25,6 +25,15 @@ checks = {
         "if (!guest_span(ev, 0x70)) return \"\";" in source,
     "event-name string validates its terminator byte without pointer overflow":
         "if (!guest_span(s, 33)) return \"\";" in source,
+    "pause-state read is centralized behind guest-span validation":
+        "static bool game_paused(void)" in source
+        and "guest_span(PAUSE_STATE, sizeof(uint32_t))" in source,
+    "menu and title checks use the guarded pause-state helper":
+        "if (game_paused()) return true;" in source
+        and "!game_paused() && in_menu()" in source
+        and "mgr && !game_paused()" in source,
+    "VFR pause detection uses the guarded helper":
+        "if (KNOWN_GLOBALS) return game_paused();" in source,
     "event and menu predicates share guarded accessors":
         "static bool in_event(void) { return active_event() != 0; }" in source
         and "static bool in_menu(void)" in source,
