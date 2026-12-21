@@ -5,6 +5,12 @@ from pathlib import Path
 source = (Path(__file__).resolve().parents[1] / "runtime/hle/framepace.c").read_text(encoding="utf-8")
 
 checks = {
+    "frame pacing environment parser uses checked strtol conversion":
+        "long value = strtol(e, &end, 10);" in source,
+    "frame pacing environment parser rejects conversion overflow":
+        "errno == ERANGE" in source and "value < INT_MIN || value > INT_MAX" in source,
+    "frame pacing environment parser rejects trailing junk":
+        "return *end ? def : (int)value;" in source,
     "guest span rejects addresses below the guest window":
         "addr >= GUEST_LO" in source,
     "guest span checks the exclusive upper bound before subtraction":
