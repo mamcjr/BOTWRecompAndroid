@@ -48,6 +48,7 @@ for index, (group, field) in enumerate(features, 2):
 source += '''
     // Extension presence alone must not permit the formatless custom-border path.
     VkPhysicalDeviceCustomBorderColorFeaturesEXT border = {0};
+    if (vk_backend_border_supported(NULL)) return 25;
     if (vk_backend_border_supported(&border)) return 11;
     border.customBorderColors = VK_TRUE;
     if (vk_backend_border_supported(&border)) return 12;
@@ -84,7 +85,7 @@ const fs = require('fs');
 WebAssembly.instantiate(fs.readFileSync(process.argv[2])).then(({instance}) => {
   const code = instance.exports.check();
   if (code) throw new Error(`Vulkan preflight check ${code} failed`);
-  console.log('24 Vulkan compatibility checks passed (production C)');
+  console.log('25 Vulkan compatibility checks passed (production C)');
 }).catch(e => {console.error(e); process.exit(1);});
 ''')
 subprocess.run(['node', str(out / 'run.cjs'), str(out / 'test.wasm')], check=True)
