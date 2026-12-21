@@ -11,6 +11,8 @@ checks = {
         "addr <= GUEST_HI && size <= GUEST_HI - addr" in source,
     "UI screen holder is validated before dereference":
         "if (!guest_span(holder, sizeof(uint64_t))) return 0;" in source,
+    "UI screen global is validated before its first dereference":
+        "if (!KNOWN_GLOBALS || !guest_span(UI_SCREENS, sizeof(uint64_t))) return 0;" in source,
     "UI manager is validated before reading fields":
         "return guest_span(mgr, 0x38) ? mgr : 0;" in source,
     "screen array range is validated before reading screen slot":
