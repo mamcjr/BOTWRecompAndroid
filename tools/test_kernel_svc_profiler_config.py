@@ -16,6 +16,11 @@ checks = {
     "deadline addition is saturated": "UINT64_MAX - prof_svc_start_ns" in config,
     "entry reads immutable once-initialized filters": "prof_svc_watch_tid" in entry and "prof_svc_watch_key" in entry,
     "old racy sentinel caches are absent": "static long watch_tid" not in entry and "static uint64_t from =" not in entry and "static uint64_t watch_key =" not in entry,
+    "crash-test trigger is initialized once": "static pthread_once_t test_crash_once = PTHREAD_ONCE_INIT" in source and "pthread_once(&test_crash_once, test_crash_init)" in source,
+    "crash-test delay uses checked strtol": "long seconds = strtol(e, &end, 10)" in source and "seconds <= 0" in source,
+    "crash-test deadline addition checks overflow": "(UINT64_MAX - now) / 1000000000ull" in source,
+    "crash-test trigger count is atomic": "static _Atomic int n;" in source and "atomic_fetch_add_explicit(&n, 1, memory_order_seq_cst)" in source,
+    "old racy crash-test sentinel and atoi are absent": "static int64_t at = -1" not in source and 'atoi(e)' not in source,
 }
 failed = [name for name, ok in checks.items() if not ok]
 for name, ok in checks.items():
