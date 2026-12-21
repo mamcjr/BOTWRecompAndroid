@@ -1265,6 +1265,20 @@ void vk_textures_reset(void) {
 }
 
 // ================================================================== uploads (same change detection as metal.m)
+/* Shared upload-dump configuration: texture uploads may be performed by multiple workers. */
+static pthread_once_t dump_tex_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t dump_tex_lock = PTHREAD_MUTEX_INITIALIZER;
+static int dump_tex_w, dump_tex_h, dump_tex_d, dump_tex_count;
+static char dump_tex_prefix[256];
+static void dump_tex_init(void) {
+    const char *e = getenv("LARECOMP_DUMP_TEX");
+    int w = 0, h = 0, d = 0;
+    char prefix[256] = {0};
+    if (e && sscanf(e, "%dx%dx%d,%255s", &w, &h, &d, prefix) == 4 && w > 0 && h > 0 && d > 0) {
+        dump_tex_w = w; dump_tex_h = h; dump_tex_d = d;
+        strlcpy(dump_tex_prefix, prefix, sizeof dump_tex_prefix);
+    }
+}
 static uint64_t full_hash_budget, full_hash_budget_frame;
 
 // Low RAM (exec.c vk_low_ram): the periodic full hash of textures the page write tracking saw unwritten is left out
@@ -1825,26 +1839,26 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
                 tegra_deswizzle(src, lin, l.wb, l.hb, l.d, fi->bpb, l.block_height_log2, l.block_depth_log2);
             }
             {   // LARECOMP_DUMP_TEX=<w>x<h>x<d>,<path prefix>: level 0 of each upload of that shape, guest bytes (.raw)
-                // and deswizzled (.lin), the first 8 (diagnosis)
-                static int dw = -1, dh, dd, ndump;
-                static char dpre[256];
-                if (dw < 0) {
-                    dw = 0;
-                    const char *e = getenv("LARECOMP_DUMP_TEX");
-                    if (e && sscanf(e, "%dx%dx%d,%255s", &dw, &dh, &dd, dpre) != 4) dw = 0;
+                // and deswizzled (.lin), the first 8 (diagnosis). Upload workers may reach this block concurrently.
+                pthread_once(&dump_tex_once, dump_tex_init);
+                int dump_index = -1;
+                if (dump_tex_w && lv == 0 && layer == 0 && (int)t->width == dump_tex_w &&
+                    (int)t->height == dump_tex_h && (int)t->depth == dump_tex_d) {
+                    pthread_mutex_lock(&dump_tex_lock);
+                    if (dump_tex_count < 8) dump_index = dump_tex_count++;
+                    pthread_mutex_unlock(&dump_tex_lock);
                 }
-                if (dw && lv == 0 && layer == 0 && (int)t->width == dw && (int)t->height == dh && (int)t->depth == dd &&
-                    ndump < 8) {
+                if (dump_index >= 0) {
                     char p[300];
-                    snprintf(p, sizeof p, "%s%d.lin", dpre, ndump);
+                    snprintf(p, sizeof p, "%s%d.lin", dump_tex_prefix, dump_index);
                     FILE *f = fopen(p, "wb");
                     if (f) { fwrite(lin, 1, sz, f); fclose(f); }
-                    snprintf(p, sizeof p, "%s%d.raw", dpre, ndump);
+                    snprintf(p, sizeof p, "%s%d.raw", dump_tex_prefix, dump_index);
                     f = fopen(p, "wb");
                     if (f) { fwrite(src, 1, tegra_level(&t->layout, 0).offset + tegra_layer_size(&t->layout), f); fclose(f); }
-                    LOG("[tex] dump %d: %ux%ux%u fmt %#x bh %u bd %u linear %d at %llx -> %s\n", ndump, t->width, t->height,
-                        t->depth, t->format, l.block_height_log2, l.block_depth_log2, linear, (unsigned long long)t->addr, p);
-                    ndump++;
+                    LOG("[tex] dump %d: %ux%ux%u fmt %#x bh %u bd %u linear %d at %llx -> %s\n", dump_index, t->width,
+                        t->height, t->depth, t->format, l.block_height_log2, l.block_depth_log2, linear,
+                        (unsigned long long)t->addr, p);
                 }
             }
             if (b->tp > 0 && layer == 0) texpatch_apply(b->tp - 1, lv, lin, l.w, l.h, row);
