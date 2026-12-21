@@ -1218,6 +1218,25 @@ static int prof_svc = -1;
 
 static void svc_entry(Cpu *c, uint32_t imm, uint64_t pc);
 
+/* GetInfo memory/core overrides are read by guest threads concurrently. Parse once and
+ * publish immutable values rather than racing function-local static initialization. */
+static pthread_once_t getinfo_env_once = PTHREAD_ONCE_INIT;
+static uint64_t getinfo_core_mask, getinfo_total_mem, getinfo_used_extra;
+static uint64_t parse_env_hex(const char *name, uint64_t fallback) {
+    const char *e = getenv(name);
+    if (!e || !*e) return fallback;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long value = strtoull(e, &end, 16);
+    if (errno == ERANGE || end == e || !end || *end) return fallback;
+    return (uint64_t)value;
+}
+static void getinfo_env_init(void) {
+    getinfo_core_mask = parse_env_hex("LARECOMP_CORE_MASK", 0xF);
+    getinfo_total_mem = parse_env_hex("LARECOMP_TOTAL_MEM", 0xCD500000ull);
+    getinfo_used_extra = parse_env_hex("LARECOMP_USED_EXTRA", 0x4000000ull);
+}
+
 // The game's threads: those in one svc for longer than svc_ns, with its arguments, caller and what they wait on, and
 // where each of the others is (its guest lr; core 0's holder on Android). No g_klock (a stuck thread may hold it);
 // the list lifetime lock only excludes kernel_reset, and core ownership is snapshotted under c0_m. Also from the freeze
@@ -1638,10 +1657,8 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         uint32_t r = R_OK;
         switch (id0) {
         case 0: {  // core mask (the NPDM says cores 0-2, 0x7; 0x7 changed none of BOTW's heap budgets).
-                   // LARECOMP_CORE_MASK=<hex> (test)
-            static uint64_t m;
-            if (!m) m = getenv("LARECOMP_CORE_MASK") ? strtoull(getenv("LARECOMP_CORE_MASK"), NULL, 16) : 0xF;
-            v = m;
+            pthread_once(&getinfo_env_once, getinfo_env_init);
+            v = getinfo_core_mask;
             break;
         }
         case 1: v = 0xFFFFFFFFFFFFFFFFull; break;
@@ -1649,20 +1666,20 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         case 3: v = ALIAS_SIZE; break;
         case 4: v = HEAP_BASE; break;
         case 5: v = HEAP_MAX; break;
-        case 6: case 21: {  // application memory (3.2 GB, as on hardware); LARECOMP_TOTAL_MEM=<hex bytes> (test)
-            static uint64_t tot = 0;
-            if (!tot) tot = getenv("LARECOMP_TOTAL_MEM") ? strtoull(getenv("LARECOMP_TOTAL_MEM"), NULL, 16) : 0xCD500000ull;
-            v = tot;
-            static int nlog;
-            if (nlog++ < 8) LOG("[kernel] GetInfo total memory -> %#llx\n", (unsigned long long)v);
+        case 6: case 21: {  // application memory (3.2 GB, as on hardware)
+            pthread_once(&getinfo_env_once, getinfo_env_init);
+            v = getinfo_total_mem;
+            static _Atomic int nlog;
+            if (atomic_fetch_add_explicit(&nlog, 1, memory_order_relaxed) < 8)
+                LOG("[kernel] GetInfo total memory -> %#llx\n", (unsigned long long)v);
             break;
         }
-        case 7: case 22: {  // used: the heap + the rest (code, data, stacks); LARECOMP_USED_EXTRA=<hex bytes> (test)
-            static uint64_t extra = ~0ull;
-            if (extra == ~0ull) extra = getenv("LARECOMP_USED_EXTRA") ? strtoull(getenv("LARECOMP_USED_EXTRA"), NULL, 16) : 0x4000000;
-            v = heap_size + extra;
-            static int nlog;
-            if (nlog++ < 8) LOG("[kernel] GetInfo used memory -> %#llx (heap %#llx)\n", (unsigned long long)v, (unsigned long long)heap_size);
+        case 7: case 22: {  // used: the heap + the rest (code, data, stacks)
+            pthread_once(&getinfo_env_once, getinfo_env_init);
+            v = heap_size + getinfo_used_extra;
+            static _Atomic int nlog;
+            if (atomic_fetch_add_explicit(&nlog, 1, memory_order_relaxed) < 8)
+                LOG("[kernel] GetInfo used memory -> %#llx (heap %#llx)\n", (unsigned long long)v, (unsigned long long)heap_size);
             break;
         }
         case 8: v = 0; break;
