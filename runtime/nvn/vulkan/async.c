@@ -441,22 +441,29 @@ static void snap_add(Snap *s, uint64_t p, int depth) {
     FATAL("vk: command list traversal exceeded its record limit (possible cycle)\n");
 }
 static pthread_once_t cmd_hist_once = PTHREAD_ONCE_INIT;
-static int cmd_hist_enabled_value;
+static _Atomic int cmd_hist_enabled_value = -1;
 static void cmd_hist_init(void) {
     const char *e = getenv("LARECOMP_CMD_HIST");
-    if (!e || !*e) return;
-    errno = 0;
-    char *end = NULL;
-    long value = strtol(e, &end, 10);
-    while (end && (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) end++;
-    if (errno != ERANGE && end != e && end && !*end && (value == 0 || value == 1))
-        cmd_hist_enabled_value = (int)value;
-    else
-        LOG("[vk] invalid LARECOMP_CMD_HIST (expected 0 or 1); command history disabled\n");
+    int enabled = 0;
+    if (e && *e) {
+        errno = 0;
+        char *end = NULL;
+        long value = strtol(e, &end, 10);
+        while (end && (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) end++;
+        if (errno != ERANGE && end != e && end && !*end && (value == 0 || value == 1))
+            enabled = (int)value;
+        else
+            LOG("[vk] invalid LARECOMP_CMD_HIST (expected 0 or 1); command history disabled\n");
+    }
+    atomic_store_explicit(&cmd_hist_enabled_value, enabled, memory_order_release);
 }
 static bool cmd_hist_enabled(void) {
-    pthread_once(&cmd_hist_once, cmd_hist_init);
-    return cmd_hist_enabled_value != 0;
+    int enabled = atomic_load_explicit(&cmd_hist_enabled_value, memory_order_acquire);
+    if (enabled < 0) {
+        pthread_once(&cmd_hist_once, cmd_hist_init);
+        enabled = atomic_load_explicit(&cmd_hist_enabled_value, memory_order_acquire);
+    }
+    return enabled != 0;
 }
 static uint8_t *snap_list(uint64_t handle, Snap *s) {
     s->hist = cmd_hist_enabled();
