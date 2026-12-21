@@ -346,7 +346,11 @@ static uint8_t *snap_buf_grow(uint8_t *b, size_t want) {
 static uint8_t *snap_buf_get(size_t want, bool pool) {
     uint8_t *b = NULL;
     if (pool) {
+        // Read the adaptive hint and take a reusable buffer under the same lock.
+        // The previous two-lock path added an avoidable mutex round-trip to every
+        // copied command list on the game's submission thread.
         pthread_mutex_lock(&snap_pool_lock);
+        if (snap_hint > want) want = snap_hint;
         for (int i = 0; i < snap_npool; i++)
             if (snap_cap(snap_pool[i]) >= want) { b = snap_pool[i]; snap_pool[i] = snap_pool[--snap_npool]; break; }
         pthread_mutex_unlock(&snap_pool_lock);
@@ -416,10 +420,7 @@ static uint8_t *snap_list(uint64_t handle, Snap *s) {
     if (hist < 0) hist = getenv("LARECOMP_CMD_HIST") && atoi(getenv("LARECOMP_CMD_HIST")) != 0;
     s->hist = hist;
     bool pool = snap_pool_on();
-    pthread_mutex_lock(&snap_pool_lock);
-    size_t want = pool ? snap_hint : 0x10000;
-    pthread_mutex_unlock(&snap_pool_lock);
-    s->b = snap_buf_get(want, pool);
+    s->b = snap_buf_get(0x10000, pool);
     s->cap = snap_cap(s->b);
     snap_add(s, handle, 0);
     if (s->n > SIZE_MAX - sizeof(CmdRec))
