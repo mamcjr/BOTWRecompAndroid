@@ -55,7 +55,9 @@ def summarize(scene, repeat, rows):
     if not pairs:
         raise ValueError(f'No consecutive window presentations for {scene}, repeat {repeat}')
     periods = [entry[0] for entry in pairs]
-    slow = sorted(pairs, key=lambda entry: -entry[0])[:math.ceil(len(pairs)/100)]
+    slowest = sorted(pairs, key=lambda entry: -entry[0])
+    slow = slowest[:max(1, math.ceil(len(pairs)/100))]
+    slowest_01 = slowest[:max(1, math.ceil(len(pairs)/1000))]
     complete = []
     handoff_display = []
     for row in rows:
@@ -80,6 +82,7 @@ def summarize(scene, repeat, rows):
     result = dict(scene=scene, repeat=repeat, display_pairs=len(pairs), slow_pairs=len(slow),
                   complete_pairs=len(complete), average_display_fps=round(1e9/mean(periods), 3),
                   low_1pct_fps=round(1e9/mean(x[0] for x in slow), 3),
+                  low_0_1pct_fps=round(1e9/mean(x[0] for x in slowest_01), 3),
                   display_p95_ms=round(percentile(periods, .95)/1e6, 6),
                   display_p99_ms=round(percentile(periods, .99)/1e6, 6),
                   handoff_to_display_avg_ms=round(mean(handoff_display)/1e6, 6) if handoff_display else '',
