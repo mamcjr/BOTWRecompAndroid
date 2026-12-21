@@ -421,7 +421,7 @@
 {"Import cheat file", "استيراد ملف غش"},
 {"Copying the cheat file...", "جارٍ نسخ ملف الغش..."},
 {"The game's build ID is not known yet.", "معرّف بناء اللعبة غير معروف بعد."},
-{"Scaling to the screen", "تحجيم الصورة إلى الشاشة"}
+{"Scaling to the screen", "تحجيم الصورة إلى الشاشة"},
 {"\n\nProgress since your last save is lost.", "\n\nسيُفقد التقدم منذ آخر عملية حفظ."},
 {"%s\n\nNot used at Match display: the game already renders at your display's resolution.", "%s\n\nلا يُستخدم عند مطابقة الشاشة: فاللعبة تُصيّر الصورة بالفعل بدقة شاشتك."},
 {"Copies the game files BOTWRecompAndroid needs and recompiles the game from them. This only needs to be done once and may take a while. Your own files aren't changed.", "ينسخ ملفات اللعبة التي يحتاج إليها BOTWRecompAndroid ثم يعيد بناء اللعبة منها. يلزم تنفيذ ذلك مرة واحدة فقط وقد يستغرق بعض الوقت. لن تتغير ملفاتك الأصلية."},
