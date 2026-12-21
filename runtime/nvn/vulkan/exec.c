@@ -6759,8 +6759,8 @@ static bool gmem_import(uint64_t size) {
                                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT};
     VkBuffer buf;
     if (vkCreateBuffer(g_vk.dev, &bi, NULL, &buf) != VK_SUCCESS) { vkFreeMemory(g_vk.dev, mem, NULL); return false; }
-    // Importing the guest heap is an optional fast path. If the driver rejects the
-    // bind, release this incomplete import and let the caller use the copy path.
+    // Importing the guest heap is optional. If the driver rejects the bind,
+    // release the incomplete objects and leave the existing unavailable-import fallback intact.
     if (vkBindBufferMemory(g_vk.dev, buf, mem, 0) != VK_SUCCESS) {
         vkDestroyBuffer(g_vk.dev, buf, NULL);
         vkFreeMemory(g_vk.dev, mem, NULL);
