@@ -1281,6 +1281,7 @@ static void create_device(void) {
         LOG("[vk-cache] initial cache rejected (%d); retrying empty\n", cache_create_result);
         pc.pInitialData = NULL;
         pc.initialDataSize = 0;
+        sz = 0;  // A rejected on-disk cache is not the new cache's saved watermark.
         VK_CHECK(vkCreatePipelineCache(g_vk.dev, &pc, NULL, &g_vk.pcache));
     }
     g_pcache_loaded_bytes = sz;
