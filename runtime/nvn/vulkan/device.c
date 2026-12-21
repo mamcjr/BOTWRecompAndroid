@@ -1346,6 +1346,7 @@ static VkPresentModeKHR present_mode(void) {
     VkPresentModeKHR m[16];
     if (n > 16) n = 16;
     vkGetPhysicalDeviceSurfacePresentModesKHR(g_vk.phys, g_vk.surface, &n, m);
+    if (n > sizeof m / sizeof *m) n = sizeof m / sizeof *m;
     for (uint32_t i = 0; i < n; i++) if (m[i] == want) return want;
     return VK_PRESENT_MODE_FIFO_KHR;
 }
@@ -1464,6 +1465,7 @@ static void create_swapchain(void) {
     VkSurfaceFormatKHR fmts[64];
     if (nf > 64) nf = 64;
     VkResult format_result = vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &nf, fmts);
+    if (nf > sizeof fmts / sizeof *fmts) nf = sizeof fmts / sizeof *fmts;
     if ((format_result != VK_SUCCESS && format_result != VK_INCOMPLETE) || !nf)
         FATAL("Vulkan surface format query failed: %d.\n", format_result);
 #else
