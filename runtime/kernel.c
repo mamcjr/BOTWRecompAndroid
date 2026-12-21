@@ -551,7 +551,7 @@ void kernel_preempt_point(void) {
 static void core0_release(KThread *t) {
     if (!t) return;
     pthread_mutex_lock(&c0_m);
-    if (t->core0_evicted) {
+    if (__atomic_load_n(&t->core0_evicted, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&t->core0_evicted, false, __ATOMIC_RELEASE);
         if (--c0_nevicted == 0) __atomic_fetch_and(&g_fnprof, ~2, __ATOMIC_SEQ_CST);
     }
