@@ -553,20 +553,31 @@ static int tl_cmp(const void *x, const void *y) {
     return p->t < q->t ? -1 : p->t > q->t;
 }
 static void tl_add(int64_t t, const char *what, uint64_t a, uint64_t b) {
-    if (tl_from == -2) tl_from = getenv("LARECOMP_FRAME_TIMELINE") ? atol(getenv("LARECOMP_FRAME_TIMELINE")) : -1;
-    if (tl_from < 0) return;
-    uint64_t f = renderer_present_count();
-    if ((long)f < tl_from) return;
+    // The first-use sentinel and the final transition to disabled are both shared by the
+    // game and render threads. Snapshot under the mutex, then query the present counter
+    // without holding it (renderer_present_count may itself enter renderer code).
     pthread_mutex_lock(&tl_lock);
-    if ((long)f >= tl_from + 6 && tl_n) {  // (two frames' margin for the GPU's late timestamps)
+    if (tl_from == -2)
+        tl_from = getenv("LARECOMP_FRAME_TIMELINE") ? atol(getenv("LARECOMP_FRAME_TIMELINE")) : -1;
+    long from = tl_from;
+    pthread_mutex_unlock(&tl_lock);
+    if (from < 0) return;
+    uint64_t f = renderer_present_count();
+    if ((long)f < from) return;
+    pthread_mutex_lock(&tl_lock);
+    if (tl_from != from) {
+        pthread_mutex_unlock(&tl_lock);
+        return;
+    }
+    if ((long)f >= from + 6 && tl_n) {  // (two frames' margin for the GPU's late timestamps)
         qsort(tl_ev, tl_n, sizeof *tl_ev, tl_cmp);
-        LOG("[timeline] frames %ld-%ld, %d events (ms from the first)\n", tl_from, tl_from + 3, tl_n);
+        LOG("[timeline] frames %ld-%ld, %d events (ms from the first)\n", from, from + 3, tl_n);
         for (int i = 0; i < tl_n; i++)
             LOG("[timeline] %8.3f %s %llu %llu\n", (tl_ev[i].t - tl_ev[0].t) / 1e6, tl_ev[i].what,
                 (unsigned long long)tl_ev[i].a, (unsigned long long)tl_ev[i].b);
         tl_n = 0;
         tl_from = -1;
-    } else if ((long)f < tl_from + 4 && tl_n < 8192) {
+    } else if ((long)f < from + 4 && tl_n < 8192) {
         tl_ev[tl_n++] = (TlEv){t, what, a, b};
     }
     pthread_mutex_unlock(&tl_lock);
