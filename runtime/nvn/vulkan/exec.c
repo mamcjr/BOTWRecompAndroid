@@ -7416,9 +7416,23 @@ static void gres_reclaim(void) {
 // (live, or dead but not reclaimed yet) - ~0 when none
 static uint64_t ga_res_alloc(uint64_t len) {
     static uint64_t cap;  // (LARECOMP_GA_RES_MB=<n>, a test: a smaller resident part, to see it reused)
-    if (!cap) { const char *e = getenv("LARECOMP_GA_RES_MB"); cap = e && atoi(e) > 0 && ((uint64_t)atoi(e) << 20) < GA_RES ? (uint64_t)atoi(e) << 20 : GA_RES; }
+    if (!cap) {
+        cap = GA_RES;
+        const char *e = getenv("LARECOMP_GA_RES_MB");
+        if (e && *e) {
+            errno = 0;
+            char *end = NULL;
+            long mb = strtol(e, &end, 10);
+            while (end && *end && isspace((unsigned char)*end)) end++;
+            if (errno != ERANGE && end != e && end && !*end && mb > 0 &&
+                (uint64_t)mb < (GA_RES >> 20))
+                cap = (uint64_t)mb << 20;
+        }
+    }
+    if (len > UINT64_MAX - 255) return ~0ull;
     len = (len + 255) & ~255ull;
-    if (ga_res_top + len <= cap) { uint64_t off = ga_res_top; ga_res_top += len; return off; }
+    if (len > cap || ga_res_top > cap) return ~0ull;
+    if (len <= cap - ga_res_top) { uint64_t off = ga_res_top; ga_res_top += len; return off; }
     for (int i = 0; i < ga_nres; i++)  // (out of room: the spare learned windows let go - a miss there learns it again)
         if (ga_res[i].live && ga_res[i].spare) ga_res[i].live = false, ga_res[i].dead_seq = vk_pending_seq(), gres_gen++;
     gres_reclaim();
@@ -7432,10 +7446,12 @@ static uint64_t ga_res_alloc(uint64_t len) {
             if (ee > at && eo < next) next = eo, end = ee;
         }
         if (next == ~0ull) {  // (nothing in use from here on: up to the resident part's end)
-            if (at + len > cap) return ~0ull;
+            if (at > cap || len > cap - at) return ~0ull;
+            if (len > UINT64_MAX - at) return ~0ull;
             if (at + len > ga_res_top) ga_res_top = at + len;
             return at;
         }
+        if (at > cap || len > cap - at) return ~0ull;
         if (next >= at + len) return at;
         at = end;
     }
