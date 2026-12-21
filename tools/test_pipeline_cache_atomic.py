@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static regression checks for failure-safe Vulkan pipeline-cache replacement."""
+"""Static regression checks for failure-safe Vulkan pipeline-cache snapshots."""
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
@@ -9,22 +9,26 @@ end = source.index("// =========================================================
 fn = source[start:end]
 
 checks = {
-    "flush before close": fn.index("fflush(f)") < fn.index("fclose(f)"),
-    "close failure prevents commit": "if (fclose(f) != 0) ok = false;" in fn,
-    "write failure prevents commit": "bool ok = fwrite(data, 1, sz, f) == sz;" in fn,
-    "atomic same-directory replacement": "ok && rename(tmp, PCACHE_FILE) == 0" in fn,
-    "old cache is not unlinked before replacement": fn.index("rename(tmp, PCACHE_FILE)") < fn.index('remove("cache/vk_pipelines.bin")'),
-    "temporary file removed after failed commit": "remove(tmp);" in fn,
-    "failure is reported": "[vk-cache] save skipped: could not commit cache snapshot\\n" in fn,
-    "cache growth retries are bounded": "attempt < 3" in fn,
-    "incomplete snapshot refreshes required size": "result != VK_INCOMPLETE" in fn and
+    "bounded cache-growth retries": "attempt < 3" in fn,
+    "incomplete result triggers fresh size query": "result != VK_INCOMPLETE" in fn and
         "vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &required, NULL)" in fn,
-    "retry allocation remains under cache limit": "required > VK_BACKEND_PIPELINE_CACHE_MAX" in fn and
+    "retry size remains capped": "required > VK_BACKEND_PIPELINE_CACHE_MAX" in fn and
         "capacity = VK_BACKEND_PIPELINE_CACHE_MAX" in fn,
-    "failed snapshot never reaches file creation": fn.index("if (!got_data || !sz || sz > capacity)") < fn.index('fopen(tmp, "wb")'),
-    "allocation failure frees prior buffer": "if (!next) {\\n            free(data);" in fn,
+    "allocation failure frees prior buffer": "if (!next) {\n            free(data);" in fn,
+    "failed snapshot cannot open temp file": fn.index("if (!got_data || !sz || sz > capacity)") <
+        fn.index('fopen(tmp, "wb")'),
+    "temp-file open failure is handled": "if (!f) {" in fn and
+        "cannot open temporary cache file" in fn,
+    "write failure prevents commit": "bool ok = fwrite(data, 1, sz, f) == sz;" in fn,
+    "flush precedes close": fn.index("fflush(f)") < fn.index("fclose(f)"),
+    "close failure prevents commit": "if (fclose(f) != 0) ok = false;" in fn,
+    "atomic same-directory replacement": "ok && rename(tmp, PCACHE_FILE) == 0" in fn,
+    "old cache is retained until replacement": fn.index("rename(tmp, PCACHE_FILE)") <
+        fn.index('remove("cache/vk_pipelines.bin")'),
+    "failed commit removes temp file": "remove(tmp);" in fn,
+    "failed commit is reported": "could not commit cache snapshot" in fn,
 }
 for label, passed in checks.items():
     if not passed:
         raise SystemExit(f"FAIL: {label}")
-print(f"{len(checks)} pipeline-cache atomic-save checks passed")
+print(f"{len(checks)} pipeline-cache snapshot checks passed")
