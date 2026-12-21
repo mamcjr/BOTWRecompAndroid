@@ -10621,8 +10621,14 @@ static void draw_(CmdRec *r, bool indexed) {
             if (scan_src) {  // copying after all: the index scan bounds the copy
                 if (scan_isz == 2) { const uint16_t *q = scan_src; for (uint32_t i = 0; i < icount; i++) if (q[i] > max_index && q[i] != (uint16_t)scan_restart) max_index = q[i]; }
                 else { const uint32_t *q = scan_src; for (uint32_t i = 0; i < icount; i++) if (q[i] > max_index && q[i] != scan_restart) max_index = q[i]; }
+                if (max_index == UINT32_MAX)
+                    FATAL("[vk] indexed draw maximum vertex index cannot be incremented safely\\n");
                 max_index += 1;
-                if (base_vertex > 0) max_index += (uint32_t)base_vertex;
+                if (base_vertex > 0) {
+                    if ((uint32_t)base_vertex > UINT32_MAX - max_index)
+                        FATAL("[vk] indexed draw base vertex overflows the vertex range\\n");
+                    max_index += (uint32_t)base_vertex;
+                }
                 scan_src = NULL;
             }
             uint64_t stride = vi_strides[s], need;
