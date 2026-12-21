@@ -7,6 +7,12 @@
 #include <string.h>
 #include <unordered_map>
 
+#ifdef __ANDROID__
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_system.h>
+#include <jni.h>
+#endif
+
 #include "imgui.h"
 #include "imgui_internal.h"  // (ImTextCharFromUtf8)
 #ifdef __ANDROID__
@@ -24,7 +30,7 @@ extern "C" {
 
 #ifdef __ANDROID__
 typedef const char *const Pair[2];
-static const char *const kPt[][2] = {
+static const char *const kAr[][2] = {\n#include "i18n_ar.inc"\n};\nstatic const char *const kPt[][2] = {
 #include "i18n_pt.inc"
 };
 static const char *const kEs[][2] = {
@@ -61,7 +67,7 @@ static const char *const kZhHant[][2] = {
 // The menu language's table (settings_menu_language), NULL for English
 struct Table { const char *code; Pair *rows; size_t n; };
 #define TABLE(code, t) {code, t, sizeof t / sizeof *t}
-static const Table kTables[] = {TABLE("pt", kPt), TABLE("es", kEs), TABLE("fr", kFr), TABLE("de", kDe), TABLE("it", kIt),
+static const Table kTables[] = {TABLE("ar", kAr), TABLE("pt", kPt), TABLE("es", kEs), TABLE("fr", kFr), TABLE("de", kDe), TABLE("it", kIt),
                                 TABLE("nl", kNl), TABLE("ru", kRu), TABLE("ja", kJa), TABLE("ko", kKo),
                                 TABLE("zh-Hans", kZhHans), TABLE("zh-Hant", kZhHant)};
 static const Table *menu_table(void) {
@@ -75,17 +81,65 @@ static const Table *menu_table(void) {
 }
 #endif
 
+#ifdef __ANDROID__
+// Android ICU performs contextual Arabic letter shaping and the Unicode bidirectional algorithm.
+// Keep the result cached: tr() is called repeatedly while menus are drawn.
+static std::string arabic_shape_bidi(const char *text) {
+    if (!text || !*text) return text ? text : "";
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    if (!env) return text;
+    jclass shaping = env->FindClass("android/icu/text/ArabicShaping");
+    jclass bidi = env->FindClass("android/icu/text/Bidi");
+    if (!shaping || !bidi || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return text;
+    }
+    jmethodID ctor = env->GetMethodID(shaping, "<init>", "(I)V");
+    jmethodID shape = env->GetMethodID(shaping, "shape", "(Ljava/lang/String;)Ljava/lang/String;");
+    jmethodID bctor = env->GetMethodID(bidi, "<init>", "()V");
+    jmethodID set_para = env->GetMethodID(bidi, "setPara", "(Ljava/lang/String;B[B)V");
+    jmethodID reorder = env->GetMethodID(bidi, "writeReordered", "(I)Ljava/lang/String;");
+    if (!ctor || !shape || !bctor || !set_para || !reorder || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(shaping); env->DeleteLocalRef(bidi);
+        return text;
+    }
+    jstring input = env->NewStringUTF(text);
+    jobject shaper = env->NewObject(shaping, ctor, (jint)8); // ArabicShaping.LETTERS_SHAPE
+    jstring shaped = input && shaper ? (jstring)env->CallObjectMethod(shaper, shape, input) : NULL;
+    jobject bi = env->NewObject(bidi, bctor);
+    if (shaped && bi) env->CallVoidMethod(bi, set_para, shaped, (jbyte)1, NULL); // base level: RTL
+    jstring visual = shaped && bi && !env->ExceptionCheck()
+        ? (jstring)env->CallObjectMethod(bi, reorder, (jint)2) // Bidi.DO_MIRRORING
+        : NULL;
+    std::string result = text;
+    if (visual && !env->ExceptionCheck()) {
+        const char *utf = env->GetStringUTFChars(visual, NULL);
+        if (utf) { result.assign(utf); env->ReleaseStringUTFChars(visual, utf); }
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    for (jobject o : {input, (jobject)shaper, (jobject)shaped, bi, (jobject)visual})
+        if (o) env->DeleteLocalRef(o);
+    env->DeleteLocalRef(shaping); env->DeleteLocalRef(bidi);
+    return result;
+}
+#endif
+
 const char *tr(const char *en) {
 #ifdef __ANDROID__
     const Table *t = en && *en ? menu_table() : NULL;
     if (!t) return en;
-    static const auto *map = [t] {  // (built once, thread-safe: the start screen's callbacks run on Java's threads)
-        auto *m = new std::unordered_map<std::string, const char *>();
-        for (size_t i = 0; i < t->n; i++) m->emplace(t->rows[i][0], t->rows[i][1]);
+    static const auto *map = [t] {
+        auto *m = new std::unordered_map<std::string, std::string>();
+        for (size_t i = 0; i < t->n; i++) {
+            std::string value = t->rows[i][1];
+            if (!strcmp(t->code, "ar")) value = arabic_shape_bidi(value.c_str());
+            m->emplace(t->rows[i][0], std::move(value));
+        }
         return m;
     }();
     auto it = map->find(en);
-    return it == map->end() ? en : it->second;
+    return it == map->end() ? en : it->second.c_str();
 #else
     return en;
 #endif
@@ -130,7 +184,7 @@ static ImVector<ImWchar> *g_gl_ranges;
 static bool cp_cjk(unsigned c) {
     return (c >= 0x2E80 && c <= 0x9FFF) || (c >= 0xAC00 && c <= 0xD7AF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF00 && c <= 0xFFEF);
 }
-static bool cp_cyr(unsigned c) { return c >= 0x400 && c <= 0x52F; }
+static bool cp_cyr(unsigned c) { return c >= 0x400 && c <= 0x52F; }\nstatic bool cp_ar(unsigned c) { return (c >= 0x0600 && c <= 0x06FF) || (c >= 0x0750 && c <= 0x077F) || (c >= 0x08A0 && c <= 0x08FF) || (c >= 0xFB50 && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFF); }
 // (the shipped Baloo 2 and Karla have these: ui_theme.mm's ranges)
 static bool cp_shipped(unsigned c) { return c < 0x180 || (c >= 0x2010 && c <= 0x203A) || (c >= 0x2190 && c <= 0x2193) || c == 0x2713; }
 
@@ -162,13 +216,13 @@ bool i18n_want_glyphs(const char *text) {
     // (a letter a phone font is merged for: any where the menu language has one, else Chinese, Japanese, Korean and
     // Cyrillic - another script's would build the atlas again for nothing)
     const Table *t = menu_table();
-    bool sys = t && (!strcmp(t->code, "ru") || !strcmp(t->code, "ja") || !strcmp(t->code, "ko") || !strncmp(t->code, "zh", 2));
+    bool sys = t && (!strcmp(t->code, "ru") || !strcmp(t->code, "ja") || !strcmp(t->code, "ko") || !strcmp(t->code, "ar") || !strncmp(t->code, "zh", 2));
     bool added = false;
     pthread_mutex_lock(&g_gl_lock);
     for (const char *s = text; *s;) {
         unsigned c;
         const char *e = utf8_next(s, &c);
-        if (c && c < 0x10000 && !cp_shipped(c) && (sys || cp_cjk(c) || cp_cyr(c)) && !g_gl_have[c]) {
+        if (c && c < 0x10000 && !cp_shipped(c) && (sys || cp_cjk(c) || cp_cyr(c) || cp_ar(c)) && !g_gl_have[c]) {
             g_gl_extra.append(s, (size_t)(e - s));
             g_gl_have[c] = true;
             g_gl_cjk |= cp_cjk(c), g_gl_cyr |= cp_cyr(c);
@@ -239,6 +293,40 @@ static bool script_font(int script, const char *code, const char **path, int *fn
 }
 #endif
 
+static bool arabic_font(const char **path) {
+    static int chosen = -1;
+    static const char *chosen_path = NULL;
+    if (chosen == -1) {
+        static const char *const candidates[] = {
+            "/system/fonts/NotoNaskhArabicUI-Regular.ttf",
+            "/system/fonts/NotoNaskhArabic-Regular.ttf",
+            "/system/fonts/NotoSansArabic-Regular.ttf",
+            "/system/fonts/DroidSansFallback.ttf"
+        };
+        for (const char *candidate : candidates) {
+            FILE *f = fopen(candidate, "rb");
+            if (!f) continue;
+            fseek(f, 0, SEEK_END);
+            long size = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            std::vector<unsigned char> data(size > 0 ? (size_t)size : 0);
+            bool read = size > 0 && fread(data.data(), 1, data.size(), f) == data.size();
+            fclose(f);
+            stbtt_fontinfo info;
+            int off = read ? stbtt_GetFontOffsetForIndex(data.data(), 0) : -1;
+            if (off >= 0 && stbtt_InitFont(&info, data.data(), off) && stbtt_FindGlyphIndex(&info, 0x0627) != 0) {
+                chosen = 1;
+                chosen_path = candidate;
+                break;
+            }
+        }
+        if (!chosen) fprintf(stderr, "[ui] Arabic menus: no readable system Arabic font found\\n");
+        else fprintf(stderr, "[ui] Arabic menus: glyphs from %s\\n", chosen_path);
+    }
+    *path = chosen_path;
+    return chosen == 1;
+}
+
 void i18n_merge_fonts(ImFontAtlas *atlas, float size_px) {
 #ifdef __ANDROID__
     // The shipped Baloo 2 has Latin only: Russian, Japanese, Korean and Chinese come from the phone's own fonts, merged
@@ -246,11 +334,22 @@ void i18n_merge_fonts(ImFontAtlas *atlas, float size_px) {
     // whole scripts: the atlas stays small)
     const Table *t = menu_table();
     const char *code = t ? t->code : "en";
-    bool lang_cjk = !strcmp(code, "ja") || !strcmp(code, "ko") || !strncmp(code, "zh", 2), lang_ru = !strcmp(code, "ru");
+    bool lang_cjk = !strcmp(code, "ja") || !strcmp(code, "ko") || !strncmp(code, "zh", 2), lang_ru = !strcmp(code, "ru"), lang_ar = !strcmp(code, "ar");
     pthread_mutex_lock(&g_gl_lock);
     bool cjk = lang_cjk || g_gl_cjk, cyr = lang_ru || g_gl_cyr;
     const ImWchar *ranges = cjk || cyr ? ranges_now(t) : NULL;
     pthread_mutex_unlock(&g_gl_lock);
+    if (lang_ar) {
+        const char *path = NULL;
+        if (arabic_font(&path)) {
+            ImFontConfig cfg;
+            cfg.MergeMode = true;
+            cfg.OversampleH = 1;
+            cfg.OversampleV = 1;
+            cfg.PixelSnapH = true;
+            atlas->AddFontFromFileTTF(path, size_px * 0.68f, &cfg, ranges);
+        }
+    }
     for (int script : {SCRIPT_CJK, SCRIPT_CYR}) {  // (a letter in both: the first font's)
         const char *path;
         int fno;
