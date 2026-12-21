@@ -1,4 +1,6 @@
 // NVN objects, builders, and state objects (everything except command recording).
+#include <ctype.h>
+#include <errno.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +14,22 @@
 #include "vulkan/watchdog.h"
 
 void renderer_sync(void);
+
+// Read bounded diagnostic/benchmark overrides without atoi's overflow or partial-string ambiguity.
+// An invalid value keeps the feature's documented default rather than silently changing synchronization.
+static int env_int_range(const char *name, int fallback, int min, int max) {
+    const char *value = getenv(name);
+    if (!value || !*value) return fallback;
+    errno = 0;
+    char *end = NULL;
+    long parsed = strtol(value, &end, 10);
+    while (end && *end && isspace((unsigned char)*end)) end++;
+    if (errno == ERANGE || end == value || (end && *end) || parsed < min || parsed > max) {
+        LOG("[nvn] invalid %s; using %d\\n", name, fallback);
+        return fallback;
+    }
+    return (int)parsed;
+}
 
 static uint64_t next_debug_id = 1;
 
@@ -319,7 +337,7 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
     // store to global memory (vk_last_gmem_store_seq), 3 the wait covers its write-backs (vk_last_writeback_seq);
     // LARECOMP_AB=<frames>:synclag alternates.
     static int env_lag = -2;
-    if (env_lag == -2) env_lag = getenv("LARECOMP_SYNC_LAG") ? atoi(getenv("LARECOMP_SYNC_LAG")) : -1;
+    if (env_lag == -2) env_lag = getenv("LARECOMP_SYNC_LAG") ? env_int_range("LARECOMP_SYNC_LAG", -1, 0, 3) : -1;
     int lag = env_lag >= 0 ? env_lag : g_settings.sync_lag ? 1 : 0;
     // Only once the world has been on screen for a while (LAG_SETTLE frames, the pause menu and map counting): with the
     // lag on from the start, some ponds stayed white for the whole session, and turned on later in play they were right
@@ -338,7 +356,7 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
             LAG_SETTLE = nvn_sync_lag_settle_frames(vk_gcopy_mode(), getenv("LARECOMP_LAG_SETTLE"));
         }
         static int lag_away = -1;  // (LARECOMP_LAG_AWAY=<frames>, 0: as before - an A/B)
-        if (lag_away < 0) lag_away = getenv("LARECOMP_LAG_AWAY") ? atoi(getenv("LARECOMP_LAG_AWAY")) : 45;
+        if (lag_away < 0) lag_away = env_int_range("LARECOMP_LAG_AWAY", 45, 0, 100000);
         extern uint64_t vk_scene_frame(void), renderer_present_count(void);
         static uint64_t world_since, away_since;
         uint64_t now = renderer_present_count(), seen = vk_scene_frame();
