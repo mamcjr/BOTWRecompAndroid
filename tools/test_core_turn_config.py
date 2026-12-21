@@ -42,6 +42,16 @@ checks = {
         "__atomic_compare_exchange_n(cache, &expected, selected" in source,
     "host yield accepts only supported modes 0 through 2":
         "parsed >= 0 && parsed <= 2" in source,
+    "thread list head is acquire-loaded":
+        "__atomic_load_n(&g_threads, __ATOMIC_ACQUIRE)" in source,
+    "thread list head is release-published":
+        "__atomic_store_n(&g_threads, t, __ATOMIC_RELEASE)" in source,
+    "watchdog traversal is serialized against kernel reset":
+        "pthread_mutex_lock(&g_thread_log_lock)" in source and
+        "pthread_mutex_unlock(&g_thread_log_lock)" in source and
+        "pthread_mutex_lock(&g_thread_log_lock);" in source[source.index("void kernel_reset"):],
+    "kernel reset atomically clears the thread list":
+        "__atomic_store_n(&g_threads, NULL, __ATOMIC_RELEASE)" in source,
 }
 
 for name, ok in checks.items():
