@@ -509,7 +509,7 @@ static void core0_acquire(KThread *t) {
         // makes that reorder atomic; still fail explicitly if its membership invariant is broken
         // rather than dereferencing a null link and crashing the guest runtime.
         if (!*p)
-            FATAL("kernel: core %d waiter t%llu disappeared from its turn queue\\n",
+            FATAL("kernel: core %d waiter t%llu disappeared from its turn queue\n",
                   core, (unsigned long long)t->id);
         *p = t->core0_next;
         if (cq[core].tail == t) cq[core].tail = prev;
