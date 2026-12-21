@@ -336,6 +336,8 @@ static bool snap_pool_on(void) {
     return vk_ab("snappool") != 0;
 }
 static uint8_t *snap_buf_grow(uint8_t *b, size_t want) {
+    if (want > SIZE_MAX - SNAP_HDR)
+        FATAL("vk: command list copy size overflow\n");
     uint8_t *h = realloc(b ? b - SNAP_HDR : NULL, SNAP_HDR + want);
     if (!h) FATAL("vk: out of memory for a command list copy\n");
     *(size_t *)h = want;
@@ -379,12 +381,19 @@ static void snap_add(Snap *s, uint64_t p, int depth) {
         if (r->op == CMD_END) return;
         if (r->op == CMD_JUMP) { p = r->x[0]; continue; }
         if (!r->size) return;
+        if (r->size < sizeof(CmdRec))
+            FATAL("vk: invalid command record size %u\n", r->size);
         if (r->op == CMD_CALL && depth < 8) {
             const uint64_t *h = (const uint64_t *)r->extra;
             for (uint64_t i = 0; i < r->x[0]; i++) snap_add(s, h[i], depth + 1);
         } else {
-            if (s->n + r->size > s->cap) {
-                s->cap = (s->n + r->size) * 2 > 0x10000 ? (s->n + r->size) * 2 : 0x10000;
+            if ((size_t)r->size > SIZE_MAX - s->n)
+                FATAL("vk: command list copy size overflow\n");
+            size_t need = s->n + (size_t)r->size;
+            if (need > s->cap) {
+                size_t grown = need > SIZE_MAX / 2 ? need : need * 2;
+                if (grown < 0x10000) grown = 0x10000;
+                s->cap = grown;
                 s->b = snap_buf_grow(s->b, s->cap);
             }
             if (r->op == CMD_FENCE_SYNC && r->x[1] && s->nfence >= 0) {
@@ -394,9 +403,11 @@ static void snap_add(Snap *s, uint64_t p, int depth) {
                 s->nfence = -1;  // (deeper than 8, copied as a record: its lists' fences aren't noted - walk it)
             }
             memcpy(s->b + s->n, r, r->size);
-            s->n += r->size;
+            s->n = need;
             if (s->hist) hist_note(r->op, r->size);
         }
+        if (p > UINT64_MAX - r->size)
+            FATAL("vk: command list address overflow\n");
         p += r->size;
     }
 }
@@ -411,6 +422,8 @@ static uint8_t *snap_list(uint64_t handle, Snap *s) {
     s->b = snap_buf_get(want, pool);
     s->cap = snap_cap(s->b);
     snap_add(s, handle, 0);
+    if (s->n > SIZE_MAX - sizeof(CmdRec))
+        FATAL("vk: command list terminator size overflow\n");
     size_t need = s->n + sizeof(CmdRec);
     if (need > s->cap) s->b = snap_buf_grow(s->b, s->cap = need);
     if (pool) {  // (the next list: about this one's size)
