@@ -583,7 +583,10 @@ static __thread int blocking_depth;
 // Both are in the KThread (Cpu.thread), not in TLS: native_hle_c runs them for every call into the runtime, and a
 // __thread access in a dlopened library goes through the dynamic TLS resolver - three a call, ~6-8% of the game's
 // threads (simpleperf, POCO F7 Ultra, 1.9.0, 2026-11-30). A thread without a KThread has no turn to take back.
-bool kernel_turns_past_core0(void) { return (core_locks & ~1u) != 0; }
+bool kernel_turns_past_core0(void) {
+    pthread_once(&c0_once, core0_init);
+    return (core_locks & ~1u) != 0;
+}
 __attribute__((visibility("hidden"))) void kernel_hle_enter(Cpu *c) {
     KThread *t = c->thread;
     if (t) t->hle_depth++;
