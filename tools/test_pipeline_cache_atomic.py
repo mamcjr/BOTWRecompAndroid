@@ -16,6 +16,13 @@ checks = {
     "old cache is not unlinked before replacement": fn.index("rename(tmp, PCACHE_FILE)") < fn.index('remove("cache/vk_pipelines.bin")'),
     "temporary file removed after failed commit": "remove(tmp);" in fn,
     "failure is reported": "[vk-cache] save skipped: could not commit cache snapshot\\n" in fn,
+    "cache growth retries are bounded": "attempt < 3" in fn,
+    "incomplete snapshot refreshes required size": "result != VK_INCOMPLETE" in fn and
+        "vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &required, NULL)" in fn,
+    "retry allocation remains under cache limit": "required > VK_BACKEND_PIPELINE_CACHE_MAX" in fn and
+        "capacity = VK_BACKEND_PIPELINE_CACHE_MAX" in fn,
+    "failed snapshot never reaches file creation": fn.index("if (!got_data || !sz || sz > capacity)") < fn.index('fopen(tmp, "wb")'),
+    "allocation failure frees prior buffer": "if (!next) {\\n            free(data);" in fn,
 }
 for label, passed in checks.items():
     if not passed:
