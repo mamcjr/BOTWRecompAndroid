@@ -32,6 +32,8 @@ static size_t g_pcache_loaded_bytes;  // (the pipeline cache file read at start:
 #ifdef __ANDROID__
 // Serialize autosave-thread snapshots with lifecycle/background saves that share the same .tmp path.
 static pthread_mutex_t g_pcache_save_lock = PTHREAD_MUTEX_INITIALIZER;
+// Keep the shared temporary filename single-writer without blocking pipeline compilation during disk I/O.
+static pthread_mutex_t g_pcache_file_lock = PTHREAD_MUTEX_INITIALIZER;
 void vk_pipeline_cache_host_lock(void) { pthread_mutex_lock(&g_pcache_save_lock); }
 void vk_pipeline_cache_host_unlock(void) { pthread_mutex_unlock(&g_pcache_save_lock); }
 #endif
@@ -1285,12 +1287,20 @@ static void create_device(void) {
 
 static bool vk_pipeline_cache_save_impl(void) {
     if (!g_vk.pcache) return false;
+
+    // Vulkan requires external host synchronization for a pipeline cache. Hold the shared
+    // cache mutex only while querying/copying the driver's cache, not while writing the file.
+    pthread_mutex_lock(&g_pcache_save_lock);
     size_t capacity = 0;
-    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &capacity, NULL) != VK_SUCCESS || !capacity) return false;
+    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &capacity, NULL) != VK_SUCCESS || !capacity) {
+        pthread_mutex_unlock(&g_pcache_save_lock);
+        return false;
+    }
     // The loader rejects larger files too. Avoid a large temporary allocation under memory pressure.
     if (capacity > VK_BACKEND_PIPELINE_CACHE_MAX) {
         static bool told;
         if (!told) { told = true; LOG("[vk-cache] save skipped: %zu bytes exceeds the cache file limit\n", capacity); }
+        pthread_mutex_unlock(&g_pcache_save_lock);
         return false;
     }
 
@@ -1305,6 +1315,7 @@ static bool vk_pipeline_cache_save_impl(void) {
         if (!next) {
             free(data);
             LOG("[vk-cache] save skipped: cannot allocate %zu bytes\n", capacity);
+            pthread_mutex_unlock(&g_pcache_save_lock);
             return false;
         }
         data = next;
@@ -1328,6 +1339,8 @@ static bool vk_pipeline_cache_save_impl(void) {
             break;
         }
     }
+    pthread_mutex_unlock(&g_pcache_save_lock);
+
     if (!got_data || !sz || sz > capacity) {
         free(data);
         LOG("[vk-cache] save skipped: pipeline cache changed during snapshot\n");
@@ -1376,11 +1389,11 @@ static bool vk_pipeline_cache_size_serialized(size_t *size) {
 
 static bool vk_pipeline_cache_save_serialized(void) {
 #ifdef __ANDROID__
-    pthread_mutex_lock(&g_pcache_save_lock);
+    pthread_mutex_lock(&g_pcache_file_lock);
 #endif
     bool saved = vk_pipeline_cache_save_impl();
 #ifdef __ANDROID__
-    pthread_mutex_unlock(&g_pcache_save_lock);
+    pthread_mutex_unlock(&g_pcache_file_lock);
 #endif
     return saved;
 }
