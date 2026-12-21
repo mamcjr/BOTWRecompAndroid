@@ -267,6 +267,13 @@ void rt_dispatch(Cpu *c) {
         GuestFn f = dc[h].fn;
         __attribute__((musttail)) return f(c);
     }
+    // CPUs without a KThread use this host thread's TLS cache (dispatch_slow
+    // fills it too). Keep that fallback on the hit path instead of forcing a
+    // binary search on every dispatch from runtime-owned threads.
+    if (__builtin_expect(!t && dcache[h].addr == c->pc, 0)) {
+        GuestFn f = dcache[h].fn;
+        __attribute__((musttail)) return f(c);
+    }
     __attribute__((musttail)) return dispatch_miss(c);
 #else
     GuestFn f = dcache[h].addr == c->pc ? dcache[h].fn : dispatch_slow(c);
