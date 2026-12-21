@@ -37,6 +37,13 @@ static pthread_mutex_t g_pcache_file_lock = PTHREAD_MUTEX_INITIALIZER;
 void vk_pipeline_cache_host_lock(void) { pthread_mutex_lock(&g_pcache_save_lock); }
 void vk_pipeline_cache_host_unlock(void) { pthread_mutex_unlock(&g_pcache_save_lock); }
 #endif
+#ifdef __ANDROID__
+#define PCACHE_HOST_LOCK() pthread_mutex_lock(&g_pcache_save_lock)
+#define PCACHE_HOST_UNLOCK() pthread_mutex_unlock(&g_pcache_save_lock)
+#else
+#define PCACHE_HOST_LOCK() ((void)0)
+#define PCACHE_HOST_UNLOCK() ((void)0)
+#endif
 
 VkG g_vk;
 #ifdef __ANDROID__
@@ -1290,17 +1297,17 @@ static bool vk_pipeline_cache_save_impl(void) {
 
     // Vulkan requires external host synchronization for a pipeline cache. Hold the shared
     // cache mutex only while querying/copying the driver's cache, not while writing the file.
-    pthread_mutex_lock(&g_pcache_save_lock);
+    PCACHE_HOST_LOCK();
     size_t capacity = 0;
     if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &capacity, NULL) != VK_SUCCESS || !capacity) {
-        pthread_mutex_unlock(&g_pcache_save_lock);
+        PCACHE_HOST_UNLOCK();
         return false;
     }
     // The loader rejects larger files too. Avoid a large temporary allocation under memory pressure.
     if (capacity > VK_BACKEND_PIPELINE_CACHE_MAX) {
         static bool told;
         if (!told) { told = true; LOG("[vk-cache] save skipped: %zu bytes exceeds the cache file limit\n", capacity); }
-        pthread_mutex_unlock(&g_pcache_save_lock);
+        PCACHE_HOST_UNLOCK();
         return false;
     }
 
@@ -1315,7 +1322,7 @@ static bool vk_pipeline_cache_save_impl(void) {
         if (!next) {
             free(data);
             LOG("[vk-cache] save skipped: cannot allocate %zu bytes\n", capacity);
-            pthread_mutex_unlock(&g_pcache_save_lock);
+            PCACHE_HOST_UNLOCK();
             return false;
         }
         data = next;
@@ -1339,7 +1346,7 @@ static bool vk_pipeline_cache_save_impl(void) {
             break;
         }
     }
-    pthread_mutex_unlock(&g_pcache_save_lock);
+    PCACHE_HOST_UNLOCK();
 
     if (!got_data || !sz || sz > capacity) {
         free(data);
