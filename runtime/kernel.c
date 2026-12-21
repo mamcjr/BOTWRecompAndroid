@@ -635,7 +635,7 @@ bool kernel_core0_where(uint64_t *pc, uint64_t *lr, uint64_t *frames, int max, i
 void kernel_log_stuck_stacks(void (*fmt)(char *out, size_t cap, uint64_t a)) {
     extern const char *hle_slot_name(uint64_t pc);
     for (KThread *t = g_threads; t; t = t->anext) {
-        if (!t->started || t->finished || t == c0_holder) continue;
+        if (!thread_started(t) || t->finished || t == c0_holder) continue;
         uint32_t n = t->svc_now;
         bool in_host = hle_slot_name(t->cpu.pc) != NULL;
         if (n && !in_host) continue;  // (in an svc: the thread list says which)
@@ -752,7 +752,7 @@ static uint32_t thread_set_core_mask(KThread *t, int ideal, uint64_t mask) {
 #endif
         __atomic_store_n(&t->core, core, __ATOMIC_RELEASE);
 #ifdef __ANDROID__
-        if (core != old_core && t->started && c0_on && !t->core0_evicted) {
+        if (core != old_core && thread_started(t) && c0_on && !t->core0_evicted) {
             __atomic_store_n(&t->core0_evicted, true, __ATOMIC_RELEASE);
             if (c0_nevicted++ == 0) __atomic_fetch_or(&g_fnprof, 2, __ATOMIC_SEQ_CST);
         }
@@ -761,6 +761,10 @@ static uint32_t thread_set_core_mask(KThread *t, int ideal, uint64_t mask) {
 #endif
     }
     return result;
+}
+
+static bool thread_started(const KThread *t) {
+    return __atomic_load_n(&t->started, __ATOMIC_ACQUIRE);
 }
 
 static void thread_start(KThread *t) {
@@ -779,7 +783,7 @@ static void thread_start(KThread *t) {
     pthread_attr_destroy(&attr);
     if (rc != 0)
         FATAL("[kernel] cannot start guest host thread: %d\n", rc);
-    t->started = true;
+    __atomic_store_n(&t->started, true, __ATOMIC_RELEASE);
 }
 
 KThread *kernel_create_main_thread(uint64_t entry, uint64_t stack_size, int prio) {
@@ -1625,7 +1629,7 @@ void kernel_stop_threads(void (*idle)(void)) {
         int live = 0;
         pthread_mutex_lock(&g_klock);
         for (KThread *t = g_threads; t; t = t->anext)
-            if (t->started && !t->finished) { live++; wake(t); }
+            if (thread_started(t) && !t->finished) { live++; wake(t); }
         pthread_once(&g_nothread_once, nothread_cond_init);
         pthread_cond_broadcast(&g_nothread_cond);
         pthread_mutex_unlock(&g_klock);
@@ -1640,7 +1644,7 @@ void kernel_stop_threads(void (*idle)(void)) {
             logged = now;
             LOG("[reboot] still waiting for %d guest threads after %llums:\n", live, (unsigned long long)((now - t0) / 1000000));
             for (KThread *t = g_threads; t; t = t->anext)
-                if (t->started && !t->finished)
+                if (thread_started(t) && !t->finished)
                     LOG("[reboot]   thread %llu (entry %llx) pc %llx lr %llx wait %d sync %d\n", (unsigned long long)t->id,
                         (unsigned long long)t->entry, (unsigned long long)t->cpu.pc, (unsigned long long)t->cpu.x[30],
                         t->wait_kind, t->in_sync_wait);
@@ -1650,7 +1654,7 @@ void kernel_stop_threads(void (*idle)(void)) {
     }
     int n = 0;
     for (KThread *t = g_threads; t; t = t->anext)
-        if (t->started) { pthread_join(t->host, NULL); n++; }
+        if (thread_started(t)) { pthread_join(t->host, NULL); n++; }
     LOG("[reboot] %d guest threads stopped in %llums\n", n, (unsigned long long)((plat_now_ns() - t0) / 1000000));
 }
 
