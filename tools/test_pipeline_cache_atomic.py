@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Static regression checks for failure-safe Vulkan pipeline-cache snapshots."""
+"""Static regression checks for failure-safe, serialized Vulkan pipeline-cache snapshots."""
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
 source = (root / "runtime/nvn/vulkan/device.c").read_text()
-start = source.index("void vk_pipeline_cache_save(void)")
+start = source.index("static void vk_pipeline_cache_save_impl(void)")
 end = source.index("// ================================================================== swapchain", start)
 fn = source[start:end]
+wrapper_start = source.index("void vk_pipeline_cache_save(void)")
+wrapper_end = source.index("// ================================================================== swapchain", wrapper_start)
+wrapper = source[wrapper_start:wrapper_end]
 
 checks = {
     "bounded cache-growth retries": "attempt < 3" in fn,
@@ -27,6 +30,8 @@ checks = {
         fn.index('remove("cache/vk_pipelines.bin")'),
     "failed commit removes temp file": "remove(tmp);" in fn,
     "failed commit is reported": "could not commit cache snapshot" in fn,
+    "Android save calls are serialized": "pthread_mutex_lock(&g_pcache_save_lock)" in wrapper and
+        "pthread_mutex_unlock(&g_pcache_save_lock)" in wrapper,
 }
 for label, passed in checks.items():
     if not passed:
