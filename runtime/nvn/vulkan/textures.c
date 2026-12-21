@@ -2592,7 +2592,7 @@ VkSampler vk_sampler_plain(NvnSamplerDesc *d) {
     static struct { VkSampler cmp, plain; } tab[256];
     static int n, next;
     for (int i = 0; i < n; i++) if (tab[i].cmp == s) return tab[i].plain;
-    VkSampler p = make_sampler(d, false);
+    VkSampler p = make_sampler(d, false, false);
     int i = n < 256 ? n++ : next++ % 256;  // (full: the oldest pair goes; its sampler stays alive, as the slots' do)
     tab[i].cmp = s; tab[i].plain = p;
     return p;
