@@ -390,7 +390,7 @@ void vk_wait_seq(uint64_t seq) {
 #ifdef __ANDROID__
     if (vk_timing_trace_on()) vk_timing_trace_wait(VK_TIMING_TIMELINE, SDL_GetTicksNS() - t0);
 #endif
-    if (r == VK_TIMEOUT) LOG("[vk] GPU did not finish submission %llu within 10 s (device lost?)\n", (unsigned long long)seq);
+    if (r == VK_TIMEOUT) LOG("[vk] GPU did not finish submission %llu within 10 s\n", (unsigned long long)seq);
     else if (r == VK_SUCCESS) done_note(seq), cq_resolve_done(seq);  // (the game reads its timing counters after waiting)
 #ifdef __ANDROID__
     if (r == VK_SUCCESS) gcopy_retire(seq);
@@ -399,6 +399,9 @@ void vk_wait_seq(uint64_t seq) {
         extern void vk_devlost_dump(void);
         vk_devlost_dump();
         vk_device_fault_report();
+        // (a timeout is no lost device: the driver still answers, one submission doesn't end - PowerVR BXM, #796)
+        if (r == VK_TIMEOUT) FATAL("the GPU did not finish submission %llu within 10 s (last submitted: %llu)\n", (unsigned long long)seq,
+                                   (unsigned long long)submit_seq);
         FATAL("vkWaitSemaphores: %d (device lost)\n", r);
     }
 }
@@ -1056,24 +1059,39 @@ static void gp_report_attachments(void) {
             p->folded, p->explicit_full, p->explicit_other, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]);
     }
 }
-// LARECOMP_VK_DEVLOST_TRACE=1: the last 64 GPU operations, dumped on device loss (with LARECOMP_SYNC_SUBMIT=1 the
-// dump ends with the command list that faulted).
-static char dl_ring[64][128];
+// The last GPU operations, dumped when the device is lost or a wait times out: from the first submission the GPU hasn't
+// finished, DL_DUMP of them (with LARECOMP_SYNC_SUBMIT=1 the dump ends with the command list that faulted). On by default
+// on Mali and PowerVR (#796: which pass a BXM-8-256 stops in). LARECOMP_VK_DEVLOST_TRACE=1 / 0: on / off on any GPU
+#define DL_N 4096
+#define DL_DUMP 400
+static char dl_ring[DL_N][128];
+static uint64_t dl_seq[DL_N];
 static unsigned dl_n;
 static int dl_on = -1;
 static void dl_note(const char *fmt, ...) {
-    if (dl_on < 0) dl_on = getenv("LARECOMP_VK_DEVLOST_TRACE") ? atoi(getenv("LARECOMP_VK_DEVLOST_TRACE")) : 0;
+    if (dl_on < 0) {
+        const char *e = getenv("LARECOMP_VK_DEVLOST_TRACE");
+        dl_on = e ? atoi(e) : g_vk.props.vendorID == 0x13B5 || g_vk.props.vendorID == 0x1010;
+    }
     if (!dl_on) return;
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(dl_ring[dl_n++ & 63], sizeof dl_ring[0], fmt, ap);
+    dl_seq[dl_n % DL_N] = vk_pending_seq();
+    vsnprintf(dl_ring[dl_n++ % DL_N], sizeof dl_ring[0], fmt, ap);
     va_end(ap);
 }
 void vk_dl_note_upload(void *img, uint32_t w, uint32_t h, uint32_t lv) { dl_note("  upload %p %ux%u lv%u", img, w, h, lv); }
 void vk_devlost_dump(void) {
-    if (!dl_on) return;
-    LOG("[vk] last GPU operations before the device loss (oldest first):\n");
-    for (unsigned i = dl_n > 64 ? dl_n - 64 : 0; i < dl_n; i++) LOG("[vk]   %s\n", dl_ring[i & 63]);
+    if (dl_on <= 0) return;
+    uint64_t done = atomic_load_explicit(&done_cached, memory_order_relaxed), v = 0;
+    // (without the waiter thread done_cached is the last wait's. A lost device's timeline reads as all done: not taken)
+    if (!seq_fences_on && vkGetSemaphoreCounterValue(g_vk.dev, g_vk.timeline, &v) == VK_SUCCESS && v > done && v < submit_seq) done = v;
+    unsigned i = dl_n > DL_N ? dl_n - DL_N : 0;
+    while (i < dl_n && dl_seq[i % DL_N] <= done) i++;
+    unsigned end = dl_n - i > DL_DUMP ? i + DL_DUMP : dl_n;
+    LOG("[vk] GPU operations from submission %llu on, the first not finished (%u of %u, oldest first):\n",
+        (unsigned long long)done + 1, end - i, dl_n - i);
+    for (; i < end; i++) LOG("[vk]   %llu %s\n", (unsigned long long)dl_seq[i % DL_N], dl_ring[i % DL_N]);
 }
 #ifdef __ANDROID__
 // Describe the boundary after the existing GPU mark. Adding a timestamp here would change the interval.
@@ -5676,8 +5694,10 @@ static uint32_t draw_writes(const Prog *pr) {
     return w;
 }
 
-// LARECOMP_FEEDBACK_SNAP_LARGE=1 (Turnip default; =0 disables): a large depth-writing draw (>= 256 vertices/indices)
-// that samples a color target it also writes reads a fresh snapshot copy instead of sampling in place (up to 8/frame).
+// LARECOMP_FEEDBACK_SNAP_LARGE=1 (off by default): a large depth-writing draw (>= 256 vertices/indices) that samples a
+// color target it also writes reads a fresh snapshot copy instead of sampling in place (up to 8/frame). It was the Turnip
+// default in 0.8.1 and 0.8.2, brought from the TOTK port for that game's dark shrine floor blocks; here no such defect is
+// known, and its 24 copies a frame (8 draws, up to 3 targets each) are the first suspect for the frames lost since (#805).
 static uint32_t fb_draw_count;
 static Prog *fetch_base;  // (the normal program of the variant this draw was given: draw_ falls back if the new pass lacks a view)
 static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
@@ -5690,13 +5710,8 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
     static int snap_large = -1;
     if (snap_large < 0) {
         const char *e = getenv("LARECOMP_FEEDBACK_SNAP_LARGE");
-#ifdef __ANDROID__
-        snap_large = e ? atoi(e) != 0 : g_vk.is_turnip;
-#else
         snap_large = e && atoi(e) != 0;
-#endif
-        if (snap_large) LOG("[vk] large depth-writing draws that sample their own colour targets read copies (%s)\n",
-                            e ? "LARECOMP_FEEDBACK_SNAP_LARGE" : "Turnip default");
+        if (snap_large) LOG("[vk] large depth-writing draws that sample their own colour targets read copies (LARECOMP_FEEDBACK_SNAP_LARGE)\n");
     }
     static uint64_t large_frame;
     static int large_draws;
@@ -7289,9 +7304,11 @@ static void gcopy_retire(uint64_t done) {
                 // already while the slot may not have it yet - comparing them took the slot's older bytes for the
                 // GPU's and wrote them over the CPU's: the game's allocator lists looped, the game hung)
                 if (gc_back[i].bseq[b / 256] > gc_back[i].seq) continue;
-                if (!memcmp(src + b, sh + b, n) || memcmp(g + b, sh + b, n)) continue;  // (GPU unchanged / CPU wrote)
-                ga_back_block(g + b, src + b, sh + b, n);
-                memcpy(sh + b, src + b, n);
+                _Alignas(8) uint8_t now[256];  // (read once: a later submission may be storing into the slot, and the
+                memcpy(now, src + b, n);       // shadow must get the bytes that went back)
+                if (!memcmp(now, sh + b, n) || memcmp(g + b, sh + b, n)) continue;  // (GPU unchanged / CPU wrote)
+                ga_back_block(g + b, now, sh + b, n);
+                memcpy(sh + b, now, n);
             }
         } else gc_back[k++] = gc_back[i];
     }
@@ -7449,13 +7466,24 @@ static void gres_sync(GaRes *e) {
         if (!memcmp(g + b, e->shadow + b, 256)) { b += 256; continue; }
         uint64_t s0 = b;
         while (b < len && memcmp(g + b, e->shadow + b, 256)) b += 256;
-        uint64_t n = b - s0;
-        VkSpan sp = vk_transient(n, 256);
-        memcpy(sp.ptr, g + s0, n);
-        memcpy(e->shadow + s0, g + s0, n);
-        for (uint64_t k = s0 / 256; k < (s0 + n + 255) / 256; k++) e->bseq[k] = pend;
+        VkSpan sp = vk_transient(b - s0, 256);  // (before the lock: it retires too)
         VkCommandBuffer up = vk_upload_cmd();
         if (up != barrier_cb) { vk_full_barrier(up); barrier_cb = up; }  // once per upload command buffer
+        // (a write-back on another thread - a SyncWait - moves guest memory and the shadow together under the lock:
+        // blocks it has made equal meanwhile aren't the CPU's. The first run of different ones now; the loop goes on
+        // from its end)
+        pthread_mutex_lock(&gc_lock);
+        uint64_t end = b;
+        while (s0 < end && !memcmp(g + s0, e->shadow + s0, 256)) s0 += 256;
+        for (b = s0; b < end && memcmp(g + b, e->shadow + b, 256);) b += 256;
+        uint64_t n = b - s0;
+        // (the game's memory read once, the slot's copy taken from the shadow: a game write between two reads left the
+        // slot with older bytes than the shadow, which the write-back took for the GPU's and put over the game's)
+        memcpy(e->shadow + s0, g + s0, n);
+        memcpy(sp.ptr, e->shadow + s0, n);
+        for (uint64_t k = s0 / 256; k < (s0 + n + 255) / 256; k++) e->bseq[k] = pend;
+        pthread_mutex_unlock(&gc_lock);
+        if (!n) continue;
         VkBufferCopy cp = {sp.off, e->off + s0, n};
         copy_buffer(up, sp.buf, ga_buf, 1, &cp);
         stat_gres_sync += n;
@@ -7495,8 +7523,10 @@ static uint64_t ga_res_alloc(uint64_t len) {
     if (!cap) { const char *e = getenv("LARECOMP_GA_RES_MB"); cap = e && atoi(e) > 0 && ((uint64_t)atoi(e) << 20) < GA_RES ? (uint64_t)atoi(e) << 20 : GA_RES; }
     len = (len + 255) & ~255ull;
     if (ga_res_top + len <= cap) { uint64_t off = ga_res_top; ga_res_top += len; return off; }
-    for (int i = 0; i < ga_nres; i++)  // (out of room: the spare learned windows let go - a miss there learns it again)
-        if (ga_res[i].live && ga_res[i].spare) ga_res[i].live = false, ga_res[i].dead_seq = vk_pending_seq(), gres_gen++;
+    // (out of room: the spare learned windows let go - a miss there learns it again. Not one shaders store into: its
+    // write-backs still to land would look like the CPU's writes to the slot made in its place)
+    for (int i = 0; i < ga_nres; i++)
+        if (ga_res[i].live && ga_res[i].spare && !ga_res[i].stored) ga_res[i].live = false, ga_res[i].dead_seq = vk_pending_seq(), gres_gen++;
     gres_reclaim();
     uint64_t at = 0;
     for (;;) {  // (first fit: the slots in use sorted by place, a gap before each)
@@ -7544,6 +7574,9 @@ static GaRes *gres_get(uint64_t lo, uint64_t hi, bool create) {
         if (slot < 0 && ga_nres < GA_NRES) slot = ga_nres++;
     }
     uint64_t at = slot < 0 ? ~0ull : ga_res_alloc(len);
+    // (with the part full, gres_reclaim in there trims ga_nres down past this slot, still empty: the new slot was then in
+    // no loop's reach, and the next one got the same space - two ranges' stores mixed, and landed in each other's memory)
+    if (at != ~0ull && ga_nres <= slot) ga_nres = slot + 1;
     if (at == ~0ull) {
         static int told;
         if (!told++) LOG("[vk] global memory arena: its resident part is full (%d slots, %.1f of %llu MB in use)\n", ga_nres,
@@ -7558,7 +7591,7 @@ static GaRes *gres_get(uint64_t lo, uint64_t hi, bool create) {
     const uint8_t *g = (const uint8_t *)(uintptr_t)(HEAP_BASE + ulo);
     *n = (GaRes){ulo, uhi, at, renderer_present_count() + 1, shadow, true, bseq};  // (synced: this frame)
     memcpy(shadow, g, len);
-    memcpy(ga_ptr + n->off, g, len);  // (a new slot: nothing on the GPU uses it yet)
+    memcpy(ga_ptr + n->off, shadow, len);  // (a new slot: nothing on the GPU uses it yet; the same bytes as the shadow)
     ga_wrote(n->off, len);
     if (no) {  // the overlapped slots may hold the GPU's results: into the new one, in GPU order
         VkCommandBuffer cb = vk_cmd();
@@ -7569,6 +7602,21 @@ static GaRes *gres_get(uint64_t lo, uint64_t hi, bool create) {
             VkBufferCopy cp = {e->off, n->off + (e->lo - ulo), e->hi - e->lo};
             copy_buffer(cb, ga_buf, ga_buf, 1, &cp);
             n->stored |= e->stored;
+            // (the shadow goes with the slot's bytes - a fresh one of guest memory called the old slot's bytes
+            // uploaded, and they were written back over the game's - and the write-backs still to land move to it: on
+            // the old one, landing left the new range looking written by the CPU, and the next gres_sync put those
+            // bytes over newer stores. They still read the old slot, kept until then: ga_backs_into)
+            pthread_mutex_lock(&gc_lock);
+            uint64_t el = e->hi - e->lo, at_n = e->lo - ulo;
+            memcpy(shadow + at_n, e->shadow, el);
+            memcpy(bseq + at_n / 256, e->bseq, (el + 255) / 256 * sizeof *bseq);
+            for (int q = 0; q < gc_nback; q++) {
+                uint64_t d = (uintptr_t)gc_back[q].shadow - (uintptr_t)e->shadow;
+                if (!gc_back[q].shadow || d >= el) continue;
+                gc_back[q].shadow = shadow + at_n + d;
+                gc_back[q].bseq = bseq + (at_n + d) / 256;
+            }
+            pthread_mutex_unlock(&gc_lock);
             e->live = false, e->dead_seq = vk_pending_seq();  // (its space and index back once that's done: gres_reclaim)
         }
         vk_full_barrier(cb);
@@ -7787,6 +7835,10 @@ static bool gres_prepare(const GcRange *r, int m, bool store) {
             }
         }
     }
+    // The stored ranges' slots first: a later range's merge would leave an earlier one's table entry (and write-back)
+    // on the slot it was copied out of (a dispatch: draws merge before the pass, gres_premerge)
+    for (int i = 0; i < m; i++)
+        if (r[i].store) gres_get(r[i].lo, r[i].hi, true);
     // Learned ranges take only the slots the draw's own ranges leave: a table they filled failed the whole draw over
     // to the plain copies - every range copied by the CPU, megabytes a draw. After loads (a teleport, out of a shrine)
     // the learned ranges fill up: 15 GB of copies every 2 s and 6 fps on a Mali-G925 until the game restarted (#89),
@@ -8492,11 +8544,13 @@ static int compute_reset(void);  // (below compute_program)
 // vkFreeMemory(gmem_mem), reads orphaned guest code, or writes stale .smeta entries across reset), then drop what
 // is keyed by guest addresses (programs by code address, their pipelines, compute programs, shared copies) and the
 // heap import.
+static int g_present_scaled;
 void vk_exec_reset(void) {
     jobs_drain();
     pthread_mutex_lock(&build_done_lock);
     nstuck_shaders = 0;  // (by guest address too)
     pthread_mutex_unlock(&build_done_lock);
+    g_present_scaled = -1;  // (back at the start screen: the Scaling filter's row was left greyed out by the last game image, #788)
 #ifdef __ANDROID__
     prewarm_reset();
     cw_reset();
