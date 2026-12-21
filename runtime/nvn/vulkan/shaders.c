@@ -159,9 +159,22 @@ uint32_t *vk_glsl_to_spirv_ex(const char *src, int stage, const char *name, size
     uint32_t *out = nocache ? NULL : cache_load(h, nwords);
     if (!out) spirv_misses++;
     if (out) return out;
+    // Keep Shaderc's compiler and options alive per worker thread. Shader compilation can happen
+    // in bursts while a scene is loading; allocating and releasing an options object for every
+    // shader adds avoidable allocator work to that burst. All options used here are reset below
+    // on every compile, so a worker never carries settings from a previous shader.
     static __thread shaderc_compiler_t comp;
+    static __thread shaderc_compile_options_t o;
     if (!comp) comp = shaderc_compiler_initialize();
-    shaderc_compile_options_t o = shaderc_compile_options_initialize();
+    if (!comp) {
+        LOG("[shader] shaderc_compiler_initialize failed\\n");
+        return NULL;
+    }
+    if (!o) o = shaderc_compile_options_initialize();
+    if (!o) {
+        LOG("[shader] shaderc_compile_options_initialize failed\\n");
+        return NULL;
+    }
 #ifdef __ANDROID__  // (SPIR-V 1.6 for 1.3; 1.5 / 1.3 for a device below it, device.c COMPAT_EXT)
     shaderc_compile_options_set_target_env(o, shaderc_target_env_vulkan,
                                            api >= VK_API_VERSION_1_3 ? shaderc_env_version_vulkan_1_3
@@ -179,7 +192,6 @@ uint32_t *vk_glsl_to_spirv_ex(const char *src, int stage, const char *name, size
 #ifdef __ANDROID__
     vk_fp_put(fpcr);
 #endif
-    shaderc_compile_options_release(o);
     if (!r) { LOG("[shader] %s: compiler returned no result\n", name); return NULL; }
     if (shaderc_result_get_compilation_status(r) != shaderc_compilation_status_success) {
         static int nlog;
