@@ -696,20 +696,33 @@ bool vk_view_is_dead(VkImageView v) {
 }
 
 void vk_collect_dead(void) {
+    // Destroying Vulkan objects can enter the driver and take time. Keep it outside dead_lock,
+    // which is also used by the game thread when it defers newly released resources.
+    enum { DEAD_COLLECT_BUDGET = 64 };
+    Dead ready[DEAD_COLLECT_BUDGET];
+    int nready = 0;
     uint64_t done = vk_completed_seq();
     DEAD_LOCK();
     int k = 0;
     for (int i = 0; i < ndead; i++) {
-        if (dead[i].seq > done) { dead[k++] = dead[i]; continue; }
-        if (dead[i].view) dv_set(dead[i].view, true);  // (#176: the check above)
-        if (dead[i].view) vk_rp_forget_view(dead[i].view), vkDestroyImageView(g_vk.dev, dead[i].view, NULL);
-        else {
-            if (dead[i].mem && texture_trace_on()) tt_note_gone(dead[i].mem, true);
-            vmaDestroyImage(g_vk.vma, dead[i].img, dead[i].mem);
+        if (dead[i].seq > done || nready == DEAD_COLLECT_BUDGET) {
+            dead[k++] = dead[i];
+            continue;
         }
+        ready[nready++] = dead[i];
     }
     ndead = k;
     DEAD_UNLOCK();
+
+    for (int i = 0; i < nready; i++) {
+        Dead *d = &ready[i];
+        if (d->view) dv_set(d->view, true);  // (#176: the check above)
+        if (d->view) vk_rp_forget_view(d->view), vkDestroyImageView(g_vk.dev, d->view, NULL);
+        else {
+            if (d->mem && texture_trace_on()) tt_note_gone(d->mem, true);
+            vmaDestroyImage(g_vk.vma, d->img, d->mem);
+        }
+    }
     vk_rp_collect(done);
 }
 
