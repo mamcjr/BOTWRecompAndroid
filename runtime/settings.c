@@ -122,9 +122,9 @@ const char *const g_language_names[N_LANGUAGES] = {"Auto", "Japanese", "English"
                                                    "Chinese (Traditional)", "Portuguese (Brazil)",
                                                    "Spanish (Latin America)", "French (Canada)"};
 
-// The app's own menus (ui/i18n.mm): the game's Language when one is chosen - one setting for both, read once (the menus
-// change when the app starts again) - else the phone's first preferred language, which is the app's own when Android
-// 13+ has one set for it (res/xml/locales_config.xml)
+// The app's own menus (ui/i18n.mm): Arabic Android app/system locale is an app-only override; otherwise the game's
+// Language when one is chosen - one setting for both, read once (the menus change when the app starts again) - else the
+// phone's first preferred language, which is the app's own when Android 13+ has one set for it (res/xml/locales_config.xml).
 const char *settings_menu_language(void) {
 #ifdef __ANDROID__
     static const char *lang;
