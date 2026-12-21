@@ -66,8 +66,13 @@ static unsigned tab_idx(uint64_t tp) { return (unsigned)(((tp ^ (tp >> 12)) >> 1
 // The calling host thread runs guest code with this Cpu (its slot: the thread's TPIDR_EL0)
 static NativeTabEnt *tab_find(uint64_t tp) {
     NativeTabEnt *e = &g_native_tab[tab_idx(tp)];
-    for (int k = 0; k < TAB_PROBES && e[k].tp; k++)
-        if (e[k].tp == tp) return &e[k];
+    for (int k = 0; k < TAB_PROBES; k++) {
+        // cpu is published before tp with release ordering in native_bind().
+        // Acquire the key before reading cpu; plain reads race with slot reuse.
+        uint64_t key = __atomic_load_n(&e[k].tp, __ATOMIC_ACQUIRE);
+        if (!key) break;
+        if (key == tp) return &e[k];
+    }
     return NULL;
 }
 static void native_bind(Cpu *c) {
@@ -78,7 +83,7 @@ static void native_bind(Cpu *c) {
     if (!e) {
         NativeTabEnt *s = &g_native_tab[tab_idx(tp)];
         for (int k = 0; k < TAB_PROBES && !e; k++)
-            if (s[k].tp <= 1) e = &s[k];  // (never used, or a thread that ended)
+            if (__atomic_load_n(&s[k].tp, __ATOMIC_ACQUIRE) <= 1) e = &s[k];  // (never used, or a thread that ended)
         if (!e) FATAL("[native] no free slot for a thread (%d probes)\n", TAB_PROBES);
     }
     e->cpu = c;
