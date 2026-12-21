@@ -188,7 +188,7 @@ static uint32_t enc_ldr(int t, int n, int off) { return 0xF9400000u | ((uint32_t
 #define MRS_CNTPCT 0xD53BE020u
 #define MRS_CNTVCT 0xD53BE040u
 
-// SVC and fix stubs are 80 / 128 bytes; TLS stubs are 92 bytes (literal at +84). The svc's frame: [sp] x16, x17, [sp + 16] x30,
+// SVC and fix stubs are 80 / 128 bytes; TLS stubs are 100 bytes (literal at +92). The svc's frame: [sp] x16, x17, [sp + 16] x30,
 // [sp + 24] the svc number, [sp + 32] a third register for native_svc_gate.
 static uint64_t stub_svc(uint32_t *s, uint64_t at, uint64_t site, uint32_t imm) {
     s[0] = 0xD100C3FFu;                    // sub sp, sp, #48
