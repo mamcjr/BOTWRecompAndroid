@@ -688,12 +688,20 @@ void vk_pace_frame(void) {
         uint64_t budget = fps_mode_now() == 3 ? 37500000ull  // (Frame rate 20: 20 fps's, three quarters)
                           : (follow && pace_slow) || fixed30 ? 25000000ull
                           : fps_mode_now() == 5 ? 8333333ull : 16666667ull;  // (Frame rate 120: 120 fps's)
-        static double budget30 = -1;  // (LARECOMP_ADPF30_MS=<ms>, a test: the 30 fps budget instead of 25 ms)
-        static _Atomic int budget30_ready;
-        if (!atomic_load_explicit(&budget30_ready, memory_order_acquire)) {
-            double selected = getenv("LARECOMP_ADPF30_MS") ? atof(getenv("LARECOMP_ADPF30_MS")) : 0;
-            budget30 = selected;
-            atomic_store_explicit(&budget30_ready, 1, memory_order_release);
+        static double budget30;  // (LARECOMP_ADPF30_MS=<ms>, a test: the 30 fps budget instead of 25 ms)
+        static _Atomic int budget30_state;  // 0 uninitialized, 1 initializing, 2 ready
+        int budget_state = atomic_load_explicit(&budget30_state, memory_order_acquire);
+        if (budget_state != 2) {
+            int expected = 0;
+            if (atomic_compare_exchange_strong_explicit(&budget30_state, &expected, 1,
+                                                        memory_order_acq_rel, memory_order_acquire)) {
+                const char *e = getenv("LARECOMP_ADPF30_MS");
+                budget30 = e ? atof(e) : 0;
+                atomic_store_explicit(&budget30_state, 2, memory_order_release);
+            } else {
+                while (atomic_load_explicit(&budget30_state, memory_order_acquire) != 2)
+                    sched_yield();
+            }
         }
         if (budget30 > 0 && budget == 25000000ull) budget = (uint64_t)(budget30 * 1e6);
         plat_frame_work_gpu((uint64_t)(hint_busy * 1e6), gpu_hint_disabled ? 0 : gpu, budget, (uint64_t)(game_busy * 1e6));
