@@ -31,7 +31,10 @@ extern "C" {
 
 #ifdef __ANDROID__
 typedef const char *const Pair[2];
-static const char *const kAr[][2] = {\n#include "i18n_ar.inc"\n};\nstatic const char *const kPt[][2] = {
+static const char *const kAr[][2] = {
+#include "i18n_ar.inc"
+};
+static const char *const kPt[][2] = {
 #include "i18n_pt.inc"
 };
 static const char *const kEs[][2] = {
