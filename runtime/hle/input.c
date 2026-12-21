@@ -804,7 +804,14 @@ static void fill_state(Cpu *c) {
         extern uint64_t renderer_present_count(void);
         static uint64_t until;
         if (g_inject_plus > 0) { until = renderer_present_count() + 10; g_inject_plus = 0; }
-        if (renderer_present_count() < until) b |= 1ull << BTN_PLUS;
+        // Npad state is polled several times per frame. With no injected Plus
+        // pending, avoid an otherwise unconditional renderer counter load on
+        // every poll; clear the deadline once its short window has elapsed.
+        if (until) {
+            uint64_t frame = renderer_present_count();
+            if (frame < until) b |= 1ull << BTN_PLUS;
+            else until = 0;
+        }
     }
     int32_t lx = clamp_axis((menu ? 0 : key_lx + pad_lx + TOUCH_LX) + script_lx), ly = clamp_axis((menu ? 0 : key_ly + pad_ly + TOUCH_LY) + script_ly);
     int32_t rx = clamp_axis((menu ? 0 : key_rx + pad_rx + TOUCH_RX) + script_rx), ry = clamp_axis((menu ? 0 : key_ry + pad_ry + TOUCH_RY) + script_ry);
