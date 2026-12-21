@@ -30,8 +30,9 @@ class PresentStages(unittest.TestCase):
         self.assertEqual(result['average_display_fps'], 57.143)
         self.assertEqual(result['display_p95_ms'], 20.0)
         self.assertEqual(result['display_p99_ms'], 20.0)
-        self.assertTrue(result['handoff_to_display_avg_ms'] > 0)
-        self.assertTrue(result['handoff_to_display_p95_ms'] > 0)
+        self.assertEqual(result['handoff_to_display_avg_ms'], 19.333333)
+        self.assertEqual(result['handoff_to_display_p95_ms'], 22.0)
+        self.assertEqual(result['handoff_to_display_p99_ms'], 22.0)
         self.assertEqual(sum(result['delta_'+k+'_ms'] for k in LABELS)+16, result['display_ms'])
 
     def test_missing_stage_keeps_the_original_tail(self):
