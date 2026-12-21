@@ -70,7 +70,7 @@ static bool env_int_bounded(const char *name, int fallback, int min, int max, in
     errno = 0;
     char *end = NULL;
     long value = strtol(s, &end, 10);
-    while (end && *end && (*end == ' ' || *end == '\\t' || *end == '\\r' || *end == '\\n')) end++;
+    while (end && *end && (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) end++;
     if (errno == ERANGE || end == s || !end || *end || value < min || value > max) {
         *out = fallback;
         return false;
