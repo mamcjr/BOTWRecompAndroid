@@ -2703,15 +2703,16 @@ bool vk_any_format_no_linear(void) {
 // nearest twin instead (exec.c). LARECOMP_NO_FILTER_FALLBACK=1: as before.
 bool vk_format_filters_linear(VkFormat f) {
     // Format capabilities are immutable for the lifetime of the Vulkan device.
-    // Most texture binds repeat a small set of formats, so avoid rescanning the
-    // shared format table on consecutive queries from the same worker.
-    static __thread VkFormat last_format = VK_FORMAT_UNDEFINED;
-    static __thread bool last_ok;
-    if (last_format == f) return last_ok;
+    // Keep the last few formats per worker: texture binds often alternate among
+    // color, depth-compatible and compressed formats within the same frame.
+    static __thread struct { VkFormat f; bool ok; } recent[8];
+    static __thread unsigned recent_next;
+    for (unsigned i = 0; i < 8; i++)
+        if (recent[i].f == f) return recent[i].ok;
     static struct { VkFormat f; bool ok; } cache[64];
     static int n;
     for (int i = 0; i < n; i++) if (cache[i].f == f) {
-        last_format = f; last_ok = cache[i].ok;
+        recent[recent_next++ & 7] = (typeof(recent[0])){f, cache[i].ok};
         return cache[i].ok;
     }
     bool ok = format_supports(f, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) || getenv("LARECOMP_NO_FILTER_FALLBACK");
@@ -2720,7 +2721,7 @@ bool vk_format_filters_linear(VkFormat f) {
         LOG("[vk] format %d can't be filtered linearly on this GPU: its textures sampled nearest\n", f);
     }
     if (n < 64) cache[n].f = f, cache[n].ok = ok, n++;
-    last_format = f; last_ok = ok;
+    recent[recent_next++ & 7] = (typeof(recent[0])){f, ok};
     return ok;
 }
 
