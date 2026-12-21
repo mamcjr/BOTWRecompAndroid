@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <float.h>
 #include <math.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -938,12 +939,32 @@ static void create_image(NvnTexture *t, TexBackend *b) {
 }
 
 static void defer(Dead d) {
-    if (d.mem && texture_trace_on()) tt_note_gone(d.mem, false);
     d.seq = vk_pending_seq();
     DEAD_LOCK();
-    if (ndead == cap_dead) { cap_dead = cap_dead ? cap_dead * 2 : 256; dead = realloc(dead, cap_dead * sizeof *dead); }
+    if (ndead == cap_dead) {
+        if (cap_dead > INT_MAX / 2) {
+            DEAD_UNLOCK();
+            LOG("[vk] deferred resource list is full; leaking one resource safely\\n");
+            return;
+        }
+        int next_cap = cap_dead ? cap_dead * 2 : 256;
+        if ((size_t)next_cap > SIZE_MAX / sizeof *dead) {
+            DEAD_UNLOCK();
+            LOG("[vk] deferred resource list size overflow; leaking one resource safely\\n");
+            return;
+        }
+        Dead *next = realloc(dead, (size_t)next_cap * sizeof *dead);
+        if (!next) {
+            DEAD_UNLOCK();
+            LOG("[vk] could not grow deferred resource list; leaking one resource safely\\n");
+            return;
+        }
+        dead = next;
+        cap_dead = next_cap;
+    }
     dead[ndead++] = d;
     DEAD_UNLOCK();
+    if (d.mem && texture_trace_on()) tt_note_gone(d.mem, false);
 }
 
 void vk_defer_image(VkImage img, VmaAllocation mem) { defer((Dead){.img = img, .mem = mem}); }
