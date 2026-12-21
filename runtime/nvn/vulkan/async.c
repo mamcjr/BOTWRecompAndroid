@@ -487,13 +487,23 @@ static uint8_t *snap_list(uint64_t handle, Snap *s) {
 }
 
 static pthread_once_t no_copy_once = PTHREAD_ONCE_INIT;
-static int no_copy_enabled;
-static void no_copy_init(void) { no_copy_enabled = getenv("LARECOMP_NO_LIST_COPY") != NULL; }
+static _Atomic int no_copy_enabled = -1;
+static void no_copy_init(void) {
+    atomic_store_explicit(&no_copy_enabled, getenv("LARECOMP_NO_LIST_COPY") != NULL,
+                          memory_order_release);
+}
+static bool no_list_copy(void) {
+    int enabled = atomic_load_explicit(&no_copy_enabled, memory_order_acquire);
+    if (enabled < 0) {
+        pthread_once(&no_copy_once, no_copy_init);
+        enabled = atomic_load_explicit(&no_copy_enabled, memory_order_acquire);
+    }
+    return enabled != 0;
+}
 
 void vk_async_execute(uint64_t handle) {
-    pthread_once(&no_copy_once, no_copy_init);
     Snap s = {0};
-    uint8_t *copy = no_copy_enabled ? NULL : snap_list(handle, &s);
+    uint8_t *copy = no_list_copy() ? NULL : snap_list(handle, &s);
     if (copy) handle = (uint64_t)(uintptr_t)copy;
     {
         static _Atomic uint64_t lists;
