@@ -2,6 +2,7 @@
 """Validate the Android Arabic launcher translation table against the English keys."""
 import json
 import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 PAIR = re.compile(r'\{"((?:\\.|[^"\\])*)",\s*"((?:\\.|[^"\\])*)"\},', re.S)
@@ -26,4 +27,13 @@ for key, value in arabic:
 assert not bad, "printf placeholder mismatch: " + repr(bad)
 
 assert any("\u0627" <= ch <= "\u064a" for _, value in arabic for ch in value), "Arabic text missing"
-print(f"Arabic launcher translations: {len(arabic)} entries; keys and format placeholders valid.")
+base_xml = ET.parse(root / "android/botwrecompandroid/app/src/main/res/values/strings.xml").getroot()
+arabic_xml = ET.parse(root / "android/botwrecompandroid/app/src/main/res/values-ar/strings.xml").getroot()
+base_resources = {node.attrib["name"]: node.text or "" for node in base_xml.findall("string")}
+arabic_resources = {node.attrib["name"]: node.text or "" for node in arabic_xml.findall("string")}
+assert base_resources.keys() == arabic_resources.keys(), "Arabic Android resource names differ from the base locale"
+for name, value in arabic_resources.items():
+    if sorted(PLACEHOLDER.findall(base_resources[name])) != sorted(PLACEHOLDER.findall(value)):
+        raise AssertionError("Android resource placeholder mismatch: " + name)
+
+print(f"Arabic launcher translations: {len(arabic)} entries; {len(arabic_resources)} Android resources; keys and placeholders valid.")
