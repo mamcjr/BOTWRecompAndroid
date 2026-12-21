@@ -93,9 +93,11 @@ static void took(uint64_t now) {
 void rt_jobq_pass(Cpu *c) {
     int mode = rt_jobq_mode();
     if (!mode) return;
-    uint64_t now = plat_now_ns();
-    if ((uint32_t)c->x[14]) { took(now); return; }
-    if (!since) since = now;
+    if ((uint32_t)c->x[14]) { took(plat_now_ns()); return; }
+    // Empty passes can be extremely frequent. Keep the first timestamp for this wait and
+    // avoid a clock syscall on every subsequent pass; the timed backoff below samples it
+    // only when deciding whether to yield or sleep.
+    if (!since) since = plat_now_ns();
     __atomic_add_fetch(&stat.passes, 1, __ATOMIC_RELAXED);
     if (mode == 2) return;
     // The queue is a guest pointer supplied by translated game code. Validate both fields
@@ -107,7 +109,7 @@ void rt_jobq_pass(Cpu *c) {
     bool released = false;
     for (unsigned i = 1; *flag && *cursor <= 0 && !g_rt_unwind; i++) {
         if (i & 63) { spin_hint(); continue; }
-        uint64_t d = plat_now_ns() - now;
+        uint64_t d = plat_now_ns() - since;
         if (d < 2000000) continue;
         if (!released && mode != 3 && kernel_turns_past_core0()) kernel_blocking_begin(), released = true;
         if (d < 8000000) sched_yield();
