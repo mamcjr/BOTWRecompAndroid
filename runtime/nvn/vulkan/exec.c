@@ -37,6 +37,23 @@
 #ifdef __ANDROID__
 #include "bc_astc_policy.h"
 #endif
+// Parse numeric environment overrides without accepting signs, trailing junk or overflow.
+static bool env_u64(const char *name, uint64_t *value, bool allow_zero) {
+    if (!name || !value) return false;
+    const char *e = getenv(name);
+    if (!e) return false;
+    while (isspace((unsigned char)*e)) e++;
+    if (!*e || *e == '-' || *e == '+') return false;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long parsed = strtoull(e, &end, 10);
+    if (errno == ERANGE || end == e) return false;
+    while (isspace((unsigned char)*end)) end++;
+    if (*end || (!allow_zero && !parsed)) return false;
+    *value = (uint64_t)parsed;
+    return true;
+}
+
 #define CBWIN_SPAN_TYPE
 typedef VkSpan CbwinSpan;
 #include "cbwin_snap.h"
@@ -1850,8 +1867,9 @@ static uint32_t warm_mem_avail_mb(void) {
 static uint32_t warm_mem_floor_mb(void) {
     static uint32_t floor_mb = UINT32_MAX;
     if (floor_mb == UINT32_MAX) {
-        const char *e = getenv("LARECOMP_WARM_MEM_MB");
-        floor_mb = e && *e ? (uint32_t)strtoul(e, NULL, 10) : 1280u;
+        uint64_t parsed = 0;
+        floor_mb = env_u64("LARECOMP_WARM_MEM_MB", &parsed, true) && parsed <= 65536u
+                       ? (uint32_t)parsed : 1280u;
     }
     return floor_mb;
 }
@@ -8025,7 +8043,11 @@ static uint64_t vc_budget(void) {
         b = 768ull << 20;
         if (vk_low_ram() && total_kb && (uint64_t)total_kb * 1024 / 12 < b)
             b = (uint64_t)total_kb * 1024 / 12;
-        if (e && atol(e) > 0) b = (uint64_t)atol(e) << 20;
+        uint64_t override_mb = 0;
+        if (e && env_u64("LARECOMP_VC_BUDGET_MB", &override_mb, false)) {
+            if (override_mb > 16384u) override_mb = 16384u;
+            b = override_mb << 20;
+        }
         LOG("[vk] buffer cache: up to %llu MB on the GPU\n", (unsigned long long)(b >> 20));
     }
     return b;
