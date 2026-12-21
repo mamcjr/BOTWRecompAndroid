@@ -1188,7 +1188,11 @@ void kernel_log_threads(uint64_t svc_ns) {
         uint32_t n = t->svc_now;
 #ifdef __ANDROID__
         char c0[24] = "";
-        if (t->core0_held) snprintf(c0, sizeof c0, ", holds core %d", t->lock_core);
+        pthread_mutex_lock(&c0_m);
+        bool holds_turn = t->core0_held;
+        int held_core = t->lock_core;
+        pthread_mutex_unlock(&c0_m);
+        if (holds_turn) snprintf(c0, sizeof c0, ", holds core %d", held_core);
 #else
         const char *c0 = "";
 #endif
