@@ -124,7 +124,7 @@ static std::string arabic_shape_bidi(const char *text) {
         if (utf) { result.assign(utf); env->ReleaseStringUTFChars(visual, utf); }
     }
     if (env->ExceptionCheck()) env->ExceptionClear();
-    for (jobject o : {input, (jobject)shaper, (jobject)shaped, bi, (jobject)visual})
+    for (jobject o : {(jobject)input, (jobject)shaper, (jobject)shaped, bi, (jobject)visual})
         if (o) env->DeleteLocalRef(o);
     env->DeleteLocalRef(shaping); env->DeleteLocalRef(bidi);
     return result;
@@ -299,6 +299,7 @@ static bool script_font(int script, const char *code, const char **path, int *fn
 }
 #endif
 
+#ifdef __ANDROID__
 static bool arabic_font(const char **path) {
     static int chosen = -1;
     static const char *chosen_path = NULL;
@@ -326,12 +327,13 @@ static bool arabic_font(const char **path) {
                 break;
             }
         }
-        if (!chosen) fprintf(stderr, "[ui] Arabic menus: no readable system Arabic font found\\n");
-        else fprintf(stderr, "[ui] Arabic menus: glyphs from %s\\n", chosen_path);
+        if (!chosen) fprintf(stderr, "[ui] Arabic menus: no readable system Arabic font found\n");
+        else fprintf(stderr, "[ui] Arabic menus: glyphs from %s\n", chosen_path);
     }
     *path = chosen_path;
     return chosen == 1;
 }
+#endif
 
 void i18n_merge_fonts(ImFontAtlas *atlas, float size_px) {
 #ifdef __ANDROID__
@@ -343,7 +345,7 @@ void i18n_merge_fonts(ImFontAtlas *atlas, float size_px) {
     bool lang_cjk = !strcmp(code, "ja") || !strcmp(code, "ko") || !strncmp(code, "zh", 2), lang_ru = !strcmp(code, "ru"), lang_ar = !strcmp(code, "ar");
     pthread_mutex_lock(&g_gl_lock);
     bool cjk = lang_cjk || g_gl_cjk, cyr = lang_ru || g_gl_cyr;
-    const ImWchar *ranges = cjk || cyr ? ranges_now(t) : NULL;
+    const ImWchar *ranges = cjk || cyr || lang_ar ? ranges_now(t) : NULL;
     pthread_mutex_unlock(&g_gl_lock);
     if (lang_ar) {
         const char *path = NULL;
