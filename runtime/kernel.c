@@ -124,14 +124,26 @@ uint64_t rt_ticks(void) {
 #define KCLOCK CLOCK_MONOTONIC
 static void kcond_init(pthread_cond_t *c) {
     pthread_condattr_t a;
-    pthread_condattr_init(&a);
-    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
-    pthread_cond_init(c, &a);
+    int rc = pthread_condattr_init(&a);
+    if (rc != 0)
+        FATAL("[kernel] cannot initialize condition attributes: %d\\n", rc);
+    rc = pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+    if (rc != 0) {
+        pthread_condattr_destroy(&a);
+        FATAL("[kernel] cannot set monotonic condition clock: %d\\n", rc);
+    }
+    rc = pthread_cond_init(c, &a);
     pthread_condattr_destroy(&a);
+    if (rc != 0)
+        FATAL("[kernel] cannot initialize monotonic condition: %d\\n", rc);
 }
 #else
 #define KCLOCK CLOCK_REALTIME  // (macOS: no pthread_condattr_setclock)
-static void kcond_init(pthread_cond_t *c) { pthread_cond_init(c, NULL); }
+static void kcond_init(pthread_cond_t *c) {
+    int rc = pthread_cond_init(c, NULL);
+    if (rc != 0)
+        FATAL("[kernel] cannot initialize condition: %d\\n", rc);
+}
 #endif
 
 static void deadline(struct timespec *ts, int64_t timeout_ns) {
