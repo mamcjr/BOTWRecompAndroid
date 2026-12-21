@@ -26,7 +26,7 @@ checks = {
     "fast-path Cpu read is acquire atomic": "__atomic_load_n(&e->cpu, __ATOMIC_ACQUIRE)" in body,
     "old key is invalidated before changing the Cpu pointer": body.index("__atomic_store_n(&e->tp, 0, __ATOMIC_RELEASE)") < body.index("__atomic_store_n(&e->cpu, c, __ATOMIC_RELAXED)"),
     "thread key is release-published after Cpu pointer": body.index("__atomic_store_n(&e->cpu, c, __ATOMIC_RELAXED)") < body.index("__atomic_store_n(&e->tp, tp, __ATOMIC_RELEASE)"),
-    "slot is revalidated after acquiring writer lock": body.index("pthread_mutex_lock(&tab_lock)") < body.index("e = tab_find(tp);") < body.index("if (!e)"),
+    "slot is revalidated after acquiring writer lock": body.index("pthread_mutex_lock(&tab_lock)") < body.rindex("e = tab_find(tp);") < body.index("if (!e)"),
     "slot lookup fast path remains before mutex": body.index("tab_find(tp)") < body.index("pthread_mutex_lock(&tab_lock)"),
     "publication-race rationale is documented": "slot publication" in body,
     "TLS stubs reserve four non-guest temporaries": "int t[4]" in native and "for (int r = 13; r <= 17 && k < 4; r++)" in native,
