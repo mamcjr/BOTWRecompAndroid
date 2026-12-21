@@ -78,7 +78,10 @@ static NativeTabEnt *tab_find(uint64_t tp) {
 static void native_bind(Cpu *c) {
     uint64_t tp = tp_now();
     NativeTabEnt *e = tab_find(tp);
-    if (e && e->cpu == c) return;
+    // A thread can retire its slot and another thread can reuse it between
+    // tab_find() and this comparison. Keep the Cpu pointer atomic as well as
+    // the key: otherwise the lock-free fast path races with slot publication.
+    if (e && __atomic_load_n(&e->cpu, __ATOMIC_ACQUIRE) == c) return;
     pthread_mutex_lock(&tab_lock);
     if (!e) {
         NativeTabEnt *s = &g_native_tab[tab_idx(tp)];
@@ -86,7 +89,7 @@ static void native_bind(Cpu *c) {
             if (__atomic_load_n(&s[k].tp, __ATOMIC_ACQUIRE) <= 1) e = &s[k];  // (never used, or a thread that ended)
         if (!e) FATAL("[native] no free slot for a thread (%d probes)\n", TAB_PROBES);
     }
-    e->cpu = c;
+    __atomic_store_n(&e->cpu, c, __ATOMIC_RELEASE);
     __atomic_store_n(&e->tp, tp, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&tab_lock);
 }
