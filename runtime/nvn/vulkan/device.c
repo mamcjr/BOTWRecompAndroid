@@ -1256,23 +1256,22 @@ static void create_device(void) {
     void *data = NULL;
     FILE *fp = fopen(PCACHE_FILE, "rb");
     if (fp) {
-#ifdef __ANDROID__  // (a size cap and the public header checked: a file from another driver or a cut-off write)
+        // Bound and validate the opaque driver payload on every platform before allocating or
+        // passing it to Vulkan. A stale/cut-off cache is a cold start, not a large allocation or crash.
         long length = -1;
-        if (!fseek(fp, 0, SEEK_END)) length = ftell(fp);
-        if (length >= 32 && (unsigned long)length <= VK_BACKEND_PIPELINE_CACHE_MAX && !fseek(fp, 0, SEEK_SET)) {
+        if (fseek(fp, 0, SEEK_END) == 0) length = ftell(fp);
+        if (length >= 32 && length <= (long)VK_BACKEND_PIPELINE_CACHE_MAX &&
+            fseek(fp, 0, SEEK_SET) == 0) {
             data = malloc((size_t)length);
             if (data && fread(data, 1, (size_t)length, fp) == (size_t)length &&
-                vk_backend_cache_compatible(data, (size_t)length, &g_vk.props)) sz = (size_t)length;
+                vk_backend_cache_compatible(data, (size_t)length, &g_vk.props))
+                sz = (size_t)length;
         }
-        if (!sz) { LOG("[vk-cache] ignoring unreadable, malformed or incompatible pipeline cache; starting empty\n");
-            free(data); data = NULL; }
-#else
-        fseek(fp, 0, SEEK_END);
-        sz = (size_t)ftell(fp);
-        fseek(fp, 0, SEEK_SET);
-        data = malloc(sz);
-        if (fread(data, 1, sz, fp) != sz) sz = 0;
-#endif
+        if (!sz) {
+            LOG("[vk-cache] ignoring unreadable, malformed or incompatible pipeline cache; starting empty\n");
+            free(data);
+            data = NULL;
+        }
         fclose(fp);
     }
     VkPipelineCacheCreateInfo pc = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = sz,
