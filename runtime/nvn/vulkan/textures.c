@@ -1841,14 +1841,21 @@ void backend_pool_written(uint64_t addr, uint64_t size) { (void)addr; (void)size
 
 // Host-produced texel data (decoded video, any thread): applied on the render thread at the texture's next use.
 void renderer_upload_rgba(NvnTexture *t, const void *rgba, uint32_t w, uint32_t h, uint32_t stride) {
+    // Reject malformed dimensions before draining queued render work or allocating/copying host data.
+    if (!t || !rgba || !w || !h || w > UINT32_MAX / 4 || stride < w * 4 || (stride & 3) ||
+        (size_t)h > SIZE_MAX / (size_t)stride) return;
+    // Unbound textures cannot receive this deferred upload. Avoid stalling the producer on an unrelated render queue.
+    if (!t->backend) return;
 #ifdef __ANDROID__
     extern void vk_async_drain(void);
     vk_async_drain();  // (the render thread idle: vulkan/async.c)
 #endif
     TexBackend *b = t->backend;
-    if (!b) return;  // the game binds the texture before decoding into it; first frames may arrive earlier
-    void *copy = malloc((size_t)stride * h);
-    memcpy(copy, rgba, (size_t)stride * h);
+    if (!b) return;  // the texture may have been released while queued work drained
+    size_t bytes = (size_t)stride * h;
+    void *copy = malloc(bytes);
+    if (!copy) return;  // preserve any older pending upload on allocation failure
+    memcpy(copy, rgba, bytes);
     pthread_mutex_lock(&pending_lock);
     free(b->pending_rgba);
     b->pending_rgba = copy;
