@@ -1373,14 +1373,25 @@ static void watchdog_start(void) {
 // LARECOMP_TEST_CRASH=<seconds> (a test of the crash report, dispatch.c rt_fatal_trace): that long after start, the
 // next two of the game's threads to make an SVC write to address 0 - a fault with a guest context, as a crash in the
 // game's code would be, and two at once as in issue #24 (the report gate).
+static pthread_once_t test_crash_once = PTHREAD_ONCE_INIT;
+static uint64_t test_crash_at;
+static void test_crash_init(void) {
+    const char *e = getenv("LARECOMP_TEST_CRASH");
+    if (!e || !*e) return;
+    errno = 0;
+    char *end = NULL;
+    long seconds = strtol(e, &end, 10);
+    while (end && *end && isspace((unsigned char)*end)) end++;
+    if (errno == ERANGE || end == e || !end || *end || seconds <= 0) return;
+    uint64_t now = plat_now_ns();
+    if ((uint64_t)seconds > (UINT64_MAX - now) / 1000000000ull) return;
+    test_crash_at = now + (uint64_t)seconds * 1000000000ull;
+}
 static void test_crash(void) {
-    static int64_t at = -1;
-    static int n;
-    if (at < 0) {
-        const char *e = getenv("LARECOMP_TEST_CRASH");
-        at = e && atoi(e) > 0 ? (int64_t)(plat_now_ns() + (uint64_t)atoi(e) * 1000000000ull) : 0;
-    }
-    if (!at || plat_now_ns() < (uint64_t)at || __atomic_fetch_add(&n, 1, __ATOMIC_SEQ_CST) >= 2) return;
+    static _Atomic int n;
+    pthread_once(&test_crash_once, test_crash_init);
+    uint64_t at = test_crash_at;
+    if (!at || plat_now_ns() < at || atomic_fetch_add_explicit(&n, 1, memory_order_seq_cst) >= 2) return;
     LOG("[kernel] LARECOMP_TEST_CRASH: a write to address 0 on t%llu\n", (unsigned long long)(t_cur ? t_cur->id : 0));
     *(volatile uint32_t *)(uintptr_t)0 = 0;
 }
