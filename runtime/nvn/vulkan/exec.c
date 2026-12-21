@@ -617,6 +617,7 @@ typedef struct { int64_t t; const char *what; uint64_t a, b; } TlEv;
 static TlEv tl_ev[8192];
 static int tl_n;
 static long tl_from = -2;
+static pthread_mutex_t tl_lock = PTHREAD_MUTEX_INITIALIZER;
 // Keep disabled timeline tracing out of the normal render path.
 static _Atomic int tl_disabled;
 static int tl_cmp(const void *x, const void *y) {
