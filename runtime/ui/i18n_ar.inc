@@ -511,3 +511,4 @@
 {"On now: Android says the phone is too hot, so the game runs at 60 fps (30 if it stays too hot a minute more) until it has cooled for 30 seconds, then at 120 again.", "مفعّل الآن: يشير Android إلى ارتفاع حرارة الهاتف، لذلك تعمل اللعبة بمعدل 60 إطاراً (أو 30 إذا استمرت الحرارة المرتفعة دقيقة أخرى) حتى يبرد الهاتف لمدة 30 ثانية، ثم تعود إلى 120 إطاراً."},
 {"Closes BOTWRecompAndroid and opens it again with the new setting. Progress since the game's last save is lost.", "يغلق BOTWRecompAndroid ثم يفتحه مجدداً بالإعداد الجديد. سيُفقد التقدم منذ آخر حفظ للعبة."},
 {"Auto: 720p at most, with RAM saving on - on these devices the GPU is the limit, and the last passes at more lines cost it frames.", "تلقائي: حد أقصى 720p عند تفعيل توفير RAM؛ ففي هذه الأجهزة يكون معالج الرسوميات هو عنق الزجاجة، وتكلفه المراحل الأخيرة بدقة أعلى إطارات إضافية."}
+{"Scaling to the screen", "تحجيم الصورة لتناسب الشاشة"}
