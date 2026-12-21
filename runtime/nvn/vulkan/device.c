@@ -1811,7 +1811,7 @@ static void recreate_swapchain(void) {
 #ifdef __ANDROID__
     WdMark wd_mark = vk_wd_enter(WD_R_SWAPCHAIN, 0);  // (freeze watchdog: vkDeviceWaitIdle waits for all the GPU's work)
 #endif
-    vkDeviceWaitIdle(g_vk.dev);
+    VK_CHECK(vkDeviceWaitIdle(g_vk.dev));
     create_swapchain();
 #ifdef __ANDROID__
     vk_wd_leave(wd_mark);
@@ -1929,7 +1929,7 @@ static bool android_surface_ready(void) {  // false: no window to draw into now
     }
     if (aw == surface_aw && !surface_lost) return true;
     WdMark wd_mark = vk_wd_enter(WD_R_SWAPCHAIN, 1);  // (freeze watchdog)
-    vkDeviceWaitIdle(g_vk.dev);
+    VK_CHECK(vkDeviceWaitIdle(g_vk.dev));
     for (uint32_t i = 0; i < g_vk.sc_count; i++) vk_rp_forget_view(g_vk.sc_views[i]), vkDestroyImageView(g_vk.dev, g_vk.sc_views[i], NULL);
     prerot_release();
     g_vk.sc_count = 0;
@@ -3281,7 +3281,7 @@ void backend_reset(void) {
 #ifdef __ANDROID__
     vk_async_drain();
 #endif
-    vkDeviceWaitIdle(g_vk.dev);
+    VK_CHECK(vkDeviceWaitIdle(g_vk.dev));
     extern void vk_textures_reset(void);
     extern void vk_exec_reset(void);
     vk_textures_reset();
