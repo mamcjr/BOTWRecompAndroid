@@ -23,6 +23,8 @@ checks = {
         "return guest_span(event, sizeof(uint64_t)) ? event : 0;" in source,
     "event-name read validates the full field span":
         "if (!guest_span(ev, 0x70)) return \"\";" in source,
+    "event-name string validates its terminator byte without pointer overflow":
+        "if (!guest_span(s, 33)) return \"\";" in source,
     "event and menu predicates share guarded accessors":
         "static bool in_event(void) { return active_event() != 0; }" in source
         and "static bool in_menu(void)" in source,
