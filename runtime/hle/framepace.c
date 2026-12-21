@@ -330,8 +330,12 @@ void rt_stale_actor(void) {
 // (Native) call it; #401's 0.5.0 link was inside the guest window but in the game's code.
 uint64_t kernel_heap_size(void);
 static int heap_holds(uint64_t a, uint64_t n) {
-    uint64_t top = HEAP_BASE + kernel_heap_size();
-    return !(a & 7) && a >= HEAP_BASE && a + n <= top;
+    if ((a & 7) || a < HEAP_BASE) return 0;
+    uint64_t offset = a - HEAP_BASE;
+    uint64_t size = kernel_heap_size();
+    // Subtract only after proving offset is in range: avoid wrapping either
+    // HEAP_BASE + size or a + n for malformed guest pointers near UINT64_MAX.
+    return offset <= size && n <= size - offset;
 }
 int rt_actor_link_valid(uint64_t actor) {
     if (heap_holds(actor, 0x578)) {
