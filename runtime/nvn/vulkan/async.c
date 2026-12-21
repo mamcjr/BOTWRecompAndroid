@@ -513,9 +513,9 @@ void vk_async_execute(uint64_t handle) {
         }
     }
     pthread_mutex_lock(&p_lock);
-    pthread_mutex_lock(&q_lock);
+    // p_lock serializes every producer that can call push(); the render thread only reads q_tail.
+    // No queue lock is needed to reserve the next producer ID, and push() will publish it under q_lock.
     uint64_t next = q_tail + 1;  // (the id the push gets: the list's fences carry it before the render thread sees them)
-    pthread_mutex_unlock(&q_lock);
     if (copy && s.nfence >= 0)
         for (int i = 0; i < s.nfence; i++) mark_fence((const CmdRec *)(copy + s.fence[i]), next);
     else mark_fences(handle, next, 0);
