@@ -389,7 +389,7 @@ void vk_wait_seq(uint64_t seq) {
 #ifdef __ANDROID__
     if (vk_timing_trace_on()) vk_timing_trace_wait(VK_TIMING_TIMELINE, SDL_GetTicksNS() - t0);
 #endif
-    if (r == VK_TIMEOUT) LOG("[vk] GPU did not finish submission %llu within 10 s (device lost?)\n", (unsigned long long)seq);
+    if (r == VK_TIMEOUT) LOG("[vk] GPU did not finish submission %llu within 10 s\n", (unsigned long long)seq);
     else if (r == VK_SUCCESS) done_note(seq), cq_resolve_done(seq);  // (the game reads its timing counters after waiting)
 #ifdef __ANDROID__
     if (r == VK_SUCCESS) gcopy_retire(seq);
@@ -398,6 +398,9 @@ void vk_wait_seq(uint64_t seq) {
         extern void vk_devlost_dump(void);
         vk_devlost_dump();
         vk_device_fault_report();
+        // (a timeout is no lost device: the driver still answers, one submission doesn't end - PowerVR BXM, #796)
+        if (r == VK_TIMEOUT) FATAL("the GPU did not finish submission %llu within 10 s (last submitted: %llu)\n", (unsigned long long)seq,
+                                   (unsigned long long)submit_seq);
         FATAL("vkWaitSemaphores: %d (device lost)\n", r);
     }
 }
@@ -1055,24 +1058,39 @@ static void gp_report_attachments(void) {
             p->folded, p->explicit_full, p->explicit_other, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]);
     }
 }
-// LARECOMP_VK_DEVLOST_TRACE=1: the last 64 GPU operations, dumped on device loss (with LARECOMP_SYNC_SUBMIT=1 the
-// dump ends with the command list that faulted).
-static char dl_ring[64][128];
+// The last GPU operations, dumped when the device is lost or a wait times out: from the first submission the GPU hasn't
+// finished, DL_DUMP of them (with LARECOMP_SYNC_SUBMIT=1 the dump ends with the command list that faulted). On by default
+// on Mali and PowerVR (#796: which pass a BXM-8-256 stops in). LARECOMP_VK_DEVLOST_TRACE=1 / 0: on / off on any GPU
+#define DL_N 4096
+#define DL_DUMP 400
+static char dl_ring[DL_N][128];
+static uint64_t dl_seq[DL_N];
 static unsigned dl_n;
 static int dl_on = -1;
 static void dl_note(const char *fmt, ...) {
-    if (dl_on < 0) dl_on = getenv("LARECOMP_VK_DEVLOST_TRACE") ? atoi(getenv("LARECOMP_VK_DEVLOST_TRACE")) : 0;
+    if (dl_on < 0) {
+        const char *e = getenv("LARECOMP_VK_DEVLOST_TRACE");
+        dl_on = e ? atoi(e) : g_vk.props.vendorID == 0x13B5 || g_vk.props.vendorID == 0x1010;
+    }
     if (!dl_on) return;
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(dl_ring[dl_n++ & 63], sizeof dl_ring[0], fmt, ap);
+    dl_seq[dl_n % DL_N] = vk_pending_seq();
+    vsnprintf(dl_ring[dl_n++ % DL_N], sizeof dl_ring[0], fmt, ap);
     va_end(ap);
 }
 void vk_dl_note_upload(void *img, uint32_t w, uint32_t h, uint32_t lv) { dl_note("  upload %p %ux%u lv%u", img, w, h, lv); }
 void vk_devlost_dump(void) {
-    if (!dl_on) return;
-    LOG("[vk] last GPU operations before the device loss (oldest first):\n");
-    for (unsigned i = dl_n > 64 ? dl_n - 64 : 0; i < dl_n; i++) LOG("[vk]   %s\n", dl_ring[i & 63]);
+    if (dl_on <= 0) return;
+    uint64_t done = atomic_load_explicit(&done_cached, memory_order_relaxed), v = 0;
+    // (without the waiter thread done_cached is the last wait's. A lost device's timeline reads as all done: not taken)
+    if (!seq_fences_on && vkGetSemaphoreCounterValue(g_vk.dev, g_vk.timeline, &v) == VK_SUCCESS && v > done && v < submit_seq) done = v;
+    unsigned i = dl_n > DL_N ? dl_n - DL_N : 0;
+    while (i < dl_n && dl_seq[i % DL_N] <= done) i++;
+    unsigned end = dl_n - i > DL_DUMP ? i + DL_DUMP : dl_n;
+    LOG("[vk] GPU operations from submission %llu on, the first not finished (%u of %u, oldest first):\n",
+        (unsigned long long)done + 1, end - i, dl_n - i);
+    for (; i < end; i++) LOG("[vk]   %llu %s\n", (unsigned long long)dl_seq[i % DL_N], dl_ring[i % DL_N]);
 }
 #ifdef __ANDROID__
 // Describe the boundary after the existing GPU mark. Adding a timestamp here would change the interval.
