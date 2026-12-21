@@ -3153,6 +3153,8 @@ bool vk_driver_is_panvk(void) {
 // Cached single-line driver version string (driverInfo, falling back to driverName) for keying driver-specific workarounds
 const char *vk_driver_info(void) {
     static char info[256];
+    static pthread_mutex_t info_lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&info_lock);
     if (!info[0] && g_vk.phys) {
         VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
         if (g_driver_props) {
@@ -3162,7 +3164,9 @@ const char *vk_driver_info(void) {
         const char *src = d.driverInfo[0] ? d.driverInfo : d.driverName[0] ? d.driverName : g_vk.props.deviceName;
         snprintf(info, sizeof info, "%s", src && *src ? src : "unknown");
     }
-    return info[0] ? info : "unknown";
+    bool ready = info[0] != 0;
+    pthread_mutex_unlock(&info_lock);
+    return ready ? info : "unknown";
 }
 
 // Mesa's RADV (the Xclipse builds players load: radv-xclipse): the game's memory through its exported file broke the
