@@ -9,8 +9,10 @@ checks = {
         "long value = strtol(s, &end, 10);" in source,
     "async settings reject overflow":
         "errno == ERANGE" in source,
+    "async settings trim trailing whitespace after numeric values":
+        "while (end && *end && (*end == ' ' || *end == '\\\\t' || *end == '\\\\r' || *end == '\\\\n')) end++;" in source,
     "async settings reject partial numeric values":
-        "end == s || *end" in source,
+        "!end || *end" in source,
     "async enable flag accepts only zero or one":
         'env_int_bounded("LARECOMP_VK_ASYNC", 1, 0, 1, &enabled)' in source,
     "async frame lead is bounded to one through three":
