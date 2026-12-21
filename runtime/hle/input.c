@@ -791,12 +791,21 @@ static void fill_state(Cpu *c) {
     if (id != 0) return;  // docked: only player 1 (FullKey); Handheld stays disconnected
     extern uint64_t g_watch_lo, g_watch_hi;
     if (id == 0 && !g_pad_obj) g_pad_obj = c->x[1] - 8;
-    if (id == 0 && !g_watch_lo && getenv("LARECOMP_WATCH_PAD")) {
+    // These switches are process configuration, not per-poll state. Cache them on
+    // the first player-1 sample so normal controller polling avoids getenv().
+    static bool input_env_checked;
+    static const char *watch_pad_spec, *input_log_spec;
+    if (id == 0 && !input_env_checked) {
+        watch_pad_spec = getenv("LARECOMP_WATCH_PAD");
+        input_log_spec = getenv("LARECOMP_INPUT");
+        input_env_checked = true;
+    }
+    if (id == 0 && !g_watch_lo && watch_pad_spec) {
         unsigned lo = 0x98 + 0x10, hi = 0x98 + 0x48;  // offsets from the controller manager
-        sscanf(getenv("LARECOMP_WATCH_PAD"), "%x,%x", &lo, &hi);
+        sscanf(watch_pad_spec, "%x,%x", &lo, &hi);
         g_watch_lo = c->x[1] - 8 - 0x98 + lo;
         g_watch_hi = c->x[1] - 8 - 0x98 + hi;
-        LOG("[input] watching controller object %llx\n", c->x[1] - 8);
+        LOG("[input] watching controller object %llx\\n", c->x[1] - 8);
     }
     bool menu = menu_input_captured();  // the overlay menu / name entry has the controls (typing there isn't for the game)
     uint64_t b = menu ? script_buttons : key_buttons | pad_buttons | TOUCH_BUTTONS | script_buttons;
@@ -827,7 +836,7 @@ static void fill_state(Cpu *c) {
     if (coop_session_hold()) b &= ~(1ull << BTN_A | 1ull << BTN_PLUS);  // (a co-op guest's title screen: the host isn't in its world)
     *(uint64_t *)(s + 8) = b;
     static uint64_t last_b;
-    if (b != last_b && getenv("LARECOMP_INPUT")) LOG("[input] id %#x buttons %#llx (sampling %lld, lr %llx)\n", id, (unsigned long long)b, (long long)sampling, c->x[30]);
+    if (b != last_b && input_log_spec) LOG("[input] id %#x buttons %#llx (sampling %lld, lr %llx)\n", id, (unsigned long long)b, (long long)sampling, c->x[30]);
     last_b = b;
     *(int32_t *)(s + 16) = lx;
     *(int32_t *)(s + 20) = ly;
