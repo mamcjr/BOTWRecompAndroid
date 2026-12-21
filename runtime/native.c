@@ -858,7 +858,7 @@ static bool native_locks_enabled(void) {
         long value = strtol(e, &end, 10);
         while (end && *end && isspace((unsigned char)*end)) end++;
         if (errno == ERANGE || end == e || (end && *end) || (value != 0 && value != 1)) {
-            LOG("[native] invalid LARECOMP_NATIVE_LOCKS (expected 0 or 1); keeping acquire ordering enabled\\n");
+            LOG("[native] invalid LARECOMP_NATIVE_LOCKS (expected 0 or 1); keeping acquire ordering enabled\n");
         } else {
             selected = (int)value;
         }
