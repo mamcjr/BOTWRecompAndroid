@@ -67,10 +67,10 @@ static inline int vk_backend_adreno_number(const char *name) {
     const char *a = name ? strstr(name, "Adreno") : NULL;
     if (!a) return 0;
     a += sizeof("Adreno") - 1;
-    while (*a == ' ' || (*a >= '\\t' && *a <= '\\r')) a++;
+    while (*a == ' ' || (*a >= '\t' && *a <= '\r')) a++;
     if (!strncmp(a, "(TM)", 4)) {
         a += 4;
-        while (*a == ' ' || (*a >= '\\t' && *a <= '\\r')) a++;
+        while (*a == ' ' || (*a >= '\t' && *a <= '\r')) a++;
     }
     // Only accept a model number immediately after the brand/optional trademark.
     // Scanning arbitrary later digits can misread driver versions as GPU model IDs.
