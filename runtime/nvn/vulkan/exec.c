@@ -899,8 +899,8 @@ static uint64_t pace_end_counter(const uint64_t *start_entry, const uint64_t *en
 static void cq_resolve(int i) {  // (cq_lock held) submission slot i is done: its counters get their GPU times
     CounterQ *q = &cq[i];
 #ifdef __ANDROID__
-    static int keep_idle = -1;
-    if (keep_idle < 0) keep_idle = getenv("LARECOMP_COUNTER_IDLE") != NULL;
+    static _Atomic int keep_idle = -1;
+    (void)env_present_cached(&keep_idle, "LARECOMP_COUNTER_IDLE");
     static int64_t last_end = -1, idle;  // (GPU ns: the previous submission's end; the idle between submissions so far)
     if (q->ts) {
         q->ts = false;
@@ -916,12 +916,11 @@ static void cq_resolve(int i) {  // (cq_lock held) submission slot i is done: it
             }
             {   // LARECOMP_LOG_GPU_IDLE=1: the GPU's idle between submissions, every ~2 s - after a frame's present (the
                 // frame boundary) and inside a frame (the render thread's next chunk late), per frame and the largest
-                static int on = -1;
+                static _Atomic int on = -1;
                 static bool prev_present;
                 static int64_t gi_after, gi_within, gi_max, gi_t0;
                 static int gi_frames, gi_big;
-                if (on < 0) on = getenv("LARECOMP_LOG_GPU_IDLE") != NULL;
-                if (on && last_end >= 0) {
+                if (env_present_cached(&on, "LARECOMP_LOG_GPU_IDLE") && last_end >= 0) {
                     int64_t gap = s0 > last_end ? s0 - last_end : 0;
                     if (prev_present) gi_after += gap, gi_frames++;
                     else gi_within += gap;
@@ -953,8 +952,8 @@ static void cq_resolve(int i) {  // (cq_lock held) submission slot i is done: it
         double per = g_vk.props.limits.timestampPeriod;
         int64_t cand = (int64_t)plat_now_ns() - (int64_t)((double)t[q->n - 1] * per);
         if (!cq_calibrated || cand < cq_offset) cq_offset = cand, cq_calibrated = true;
-        static int log = -1;  // LARECOMP_LOG_COUNTER=1: the host (provisional) and GPU times of each counter
-        if (log < 0) log = getenv("LARECOMP_LOG_COUNTER") != NULL;
+        static _Atomic int log = -1;  // LARECOMP_LOG_COUNTER=1: the host (provisional) and GPU times of each counter
+        (void)env_present_cached(&log, "LARECOMP_LOG_COUNTER");
         for (uint32_t k = 0; k < q->n; k++) {
             uint64_t gpu = ns_to_gpu_ticks((uint64_t)((int64_t)((double)t[k] * per) + cq_offset));
             const uint64_t *start = k ? q->out[k - 1] : NULL;
@@ -1172,10 +1171,9 @@ static void gp_report_attachments(void) {
 // dump ends with the command list that faulted).
 static char dl_ring[64][128];
 static unsigned dl_n;
-static int dl_on = -1;
+static _Atomic int dl_on = -1;
 static void dl_note(const char *fmt, ...) {
-    if (dl_on < 0) dl_on = getenv("LARECOMP_VK_DEVLOST_TRACE") ? atoi(getenv("LARECOMP_VK_DEVLOST_TRACE")) : 0;
-    if (!dl_on) return;
+    if (!env_bool_cached(&dl_on, "LARECOMP_VK_DEVLOST_TRACE", 0)) return;
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(dl_ring[dl_n++ & 63], sizeof dl_ring[0], fmt, ap);
@@ -1297,9 +1295,8 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     {   // With the waiter thread on fences nothing reads the timeline, so it isn't signalled: each signal of Mesa's
         // emulated one (Turnip over KGSL) waited in the kernel for the GPU - Galaxy Tab A9+ 14.8 / 15.7 -> 19.7 fps in
         // the world, the GPU's idle inside a frame ~14 -> ~7.5 ms (2026-11-14). LARECOMP_SEQ_NO_TIMELINE=0: signalled.
-        static int no_tl = -1;
-        if (no_tl < 0) no_tl = !getenv("LARECOMP_SEQ_NO_TIMELINE") || atoi(getenv("LARECOMP_SEQ_NO_TIMELINE")) != 0;
-        if (no_tl && seq_thread_on() && seq_fences_on) {
+        static _Atomic int no_tl = -1;
+        if (env_bool_cached(&no_tl, "LARECOMP_SEQ_NO_TIMELINE", 1) && seq_thread_on() && seq_fences_on) {
             si.signalSemaphoreInfoCount = signal ? 1 : 0;
             si.pSignalSemaphoreInfos = signal ? &sig[1] : NULL;
         }
@@ -1341,8 +1338,8 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
 #endif
     pthread_mutex_unlock(&seq_lock);
     {
-        static int log = -1;  // (LARECOMP_LOG_SYNCSEQ, renderer_wait_seq)
-        if (log < 0) log = getenv("LARECOMP_LOG_SYNCSEQ") != NULL;
+        static _Atomic int log = -1;  // (LARECOMP_LOG_SYNCSEQ, renderer_wait_seq)
+        (void)env_present_cached(&log, "LARECOMP_LOG_SYNCSEQ");
         if (log) LOG("[syncseq] t %.2f submitted seq %llu%s\n", SDL_GetTicksNS() / 1e6, (unsigned long long)submit_seq, signal ? " (present)" : "");
     }
     cur_sub = (cur_sub + 1) % SUBS;
@@ -1390,11 +1387,10 @@ uint64_t renderer_fence_seq(void) {
     pthread_mutex_lock(&seq_lock);
     uint64_t q = submit_seq + (subs[cur_sub].main_begun || subs[cur_sub].upload_begun ? 1 : 0);
 #ifdef __ANDROID__
-    static int fence_present = -1;
-    if (fence_present < 0) fence_present = getenv("LARECOMP_FENCE_PRESENT") != NULL;
-    if (!game_pending && work_seq && !fence_present) q = work_seq;
-    static int log = -1;
-    if (log < 0) log = getenv("LARECOMP_LOG_SYNCSEQ") != NULL;
+    static _Atomic int fence_present = -1;
+    if (!game_pending && work_seq && !env_present_cached(&fence_present, "LARECOMP_FENCE_PRESENT")) q = work_seq;
+    static _Atomic int log = -1;
+    (void)env_present_cached(&log, "LARECOMP_LOG_SYNCSEQ");
     if (log) LOG("[syncseq] t %.2f fence -> seq %llu (submitted %llu, work %llu, begun %d/%d, tid %d)\n", SDL_GetTicksNS() / 1e6,
                  (unsigned long long)q, (unsigned long long)submit_seq, (unsigned long long)work_seq, subs[cur_sub].main_begun,
                  subs[cur_sub].upload_begun, (int)pthread_gettid_np(pthread_self()));
@@ -1412,11 +1408,11 @@ void renderer_wait_seq(uint64_t seq) {
 #ifdef __ANDROID__
     vk_timing_trace_fence(seq, s);
 #endif
-    static int log = -1;  // LARECOMP_LOG_SYNCSEQ=1: which submission each SyncWait waits for (vs the last one) and how long
-    if (log < 0) log = getenv("LARECOMP_LOG_SYNCSEQ") != NULL;
-    uint64_t t0 = log ? SDL_GetTicksNS() : 0;
+    static _Atomic int log = -1;  // LARECOMP_LOG_SYNCSEQ=1: which submission each SyncWait waits for (vs the last one) and how long
+    bool log_enabled = env_present_cached(&log, "LARECOMP_LOG_SYNCSEQ");
+    uint64_t t0 = log_enabled ? SDL_GetTicksNS() : 0;
     vk_wait_seq(seq > s ? s : seq);  // not submitted yet (other thread): everything submitted so far
-    if (log) LOG("[syncseq] t %.2f wait seq %llu (submitted %llu): %.2f ms, frame %llu\n", t0 / 1e6, (unsigned long long)seq,
+    if (log_enabled) LOG("[syncseq] t %.2f wait seq %llu (submitted %llu): %.2f ms, frame %llu\n", t0 / 1e6, (unsigned long long)seq,
                  (unsigned long long)s, (SDL_GetTicksNS() - t0) / 1e6, (unsigned long long)vk_frame_counter());
 }
 
@@ -2584,15 +2580,14 @@ static struct {
     uint64_t vi_gen;
     uint32_t vi_mask;
 } ss;
-static int ss_on = -1;
+static _Atomic int ss_on = -1;
 static void ss_forget(void) { ss.known = 0; ss.vb_known = 0; }
 static bool ss_enabled(void) {
-    if (ss_on < 0) { const char *e = getenv("LARECOMP_VK_STATE_FILTER"); ss_on = !e || atoi(e) != 0; }
-    return ss_on;
+    return env_bool_cached(&ss_on, "LARECOMP_VK_STATE_FILTER", 1) != 0;
 }
 // true: the state must be recorded (and is remembered as known)
 static inline bool ss_need(uint32_t bit, bool same) {
-    if (ss_on && (ss.known & bit) && same) return false;
+    if (ss_enabled() && (ss.known & bit) && same) return false;
     ss.known |= bit;
     return true;
 }
@@ -2643,9 +2638,8 @@ static _Atomic uint64_t g_wb_seq;
 uint64_t vk_last_writeback_seq(void) { return atomic_load(&g_wb_seq); }
 
 static bool wb_on(void) {
-    static int on = -1;
-    if (on < 0) on = getenv("LARECOMP_NO_WRITEBACK") == NULL;
-    return on;
+    static _Atomic int on = -1;
+    return !env_present_cached(&on, "LARECOMP_NO_WRITEBACK");
 }
 
 static bool wb_eligible(NvnTexture *t, TexBackend *b, uint32_t lv) {
