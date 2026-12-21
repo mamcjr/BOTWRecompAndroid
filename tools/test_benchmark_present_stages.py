@@ -23,6 +23,7 @@ class PresentStages(unittest.TestCase):
         result = summarize('a', '0', frames)
         self.assertEqual(result['complete_pairs'], 1)
         self.assertEqual(result['low_1pct_fps'], 50.0)
+        self.assertEqual(result['low_0_1pct_fps'], 50.0)
         self.assertEqual(result['handoff_ms'], 16.0)
         self.assertEqual(result['delta_acquire_ms'], 6.0)
         self.assertEqual(result['delta_to_display_ms'], -2.0)
@@ -41,6 +42,7 @@ class PresentStages(unittest.TestCase):
         frames[2]['acquire_start_ns'] = ''
         result = summarize('a', '0', frames)
         self.assertEqual(result['low_1pct_fps'], 40.0)
+        self.assertEqual(result['low_0_1pct_fps'], 40.0)
         self.assertEqual(result['complete_pairs'], 0)
         self.assertEqual(result['delta_acquire_ms'], '')
         self.assertEqual(result['average_display_fps'], 50.0)
