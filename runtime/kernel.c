@@ -476,7 +476,13 @@ static void core0_acquire(KThread *t) {
             c0_stat_log(now);
         }
         KThread **p = &cq[core].head, *prev = NULL;
-        while (*p != t) { prev = *p; p = &(*p)->core0_next; }
+        while (*p && *p != t) { prev = *p; p = &(*p)->core0_next; }
+        // Priority inheritance can reorder waiters while this thread sleeps. The queue lock
+        // makes that reorder atomic; still fail explicitly if its membership invariant is broken
+        // rather than dereferencing a null link and crashing the guest runtime.
+        if (!*p)
+            FATAL("kernel: core %d waiter t%llu disappeared from its turn queue\\n",
+                  core, (unsigned long long)t->id);
         *p = t->core0_next;
         if (cq[core].tail == t) cq[core].tail = prev;
         t->core0_next = NULL;
