@@ -1359,6 +1359,19 @@ static bool vk_pipeline_cache_save_impl(void) {
     return false;
 }
 
+static bool vk_pipeline_cache_size_serialized(size_t *size) {
+    if (!size) return false;
+#ifdef __ANDROID__
+    pthread_mutex_lock(&g_pcache_save_lock);
+#endif
+    VkResult result = g_vk.pcache
+        ? vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, size, NULL) : VK_ERROR_UNKNOWN;
+#ifdef __ANDROID__
+    pthread_mutex_unlock(&g_pcache_save_lock);
+#endif
+    return result == VK_SUCCESS && *size != 0;
+}
+
 static bool vk_pipeline_cache_save_serialized(void) {
 #ifdef __ANDROID__
     pthread_mutex_lock(&g_pcache_save_lock);
@@ -3126,7 +3139,7 @@ static void pcs_save_if_grown(void) {
     if (!g_vk.dev || !g_vk.pcache) return;
     uint64_t t0 = SDL_GetTicks();
     size_t sz = 0;
-    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS) return;
+    if (!vk_pipeline_cache_size_serialized(&sz)) return;
     if (!pcs_saved) pcs_saved = g_pcache_loaded_bytes;
     size_t grown = sz > pcs_saved ? sz - pcs_saved : 0;
     if (grown <= 65536) return;
