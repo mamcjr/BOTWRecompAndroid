@@ -1450,22 +1450,42 @@ static bool texture_trace_on(void) {
     return cached_env_flag(&on, "LARECOMP_TEXTURE_TRACE", 0, false) != 0;
 }
 enum { TEX_TRACE_NATIVE, TEX_TRACE_BC, TEX_TRACE_ASTC };
+static pthread_mutex_t texture_trace_lock = PTHREAD_MUTEX_INITIALIZER;
 static void texture_trace_record(int kind, uint64_t source, uint64_t upload, uint64_t decode_ns) {
-    if (!texture_trace_on()) return;
+    if (!texture_trace_on() || kind < 0 || kind >= 3) return;
     static uint64_t since, levels[3], source_bytes[3], upload_bytes[3], decode[3], max_decode[3];
-    uint64_t now = SDL_GetTicksNS();
+    uint64_t report_levels[3], report_source[3], report_upload[3], report_decode[3], report_max[3];
+    uint64_t now = SDL_GetTicksNS(), window = 0;
+    bool report = false;
+    pthread_mutex_lock(&texture_trace_lock);
     if (!since) since = now;
     levels[kind]++; source_bytes[kind] += source; upload_bytes[kind] += upload; decode[kind] += decode_ns;
     if (decode_ns > max_decode[kind]) max_decode[kind] = decode_ns;
-    if (now - since < 2000000000ull) return;
+    if (now >= since && now - since >= 2000000000ull) {
+        window = now - since;
+        memcpy(report_levels, levels, sizeof levels);
+        memcpy(report_source, source_bytes, sizeof source_bytes);
+        memcpy(report_upload, upload_bytes, sizeof upload_bytes);
+        memcpy(report_decode, decode, sizeof decode);
+        memcpy(report_max, max_decode, sizeof max_decode);
+        memset(levels, 0, sizeof levels);
+        memset(source_bytes, 0, sizeof source_bytes);
+        memset(upload_bytes, 0, sizeof upload_bytes);
+        memset(decode, 0, sizeof decode);
+        memset(max_decode, 0, sizeof max_decode);
+        since = now;
+        report = true;
+    }
+    pthread_mutex_unlock(&texture_trace_lock);
+    if (!report) return;
     static const char *const names[] = {"native", "bc-cpu", "astc-cpu"};
+    uint64_t frame = vk_frame_counter();
     for (int i = 0; i < 3; i++) {
         LOG("[texture-trace] window %.2fs frame %llu kind %s levels %llu source %.2fMiB staging %.2fMiB cpu-decode %.3fms max-level %.3fms\n",
-            (now - since) / 1e9, (unsigned long long)vk_frame_counter(), names[i], (unsigned long long)levels[i],
-            source_bytes[i] / 1048576.0, upload_bytes[i] / 1048576.0, decode[i] / 1e6, max_decode[i] / 1e6);
-        levels[i] = source_bytes[i] = upload_bytes[i] = decode[i] = max_decode[i] = 0;
+            window / 1e9, (unsigned long long)frame, names[i], (unsigned long long)report_levels[i],
+            report_source[i] / 1048576.0, report_upload[i] / 1048576.0,
+            report_decode[i] / 1e6, report_max[i] / 1e6);
     }
-    since = now;
 }
 static void tex_emit_image_barrier(VkCommandBuffer cb, const TexBackend *b, VkPipelineStageFlags2 src_stage,
                                    VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) {
