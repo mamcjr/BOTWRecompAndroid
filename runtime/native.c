@@ -13,6 +13,7 @@
 // 16-byte slot jumps to native_hle_gate with its index. A stub finds the thread's Cpu from TPIDR_EL0 through
 // g_native_tab (native_gate.S). Everything the runtime does with a Cpu (kernel.c, services, NVN) is unchanged.
 #if defined(__aarch64__) && defined(__ANDROID__)
+#include <ctype.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,7 +42,20 @@ extern char native_svc_gate[], native_hle_gate[];
 static bool g_on;
 bool native_wanted(void) {
     const char *e = getenv("LARECOMP_NATIVE");
-    return e ? atoi(e) != 0 : g_settings.native_code;
+    if (!e || !*e) return g_settings.native_code;
+
+    // Only explicit 0/1 overrides are accepted. atoi() treated strings such as
+    // "1garbage" as enabled, making a prototype execution path easy to enable
+    // accidentally through a malformed launcher/environment setting.
+    errno = 0;
+    char *end = NULL;
+    long value = strtol(e, &end, 10);
+    while (end && *end && isspace((unsigned char)*end)) end++;
+    if (errno == ERANGE || end == e || (end && *end) || (value != 0 && value != 1)) {
+        LOG("[native] invalid LARECOMP_NATIVE (expected 0 or 1); using the saved setting\\n");
+        return g_settings.native_code;
+    }
+    return value == 1;
 }
 void native_begin_boot(void) { g_on = native_wanted(); }
 bool native_on(void) { return g_on; }
