@@ -1,4 +1,5 @@
 // A small Horizon kernel: handles, threads, synchronization, memory, and the SVC dispatcher.
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -309,21 +310,48 @@ static void *core0_slicer(void *arg) {
     return NULL;
 }
 
+// Strictly parse optional kernel tuning values so malformed overrides cannot silently
+// select a different core mask or create an effectively unbounded time slice.
+static bool core_env_long(const char *name, int base, long min, long max, long fallback, long *out) {
+    const char *e = getenv(name);
+    if (!e || !*e) { *out = fallback; return true; }
+    errno = 0;
+    char *end = NULL;
+    long value = strtol(e, &end, base);
+    if (errno == ERANGE || end == e || *end || value < min || value > max) {
+        *out = fallback;
+        return false;
+    }
+    *out = value;
+    return true;
+}
+
 static pthread_once_t c0_once = PTHREAD_ONCE_INIT;
 static void core0_init(void) {
     c0_on = !getenv("LARECOMP_NO_CORE0");
-    const char *cl = getenv("LARECOMP_CORE_LOCKS");
     extern __attribute__((weak)) bool settings_core_turns(void);  // (settings.c; absent in the tests)
-    if (cl && *cl) core_locks = (unsigned)strtoul(cl, NULL, 0) & 0xF;
-    else if (settings_core_turns && settings_core_turns()) core_locks = 7;  // (Settings > Switch-style core turns)
+    long value = 0;
+    const char *cl = getenv("LARECOMP_CORE_LOCKS");
+    if (cl && *cl) {
+        if (core_env_long("LARECOMP_CORE_LOCKS", 0, 0, 15, 1, &value)) core_locks = (unsigned)value;
+        else LOG("[kernel] invalid LARECOMP_CORE_LOCKS (expected mask 0..15); using core 0 only\n");
+    } else if (settings_core_turns && settings_core_turns()) core_locks = 7;  // (Settings > Switch-style core turns)
     if (!c0_on) core_locks = 0;
     if (core_locks != 1) LOG("[kernel] threads take turns on cores (mask) %#x (LARECOMP_CORE_LOCKS)\n", core_locks);
     const char *tp = getenv("LARECOMP_TURN_PRIO");
-    turn_prio = tp && *tp ? atoi(tp) != 0 : (core_locks & ~1u) != 0;
+    if (tp && *tp) {
+        if (!core_env_long("LARECOMP_TURN_PRIO", 10, 0, 1, 0, &value))
+            LOG("[kernel] invalid LARECOMP_TURN_PRIO (expected 0 or 1); disabling priority handoff\n");
+        turn_prio = (int)value;
+    } else turn_prio = (core_locks & ~1u) != 0;
     if (turn_prio) LOG("[kernel] core turns by priority: a waiter of higher priority takes the turn at the holder's next "
                        "safe point (LARECOMP_TURN_PRIO)\n");
     const char *e = getenv("LARECOMP_C0_SLICE_MS");
-    if (e && atoi(e) > 0) c0_slice_ns = (uint64_t)atoi(e) * 1000000;
+    if (e && *e) {
+        if (core_env_long("LARECOMP_C0_SLICE_MS", 10, 1, 60000, 0, &value))
+            c0_slice_ns = (uint64_t)value * 1000000ull;
+        else LOG("[kernel] invalid LARECOMP_C0_SLICE_MS (expected 1..60000); slicing disabled\n");
+    }
     if (c0_on && c0_slice_ns) {
         pthread_t th;
         pthread_create(&th, NULL, core0_slicer, NULL);
