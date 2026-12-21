@@ -17,7 +17,7 @@ checks = {
     "old allocation is released only after publishing replacement under lock": storage.index("pw_records = next;") < storage.index("free(old);") < storage.index("pthread_mutex_unlock(&pw_save_lock);"),
     "background flush locks before reading the shared pointer": flush.index("pthread_mutex_lock(&pw_save_lock);") < flush.index("if (!pw_records"),
     "empty or already-saved flush unlocks before returning": "pthread_mutex_unlock(&pw_save_lock);\n        return;" in flush,
-    "background file write remains inside the lock": flush.index("pthread_mutex_lock(&pw_save_lock);") < flush.index("pw_write_file(pw_records, n)") < flush.index("pthread_mutex_unlock(&pw_save_lock);"),
+    "background file write remains inside the lock": flush.index("pthread_mutex_lock(&pw_save_lock);") < flush.index("pw_write_file(pw_records, n)") < flush.rindex("pthread_mutex_unlock(&pw_save_lock);"),
 }
 for name, passed in checks.items():
     print(f"{'PASS' if passed else 'FAIL'}: {name}")
