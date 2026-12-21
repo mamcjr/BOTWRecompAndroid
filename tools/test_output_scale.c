@@ -24,6 +24,15 @@ static void check(int mode, int output, bool wide, int sw, int sh, int ow, int o
 }
 
 int main(void) {
+    // Invalid or zero-sized display metrics must return a finite, non-zero fallback.
+    OutScale invalid = {0};
+    output_scale(NAN, 1080, false, 0.0, 0.0, &invalid);
+    assert(isfinite(invalid.sx) && isfinite(invalid.sy) && invalid.sx == 0.1 && invalid.sy == 0.1);
+    output_scale(2400, INFINITY, false, 0.0, 0.0, &invalid);
+    assert(isfinite(invalid.scene_sx) && isfinite(invalid.scene_sy) && invalid.scene_sx == 0.1 && invalid.scene_sy == 0.1);
+    output_scale(0, 1080, false, 0.0, 0.0, &invalid);
+    assert(invalid.sx == 0.1 && invalid.sy == 0.1);
+
     unsetenv("LARECOMP_SCALE");
     unsetenv("LARECOMP_WIDE_TEST");
     unsetenv("LARECOMP_OUT_LINES");
@@ -32,6 +41,14 @@ int main(void) {
     check(2, 0, true, 3900, 1800, 3120, 1440);
     check(2, 1080, true, 3900, 1800, 2340, 1080);
     check(2, 0, false, 3200, 1800, 2560, 1440);
+
+    // Extreme window dimensions must still respect Vulkan's 16384px texture limit.
+    g_settings.res_mode = RES_MATCH;
+    g_settings.out_lines = 0;
+    output_scale(1000000000.0, 1000000000.0, true, 0.0, 0.0, &invalid);
+    assert(isfinite(invalid.sx) && isfinite(invalid.sy) && isfinite(invalid.scene_sx) && isfinite(invalid.scene_sy));
+    assert(invalid.sx * 1920.0 <= 16384.01 && invalid.sy * 1080.0 <= 16384.01);
+    assert(invalid.scene_sx * 1920.0 <= 16384.01 && invalid.scene_sy * 1080.0 <= 16384.01);
     // Adreno 710 regression checks for the dynamic-resolution controller:
     // GPU-bound frames must lower internal resolution, while CPU-bound frames
     // must not lower it further just because total frame time is high.
