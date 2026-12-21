@@ -12,6 +12,7 @@ lookup_end = gate.index(".endm", lookup_start)
 lookup = gate[lookup_start:lookup_end]
 native = s
 tab_bound = native[native.index("#define TAB_PROBES"):native.index("#define TAB_PROBES") + 32]
+branch_encoder = native[native.index("static uint32_t enc_b"):native.index("static uint32_t enc_stp_pre")]
 checks = {
     "native C and assembly share a 64-slot probe bound": "#define TAB_PROBES 64" in tab_bound and "mov x14, #64" in lookup,
     "empty slot traps instead of returning a null Cpu": "cbz \\rk, 3f" in lookup and "3:  brk #0" in lookup,
@@ -40,6 +41,12 @@ checks = {
     "native lock rewrite no longer uses atoi": "atoi(getenv(\"LARECOMP_NATIVE_LOCKS\"))" not in native,
     "native lock diagnostic has a real newline escape": 'enabled\\n");' in native and 'enabled\\\\n");' not in native,
     "no plain Cpu pointer access remains in binder": "e->cpu =" not in body and "e->cpu ==" not in body,
+    "branch encoder rejects unaligned source and target": "if ((from | to) & 3)" in branch_encoder and "unaligned branch" in branch_encoder,
+    "branch encoder checks positive signed range before encoding": "delta >= (1ull << 27)" in branch_encoder,
+    "branch encoder accepts only the exact negative boundary": "delta > (1ull << 27)" in branch_encoder,
+    "literal encoder validates destination register and alignment": "rt < 0 || rt > 31" in branch_encoder and "invalid literal load register/alignment" in branch_encoder,
+    "literal encoder checks both signed range directions": "delta >= (1ull << 20)" in branch_encoder and "delta > (1ull << 20)" in branch_encoder,
+    "literal encoder no longer truncates an unchecked unsigned delta": "(to - from) >> 2" not in branch_encoder,
 }
 failed = [k for k, v in checks.items() if not v]
 for k, v in checks.items():
