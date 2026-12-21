@@ -6578,6 +6578,7 @@ static bool ubo_direct(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out
 static CbwinBaseCache g_cbwin_cache;
 static void cbwin_cache_drop(void) { cbwin_base_reset(&g_cbwin_cache); }
 static _Atomic int cbwin_env = -2;
+static _Atomic int cbwin_policy = -2;
 static _Atomic int cbwin_snap_env = -1;
 
 // Constant buffers patched per draw (shader.h maxwell_cb_window). BOTW binds a 64 KB constant buffer, always at the
@@ -6587,22 +6588,29 @@ static _Atomic int cbwin_snap_env = -1;
 // patch buffer for its rows, keeping sync_lag and CPU writes race-free on both placed-heap and copy-mode GPUs (Mali).
 // LARECOMP_CB_WINDOW=1 / 0: force on / off; default on for Mali copy mode; LARECOMP_AB=<frames>:cbwin alternates it.
 static bool cbwin_wanted(void) {
-    int cur = atomic_load_explicit(&cbwin_env, memory_order_relaxed);
-    if (cur == -2) {
-        const char *e = getenv("LARECOMP_CB_WINDOW");
-        cur = e ? (atoi(e) != 0) : -1;
-        atomic_store_explicit(&cbwin_env, cur, memory_order_relaxed);
+    int on = atomic_load_explicit(&cbwin_policy, memory_order_acquire);
+    if (on == -2) {
+        int cur = atomic_load_explicit(&cbwin_env, memory_order_relaxed);
+        if (cur == -2) {
+            const char *e = getenv("LARECOMP_CB_WINDOW");
+            cur = e ? (atoi(e) != 0) : -1;
+            atomic_store_explicit(&cbwin_env, cur, memory_order_relaxed);
+        }
+        bool gp = atomic_load_explicit(&gmem_placed, memory_order_relaxed);
+        bool gc = atomic_load_explicit(&gcopy_mode, memory_order_relaxed);
+        // Resolve the device policy once: this function is reached from the per-draw
+        // constant-buffer binding path, so parsing the GPU name and querying the driver
+        // on every draw would add avoidable CPU work to the hottest part of the path.
+        int adreno = vk_backend_adreno_number(g_vk.props.deviceName);
+        bool cbwin_default = !gp && gc && (vk_driver_is_mali() || (adreno >= 700 && adreno < 800));
+        int selected = cur >= 0 ? (cur && (gp || gc)) : cbwin_default;
+        int expected = -2;
+        atomic_compare_exchange_strong_explicit(&cbwin_policy, &expected, selected,
+                                                memory_order_release, memory_order_acquire);
+        on = atomic_load_explicit(&cbwin_policy, memory_order_acquire);
     }
-    bool gp = atomic_load_explicit(&gmem_placed, memory_order_relaxed);
-    bool gc = atomic_load_explicit(&gcopy_mode, memory_order_relaxed);
-    // The snapshot-backed CB window cuts repeated 64 KB constant-buffer copies to one
-    // submission-scoped copy. Keep the placed-heap path opt-in, but use it by default
-    // on Adreno 7xx in copy mode too; LARECOMP_CB_WINDOW=0 remains the safe opt-out.
-    int adreno = vk_backend_adreno_number(g_vk.props.deviceName);
-    bool cbwin_default = !gp && gc && (vk_driver_is_mali() || (adreno >= 700 && adreno < 800));
-    bool on = cur >= 0 ? (cur && (gp || gc)) : cbwin_default;
     if (on) atomic_store_explicit(&cbwin_retire_armed, true, memory_order_release);
-    return on;
+    return on != 0;
 }
 // (the update marks are guest addresses: a reboot's game puts other things there)
 RT_ON_RESET(ubo_inline_reset) {
@@ -6612,6 +6620,7 @@ RT_ON_RESET(ubo_inline_reset) {
     atomic_store_explicit(&ubo_marks.full, 0, memory_order_relaxed);
     atomic_fetch_add(&ubo_marks.gen, 1);
     atomic_store_explicit(&cbwin_env, -2, memory_order_relaxed);
+    atomic_store_explicit(&cbwin_policy, -2, memory_order_release);
     atomic_store_explicit(&cbwin_snap_env, -1, memory_order_relaxed);
     cbwin_base_reset(&g_cbwin_cache);
 }
