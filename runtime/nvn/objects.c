@@ -1398,17 +1398,17 @@ NVN(nvnSamplerPoolGetSize) { RET(G(uint32_t, A(0), 24)); }
 // BOTW recycles slots without a fence wait between (its bloom's mip chain then read a recycled 0..0 LOD clamp: only
 // level 0, a blocky glow around the Sheikah lights). Like a texture slot replaced (register_texture): drain first.
 static void register_sampler(NvnSamplerDesc *e, const NvnSamplerDesc *n) {
-    NvnSamplerDesc v = *n;
-    v.backend = NULL;  // (the VkSampler is made per slot, from its fields)
-    NvnSamplerDesc o = *e;
-    o.backend = NULL;
-    if (!memcmp(&o, &v, sizeof v)) return;
+    // Compare/copy only the immutable description fields. The backend handle is published
+    // atomically by vk_sampler() and must not be copied or read non-atomically here.
+    const size_t fields_size = offsetof(NvnSamplerDesc, backend);
+    if (!memcmp(e, n, fields_size)) return;
 #ifdef __ANDROID__
     static int off = -1;
     if (off < 0) off = getenv("LARECOMP_NO_SMP_DRAIN") != NULL;
     if (!off) vk_async_drain();
 #endif
-    *e = v;
+    memcpy(e, n, fields_size);
+    __atomic_store_n(&e->backend, NULL, __ATOMIC_RELEASE);  // (the VkSampler is made per slot, from its fields)
 }
 NVN(nvnSamplerPoolRegisterSampler) {
     NvnDescPool *d = HOST(NvnDescPool, A(0));
