@@ -677,10 +677,13 @@ bool kernel_core0_info(uint64_t *id, uint64_t *held_ns, uint64_t *waiters, int m
 // within ~200 ms (a thread stuck in the kernel with signals blocked).
 static bool thread_where(KThread *h, uint64_t *pc, uint64_t *lr, uint64_t *frames, int max, int *nframes);
 bool kernel_core0_where(uint64_t *pc, uint64_t *lr, uint64_t *frames, int max, int *nframes) {
+    pthread_mutex_lock(&g_thread_log_lock);
     pthread_mutex_lock(&c0_m);
     KThread *holder = c0_holder;
     pthread_mutex_unlock(&c0_m);
-    return thread_where(holder, pc, lr, frames, max, nframes);
+    bool result = thread_where(holder, pc, lr, frames, max, nframes);
+    pthread_mutex_unlock(&g_thread_log_lock);
+    return result;
 }
 
 // The threads that run but stand still (in a host function, or holding a core's turn) and aren't core 0's holder
