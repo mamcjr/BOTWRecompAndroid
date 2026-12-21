@@ -160,17 +160,22 @@ const char *tr(const char *en) {
 #ifdef __ANDROID__
     const Table *t = en && *en ? menu_table() : NULL;
     if (!t) return en;
-    static const auto *map = [t] {
-        auto *m = new std::unordered_map<std::string, std::string>();
+    static std::unordered_map<std::string, std::string> map;
+    static pthread_mutex_t map_lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&map_lock);
+    auto it = map.find(en);
+    if (it == map.end()) {
         for (size_t i = 0; i < t->n; i++) {
+            if (strcmp(t->rows[i][0], en)) continue;
             std::string value = t->rows[i][1];
             if (!strcmp(t->code, "ar")) value = arabic_shape_bidi(value.c_str());
-            m->emplace(t->rows[i][0], std::move(value));
+            it = map.emplace(en, std::move(value)).first;
+            break;
         }
-        return m;
-    }();
-    auto it = map->find(en);
-    return it == map->end() ? en : it->second.c_str();
+    }
+    const char *result = it == map.end() ? en : it->second.c_str();
+    pthread_mutex_unlock(&map_lock);
+    return result;
 #else
     return en;
 #endif
@@ -238,14 +243,12 @@ static const ImWchar *ranges_now(const Table *t) {
     if (g_gl_built == g_gl_gen && g_gl_ranges) return g_gl_ranges->Data;
     ImFontGlyphRangesBuilder b;
     if (t)
-        for (size_t i = 0; i < t->n; i++) {
-            if (!strcmp(t->code, "ar")) {
-                std::string shaped = arabic_shape_bidi(t->rows[i][1]);
-                b.AddText(shaped.c_str()); // include the presentation-form glyphs actually drawn by ImGui
-            } else {
-                b.AddText(t->rows[i][1]);
-            }
-        }
+        for (size_t i = 0; i < t->n; i++) b.AddText(t->rows[i][1]);
+    if (t && !strcmp(t->code, "ar")) {
+        // ArabicShaping maps base letters into these contextual presentation forms. Add their glyph range once,
+        // instead of running ICU over every translation while the font atlas is being built.
+        for (unsigned c = 0xFB50; c <= 0xFEFF; c++) b.AddChar((ImWchar)c);
+    }
     b.AddText("0123456789 %.,:;!?()[]/-+x");
     b.AddText(g_gl_extra.c_str());
     g_gl_ranges = new ImVector<ImWchar>();
