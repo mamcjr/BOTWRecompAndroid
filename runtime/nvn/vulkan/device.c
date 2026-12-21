@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <math.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -283,6 +284,21 @@ static bool compat_group(VkExtensionProperties *ep, uint32_t ne, uint32_t api, i
 }
 
 static bool env_on(const char *name) { const char *v = getenv(name); return v && atoi(v); }
+
+// LARECOMP_GPU selects an enumerated physical-device index. Reject partial, overflowing,
+// and negative values rather than letting atoi silently turn malformed input into GPU 0.
+static int requested_gpu(void) {
+    const char *e = getenv("LARECOMP_GPU");
+    if (!e || !*e) return -1;
+    errno = 0;
+    char *end = NULL;
+    long value = strtol(e, &end, 10);
+    if (errno == ERANGE || end == e || !end || *end || value < -1 || value > INT_MAX) {
+        LOG("[vk] invalid LARECOMP_GPU value; using automatic device selection\\n");
+        return -1;
+    }
+    return (int)value;
+}
 bool vk_driver_is_turnip(void);  // (defined below: the gpu-heap automatic looks at the driver before that)
 
 // ---- synchronization2 without it (Mali's older drivers): Vulkan 1.0's barriers, submissions and timestamps. The
@@ -557,7 +573,7 @@ static void pick_device(void) {
     VkPhysicalDevice *pd = NULL;
     if (!physical_devices(&pd, &n)) FATAL("Vulkan physical-device enumeration failed or ran out of memory. Check the selected driver.\n");
     if (!n) FATAL("no Vulkan device\n");
-    int want = getenv("LARECOMP_GPU") ? atoi(getenv("LARECOMP_GPU")) : -1, best = -1, best_score = -1;
+    int want = requested_gpu(), best = -1, best_score = -1;
     uint32_t best_queue = UINT32_MAX;
     bool have_api = false;
     // LARECOMP_VK_API=1.1 / 1.2 (test): use a newer device as that version - the extensions' path on a phone at hand
@@ -623,7 +639,7 @@ static void pick_device(void) {
     VkPhysicalDevice *pd = NULL;
     if (!physical_devices(&pd, &n)) FATAL("Vulkan physical-device enumeration failed or ran out of memory. Check the selected driver.\n");
     if (!n) FATAL("no Vulkan device\n");
-    int want = getenv("LARECOMP_GPU") ? atoi(getenv("LARECOMP_GPU")) : -1, best = -1, best_score = -1;
+    int want = requested_gpu(), best = -1, best_score = -1;
     for (uint32_t i = 0; i < n; i++) {
         VkPhysicalDeviceProperties p;
         vkGetPhysicalDeviceProperties(pd[i], &p);
