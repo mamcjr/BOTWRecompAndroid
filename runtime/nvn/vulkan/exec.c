@@ -298,8 +298,8 @@ static void *seq_waiter(void *arg) {
         }
     }
 }
-static bool seq_thread_on(void) {
-    if (seq_thread < 0) {
+static pthread_once_t seq_thread_once = PTHREAD_ONCE_INIT;
+static void seq_thread_init(void) {
         extern bool vk_low_ram(void);
         const char *e = getenv("LARECOMP_SEQ_THREAD");
         extern bool vk_driver_is_turnip(void);  // (device.c: Mesa's emulated timeline, KGSL - every Turnip phone)
@@ -335,6 +335,9 @@ static bool seq_thread_on(void) {
                                                            : "a thread of its own waits on the timeline");
         }
     }
+}
+static bool seq_thread_on(void) {
+    pthread_once(&seq_thread_once, seq_thread_init);
     return seq_thread && !seq_thread_broken;
 }
 static void seq_submitted(uint64_t s) {
