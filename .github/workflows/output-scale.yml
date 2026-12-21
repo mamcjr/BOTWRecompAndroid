@@ -17,6 +17,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build and run output-scale tests
         run: sh tools/test_output_scale.sh
+      - name: Validate Arabic launcher translations
+        run: python3 tools/test_i18n_ar.py
       - name: Install Vulkan headers
         run: sudo apt-get update && sudo apt-get install -y libvulkan-dev
       - name: Build and run Vulkan compatibility checks
