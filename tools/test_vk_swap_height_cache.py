@@ -7,7 +7,7 @@ start = source.index("static int swap_lines(int screen_h) {")
 end = source.index("\nstatic void swap_size", start)
 body = source[start:end]
 trace_start = source.index("static _Atomic int vk_trace_cache = -1;")
-trace_end = source.index("\\nVkG g_vk;", trace_start)
+trace_end = source.index("\nVkG g_vk;", trace_start)
 trace = source[trace_start:trace_end]
 checks = {
     "swap-height cache uses atomic acquire/release": "__atomic_load_n(&env, __ATOMIC_ACQUIRE)" in body and "__ATOMIC_ACQ_REL" in body,
