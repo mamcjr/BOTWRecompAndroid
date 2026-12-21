@@ -364,7 +364,6 @@ static uint8_t *snap_buf_grow(uint8_t *b, size_t want) {
     uint8_t *h = realloc(b ? b - SNAP_HDR : NULL, SNAP_HDR + want);
     if (!h) FATAL("vk: out of memory for a command list copy\n");
     *(size_t *)h = want;
-    if (!b) *(size_t *)(h + sizeof(size_t)) = 0;
     return h + SNAP_HDR;
 }
 static uint8_t *snap_buf_get(size_t want, bool pool) {
@@ -383,10 +382,7 @@ static uint8_t *snap_buf_get(size_t want, bool pool) {
 }
 static void snap_buf_put(uint8_t *b) {  // (the render thread, a list run)
     if (!b) return;
-    // The producer already made the A/B decision for this buffer. Carry it in
-    // the unused header word so completion does not re-enter vk_ab per list.
-    bool pool = *(const size_t *)(b - SNAP_HDR + sizeof(size_t)) != 0;
-    if (pool && snap_cap(b) <= SNAP_KEEP_MAX) {
+    if (snap_pool_on() && snap_cap(b) <= SNAP_KEEP_MAX) {
         pthread_mutex_lock(&snap_pool_lock);
         if (snap_npool < (int)(sizeof snap_pool / sizeof *snap_pool)) {
             snap_pool[snap_npool++] = b;
@@ -473,7 +469,6 @@ static uint8_t *snap_list(uint64_t handle, Snap *s) {
     s->hist = cmd_hist_enabled();
     bool pool = snap_pool_on();
     s->b = snap_buf_get(0x10000, pool);
-    *(size_t *)(s->b - SNAP_HDR + sizeof(size_t)) = pool ? 1 : 0;
     s->cap = snap_cap(s->b);
     snap_add(s, handle, 0);
     if (s->n > SIZE_MAX - sizeof(CmdRec))
