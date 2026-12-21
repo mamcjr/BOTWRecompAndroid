@@ -444,11 +444,20 @@ static VkBcPool g_bc_pool;
 // there, as on Arm's own driver, which has no BC
 // Publish lazily initialized process-wide option caches without racing texture work on
 // the game and render threads. Environment parsing happens only on the first call, not per texture.
+static int env_int_value(const char *e, int def) {
+    if (!e) return def;
+    if (!*e) return 0;
+    errno = 0;
+    char *end = NULL;
+    long value = strtol(e, &end, 10);
+    if (errno == ERANGE || end == e || *end || value < INT_MIN || value > INT_MAX) return def;
+    return (int)value;
+}
 static int cached_env_flag(int *cache, const char *name, int default_value, bool presence_only) {
     int value = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
     if (value < 0) {
         const char *e = getenv(name);
-        int selected = presence_only ? (e != NULL) : (e ? atoi(e) != 0 : default_value);
+        int selected = presence_only ? (e != NULL) : (env_int_value(e, default_value) != 0);
         int expected = -1;
         __atomic_compare_exchange_n(cache, &expected, selected, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
         value = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
@@ -462,7 +471,7 @@ static bool bc_off(void) {
     if (value < 0) {
         extern bool vk_driver_is_panvk(void);
         const char *e = getenv("LARECOMP_NO_BC");
-        int selected = e ? (atoi(e) != 0 || !*e) : g_vk.phys && vk_driver_is_panvk();
+        int selected = e ? (env_int_value(e, 0) != 0 || !*e) : g_vk.phys && vk_driver_is_panvk();
         int expected = -1;
         bool published = __atomic_compare_exchange_n(&off, &expected, selected, false,
                                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
@@ -1263,7 +1272,7 @@ static bool tex_periodic(void) {
     if (value < 0) {
         extern bool vk_low_ram(void);
         const char *e = getenv("LARECOMP_TEX_PERIODIC");
-        int selected = e ? atoi(e) != 0 : !vk_low_ram();
+        int selected = env_int_value(e, !vk_low_ram()) != 0;
         int expected = -1;
         __atomic_compare_exchange_n(&on, &expected, selected, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
         value = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
@@ -1292,7 +1301,7 @@ static int tex_discard_mode(void) {  // 0 off, 1 contents kept (pageout / cold),
     if (value < 0) {
         extern bool vk_low_ram(void);
         const char *e = getenv("LARECOMP_TEX_DISCARD");
-        int selected = e ? atoi(e) : vk_low_ram() ? 1 : 0;
+        int selected = env_int_value(e, vk_low_ram() ? 1 : 0);
         if (selected < 0 || selected > 2) selected = 1;
         int expected = -1;
         __atomic_compare_exchange_n(&on, &expected, selected, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
