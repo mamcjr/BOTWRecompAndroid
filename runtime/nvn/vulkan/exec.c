@@ -1517,6 +1517,10 @@ VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {
         VkDescriptorSet set;
         VkResult r = vkAllocateDescriptorSets(g_vk.dev, &ai, &set);
         if (r == VK_SUCCESS) return set;
+        // Only pool exhaustion permits trying the next pool. Other Vulkan errors
+        // (device loss, invalid layout, out-of-host/device-memory, etc.) must not
+        // be disguised as repeated pool growth followed by "descriptor pools exhausted".
+        if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) VK_CHECK(r);
         s->cur_pool++;
     }
 }
