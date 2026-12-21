@@ -8269,8 +8269,10 @@ static int compute_reset(void);  // (below compute_program)
 // vkFreeMemory(gmem_mem), reads orphaned guest code, or writes stale .smeta entries across reset), then drop what
 // is keyed by guest addresses (programs by code address, their pipelines, compute programs, shared copies) and the
 // heap import.
+static int g_present_scaled;
 void vk_exec_reset(void) {
     jobs_drain();
+    g_present_scaled = -1;  // (back at the start screen: the Scaling filter's row was left greyed out by the last game image, #788)
 #ifdef __ANDROID__
     prewarm_reset();
     cw_reset();
