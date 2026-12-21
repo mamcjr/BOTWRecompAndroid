@@ -2679,7 +2679,7 @@ static uint64_t wb_max(void) {
 
 static uint64_t wb_size_mul(uint64_t a, uint64_t b, const char *what) {
     if (b && a > UINT64_MAX / b)
-        FATAL("[vk] write-back %s size overflows\\n", what);
+        FATAL("[vk] write-back %s size overflows\n", what);
     return a * b;
 }
 #define WB_MAX wb_max()
@@ -2766,12 +2766,12 @@ static void wb_queue(NvnTexture *t) {
     const FormatInfo *qfi = t->layout.fmt;
     LevelLayout ql = tegra_level(&t->layout, 0);  // (wb_apply reads the level's padded blocks: the larger of the two)
     if (!qfi || !qfi->bpb || !t->width || !t->height || !ql.wb || !ql.hb)
-        FATAL("[vk] write-back has an invalid texture layout\\n");
+        FATAL("[vk] write-back has an invalid texture layout\n");
     uint64_t qbpb = qfi->bpb;
     uint64_t need = wb_size_mul(wb_size_mul(t->width, t->height, "image"), qbpb, "image");
     uint64_t padded = wb_size_mul(wb_size_mul(ql.wb, ql.hb, "padded image"), qbpb, "padded image");
     if (need > WB_SLOT || padded > WB_SLOT)
-        FATAL("[vk] write-back image exceeds its bounded slot (image %llu, padded %llu, slot %llu)\\n",
+        FATAL("[vk] write-back image exceeds its bounded slot (image %llu, padded %llu, slot %llu)\n",
               (unsigned long long)need, (unsigned long long)padded, (unsigned long long)WB_SLOT);
     bool small = (need > padded ? need : padded) <= WB_MAX;
     int *next = small ? &wb_next_small : &wb_next_big;
