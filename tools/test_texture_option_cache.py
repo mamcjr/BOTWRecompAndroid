@@ -64,6 +64,12 @@ checks = {
         'cached_env_flag(&on, "LARECOMP_LOG_STALE_UPLOAD"' in source,
     "discard diagnostic counter is atomic":
         "__atomic_fetch_add(&n, 1, __ATOMIC_RELAXED)" in source,
+    "texture trace counters are serialized":
+        "pthread_mutex_lock(&texture_trace_lock)" in source and
+        "pthread_mutex_unlock(&texture_trace_lock)" in source,
+    "texture trace logging happens outside its lock":
+        source.index("pthread_mutex_unlock(&texture_trace_lock)") <
+        source.index('LOG("[texture-trace]'),
 }
 
 for name, ok in checks.items():
