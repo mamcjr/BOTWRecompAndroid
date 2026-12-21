@@ -3209,13 +3209,33 @@ static pthread_cond_t pcs_cond = PTHREAD_COND_INITIALIZER;
 static bool pcs_req, pcs_up;
 static size_t pcs_saved;      // (the cache's size at the last read or save)
 static uint64_t pcs_saved_ms;
+static bool vk_cache_env_u64(const char *name, uint64_t *value, bool allow_zero) {
+    if (!name || !value) return false;
+    const char *e = getenv(name);
+    if (!e) return false;
+    while (*e == ' ' || (*e >= '\t' && *e <= '\r')) e++;
+    if (!*e || *e == '-' || *e == '+') return false;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long parsed = strtoull(e, &end, 10);
+    if (errno == ERANGE || end == e) return false;
+    while (*end == ' ' || (*end >= '\t' && *end <= '\r')) end++;
+    if (*end || (!allow_zero && !parsed)) return false;
+    *value = (uint64_t)parsed;
+    return true;
+}
 static unsigned pcs_big_mb(void) {
-    const char *e = getenv("LARECOMP_PCACHE_BIG_MB");
-    return e && *e ? (unsigned)strtoul(e, NULL, 10) : 32u;
+    uint64_t mb = 0;
+    // Keep the threshold representable and reject signs, overflow and trailing junk.
+    if (!vk_cache_env_u64("LARECOMP_PCACHE_BIG_MB", &mb, true)) return 32u;
+    return (unsigned)(mb > 65536ull ? 65536ull : mb);
 }
 static uint64_t pcs_big_wait_ms(void) {
-    const char *e = getenv("LARECOMP_PCACHE_SAVE_BIG_S");
-    return (e && *e ? (uint64_t)strtoull(e, NULL, 10) : 150ull) * 1000ull;
+    uint64_t seconds = 0;
+    // Bound the seconds-to-milliseconds conversion; zero intentionally disables the delay.
+    if (!vk_cache_env_u64("LARECOMP_PCACHE_SAVE_BIG_S", &seconds, true)) return 150000ull;
+    if (seconds > 86400ull) seconds = 86400ull;
+    return seconds * 1000ull;
 }
 static void pcs_save_if_grown(void) {
     if (!g_vk.dev || !g_vk.pcache) return;
