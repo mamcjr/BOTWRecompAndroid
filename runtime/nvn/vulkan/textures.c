@@ -704,8 +704,7 @@ static uint64_t dv_tab[DV_N];
 static pthread_mutex_t dv_lock = PTHREAD_MUTEX_INITIALIZER;
 static int dv_on = -1;
 static void dv_set(VkImageView v, bool dead) {
-    if (dv_on < 0) { const char *e = getenv("LARECOMP_CHECK_VIEWS"); dv_on = !e || atoi(e) != 0; }
-    if (!dv_on || !v) return;
+    if (!cached_env_flag(&dv_on, "LARECOMP_CHECK_VIEWS", 1, false) || !v) return;
     uint64_t k = (uint64_t)v, h = (k * 0x9E3779B97F4A7C15ull) >> 48;
     pthread_mutex_lock(&dv_lock);
     for (int p = 0; p < 64; p++, h = (h + 1) & (DV_N - 1)) {
@@ -715,7 +714,7 @@ static void dv_set(VkImageView v, bool dead) {
     pthread_mutex_unlock(&dv_lock);
 }
 bool vk_view_is_dead(VkImageView v) {
-    if (dv_on <= 0 || !v) return false;
+    if (!cached_env_flag(&dv_on, "LARECOMP_CHECK_VIEWS", 1, false) || !v) return false;
     uint64_t k = (uint64_t)v, h = (k * 0x9E3779B97F4A7C15ull) >> 48;
     bool r = false;
     pthread_mutex_lock(&dv_lock);
@@ -1676,8 +1675,8 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
         // the texture showed its old contents meanwhile (the stretched-terrain curtains after a tower: gone with
         // LARECOMP_TEX_FULLHASH=1, 2026-10-26)
         static int on = -1, n;
-        if (on < 0) on = getenv("LARECOMP_LOG_TEX_MISS") != NULL;
-        if (on && n++ < 200)
+        if (cached_env_flag(&on, "LARECOMP_LOG_TEX_MISS", 0, true) &&
+            __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) < 200)
             LOG("[texmiss] frame %llu: %ux%ux%u fmt %#x flags %#x target %u levels %u at %llx+%llx changed, found %llu frames "
                 "after the last full hash; the samples %s\n", (unsigned long long)frame, t->width, t->height, t->depth,
                 t->format, t->flags, t->target, t->levels, (unsigned long long)t->addr, (unsigned long long)total,
@@ -1690,13 +1689,14 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
         // before (MacNativeGames PR #511: BOTW's terrain height map, drawn through one object and sampled through
         // another, kept zeros - Link's feet under the ground). Each pair once, 60 at most.
         static int on = -1, n;
-        if (on < 0) on = getenv("LARECOMP_LOG_STALE_UPLOAD") != NULL;
-        for (int i = 0; on && n < 60 && i < g_nlive; i++) {
+        bool log_stale = cached_env_flag(&on, "LARECOMP_LOG_STALE_UPLOAD", 0, true) != 0;
+        for (int i = 0; log_stale && __atomic_load_n(&n, __ATOMIC_RELAXED) < 60 && i < g_nlive; i++) {
             NvnTexture *e = g_live[i];
             if (e == t || !e->addr || !e->backend || !((TexBackend *)e->backend)->gpu_owned) continue;
             uint64_t ee = e->addr + tegra_total_size(&e->layout);
             if (e->addr >= t->addr + total || ee <= t->addr) continue;
-            n++;
+            int log_index = __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED);
+            if (log_index >= 60) break;
             LOG("[stale] frame %llu: %ux%u fmt %#x flags %#x at %llx+%llx uploaded from memory under the drawn target "
                 "%ux%u fmt %#x flags %#x at %llx+%llx\n", (unsigned long long)frame, t->width, t->height, t->format, t->flags,
                 (unsigned long long)t->addr, (unsigned long long)total, e->width, e->height, e->format, e->flags,
@@ -1899,15 +1899,16 @@ TexBackend *vk_tex(NvnTexture *t, bool for_render) {
     if (b->pending_rgba) upload_pending(b);
     if (for_render && !b->gpu_owned && t->addr) {  // (LARECOMP_LOG_STALE_UPLOAD: textures uploaded before, over it)
         static int on = -1, n;
-        if (on < 0) on = getenv("LARECOMP_LOG_STALE_UPLOAD") != NULL;
+        bool log_stale = cached_env_flag(&on, "LARECOMP_LOG_STALE_UPLOAD", 0, true) != 0;
         uint64_t te = t->addr + tegra_total_size(&t->layout);
-        for (int i = 0; on && n < 60 && i < g_nlive; i++) {
+        for (int i = 0; log_stale && __atomic_load_n(&n, __ATOMIC_RELAXED) < 60 && i < g_nlive; i++) {
             NvnTexture *e = g_live[i];
             TexBackend *eb = e->backend;
             if (e == t || !e->addr || !eb || eb->gpu_owned || !eb->uploaded) continue;
             uint64_t ee = e->addr + tegra_total_size(&e->layout);
             if (e->addr >= te || ee <= t->addr) continue;
-            n++;
+            int log_index = __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED);
+            if (log_index >= 60) break;
             LOG("[stale] frame %llu: target %ux%u fmt %#x flags %#x at %llx+%llx first drawn over %ux%u fmt %#x flags %#x "
                 "at %llx+%llx, uploaded from memory\n", (unsigned long long)vk_frame_counter(), t->width, t->height, t->format,
                 t->flags, (unsigned long long)t->addr, (unsigned long long)(te - t->addr), e->width, e->height, e->format,
@@ -1982,7 +1983,7 @@ uint32_t vk_view_gen;  // bumped whenever a cached view may be destroyed (exec.c
 void vk_texture_views_drop(TexBackend *b);  // (lsfg/lsfg_present.c: its outputs, before they go)
 static void views_forget(TexBackend *b) {
     static int check = -1;
-    if (check < 0) check = getenv("LARECOMP_VIEWS_CHECK") && atoi(getenv("LARECOMP_VIEWS_CHECK"));
+    int check_views = cached_env_flag(&check, "LARECOMP_VIEWS_CHECK", 0, false);
     vk_view_gen++;
     if (b->view_count <= 4) {
         for (int i = 0; i < b->view_count; i++) {
@@ -1990,7 +1991,7 @@ static void views_forget(TexBackend *b) {
             if (e->b == b) { defer((Dead){.view = e->view}); e->b = NULL; e->view = VK_NULL_HANDLE; }
         }
     }
-    if (b->view_count > 4 || check) {
+    if (b->view_count > 4 || check_views) {
         int left = 0;
         for (int i = 0; i < VIEW_TAB; i++)
             if (view_tab[i].b == b) { defer((Dead){.view = view_tab[i].view}); view_tab[i].b = NULL; view_tab[i].view = VK_NULL_HANDLE; left++; }
