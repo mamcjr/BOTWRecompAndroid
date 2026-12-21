@@ -29,6 +29,19 @@
 pthread_mutex_t g_klock = PTHREAD_MUTEX_INITIALIZER;
 static __thread KThread *t_cur;
 
+// Cache immutable kernel environment options once, with safe publication across guest threads.
+static int kernel_env_cached(int *cache, const char *name, int default_value, bool presence_only) {
+    int value = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
+    if (value < 0) {
+        const char *e = getenv(name);
+        int selected = presence_only ? (e != NULL) : (e ? atoi(e) : default_value);
+        int expected = -1;
+        __atomic_compare_exchange_n(cache, &expected, selected, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
+        value = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
+    }
+    return value;
+}
+
 // ------------------------------------------------------------------ handle table
 #define MAX_HANDLES 4096
 static KObject *handles[MAX_HANDLES];
@@ -1240,8 +1253,7 @@ void rt_svc(Cpu *c, uint32_t imm, uint64_t pc) {
 }
 
 static void svc_entry(Cpu *c, uint32_t imm, uint64_t pc) {
-    if (prof_svc < 0) prof_svc = ENV("LARECOMP_PROF_SVC") != NULL;
-    if (prof_svc && imm < 0x80) {
+    if (kernel_env_cached(&prof_svc, "LARECOMP_PROF_SVC", 0, true) && imm < 0x80) {
         uint64_t a0 = c->x[0], a1 = c->x[1], a2 = c->x[2], a3 = c->x[3], lr = c->x[30];
         uint32_t h0 = imm == 0x18 && a2 ? *(uint32_t *)(uintptr_t)a1 : 0;
         uint64_t t0 = plat_now_ns();
@@ -1292,8 +1304,7 @@ static void svc_entry(Cpu *c, uint32_t imm, uint64_t pc) {
         }
         return;
     }
-    if (trace_svc < 0) trace_svc = getenv("LARECOMP_TRACE_SVC") != NULL;
-    if (!trace_svc) return svc_impl(c, imm, pc);
+    if (!kernel_env_cached(&trace_svc, "LARECOMP_TRACE_SVC", 0, true)) return svc_impl(c, imm, pc);
     uint64_t in[4] = {c->x[0], c->x[1], c->x[2], c->x[3]};
     svc_impl(c, imm, pc);
     LOG("[svc] %02x(%llx, %llx, %llx, %llx) -> %llx %llx %llx  @%llx\n", imm, in[0], in[1], in[2], in[3], c->x[0],
@@ -1383,11 +1394,11 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
             // LARECOMP_HOST_YIELD=1: the host's yield as before; =2: skipped off core 0 only. LARECOMP_AB=<n>:yield.
 #ifdef __ANDROID__
             static int host_yield = -1;
-            if (host_yield < 0) host_yield = getenv("LARECOMP_HOST_YIELD") ? atoi(getenv("LARECOMP_HOST_YIELD")) : 0;
+            int yield_mode = kernel_env_cached(&host_yield, "LARECOMP_HOST_YIELD", 0, false);
             extern int vk_ab(const char *what);
             int ab = vk_ab("yield");
             bool c0 = t_cur && __atomic_load_n(&t_cur->core, __ATOMIC_ACQUIRE) == 0;
-            if (ab >= 0 ? ab == 1 : host_yield == 0 || (host_yield == 2 && !c0)) break;
+            if (ab >= 0 ? ab == 1 : yield_mode == 0 || (yield_mode == 2 && !c0)) break;
 #endif
             sched_yield();
             break;
