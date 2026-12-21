@@ -526,8 +526,8 @@ static void prewarm_tick(void) {
     // The rotating cursor eventually visits every slot without monopolizing one frame.
     const size_t scan_cap = prog_cache.capacity < 64 ? prog_cache.capacity : 64;
     for (size_t scanned = 0; scanned < scan_cap; scanned++) {
-        size_t j = (pw_prog_scan + scanned) % prog_cache.capacity;
-        pw_prog_scan = (j + 1) % prog_cache.capacity;
+        size_t j = pw_prog_scan;
+        pw_prog_scan = (pw_prog_scan + 1) % prog_cache.capacity;
         Prog *pr = prog_cache.entries[j].object;
         if (!pr || atomic_load(&pr->state) != 1 || !pr->pw_id.vs_h || !pr->layout) continue;
         for (uint16_t cur = pw_find_prog_head(pr->pw_id.vs_h); cur; cur = pw_next_plus_1[cur - 1]) {
