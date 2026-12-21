@@ -69,8 +69,11 @@ static void dyn_update(double now, double gpu_ms) {
     // Leave a little more GPU headroom on Android: Adreno 7xx devices can lose frame time quickly
     // when clocks or thermals shift. Start reducing the scene before the GPU consumes almost the
     // entire frame budget; keep the recovery threshold lower so resolution changes do not oscillate.
-    bool slow = avg_gpu >= 0 ? avg_gpu > want * 0.82 || (avg_dt > want * 1.08 && avg_gpu > want * 0.7)
-                             : avg_dt > want * 1.04;
+    // Without a valid GPU timestamp, total frame time cannot distinguish a GPU-bound frame
+    // from a CPU-bound one. Lowering resolution in that case only softens the image and cannot
+    // recover the missed frame. Keep the current scale until GPU timing is available; recovery
+    // probes below remain available when the controller is already below native scale.
+    bool slow = avg_gpu >= 0 && (avg_gpu > want * 0.82 || (avg_dt > want * 1.08 && avg_gpu > want * 0.7));
     if (slow) {
         g_dyn = fmax(0.5, g_dyn - (avg_dt > want * 1.3 ? 0.1 : 0.05));
         g_dyn_good = 0;
