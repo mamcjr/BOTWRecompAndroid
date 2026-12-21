@@ -765,11 +765,21 @@ static uint32_t thread_set_core_mask(KThread *t, int ideal, uint64_t mask) {
 
 static void thread_start(KThread *t) {
     pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 256ull << 20);  // guest recursion runs on the host stack
-    t->started = true;
-    pthread_create(&t->host, &attr, thread_main, t);
+    int rc = pthread_attr_init(&attr);
+    if (rc != 0)
+        FATAL("[kernel] cannot initialize host thread attributes: %d\n", rc);
+    // Guest recursion runs on the host stack. Do not publish started until the
+    // stack configuration and pthread creation have both succeeded.
+    rc = pthread_attr_setstacksize(&attr, 256ull << 20);
+    if (rc != 0) {
+        pthread_attr_destroy(&attr);
+        FATAL("[kernel] cannot set host thread stack size: %d\n", rc);
+    }
+    rc = pthread_create(&t->host, &attr, thread_main, t);
     pthread_attr_destroy(&attr);
+    if (rc != 0)
+        FATAL("[kernel] cannot start guest host thread: %d\n", rc);
+    t->started = true;
 }
 
 KThread *kernel_create_main_thread(uint64_t entry, uint64_t stack_size, int prio) {
