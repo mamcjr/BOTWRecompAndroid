@@ -465,6 +465,17 @@ static int cached_env_flag(int *cache, const char *name, int default_value, bool
     return value;
 }
 
+static int cached_env_int(int *cache, const char *name, int default_value) {
+    int value = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
+    if (value < 0) {
+        int selected = env_int_value(getenv(name), default_value);
+        int expected = -1;
+        __atomic_compare_exchange_n(cache, &expected, selected, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        value = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
+    }
+    return value;
+}
+
 static bool bc_off(void) {
     static int off = -1;
     int value = __atomic_load_n(&off, __ATOMIC_ACQUIRE);
@@ -884,12 +895,10 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     // neither RADV nor Samsung's driver compresses (DCC) a target whose views may take any format either (PR #789).
     // Mali and Xclipse GPUs only. LARECOMP_VK_RT_FORMAT_LIST=1 / 0 (LARECOMP_VK_NO_MUTABLE=1 as 1).
     static int rt_list = -1;
-    if (rt_list < 0) {
-        const char *e = getenv("LARECOMP_VK_RT_FORMAT_LIST");
-        uint32_t vendor = g_vk.props.vendorID;
-        rt_list = e ? atoi(e) != 0 : getenv("LARECOMP_VK_NO_MUTABLE") != NULL || vendor == 0x13B5 || vendor == 0x144D;
-        if (rt_list) LOG("[vk] render targets without mutable formats (their sRGB twin in a format list)\n");
-    }
+    uint32_t vendor = g_vk.props.vendorID;
+    rt_list = cached_env_flag(&rt_list, "LARECOMP_VK_RT_FORMAT_LIST",
+                              getenv("LARECOMP_VK_NO_MUTABLE") != NULL || vendor == 0x13B5 || vendor == 0x144D,
+                              false);
     VkFormat twin = vf == VK_FORMAT_R8G8B8A8_UNORM ? VK_FORMAT_R8G8B8A8_SRGB : vf == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_R8G8B8A8_UNORM
                   : vf == VK_FORMAT_B8G8R8A8_UNORM ? VK_FORMAT_B8G8R8A8_SRGB : vf == VK_FORMAT_B8G8R8A8_SRGB ? VK_FORMAT_B8G8R8A8_UNORM
                   : vf == VK_FORMAT_A8B8G8R8_UNORM_PACK32 ? VK_FORMAT_A8B8G8R8_SRGB_PACK32
@@ -909,12 +918,8 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         // at its second level - a quarter of the memory. A 4 GB tablet ran out of memory loading the world with 330 MB
         // of textures on the GPU (Galaxy Tab A9+, 2026-11-08). Not render targets, linear or small ones.
         static int half = -1;
-        if (half < 0) {
-            extern bool vk_low_ram(void);
-            const char *e = getenv("LARECOMP_HALF_TEXTURES");
-            half = e ? atoi(e) != 0 : vk_low_ram();
-            if (half) LOG("[vk] textures from their second level (half size): low RAM\n");
-        }
+        extern bool vk_low_ram(void);
+        half = cached_env_flag(&half, "LARECOMP_HALF_TEXTURES", vk_low_ram(), false);
         b->skip = 0;
         // Only block-compressed ones (BC / ASTC: colours, materials, most of the memory): an uncompressed one may be data
         // a shader reads texel by texel - the terrain's heights (R16, 1024x1024x8) at half size left the ground around
@@ -1145,8 +1150,7 @@ uint64_t vk_texture_bytes(uint64_t *targets) {
 }
 int vk_texture_count(void) {
     static int log_diag = -1;
-    if (log_diag < 0) log_diag = getenv("LARECOMP_LOG_TEXDIAG") ? 1 : 0;
-    if (log_diag) {
+    if (cached_env_flag(&log_diag, "LARECOMP_LOG_TEXDIAG", 0, true)) {
         extern uint64_t g_tex_stat_init, g_tex_stat_reinit, g_tex_stat_reused, g_tex_stat_fin_owner, g_tex_stat_fin_copy, g_tex_stat_reg;
         int fin_held = 0, dup_addr = 0, gpu_own = 0, upl = 0;
         for (int i = 0; i < g_nlive; i++) {
@@ -1566,7 +1570,7 @@ static bool tex_check_queue(TexBackend *b, const uint8_t *mem, uint64_t size, ui
         tcheck_q[tcheck_tail++ % TCHECK_N] = (typeof(tcheck_q[0])){b, mem, size, expect};
         prof_tex_helper_jobs++;
         static int batch = -1;
-        if (batch < 0) batch = !getenv("LARECOMP_TEX_CHECK_BATCH") || atoi(getenv("LARECOMP_TEX_CHECK_BATCH"));
+        batch = cached_env_flag(&batch, "LARECOMP_TEX_CHECK_BATCH", 1, false);
         extern int vk_ab(const char *what);
         int ab = vk_ab("tcbatch");
         if (!(ab >= 0 ? ab == 1 : batch) || tcheck_tail - tcheck_head >= 16) pthread_cond_signal(&tcheck_more);
@@ -2078,12 +2082,8 @@ static const VkComponentMapping IDENTITY = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_CO
 // Qualcomm's driver, which lost the device on them)
 static int rt3d_mode(void) {
     static int rt3d = -1;
-    if (rt3d < 0) {
-        extern bool vk_driver_is_qualcomm(void);
-        const char *e = getenv("LARECOMP_3D_RT");
-        rt3d = e ? atoi(e) : vk_driver_is_qualcomm() ? 0 : 2;
-    }
-    return rt3d;
+    extern bool vk_driver_is_qualcomm(void);
+    return cached_env_int(&rt3d, "LARECOMP_3D_RT", vk_driver_is_qualcomm() ? 0 : 2);
 }
 
 // render: attachment view (one level, one layer). Otherwise a sampled view of type want_textype (TEXTYPE_*),
