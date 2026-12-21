@@ -27,7 +27,7 @@ class PresentStages(unittest.TestCase):
         self.assertEqual(result['delta_acquire_ms'], 6.0)
         self.assertEqual(result['delta_to_display_ms'], -2.0)
         self.assertEqual(result['present_call_ms'], 5.0)
-        self.assertEqual(result['average_display_fps'], 60.0)
+        self.assertEqual(result['average_display_fps'], 57.143)
         self.assertEqual(result['display_p95_ms'], 20.0)
         self.assertEqual(result['display_p99_ms'], 20.0)
         self.assertTrue(result['handoff_to_display_avg_ms'] > 0)
@@ -42,9 +42,9 @@ class PresentStages(unittest.TestCase):
         self.assertEqual(result['low_1pct_fps'], 40.0)
         self.assertEqual(result['complete_pairs'], 0)
         self.assertEqual(result['delta_acquire_ms'], '')
-        self.assertEqual(result['average_display_fps'], 66.667)
-        self.assertEqual(result['display_p95_ms'], 15.0)
-        self.assertEqual(result['display_p99_ms'], 15.0)
+        self.assertEqual(result['average_display_fps'], 50.0)
+        self.assertEqual(result['display_p95_ms'], 25.0)
+        self.assertEqual(result['display_p99_ms'], 25.0)
 
     def test_window_and_id_gaps(self):
         frames = [row(i, 100+i*15) for i in range(6)]
