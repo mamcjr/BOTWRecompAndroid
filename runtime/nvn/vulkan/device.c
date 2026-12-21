@@ -522,7 +522,7 @@ static bool queue_family_properties(VkPhysicalDevice pd, VkQueueFamilyProperties
         vkGetPhysicalDeviceQueueFamilyProperties(pd, &written, items);
         uint32_t confirmed = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(pd, &confirmed, NULL);
-        if (written <= capacity && confirmed <= capacity) {
+        if (written == confirmed && written <= capacity) {
             *out = items;
             *count = written;
             return true;
