@@ -82,7 +82,7 @@ static int env_int_cached(int *cache, const char *name, int def) {
     if (value == INT_MIN) {
         int selected = env_int(name, def);
         int expected = INT_MIN;
-        __atomic_compare_exchange_n(cache, &expected, selected, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
+        __atomic_compare_exchange_n(cache, &expected, selected, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
         value = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
     }
     return value;
@@ -95,7 +95,7 @@ bool framepace_on(void) {
         int selected = g_game_version >= 182 ? env_int("LARECOMP_FRAMEPACE", 1) != 0 :
                        g_game_version == 160 && env_int("LARECOMP_FRAMEPACE", 0) != 0;
         int expected = -1;
-        __atomic_compare_exchange_n(&on, &expected, selected, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
+        __atomic_compare_exchange_n(&on, &expected, selected, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
         value = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
     }
     return value != 0;
@@ -418,7 +418,7 @@ static int fixes_on(void) {
     if (value < 0) {
         int selected = env_int("LARECOMP_HIGH_FPS_FIXES", 1) != 0;
         int expected = -1;
-        __atomic_compare_exchange_n(&on, &expected, selected, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
+        __atomic_compare_exchange_n(&on, &expected, selected, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
         value = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
     }
     return value;
