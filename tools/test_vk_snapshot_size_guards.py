@@ -19,7 +19,7 @@ checks = {
     "record accumulation is overflow-checked": "(size_t)r->size > SIZE_MAX - s->n" in add,
     "capacity doubling cannot overflow": "need > SIZE_MAX / 2 ? need : need * 2" in add,
     "command-list address advancement is overflow-checked": "p > UINT64_MAX - r->size" in add,
-    "terminator allocation is overflow-checked": "s.n > SIZE_MAX - sizeof(CmdRec)" in listing,
+    "terminator allocation is overflow-checked": "s->n > SIZE_MAX - sizeof(CmdRec)" in listing,
     "pool reuse hint is bounded": "need >= SNAP_KEEP_MAX - SNAP_KEEP_MAX / 4 ? SNAP_KEEP_MAX" in listing,
 }
 
