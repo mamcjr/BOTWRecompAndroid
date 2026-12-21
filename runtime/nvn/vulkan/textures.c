@@ -2718,10 +2718,20 @@ static VkSampler make_sampler_nearest(const NvnSamplerDesc *d, bool compare);
 VkSampler vk_sampler_nearest(NvnSamplerDesc *d, bool compare) {
     static struct { const NvnSamplerDesc *d; bool compare; VkSampler s; } tab[256];
     static int n, next;
-    for (int i = 0; i < n; i++) if (tab[i].d == d && tab[i].compare == compare) return tab[i].s;
+    // The same nearest twin is commonly requested for consecutive bindings.
+    // Remember the last pair per thread to avoid rescanning the shared table.
+    static __thread const NvnSamplerDesc *last_d;
+    static __thread bool last_compare;
+    static __thread VkSampler last_sampler;
+    if (last_d == d && last_compare == compare && last_sampler) return last_sampler;
+    for (int i = 0; i < n; i++) if (tab[i].d == d && tab[i].compare == compare) {
+        last_d = d; last_compare = compare; last_sampler = tab[i].s;
+        return tab[i].s;
+    }
     VkSampler s = make_sampler_nearest(d, compare);
     int i = n < 256 ? n++ : next++ % 256;  // (full: the oldest goes; its sampler stays alive)
     tab[i].d = d, tab[i].compare = compare, tab[i].s = s;
+    last_d = d; last_compare = compare; last_sampler = s;
     return s;
 }
 
