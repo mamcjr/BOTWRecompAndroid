@@ -36,6 +36,15 @@ checks = {
     "failed commit is reported": "could not commit cache snapshot" in fn,
     "Android save calls are serialized": "pthread_mutex_lock(&g_pcache_save_lock)" in wrapper and
         "pthread_mutex_unlock(&g_pcache_save_lock)" in wrapper,
+    "all Android graphics and compute pipeline-cache calls are serialized":
+        (root / "runtime/nvn/vulkan/exec.c").read_text().count("vk_pipeline_cache_host_lock();") == 5 and
+        (root / "runtime/nvn/vulkan/exec.c").read_text().count("vk_pipeline_cache_host_unlock();") == 5,
+    "cache host-lock API is declared only for Android":
+        "#ifdef __ANDROID__\\nvoid vk_pipeline_cache_host_lock(void);\\nvoid vk_pipeline_cache_host_unlock(void);\\n#endif" in
+        (root / "runtime/nvn/vulkan/vk.h").read_text(),
+    "cache host-lock API uses the same mutex as snapshots":
+        "void vk_pipeline_cache_host_lock(void) { pthread_mutex_lock(&g_pcache_save_lock); }" in source and
+        "void vk_pipeline_cache_host_unlock(void) { pthread_mutex_unlock(&g_pcache_save_lock); }" in source,
     "autosaver size query uses the same lock": "if (!vk_pipeline_cache_size_serialized(&sz)) return;" in source and
         "static bool vk_pipeline_cache_size_serialized(size_t *size)" in source,
     "cache size query is serialized": source.count("void vk_pipeline_cache_save(void)") == 1 and
