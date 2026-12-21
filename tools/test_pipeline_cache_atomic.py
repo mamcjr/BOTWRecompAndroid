@@ -13,6 +13,9 @@ wrapper = source[wrapper_start:wrapper_end]
 
 checks = {
     "bounded cache-growth retries": "attempt < 3" in fn,
+    "boolean implementation has no void returns": "return;" not in fn,
+    "oversize cache reports failure": "capacity > VK_BACKEND_PIPELINE_CACHE_MAX" in fn and
+        "return false;" in fn,
     "incomplete result triggers fresh size query": "result != VK_INCOMPLETE" in fn and
         "vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &required, NULL)" in fn,
     "retry size remains capped": "required > VK_BACKEND_PIPELINE_CACHE_MAX" in fn and
