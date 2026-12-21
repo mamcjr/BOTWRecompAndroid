@@ -253,7 +253,11 @@ static uint64_t next_thread_id = 0x50;
 // none of those hold a host lock across a call into the guest, so nothing stays locked. svcExitThread ends a
 // thread the same way.
 volatile int g_rt_unwind;
-static KThread *g_threads;  // every thread of this boot (g_klock)
+static KThread *g_threads;  // immutable forward links, atomically published at the head
+static pthread_mutex_t g_thread_log_lock = PTHREAD_MUTEX_INITIALIZER;  // watchdog traversals vs kernel_reset frees
+static KThread *thread_list_head(void) {
+    return __atomic_load_n(&g_threads, __ATOMIC_ACQUIRE);
+}
 
 void rt_unwind_point(void) {
     if (__builtin_expect(g_rt_unwind, 0) && t_cur) longjmp(t_cur->unwind, 1);
@@ -685,7 +689,8 @@ bool kernel_core0_where(uint64_t *pc, uint64_t *lr, uint64_t *frames, int max, i
 // waiting for room in an empty render queue: which host waits they sit in is what this shows. `fmt` names an address.
 void kernel_log_stuck_stacks(void (*fmt)(char *out, size_t cap, uint64_t a)) {
     extern const char *hle_slot_name(uint64_t pc);
-    for (KThread *t = g_threads; t; t = t->anext) {
+    pthread_mutex_lock(&g_thread_log_lock);
+    for (KThread *t = thread_list_head(); t; t = t->anext) {
         if (!thread_started(t) || t->finished) continue;
         pthread_mutex_lock(&c0_m);
         bool is_holder = t == c0_holder;
@@ -711,6 +716,7 @@ void kernel_log_stuck_stacks(void (*fmt)(char *out, size_t cap, uint64_t a)) {
             LOG("[watchdog]     #%d %s\n", i, a);
         }
     }
+    pthread_mutex_unlock(&g_thread_log_lock);
 }
 
 static bool thread_where(KThread *h, uint64_t *pc, uint64_t *lr, uint64_t *frames, int max, int *nframes) {
@@ -785,8 +791,8 @@ static KThread *thread_new(uint64_t entry, uint64_t arg, uint64_t stack_top, int
     t->cpu.tpidrro = t->tlr;
     t->cpu.thread = t;
     pthread_mutex_lock(&g_klock);
-    t->anext = g_threads;
-    g_threads = t;
+    t->anext = thread_list_head();
+    __atomic_store_n(&g_threads, t, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_klock);
     return t;
 }
@@ -1214,9 +1220,10 @@ static void svc_entry(Cpu *c, uint32_t imm, uint64_t pc);
 // g_klock); core ownership is snapshotted under c0_m only. The list only grows during a boot. Also from the freeze
 // watchdog (vulkan/watchdog.c), once no frame finishes.
 void kernel_log_threads(uint64_t svc_ns) {
+    pthread_mutex_lock(&g_thread_log_lock);
     uint64_t now = plat_now_ns();
     LOG("[watchdog] threads:\n");
-    for (KThread *t = g_threads; t; t = t->anext) {
+    for (KThread *t = thread_list_head(); t; t = t->anext) {
         if (t->finished) continue;
         uint32_t n = t->svc_now;
 #ifdef __ANDROID__
@@ -1243,6 +1250,7 @@ void kernel_log_threads(uint64_t svc_ns) {
                 fn ? " in " : "", fn ? fn : "", (unsigned long long)t->cpu.x[30], c0);
         }
     }
+    pthread_mutex_unlock(&g_thread_log_lock);
 }
 
 // LARECOMP_WATCHDOG=<seconds>: every that many seconds, kernel_log_threads - for hangs.
@@ -1705,7 +1713,7 @@ void kernel_stop_threads(void (*idle)(void)) {
     for (;;) {
         int live = 0;
         pthread_mutex_lock(&g_klock);
-        for (KThread *t = g_threads; t; t = t->anext)
+        for (KThread *t = thread_list_head(); t; t = t->anext)
             if (thread_started(t) && !t->finished) { live++; wake(t); }
         pthread_once(&g_nothread_once, nothread_cond_init);
         pthread_cond_broadcast(&g_nothread_cond);
@@ -1746,7 +1754,8 @@ void kernel_reset(void) {
     __atomic_fetch_and(&g_fnprof, ~6, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&c0_m);
 #endif
-    for (KThread *t = g_threads, *next; t; t = next) {
+    pthread_mutex_lock(&g_thread_log_lock);
+    for (KThread *t = thread_list_head(), *next; t; t = next) {
         next = t->anext;
         pthread_cond_destroy(&t->cond);
 #ifdef __ANDROID__
@@ -1754,7 +1763,8 @@ void kernel_reset(void) {
 #endif
         free(t);
     }
-    g_threads = NULL;
+    __atomic_store_n(&g_threads, NULL, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_thread_log_lock);
     g_waitlist = NULL;
     g_syncwaiters = NULL;
     memset(handles, 0, sizeof handles);
