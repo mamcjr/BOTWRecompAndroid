@@ -2656,10 +2656,25 @@ static inline bool ss_need(uint32_t bit, bool same) {
 // targets (one level, unscaled, up to WB_MAX bytes) are copied out at the end of their pass and swizzled into guest
 // memory once the GPU is done (cq_resolve_done / each present). LARECOMP_NO_WRITEBACK=1: off;
 // LARECOMP_LOG_WRITEBACK=1 (or =<width>): the targets.
-static uint64_t wb_max(void) {  // (LARECOMP_WRITEBACK_MAX=<bytes>: a larger limit, for finding other read-backs)
-    static uint64_t m;
-    if (!m) { const char *e = getenv("LARECOMP_WRITEBACK_MAX"); m = e ? strtoull(e, NULL, 0) : 4096; }
-    return m;
+static pthread_once_t wb_max_once = PTHREAD_ONCE_INIT;
+static uint64_t wb_max_value = 4096;
+static void wb_max_init(void) {  // (LARECOMP_WRITEBACK_MAX=<bytes>: a larger limit, for finding other read-backs)
+    const char *e = getenv("LARECOMP_WRITEBACK_MAX");
+    if (!e || !*e) return;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long value = strtoull(e, &end, 0);
+    while (end && *end && isspace((unsigned char)*end)) end++;
+    // 1 MiB is also the linear-target slot size: bound the whole write-back pool to
+    // 160 MiB (128 small slots + 32 big slots), and never allow zero-sized slots.
+    if (errno != ERANGE && end != e && end && !*end && value >= 1 && value <= 1024u * 1024u)
+        wb_max_value = (uint64_t)value;
+    else
+        LOG("[vk] invalid LARECOMP_WRITEBACK_MAX (expected 1..1048576 bytes); using 4096\n");
+}
+static uint64_t wb_max(void) {
+    pthread_once(&wb_max_once, wb_max_init);
+    return wb_max_value;
 }
 #define WB_MAX wb_max()
 // Linear render targets (NVN flag 0x40, rows nvn_linear_rt_pitch apart; or 0x10, at the texture's stride) are
