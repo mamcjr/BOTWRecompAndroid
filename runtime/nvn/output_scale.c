@@ -105,6 +105,7 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
         env_init = true;
         forced = getenv("LARECOMP_SCALE") ? atof(getenv("LARECOMP_SCALE")) : 0;
         if (!isfinite(forced) || forced <= 0) forced = 0;
+        else forced = fmin(forced, MAX_TEX / SCENE_LINES);
         wide_test = getenv("LARECOMP_WIDE_TEST") ? atof(getenv("LARECOMP_WIDE_TEST")) : 0;
         if (!isfinite(wide_test) || wide_test <= 0 || wide_test > 16.0) wide_test = 0;
     }
@@ -128,7 +129,10 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
         // window when presented - the game's last passes and the scene's upscale over fewer pixels, the HUD softer
         // (LARECOMP_OUT_LINES=<n> for tests: the same, over the setting)
         static double env_lines = -1;
-        if (env_lines < 0) env_lines = getenv("LARECOMP_OUT_LINES") ? atof(getenv("LARECOMP_OUT_LINES")) : 0;
+        if (env_lines < 0) {
+            env_lines = getenv("LARECOMP_OUT_LINES") ? atof(getenv("LARECOMP_OUT_LINES")) : 0;
+            if (!isfinite(env_lines) || env_lines < 0) env_lines = 0;
+        }
         out_auto = env_lines <= 0 && g_settings.out_lines == OUT_AUTO;  // (Auto: 1080 lines at most)
         // Auto with RAM saving on (vulkan/exec.c vk_low_ram - the weak devices): 720. On a Galaxy Tab A9+ (Adreno 619,
         // 1920x1200) the scene's upscale and the final image's passes at 1080 lines took ~23 of the frame's ~74 ms of
@@ -159,7 +163,7 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
         else if (mode == RES_Q50) share = 0.5;
         if (mode != RES_MATCH) hs = fmin(base * share, hs);
     }
-    hs = fmax(hs, 0.1);
+    hs = fmin(fmax(hs, 0.1), MAX_TEX / SCENE_LINES);
     o->scene_sx = hs * shape; o->scene_sy = hs;
     double scap = fmin(MAX_TEX / (1920.0 * o->scene_sx), MAX_TEX / (1080.0 * o->scene_sy));
     if (scap < 1.0) { o->scene_sx *= scap; o->scene_sy *= scap; }
