@@ -1272,12 +1272,26 @@ static int dump_tex_w, dump_tex_h, dump_tex_d, dump_tex_count;
 static char dump_tex_prefix[256];
 static void dump_tex_init(void) {
     const char *e = getenv("LARECOMP_DUMP_TEX");
-    int w = 0, h = 0, d = 0;
-    char prefix[256] = {0};
-    if (e && sscanf(e, "%dx%dx%d,%255s", &w, &h, &d, prefix) == 4 && w > 0 && h > 0 && d > 0) {
-        dump_tex_w = w; dump_tex_h = h; dump_tex_d = d;
-        strlcpy(dump_tex_prefix, prefix, sizeof dump_tex_prefix);
-    }
+    if (!e || !*e) return;
+    char *end = NULL;
+    errno = 0;
+    long w = strtol(e, &end, 10);
+    if (errno == ERANGE || end == e || w <= 0 || w > INT_MAX || *end != 'x') return;
+    const char *p = end + 1;
+    errno = 0;
+    long h = strtol(p, &end, 10);
+    if (errno == ERANGE || end == p || h <= 0 || h > INT_MAX || *end != 'x') return;
+    p = end + 1;
+    errno = 0;
+    long d = strtol(p, &end, 10);
+    if (errno == ERANGE || end == p || d <= 0 || d > INT_MAX || *end != ',') return;
+    p = end + 1;
+    while (*p == ' ' || *p == '\\t') p++;
+    size_t n = strcspn(p, " \\t\\r\\n");
+    if (!n || n >= sizeof dump_tex_prefix) return;
+    memcpy(dump_tex_prefix, p, n);
+    dump_tex_prefix[n] = 0;
+    dump_tex_w = (int)w; dump_tex_h = (int)h; dump_tex_d = (int)d;
 }
 static uint64_t full_hash_budget, full_hash_budget_frame;
 
