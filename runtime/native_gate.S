@@ -21,7 +21,7 @@
     adrp \rk, g_native_tab
     add \rk, \rk, :lo12:g_native_tab
     add \rd, \rk, \rd, lsl #4
-1:  ldr \rk, [\rd]
+1:  ldar \rk, [\rd]     // acquire the published key before loading its Cpu pointer
     eor \rk, \rk, \rt
     cbz \rk, 2f
     add \rd, \rd, #16
