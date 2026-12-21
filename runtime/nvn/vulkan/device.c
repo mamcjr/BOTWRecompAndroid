@@ -388,7 +388,7 @@ static bool fp_guest_kept(void) {
         const char *e = getenv("LARECOMP_VK_GUEST_FPCR");
         int selected = e && atoi(e) != 0;
         int expected = -1;
-        __atomic_compare_exchange_n(&kept, &expected, selected, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
+        __atomic_compare_exchange_n(&kept, &expected, selected, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
         value = __atomic_load_n(&kept, __ATOMIC_ACQUIRE);
     }
     return value != 0;
@@ -1545,7 +1545,7 @@ static int swap_ab_seconds(void) {
                 selected = (int)parsed;
         }
         int expected = -1;
-        __atomic_compare_exchange_n(&seconds, &expected, selected, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
+        __atomic_compare_exchange_n(&seconds, &expected, selected, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
         value = __atomic_load_n(&seconds, __ATOMIC_ACQUIRE);
     }
     return value;
