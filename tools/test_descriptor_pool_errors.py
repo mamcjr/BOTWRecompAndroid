@@ -18,6 +18,10 @@ checks = {
         "if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) VK_CHECK(r);" in body,
     "error classification happens before advancing the pool index":
         body.index("VK_CHECK(r);") < body.index("s->cur_pool++;"),
+    "descriptor pool reset result is checked":
+        "VK_CHECK(vkResetDescriptorPool(g_vk.dev, s->pools[i], 0));" in source,
+    "command pool reset result is checked":
+        "VK_CHECK(vkResetCommandPool(g_vk.dev, s->cpool, 0));" in source,
 }
 for name, ok in checks.items():
     print(("PASS" if ok else "FAIL") + ": " + name)
