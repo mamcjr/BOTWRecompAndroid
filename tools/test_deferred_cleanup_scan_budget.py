@@ -24,6 +24,12 @@ rp_start = rpcompat.index("void vk_rp_collect(uint64_t done)")
 rp_end = rpcompat.index("\n}", rp_start) + 2
 rp_body = rpcompat[rp_start:rp_end]
 
+queue_start = rpcompat.index("static void destroy_late")
+queue_end = rpcompat.index("\\nstatic void drop_all", queue_start)
+queue_body = rpcompat[queue_start:queue_end]
+checks["framebuffer queue growth checks size_t multiplication overflow"] = "(size_t)ncap > SIZE_MAX / sizeof *late" in queue_body
+checks["framebuffer queue keeps old allocation on realloc failure"] = "void *nl = realloc(late" in queue_body and "if (!nl)" in queue_body and "late = nl;" in queue_body
+
 checks.update({
     "framebuffer cleanup has a fixed scan budget": "LATE_SCAN_BUDGET = 256" in rp_body,
     "framebuffer cleanup has a fixed destruction budget": "LATE_DESTROY_BUDGET = 64" in rp_body,
