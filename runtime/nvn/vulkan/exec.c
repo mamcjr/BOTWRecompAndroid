@@ -46,7 +46,7 @@ static int env_present_cached(_Atomic int *cache, const char *name) {
         int selected = getenv(name) != NULL;
         int expected = -1;
         atomic_compare_exchange_strong_explicit(cache, &expected, selected,
-                                                memory_order_release, memory_order_acquire);
+                                                memory_order_acq_rel, memory_order_acquire);
         value = atomic_load_explicit(cache, memory_order_acquire);
     }
     return value;
@@ -58,7 +58,7 @@ static int env_bool_cached(_Atomic int *cache, const char *name, int default_val
         int selected = e ? atoi(e) != 0 : default_value;
         int expected = -1;
         atomic_compare_exchange_strong_explicit(cache, &expected, selected,
-                                                memory_order_release, memory_order_acquire);
+                                                memory_order_acq_rel, memory_order_acquire);
         value = atomic_load_explicit(cache, memory_order_acquire);
     }
     return value;
@@ -70,7 +70,7 @@ static int env_int_cached(_Atomic int *cache, const char *name, int default_valu
         int selected = e ? atoi(e) : default_value;
         int expected = -1;
         atomic_compare_exchange_strong_explicit(cache, &expected, selected,
-                                                memory_order_release, memory_order_acquire);
+                                                memory_order_acq_rel, memory_order_acquire);
         value = atomic_load_explicit(cache, memory_order_acquire);
     }
     return value;
@@ -608,7 +608,7 @@ static int vk_counter_mode(void) {
         if (selected == 2 && !g_vk.props.limits.timestampComputeAndGraphics) selected = 0;
         int expected = -1;
         atomic_compare_exchange_strong_explicit(&counter_mode, &expected, selected,
-                                                memory_order_release, memory_order_acquire);
+                                                memory_order_acq_rel, memory_order_acquire);
         value = atomic_load_explicit(&counter_mode, memory_order_acquire);
     }
     return value;
