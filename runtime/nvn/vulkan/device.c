@@ -447,12 +447,37 @@ static void compat_aliases(void) {  // (after volkLoadDevice)
 
 // (Android: a GPU whose queues can't present is skipped rather than fatal, and the fatal message says what to report;
 // below 1.3, a GPU with the extensions above)
+// Enumerate physical devices without trusting a driver's count to remain stable between calls.
+// VK_INCOMPLETE is retried with a fresh count; partial arrays are never consumed.
+static bool physical_devices(VkPhysicalDevice **out, uint32_t *count) {
+    if (!out || !count) return false;
+    *out = NULL;
+    *count = 0;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        uint32_t capacity = 0;
+        VkResult r = vkEnumeratePhysicalDevices(g_vk.inst, &capacity, NULL);
+        if (r != VK_SUCCESS) return false;
+        if (!capacity) return true;
+        VkPhysicalDevice *items = calloc(capacity, sizeof *items);
+        if (!items) return false;
+        uint32_t written = capacity;
+        r = vkEnumeratePhysicalDevices(g_vk.inst, &written, items);
+        if (r == VK_SUCCESS && written <= capacity) {
+            *out = items;
+            *count = written;
+            return true;
+        }
+        free(items);
+        if (r != VK_INCOMPLETE) return false;
+    }
+    return false;
+}
+
 static void pick_device(void) {
     uint32_t n = 0;
-    vkEnumeratePhysicalDevices(g_vk.inst, &n, NULL);
+    VkPhysicalDevice *pd = NULL;
+    if (!physical_devices(&pd, &n)) FATAL("Vulkan physical-device enumeration failed or ran out of memory. Check the selected driver.\n");
     if (!n) FATAL("no Vulkan device\n");
-    VkPhysicalDevice *pd = calloc(n, sizeof *pd);
-    vkEnumeratePhysicalDevices(g_vk.inst, &n, pd);
     int want = getenv("LARECOMP_GPU") ? atoi(getenv("LARECOMP_GPU")) : -1, best = -1, best_score = -1;
     uint32_t best_queue = UINT32_MAX;
     bool have_api = false;
@@ -515,10 +540,9 @@ static void pick_device(void) {
 #else
 static void pick_device(void) {
     uint32_t n = 0;
-    vkEnumeratePhysicalDevices(g_vk.inst, &n, NULL);
+    VkPhysicalDevice *pd = NULL;
+    if (!physical_devices(&pd, &n)) FATAL("Vulkan physical-device enumeration failed or ran out of memory. Check the selected driver.\n");
     if (!n) FATAL("no Vulkan device\n");
-    VkPhysicalDevice *pd = calloc(n, sizeof *pd);
-    vkEnumeratePhysicalDevices(g_vk.inst, &n, pd);
     int want = getenv("LARECOMP_GPU") ? atoi(getenv("LARECOMP_GPU")) : -1, best = -1, best_score = -1;
     for (uint32_t i = 0; i < n; i++) {
         VkPhysicalDeviceProperties p;
