@@ -10,6 +10,9 @@ header = (root / "runtime/nvn/vulkan/vk.h").read_text()
 load_start = source.index('    FILE *fp = fopen(PCACHE_FILE, "rb");')
 load_end = source.index("    VkPipelineCacheCreateInfo pc =", load_start)
 loader = source[load_start:load_end]
+create_start = source.index("    VkPipelineCacheCreateInfo pc =", load_start)
+create_end = source.index("    g_pcache_loaded_bytes = sz;", create_start)
+create = source[create_start:create_end]
 start = source.index("static bool vk_pipeline_cache_save_impl(void)")
 end = source.index("static bool vk_pipeline_cache_size_serialized(size_t *size)", start)
 fn = source[start:end]
@@ -27,6 +30,10 @@ checks = {
         "free(data);" in loader and "data = NULL;" in loader,
     "cache loader is not Android-only": "#ifdef __ANDROID__" not in loader and
         "#else" not in loader,
+    "rejected cache retry clears initial data": "pc.pInitialData = NULL;" in create and
+        "pc.initialDataSize = 0;" in create and
+        "cache_create_result != VK_SUCCESS" in create,
+    "empty cache retry is explicit": "VK_CHECK(vkCreatePipelineCache(g_vk.dev, &pc, NULL, &g_vk.pcache));" in create,
     "boolean implementation has no void returns": "return;" not in fn,
     "oversize cache is rejected": "capacity > VK_BACKEND_PIPELINE_CACHE_MAX" in fn,
     "incomplete result triggers fresh size query":
