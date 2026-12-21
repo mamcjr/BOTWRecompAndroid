@@ -75,6 +75,19 @@ static int env_int(const char *name, int def) {
     return *end ? def : (int)value;
 }
 
+// Cache immutable environment settings safely: these hooks can be reached from more than
+// one guest/render worker during startup. The first valid publication wins.
+static int env_int_cached(int *cache, const char *name, int def) {
+    int value = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
+    if (value == INT_MIN) {
+        int selected = env_int(name, def);
+        int expected = INT_MIN;
+        __atomic_compare_exchange_n(cache, &expected, selected, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
+        value = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
+    }
+    return value;
+}
+
 bool framepace_on(void) {
     static int on = -1;
     int value = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
@@ -381,9 +394,9 @@ void framepace_presented(uint64_t t, bool on_grid) {
     real_smooth = real_smooth > 0 ? real_smooth + (r - real_smooth) * 0.25 : r;
     float real_step = (float)(real_smooth * 30);
     g_present_step = real_step < 0.1f ? 0.1f : real_step > 1.5f ? 1.5f : real_step;
-    static int fixed = -1;
-    if (fixed < 0) fixed = env_int("LARECOMP_NO_CONTROLLER_STEP", 0);
-    if (!fixed && KNOWN_GLOBALS) *(float *)(uintptr_t)CONTROLLER_STEP = g_step;
+    static int fixed = INT_MIN;
+    if (!env_int_cached(&fixed, "LARECOMP_NO_CONTROLLER_STEP", 0) && KNOWN_GLOBALS)
+        *(float *)(uintptr_t)CONTROLLER_STEP = g_step;
 }
 
 // ------------------------------------------------------------------ the game's code above 30 fps
@@ -416,9 +429,8 @@ static float frame_ratio(void) { return fixes_on() ? g_frame_ratio : 1.0f; }
 // added once per update with no time step: above 30 fps arrows fell 2 or 4 times as fast a second and landed short.
 // The gravity is scaled to the frame's length. LARECOMP_LOG_ARROW=1 logs each falling arrow's update.
 float rt_arrow_gravity(uint64_t arrow, float g) {
-    static int log = -1;
-    if (log < 0) log = env_int("LARECOMP_LOG_ARROW", 0);
-    if (log > 0)
+    static int log = INT_MIN;
+    if (env_int_cached(&log, "LARECOMP_LOG_ARROW", 0) > 0)
         LOG("[arrow] %.3f s %#llx ratio %.3f gravity %.2f velocity %.2f %.2f %.2f\n", plat_now_ns() / 1e9,
             (unsigned long long)arrow, g_frame_ratio, g, VF(float, arrow, 0x110), VF(float, arrow, 0x114),
             VF(float, arrow, 0x118));
@@ -500,8 +512,9 @@ static PhysWorld *phys_world(uint64_t world, bool add) {
 
 // A world's step (its deactivation counter's update): whether it completes a console frame
 int rt_phys_tick(uint64_t world) {
-    if (g_phys_tick < 0) g_phys_tick = fixes_on() && framepace_on() && env_int("LARECOMP_PHYS_TICK", 1) != 0;
-    if (!g_phys_tick) return 1;
+    int phys_tick = env_int_cached(&g_phys_tick, "LARECOMP_PHYS_TICK",
+                                   fixes_on() && framepace_on() ? 1 : 0);
+    if (!phys_tick) return 1;
     // Six Havok deactivation classes are read and written below. Validate the
     // entire last class before forming any guest pointer into the world.
     const size_t classes_end = PHYS_CLASSES + 5 * 0x20 + 8 + 2 * sizeof(float);
@@ -561,9 +574,9 @@ float rt_snd_frame_floor(void) { return fixes_on() && framepace_on() ? 0.5f * g_
 // frame's length in console frames, as Cemu's FPS++ does: the real time between presents (not the pacer's grid, which
 // stays at a quarter at 120 fps while late frames catch up). LARECOMP_NO_GUI_SPEED=1: the game's own.
 float rt_gui_speed(float game) {
-    static int off = -1;
-    if (off < 0) off = env_int("LARECOMP_NO_GUI_SPEED", 0);
-    g_gui_game = game, g_gui_given = off || !fixes_on() || !framepace_on() ? game : g_present_step;
+    static int off = INT_MIN;
+    int no_gui_speed = env_int_cached(&off, "LARECOMP_NO_GUI_SPEED", 0);
+    g_gui_game = game, g_gui_given = no_gui_speed || !fixes_on() || !framepace_on() ? game : g_present_step;
     return g_gui_given;
 }
 
@@ -578,9 +591,8 @@ static struct {
 static int surf_takeoff_on(void) { return fixes_on() && framepace_on(); }
 
 static void surf_takeoff_log(const char *event) {
-    static int log = -1;
-    if (log < 0) log = env_int("LARECOMP_LOG_SURF", 0);
-    if (log)
+    static int log = INT_MIN;
+    if (env_int_cached(&log, "LARECOMP_LOG_SURF", 0))
         LOG("[surf] %s controller %#llx frame %llu ratio %.4f grace %.4f\n", event,
             (unsigned long long)surf_takeoff.controller, (unsigned long long)surf_takeoff.frame, g_frame_ratio,
             surf_takeoff.remaining);
@@ -668,9 +680,9 @@ void rt_vfr_update(uint64_t vfr) {
     static int last_target = -1;
     static double slow = 1;     // the step in console frames, averaged over about 20 (the interval follows it)
     static uint32_t last_iv;
-    static int log_every = -1;
+    static int log_every = INT_MIN;
     static uint64_t nframe;
-    if (log_every < 0) log_every = env_int("LARECOMP_LOG_FRAMEPACE", 0);
+    (void)env_int_cached(&log_every, "LARECOMP_LOG_FRAMEPACE", 0);
     uint64_t now = plat_now_ns();
     double s = last_t && now > last_t ? (now - last_t) / 1e9 : 1.0 / 30;
     last_t = now;
@@ -721,15 +733,13 @@ void rt_vfr_update(uint64_t vfr) {
     // (Frame rate 40 / 45: the game's 60 fps way, interval 1, whatever the ratio - at 40 (0.75) the rule below kept 2
     // while the frame loop ran at 1 (nvn/objects.c), the mismatch that sank Link at 20 fps)
     extern double vk_frame_work_ms(void);
-    static int no_escape = -1;
-    if (no_escape < 0) no_escape = env_int("LARECOMP_NO_INTERVAL_ESCAPE", 0);
-    double w = no_escape ? -1 : vk_frame_work_ms();
+    static int no_escape = INT_MIN;
+    double w = env_int_cached(&no_escape, "LARECOMP_NO_INTERVAL_ESCAPE", 0) ? -1 : vk_frame_work_ms();
     // Into 20 fps only when the frames themselves are slow: a hitch's frames (a menu closing, a save, shaders compiling;
     // over 100 ms, left out of the work) pushed the average over 1.3 while the work still fit 30 fps' 33 ms, and the
     // game spent the next ~15 s at 20 (#374 #439 #433, POCO F7).
-    static int old_rules = -1;  // (LARECOMP_INTERVAL_OLD=1: 0.4.3's - no hitch check, no tries at 30; a test)
-    if (old_rules < 0) old_rules = env_int("LARECOMP_INTERVAL_OLD", 0);
-    bool hitch_only = !old_rules && w > 0 && w < 30.0;
+    static int old_rules = INT_MIN;  // (LARECOMP_INTERVAL_OLD=1: 0.4.3's - no hitch check, no tries at 30; a test)
+    bool hitch_only = !env_int_cached(&old_rules, "LARECOMP_INTERVAL_OLD", 0) && w > 0 && w < 30.0;
     if (fps_mode_now() == 4) iv = 1, slow = ratio;
     else if (iv == 1 && slow > 0.85) iv = 2;
     else if (iv == 2 && slow < 0.7) iv = 1;
@@ -775,10 +785,9 @@ void rt_vfr_update(uint64_t vfr) {
         // Kohga's dialogue with the interval going 2 -> 3 -> 2 dozens of times (20 fps, a try at 30, back to 20); a third
         // went through on the AnTuTu-named APK, faster, with two changes. The event keeps the interval it began with
         // (frames slower than it: slow motion there, as at a fixed 30). LARECOMP_EVENT_INTERVAL_FREE=1: as before.
-        static int free_iv = -1;
+        static int free_iv = INT_MIN;
         static bool told;
-        if (free_iv < 0) free_iv = env_int("LARECOMP_EVENT_INTERVAL_FREE", 0);
-        bool ev = !free_iv && g_game_version >= 182 && fps_mode_now() != 4 && g_vfr_iv && in_event();
+        bool ev = !env_int_cached(&free_iv, "LARECOMP_EVENT_INTERVAL_FREE", 0) && g_game_version >= 182 && fps_mode_now() != 4 && g_vfr_iv && in_event();
         if (ev && iv != g_vfr_iv) {
             if (!told) LOG("[framepace] in an event: the interval stays %u (not %u) until it ends\n", g_vfr_iv, iv);
             told = true;
