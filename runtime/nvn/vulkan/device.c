@@ -536,7 +536,7 @@ static void pick_device(void) {
         uint32_t nq = 0, present_queue = UINT32_MAX;
         VkQueueFamilyProperties *qp = NULL;
         if (!queue_family_properties(pd[i], &qp, &nq))
-            FATAL("could not query Vulkan queue information safely\\n");
+            FATAL("could not query Vulkan queue information safely\n");
         for (uint32_t q = 0; q < nq; q++) {
             VkBool32 present = VK_FALSE;
             VkResult result = vkGetPhysicalDeviceSurfaceSupportKHR(pd[i], q, g_vk.surface, &present);
