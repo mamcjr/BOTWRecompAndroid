@@ -11996,8 +11996,14 @@ static void ab_init(void) {
     atomic_store_explicit(&ab_n, n, memory_order_release);
 }
 int vk_ab(const char *what) {
-    pthread_once(&ab_once, ab_init);
+    // Most runs do not set LARECOMP_AB. Once that has been established, callers
+    // (including the async command-list path) need only this atomic load; avoid
+    // paying pthread_once on every list just to learn that A/B testing is off.
     int n = atomic_load_explicit(&ab_n, memory_order_acquire);
+    if (n < 0) {
+        pthread_once(&ab_once, ab_init);
+        n = atomic_load_explicit(&ab_n, memory_order_acquire);
+    }
     if (n <= 0 || (what && strcmp(what, ab_what))) return -1;
     return (int)((renderer_present_count() / (uint64_t)n) & 1);
 }
