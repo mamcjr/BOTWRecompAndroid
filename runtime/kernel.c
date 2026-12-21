@@ -1,4 +1,5 @@
 // A small Horizon kernel: handles, threads, synchronization, memory, and the SVC dispatcher.
+#include <ctype.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -103,7 +104,16 @@ static pthread_once_t tick_scale_once = PTHREAD_ONCE_INIT;
 static double tick_scale_value = 1.0;
 static void tick_scale_init(void) {
     const char *e = getenv("LARECOMP_TICK_SCALE");
-    if (e) tick_scale_value = atof(e);
+    if (!e || !*e) return;
+    errno = 0;
+    char *end = NULL;
+    double value = strtod(e, &end);
+    while (end && *end && isspace((unsigned char)*end)) end++;
+    // Keep the diagnostic scale finite and bounded; malformed values leave the normal clock untouched.
+    if (errno != ERANGE && end != e && end && !*end && value >= 0.0 && value <= 1000.0)
+        tick_scale_value = value;
+    else
+        LOG("[kernel] invalid LARECOMP_TICK_SCALE (expected a finite value from 0 to 1000); using the normal clock\n");
 }
 uint64_t rt_ticks(void) {
     // 19.2 MHz system tick (running the game's own code: the counter its rewritten reads see, native.c)
@@ -111,7 +121,10 @@ uint64_t rt_ticks(void) {
     uint64_t ns = plat_now_ns();
     pthread_once(&tick_scale_once, tick_scale_init);
     double scale = tick_scale_value;
-    if (scale != 1.0) ns = (uint64_t)(ns * scale);
+    if (scale != 1.0) {
+        long double scaled = (long double)ns * (long double)scale;
+        ns = scaled >= (long double)UINT64_MAX ? UINT64_MAX : (uint64_t)scaled;
+    }
     return (uint64_t)((__uint128_t)ns * 192 / 10000);
 }
 
