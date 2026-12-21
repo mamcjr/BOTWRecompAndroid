@@ -1281,10 +1281,10 @@ static void create_device(void) {
     free(data);
 }
 
-static void vk_pipeline_cache_save_impl(void) {
-    if (!g_vk.pcache) return;
+static bool vk_pipeline_cache_save_impl(void) {
+    if (!g_vk.pcache) return false;
     size_t capacity = 0;
-    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &capacity, NULL) != VK_SUCCESS || !capacity) return;
+    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &capacity, NULL) != VK_SUCCESS || !capacity) return false;
     // The loader rejects larger files too. Avoid a large temporary allocation under memory pressure.
     if (capacity > VK_BACKEND_PIPELINE_CACHE_MAX) {
         static bool told;
@@ -1303,7 +1303,7 @@ static void vk_pipeline_cache_save_impl(void) {
         if (!next) {
             free(data);
             LOG("[vk-cache] save skipped: cannot allocate %zu bytes\n", capacity);
-            return;
+            return false;
         }
         data = next;
         sz = capacity;
@@ -1329,7 +1329,7 @@ static void vk_pipeline_cache_save_impl(void) {
     if (!got_data || !sz || sz > capacity) {
         free(data);
         LOG("[vk-cache] save skipped: pipeline cache changed during snapshot\n");
-        return;
+        return false;
     }
 
     mkdir("cache", 0755);
@@ -1339,7 +1339,7 @@ static void vk_pipeline_cache_save_impl(void) {
     if (!f) {
         free(data);
         LOG("[vk-cache] save skipped: cannot open temporary cache file\n");
-        return;
+        return false;
     }
     bool ok = fwrite(data, 1, sz, f) == sz;
     if (fflush(f) != 0) ok = false;
@@ -1352,10 +1352,26 @@ static void vk_pipeline_cache_save_impl(void) {
 #ifdef __ANDROID__
         remove("cache/vk_pipelines.bin");  // (the old single file: this driver's own is written now)
 #endif
-    } else {
-        remove(tmp);
-        LOG("[vk-cache] save skipped: could not commit cache snapshot\n");
+        return true;
     }
+    remove(tmp);
+    LOG("[vk-cache] save skipped: could not commit cache snapshot\n");
+    return false;
+}
+
+static bool vk_pipeline_cache_save_serialized(void) {
+#ifdef __ANDROID__
+    pthread_mutex_lock(&g_pcache_save_lock);
+#endif
+    bool saved = vk_pipeline_cache_save_impl();
+#ifdef __ANDROID__
+    pthread_mutex_unlock(&g_pcache_save_lock);
+#endif
+    return saved;
+}
+
+void vk_pipeline_cache_save(void) {
+    (void)vk_pipeline_cache_save_serialized();
 }
 
 void vk_pipeline_cache_save(void) {
@@ -3116,7 +3132,7 @@ static void pcs_save_if_grown(void) {
     if (grown <= 65536) return;
     // (a large cache with little new in it: later, a rewrite is all of it)
     if (pcs_saved_ms && sz >> 20 >= pcs_big_mb() && grown < (1u << 20) && t0 - pcs_saved_ms < pcs_big_wait_ms()) return;
-    vk_pipeline_cache_save();
+    if (!vk_pipeline_cache_save_serialized()) return;
     pcs_saved = sz;
     pcs_saved_ms = SDL_GetTicks();
     LOG("[vk-cache] saved %zu KB (+%zu KB) in %llu ms (thread %d)\n", sz >> 10, grown >> 10,
