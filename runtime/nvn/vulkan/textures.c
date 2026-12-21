@@ -2631,6 +2631,11 @@ VkSampler vk_sampler(NvnSamplerDesc *d) {
 VkSampler vk_sampler_plain(NvnSamplerDesc *d) {
     VkSampler s = vk_sampler(d);
     if (!d->compare_mode) return s;
+    // A thread commonly binds the same comparison sampler repeatedly. Keep its
+    // plain counterpart in TLS so the steady-state descriptor path avoids both
+    // the shared mutex and the 256-entry scan. Sampler objects remain alive.
+    static __thread VkSampler last_cmp, last_plain;
+    if (last_cmp == s && last_plain) return last_plain;
     static struct { VkSampler cmp, plain; } tab[256];
     static int n, next;
     pthread_mutex_lock(&sampler_cache_lock);
@@ -2638,6 +2643,8 @@ VkSampler vk_sampler_plain(NvnSamplerDesc *d) {
         if (tab[i].cmp == s) {
             VkSampler plain = tab[i].plain;
             pthread_mutex_unlock(&sampler_cache_lock);
+            last_plain = plain;
+            last_cmp = s;
             return plain;
         }
     }
@@ -2645,6 +2652,8 @@ VkSampler vk_sampler_plain(NvnSamplerDesc *d) {
     int i = n < 256 ? n++ : next++ % 256;  // (full: the oldest pair goes; its sampler stays alive, as the slots' do)
     tab[i].cmp = s; tab[i].plain = p;
     pthread_mutex_unlock(&sampler_cache_lock);
+    last_plain = p;
+    last_cmp = s;
     return p;
 }
 
