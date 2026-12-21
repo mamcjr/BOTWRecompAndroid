@@ -42,7 +42,17 @@ def main() -> None:
         assert "vkEnumeratePhysicalDevices(" not in body
         assert "if (!n) FATAL(\"no Vulkan device\\n\");" in body
 
-    print("PASS: Vulkan physical-device enumeration guards and both selection paths")
+    # Instance creation and custom-driver probing must not request Vulkan 1.3
+    # from a loader that only supports 1.1 or 1.2.
+    driver = (ROOT / "runtime/nvn/vulkan/android_driver.c").read_text(encoding="utf-8")
+    instance = function_body(SOURCE, "static void create_instance(void)")
+    probe = function_body(driver, "static bool driver_has_gpu(")
+    for body in (instance, probe):
+        assert "vkEnumerateInstanceVersion" in body
+        assert "VK_API_VERSION_1_1" in body
+        assert "loader_api < VK_API_VERSION_1_3" in body
+
+    print("PASS: Vulkan enumeration guards and Android instance-version negotiation")
 
 
 if __name__ == "__main__":
