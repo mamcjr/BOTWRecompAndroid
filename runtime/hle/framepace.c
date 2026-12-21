@@ -33,6 +33,9 @@
 //   LARECOMP_MOVIE_FPS / LARECOMP_MENU_FPS / LARECOMP_EVENT_FPS=<n>  the frame rate there (default 30; 0: the chosen one)
 //   LARECOMP_LOG_FRAMEPACE=<n>   every n clock updates: target, frame length, VFR ratio and interval
 //   LARECOMP_NO_CONTROLLER_STEP=1  the controllers count presented frames (as the game does)
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,7 +64,15 @@ extern volatile int g_movie_playing;  // runtime/hle/movie.c: video decoders run
 
 static int env_int(const char *name, int def) {
     const char *e = getenv(name);
-    return e && *e ? atoi(e) : def;
+    if (!e) return def;
+    while (isspace((unsigned char)*e)) e++;
+    if (!*e) return def;
+    errno = 0;
+    char *end = NULL;
+    long value = strtol(e, &end, 10);
+    if (errno == ERANGE || end == e || value < INT_MIN || value > INT_MAX) return def;
+    while (isspace((unsigned char)*end)) end++;
+    return *end ? def : (int)value;
 }
 
 bool framepace_on(void) {
