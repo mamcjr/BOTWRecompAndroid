@@ -1627,7 +1627,9 @@ static void guest_copy_invalidate(uint64_t lo, uint64_t hi) {
     // A later bind re-adds an invalidated slot. Remove it now so repeated writes cannot fill the list with duplicates (PR #752).
     for (int i = gcopy_nactive - 1; i >= 0; i--) {
         uint16_t s = gcopy_active[i];
-        if (gcopy[s].seq == seq && gcopy[s].addr < hi && lo < gcopy[s].addr + gcopy[s].size) {
+        uint64_t copy_hi = gcopy[s].addr > UINT64_MAX - gcopy[s].size
+                               ? UINT64_MAX : gcopy[s].addr + gcopy[s].size;
+        if (gcopy[s].seq == seq && gcopy[s].addr < hi && lo < copy_hi) {
             gcopy[s].seq = 0;
             gcopy_active[i] = gcopy_active[--gcopy_nactive];
         }
@@ -11927,7 +11929,11 @@ static void exec_list(uint64_t handle, int depth) {
         case CMD_DRAW_ARRAYS: frame_draws++; draw(r, false); split_long_pass(); break;
         case CMD_DRAW_ELEMENTS: frame_draws++; draw(r, true); split_long_pass(); break;
         case CMD_UPDATE_UNIFORM_BUFFER: {
+            if (r->x[2] > UINT64_MAX - r->x[0])
+                FATAL("[vk] uniform-buffer update address overflows\\n");
             uint64_t dst = r->x[0] + r->x[2], sz = r->x[3];
+            if (sz > UINT64_MAX - dst)
+                FATAL("[vk] uniform-buffer update range overflows\\n");
             if (ct_on()) LOG("[ct] ubo-update %llx + %llx size %llx%s\n", (unsigned long long)r->x[0], (unsigned long long)r->x[2],
                              (unsigned long long)sz, sz && memcmp((const void *)(uintptr_t)dst, x, sz) ? "" : " (same)");
             if (sz && memcmp((const void *)(uintptr_t)dst, x, sz)) {
