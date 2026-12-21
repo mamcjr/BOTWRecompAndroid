@@ -22,7 +22,7 @@ assert not missing, "Arabic keys absent from the English source table: " + repr(
 
 bad = []
 for key, value in arabic:
-    if "100% is the game's own level" in key:  # This sentence is displayed as plain text, not a printf format.
+    if "100% is the game's own level" in key or "slowest 1% of the game" in key:  # Literal percentages in plain-text help, not printf arguments.
         continue
     if sorted(PLACEHOLDER.findall(key)) != sorted(PLACEHOLDER.findall(value)):
         bad.append(key)
