@@ -12,8 +12,9 @@
     .text
     .p2align 4
 
-// The calling thread's Cpu from TPIDR_EL0 (native.c g_native_tab, the same hash and probing): into \rd; \rt, \rk
-// clobbered. No flags touched.
+// The calling thread's Cpu from TPIDR_EL0 (native.c g_native_tab, same hash/probe bound): into \rd.
+// \rt and \rk are scratch; x14 is also scratch and must be saved by each gate around this macro.
+// A missing slot traps instead of reading Cpu from an empty slot or walking beyond TAB_PROBES.
 .macro CPU_LOOKUP rd, rt, rk
     mrs \rt, tpidr_el0
     eor \rd, \rt, \rt, lsr #12
@@ -21,11 +22,15 @@
     adrp \rk, g_native_tab
     add \rk, \rk, :lo12:g_native_tab
     add \rd, \rk, \rd, lsl #4
+    mov x14, #64
 1:  ldar \rk, [\rd]     // acquire the published key before loading its Cpu pointer
-    eor \rk, \rk, \rt
-    cbz \rk, 2f
-    add \rd, \rd, #16
-    b 1b
+    cbz \rk, 3f         // an empty slot terminates this probe chain: no Cpu is published here
+    cmp \rk, \rt
+    b.eq 2f
+    add \rd, \rd, #16  // tombstones (key 1) keep probing, like native.c
+    subs x14, x14, #1
+    b.ne 1b
+3:  brk #0              // no matching thread slot within TAB_PROBES
 2:  ldr \rd, [\rd, #8]
 .endm
 
@@ -205,7 +210,9 @@ native_exit:                        // the guest function returned: x19 = its Cp
 native_svc_gate:
     str x17, [sp, #24]
     str x15, [sp, #32]
+    str x14, [sp, #40]
     CPU_LOOKUP x16, x17, x15
+    ldr x14, [sp, #40]
     ldr x15, [sp, #32]
     SAVE_X0_15 x16
     ldp x0, x1, [sp]
@@ -245,7 +252,9 @@ native_svc_gate:
 native_patch_gate:
     str x17, [sp, #24]
     str x15, [sp, #32]
+    str x14, [sp, #40]
     CPU_LOOKUP x16, x17, x15
+    ldr x14, [sp, #40]
     ldr x15, [sp, #32]
     SAVE_X0_15 x16
     ldp x0, x1, [sp]
@@ -288,7 +297,9 @@ native_hle_gate:
     sub sp, sp, #32
     str x17, [sp]
     str x15, [sp, #8]
+    str x14, [sp, #16]
     CPU_LOOKUP x16, x17, x15
+    ldr x14, [sp, #16]
     ldr x15, [sp, #8]
     SAVE_X0_15 x16
     SAVE_X18_29 x16
