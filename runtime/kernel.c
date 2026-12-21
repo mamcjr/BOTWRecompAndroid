@@ -323,7 +323,7 @@ static void *core0_slicer(void *arg) {
         struct timespec ts = {0, 2000000};
         nanosleep(&ts, NULL);
         pthread_mutex_lock(&c0_m);
-        if (c0_holder && c0_head && !c0_holder->core0_evicted && plat_now_ns() - c0_since > c0_slice_ns) {
+        if (c0_holder && c0_head && !__atomic_load_n(&c0_holder->core0_evicted, __ATOMIC_ACQUIRE) && plat_now_ns() - c0_since > c0_slice_ns) {
             static uint64_t n;
             if (n++ < 10 || ENV("LARECOMP_LOG_C0"))
                 LOG("[kernel] core 0: t%llu ran %llums without blocking, handoff requested\n", (unsigned long long)c0_holder->id,
@@ -413,7 +413,7 @@ static void cq_insert(int core, KThread *t) {
     *q = t;
     if (!t->core0_next) cq[core].tail = t;
     KThread *h = cq[core].holder;
-    if (h && h != t && eprio(h) > p && !h->turn_yield) {
+    if (h && h != t && eprio(h) > p && !__atomic_load_n(&h->turn_yield, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&h->turn_yield, true, __ATOMIC_RELEASE);
         if (c0_nyield++ == 0) __atomic_fetch_or(&g_fnprof, 4, __ATOMIC_SEQ_CST);
         yield_stat.asked++;
@@ -449,7 +449,7 @@ static void turn_inherit(KThread *owner, int p) {
 }
 // A holder's request to give way, done or no longer needed (caller holds c0_m)
 static void yield_clear(KThread *t) {
-    if (!t->turn_yield) return;
+    if (!__atomic_load_n(&t->turn_yield, __ATOMIC_ACQUIRE)) return;
     __atomic_store_n(&t->turn_yield, false, __ATOMIC_RELEASE);
     if (--c0_nyield == 0) __atomic_fetch_and(&g_fnprof, ~4, __ATOMIC_SEQ_CST);
 }
@@ -469,7 +469,7 @@ static void core0_acquire(KThread *t) {
     pthread_once(&c0_once, core0_init);
     if (!t || !c0_on) return;
     pthread_mutex_lock(&c0_m);
-    if (t->core0_evicted) {
+    if (__atomic_load_n(&t->core0_evicted, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&t->core0_evicted, false, __ATOMIC_RELEASE);
         if (--c0_nevicted == 0) __atomic_fetch_and(&g_fnprof, ~2, __ATOMIC_SEQ_CST);
         core_drop(t);
@@ -540,7 +540,7 @@ void kernel_preempt_point(void) {
     // host function the game called (hle_depth: the runtime's own locks may be held there).
     if (__atomic_load_n(&t->turn_yield, __ATOMIC_ACQUIRE) && !t->hle_depth) {
         pthread_mutex_lock(&c0_m);
-        bool go = t->turn_yield && t->core0_held;
+        bool go = __atomic_load_n(&t->turn_yield, __ATOMIC_ACQUIRE) && t->core0_held;
         if (go) yield_stat.given++, core_drop(t);  // (core_drop clears the request too)
         else yield_clear(t);
         pthread_mutex_unlock(&c0_m);
@@ -780,7 +780,7 @@ static uint32_t thread_set_core_mask(KThread *t, int ideal, uint64_t mask) {
 #endif
         __atomic_store_n(&t->core, core, __ATOMIC_RELEASE);
 #ifdef __ANDROID__
-        if (core != old_core && thread_started(t) && c0_on && !t->core0_evicted) {
+        if (core != old_core && thread_started(t) && c0_on && !__atomic_load_n(&t->core0_evicted, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&t->core0_evicted, true, __ATOMIC_RELEASE);
             if (c0_nevicted++ == 0) __atomic_fetch_or(&g_fnprof, 2, __ATOMIC_SEQ_CST);
         }
