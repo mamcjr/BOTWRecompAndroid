@@ -45,7 +45,7 @@ checks = {
             r"\(g_vk\.dev,\s*g_vk\.pcache,[^;]*;\s+#ifdef __ANDROID__\s+"
             r"vk_pipeline_cache_host_unlock\(\);\s+#endif",
             exec_source, re.S)) == 5 and
-        len(re.findall(r"vkCreate(?:Graphics|Compute)Pipelines\\(g_vk\\.dev,\\s*g_vk\\.pcache", exec_source)) == 5,
+        len(re.findall(r"vkCreate(?:Graphics|Compute)Pipelines\(g_vk\.dev,\s*g_vk\.pcache", exec_source)) == 5,
     "cache host-lock API is declared only for Android":
         "#ifdef __ANDROID__\nvoid vk_pipeline_cache_host_lock(void);\nvoid vk_pipeline_cache_host_unlock(void);\n#endif" in header,
     "cache host-lock API uses the shared cache mutex":
