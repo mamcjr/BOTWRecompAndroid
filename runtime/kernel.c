@@ -1172,14 +1172,28 @@ static void *watchdog_main(void *arg) {
     return NULL;
 }
 
-static void watchdog_start(void) {
-    static int started;
+static pthread_once_t watchdog_once = PTHREAD_ONCE_INIT;
+static void watchdog_start_once(void) {
     const char *e = getenv("LARECOMP_WATCHDOG");
-    if (started || !e || atoi(e) <= 0) return;
-    started = 1;
+    if (!e || !*e) return;
+    errno = 0;
+    char *end = NULL;
+    long seconds = strtol(e, &end, 10);
+    if (errno == ERANGE || end == e || *end || seconds < 1 || seconds > 86400) {
+        LOG("[watchdog] invalid LARECOMP_WATCHDOG (expected 1..86400 seconds); disabled\n");
+        return;
+    }
     pthread_t th;
-    pthread_create(&th, NULL, watchdog_main, (void *)(uintptr_t)atoi(e));
-    pthread_detach(th);
+    int rc = pthread_create(&th, NULL, watchdog_main, (void *)(uintptr_t)seconds);
+    if (rc != 0) {
+        LOG("[watchdog] cannot start worker (%d); disabled\n", rc);
+        return;
+    }
+    rc = pthread_detach(th);
+    if (rc != 0) LOG("[watchdog] cannot detach worker (%d)\n", rc);
+}
+static void watchdog_start(void) {
+    pthread_once(&watchdog_once, watchdog_start_once);
 }
 
 // LARECOMP_TEST_CRASH=<seconds> (a test of the crash report, dispatch.c rt_fatal_trace): that long after start, the
