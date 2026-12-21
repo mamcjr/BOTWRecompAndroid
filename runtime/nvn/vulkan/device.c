@@ -383,8 +383,15 @@ static inline uint64_t fp_get(void) { uint64_t v; __asm__ volatile("mrs %0, fpcr
 static inline void fp_set(uint64_t v) { __asm__ volatile("msr fpcr, %0" :: "r"(v)); }
 static bool fp_guest_kept(void) {
     static int kept = -1;
-    if (kept < 0) { const char *e = getenv("LARECOMP_VK_GUEST_FPCR"); kept = e && atoi(e) != 0; }
-    return kept;
+    int value = __atomic_load_n(&kept, __ATOMIC_ACQUIRE);
+    if (value < 0) {
+        const char *e = getenv("LARECOMP_VK_GUEST_FPCR");
+        int selected = e && atoi(e) != 0;
+        int expected = -1;
+        __atomic_compare_exchange_n(&kept, &expected, selected, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
+        value = __atomic_load_n(&kept, __ATOMIC_ACQUIRE);
+    }
+    return value != 0;
 }
 uint64_t vk_fp_host(const char *where) {
     uint64_t v = fp_get();
