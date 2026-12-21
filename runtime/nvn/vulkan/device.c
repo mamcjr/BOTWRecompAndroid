@@ -32,6 +32,8 @@ static size_t g_pcache_loaded_bytes;  // (the pipeline cache file read at start:
 #ifdef __ANDROID__
 // Serialize autosave-thread snapshots with lifecycle/background saves that share the same .tmp path.
 static pthread_mutex_t g_pcache_save_lock = PTHREAD_MUTEX_INITIALIZER;
+void vk_pipeline_cache_host_lock(void) { pthread_mutex_lock(&g_pcache_save_lock); }
+void vk_pipeline_cache_host_unlock(void) { pthread_mutex_unlock(&g_pcache_save_lock); }
 #endif
 
 VkG g_vk;
