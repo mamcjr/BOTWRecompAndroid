@@ -33,6 +33,14 @@ typedef struct { uint64_t tp; Cpu *cpu; } NativeTabEnt;
 #define TAB_N 4096
 #define TAB_PROBES 64
 __attribute__((visibility("hidden"), aligned(64))) NativeTabEnt g_native_tab[TAB_N + TAB_PROBES];
+// native_gate.S indexes this table with a 16-byte stride and reads Cpu at +8.
+// Keep the C layout and the assembly's fixed offsets in lockstep at compile time.
+_Static_assert(__builtin_offsetof(NativeTabEnt, tp) == 0, "native gate: thread key must be at offset 0");
+_Static_assert(__builtin_offsetof(NativeTabEnt, cpu) == 8, "native gate: Cpu pointer must be at offset 8");
+_Static_assert(sizeof(NativeTabEnt) == 16, "native gate: table entries must have a 16-byte stride");
+_Static_assert(TAB_N == (1u << 12), "native gate: hash mask assumes 4096 base slots");
+_Static_assert(sizeof(g_native_tab) / sizeof(g_native_tab[0]) == TAB_N + TAB_PROBES,
+               "native gate: trailing probe slots must match the C table");
 static pthread_mutex_t tab_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void native_enter(Cpu *c, uint64_t addr);  // native_gate.S
