@@ -31,7 +31,7 @@ checks["framebuffer queue growth checks size_t multiplication overflow"] = "(siz
 checks["framebuffer queue keeps old allocation on realloc failure"] = "void *nl = realloc(late" in queue_body and "if (!nl)" in queue_body and "late = nl;" in queue_body
 
 forget_start = rpcompat.index("void vk_rp_forget_view")
-forget_end = rpcompat.index("\\n}", forget_start) + 2
+forget_end = rpcompat.index("\n}", forget_start) + 2
 forget_body = rpcompat[forget_start:forget_end]
 checks["view invalidation detaches framebuffers while holding the cache lock"] = "ready[nready++] = e->fb;" in forget_body and "e->state = 2;" in forget_body
 checks["view invalidation releases the cache lock before driver destruction"] = forget_body.index("pthread_mutex_unlock(&lock);") < forget_body.index("vkDestroyFramebuffer")
