@@ -1588,25 +1588,28 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
     // hasn't written since the last check is not hashed at all (dynamic textures were fully hashed every frame,
     // ~2.4 MB a frame in the overworld). The periodic full hash stays as a safety net. LARECOMP_VK_TEX_WATCH=0: off.
     static int watch = -1;
-    if (watch < 0) { const char *e = getenv("LARECOMP_VK_TEX_WATCH"); watch = !e || atoi(e) != 0; }
+    const char *watch_env = getenv("LARECOMP_VK_TEX_WATCH");
+    bool watch_enabled = cached_setting(&watch, -1, !watch_env || atoi(watch_env) != 0) != 0;
     // Pages the CPU wrote are hashed whole, never only sampled: this check takes the written-since mark, so a change the
     // sample missed was then never seen until the periodic full hash, which a large texture waits long for (its budget).
     // In TOTK the font's glyph cache (R8 2048x4096, written a few letters at a time) kept new letters missing.
     // LARECOMP_TEX_WATCH_FULL=0: sampled, as before.
     static int watch_full = -1;
-    if (watch_full < 0) { const char *e = getenv("LARECOMP_TEX_WATCH_FULL"); watch_full = !e || atoi(e) != 0; }
+    const char *watch_full_env = getenv("LARECOMP_TEX_WATCH_FULL");
+    bool watch_full_enabled = cached_setting(&watch_full, -1, !watch_full_env || atoi(watch_full_env) != 0) != 0;
     bool tracked = false;
     uint32_t prev_wgen = b->wgen, now = 0;
-    if (watch && !always_full) {
+    if (watch_enabled && !always_full) {
         extern int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now);
         int ch = vk_pages_changed(t->addr, total, b->wgen, &now);
-        if (ch > 0 && watch_full) full = true;
+        if (ch > 0 && watch_full_enabled) full = true;
         if (ch >= 0) {
             tracked = true;
             b->wgen = now;
             if (ch && b->discarded) {  // (written after its bytes were given back: the rest of it reads zeros now)
                 static int n;
-                if (n++ < 60)
+                int log_index = __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED);
+                if (log_index < 60)
                     LOG("[discard] frame %llu: written after discard: %ux%ux%u fmt %#x levels %u layers %u flags %#x target %u at %llx+%llx\n",
                         (unsigned long long)frame, t->width, t->height, t->depth, t->format, t->layout.levels,
                         t->layout.layers, t->flags, t->target, (unsigned long long)t->addr, (unsigned long long)total);
