@@ -4445,9 +4445,11 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
         p->meta_key_ok[0] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], p->const_bytes[0],
                                           STAGE_VERTEX, &p->vkey, current_trans_flags(STAGE_VERTEX),
                                           HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &p->meta_h1[0], &p->meta_h2[0]);
-        if (p->meta_key_ok[0] && mw_meta_exists("cache/spirv", p->meta_h1[0])) {
+        if (p->meta_key_ok[0]) {
 #ifdef __ANDROID__
-            // Try bounded inline cache load so warm SPIR-V hits do not skip depth-buffered draws for a frame.
+            // A successful inline warm load validates the vertex metadata with one header read.
+            // Avoid a preceding access() and the fragment access() too: mw_meta_load below is authoritative.
+            // This removes redundant filesystem syscalls from the cache-hit path without changing cache semantics.
             if (g_vk.pipe_cache_ctrl && g_vk.pcache && !urgent && !sync_shaders() && !g_inline_steal) {
                 uint64_t frame = renderer_present_count();
                 warm_inline_budget_refresh(frame);
@@ -4463,8 +4465,7 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
                         (fs_key.vs_out_mask = vs_out_mask,
                          mw_stage_key((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1], p->const_bytes[1],
                                       STAGE_FRAGMENT, &fs_key, current_trans_flags(STAGE_FRAGMENT), HEAP_BASE, HEAP_MAX,
-                                      MW_META_BUILD_ID, &fs_h1, &fs_h2)) &&
-                        mw_meta_exists("cache/spirv", fs_h1);
+                                      MW_META_BUILD_ID, &fs_h1, &fs_h2));
                     bool hit = fs_meta_ready && prog_load_from_meta_cache(p, true, vs_out_mask, fs_h1, fs_h2);
                     uint64_t dt = plat_now_ns() - t0;
                     vk_warm_budget_account(&warm_budget, frame, dt);
@@ -4489,10 +4490,12 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
                 }
             }
 #endif
-            render_dispatch_program(prog_fast_or_translate, p, urgent, false, p->code[1]);
-            return p;
+            if (mw_meta_exists("cache/spirv", p->meta_h1[0])) {
+                render_dispatch_program(prog_fast_or_translate, p, urgent, false, p->code[1]);
+                return p;
+            }
+            atomic_fetch_add_explicit(&stat_meta_misses, 1, memory_order_relaxed);
         }
-        atomic_fetch_add_explicit(&stat_meta_misses, 1, memory_order_relaxed);
     }
     render_dispatch_program(translate_program, p, urgent, true, p->code[1]);
     return p;
