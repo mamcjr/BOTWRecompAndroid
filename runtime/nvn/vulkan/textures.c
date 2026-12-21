@@ -2577,9 +2577,16 @@ static void sampler_env_init(void) {
 
 static VkSampler make_sampler(const NvnSamplerDesc *d, bool compare, bool force_nearest);
 
+/* Sampler descriptors can be reached by the game and render threads. Protect both
+ * lazy backend publication and the comparison/plain sampler pair cache. */
+static pthread_mutex_t sampler_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+
 VkSampler vk_sampler(NvnSamplerDesc *d) {
+    pthread_mutex_lock(&sampler_cache_lock);
     if (!d->backend) d->backend = (void *)make_sampler(d, true, false);
-    return (VkSampler)d->backend;
+    VkSampler s = (VkSampler)d->backend;
+    pthread_mutex_unlock(&sampler_cache_lock);
+    return s;
 }
 
 // The sampler for a lookup without depth comparison (a plain texture() in the shader): a comparison sampler there is
@@ -2591,10 +2598,18 @@ VkSampler vk_sampler_plain(NvnSamplerDesc *d) {
     if (!d->compare_mode) return s;
     static struct { VkSampler cmp, plain; } tab[256];
     static int n, next;
-    for (int i = 0; i < n; i++) if (tab[i].cmp == s) return tab[i].plain;
+    pthread_mutex_lock(&sampler_cache_lock);
+    for (int i = 0; i < n; i++) {
+        if (tab[i].cmp == s) {
+            VkSampler plain = tab[i].plain;
+            pthread_mutex_unlock(&sampler_cache_lock);
+            return plain;
+        }
+    }
     VkSampler p = make_sampler(d, false, false);
     int i = n < 256 ? n++ : next++ % 256;  // (full: the oldest pair goes; its sampler stays alive, as the slots' do)
     tab[i].cmp = s; tab[i].plain = p;
+    pthread_mutex_unlock(&sampler_cache_lock);
     return p;
 }
 
