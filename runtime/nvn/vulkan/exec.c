@@ -10487,6 +10487,8 @@ static void draw_(CmdRec *r, bool indexed) {
     uint32_t scan_isz = 0, scan_restart = 0;
     if (!indexed) {
         first = (uint32_t)r->x[1]; base_inst = (uint32_t)r->x[3]; inst = (uint32_t)r->x[4] ? (uint32_t)r->x[4] : 1;
+        if (count > UINT32_MAX - first)
+            FATAL("[vk] non-indexed draw vertex range overflows 32-bit indices (%u + %u)\n", first, count);
         max_index = first + count;
         if (!native) {
             uint32_t *e = expand_indices(mode, count, NULL, 0, first, &icount);
@@ -10538,8 +10540,14 @@ static void draw_(CmdRec *r, bool indexed) {
             free(e);
         }
         if (!scan_src) {
+            if (max_index == UINT32_MAX)
+                FATAL("[vk] indexed draw maximum vertex index cannot be incremented safely\n");
             max_index += 1;
-            if (base_vertex > 0) max_index += (uint32_t)base_vertex;
+            if (base_vertex > 0) {
+                if ((uint32_t)base_vertex > UINT32_MAX - max_index)
+                    FATAL("[vk] indexed draw base vertex overflows the vertex range\n");
+                max_index += (uint32_t)base_vertex;
+            }
         }
     }
     if (use_index && ss_need(SS_IB, ss.ib == ib.buf && ss.io == ib.off && ss.it == itype_vk)) {
