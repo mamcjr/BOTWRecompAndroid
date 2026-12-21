@@ -2702,15 +2702,25 @@ bool vk_any_format_no_linear(void) {
 // garbage: the grass stretched and black (#307 Immortalis-G715, #258 G68; #244, Propinbo). Those take the sampler's
 // nearest twin instead (exec.c). LARECOMP_NO_FILTER_FALLBACK=1: as before.
 bool vk_format_filters_linear(VkFormat f) {
+    // Format capabilities are immutable for the lifetime of the Vulkan device.
+    // Most texture binds repeat a small set of formats, so avoid rescanning the
+    // shared format table on consecutive queries from the same worker.
+    static __thread VkFormat last_format = VK_FORMAT_UNDEFINED;
+    static __thread bool last_ok;
+    if (last_format == f) return last_ok;
     static struct { VkFormat f; bool ok; } cache[64];
     static int n;
-    for (int i = 0; i < n; i++) if (cache[i].f == f) return cache[i].ok;
+    for (int i = 0; i < n; i++) if (cache[i].f == f) {
+        last_format = f; last_ok = cache[i].ok;
+        return cache[i].ok;
+    }
     bool ok = format_supports(f, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) || getenv("LARECOMP_NO_FILTER_FALLBACK");
     if (!ok) {
         if (!vk_format_is_int(f)) atomic_fetch_or_explicit(&g_any_no_linear, 3, memory_order_relaxed);
         LOG("[vk] format %d can't be filtered linearly on this GPU: its textures sampled nearest\n", f);
     }
     if (n < 64) cache[n].f = f, cache[n].ok = ok, n++;
+    last_format = f; last_ok = ok;
     return ok;
 }
 
