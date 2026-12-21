@@ -45,12 +45,26 @@ def intervals(rows):
         yield stop-start, last, row
 
 
+def percentile(values, p):
+    ordered = sorted(values)
+    return ordered[max(0, math.ceil(p * len(ordered)) - 1)]
+
+
 def summarize(scene, repeat, rows):
-    valid = sorted(intervals(rows), key=lambda entry: -entry[0])
-    if not valid:
+    pairs = list(intervals(rows))
+    if not pairs:
         raise ValueError(f'No consecutive window presentations for {scene}, repeat {repeat}')
-    slow = valid[:math.ceil(len(valid)/100)]
+    periods = [entry[0] for entry in pairs]
+    slow = sorted(pairs, key=lambda entry: -entry[0])[:math.ceil(len(pairs)/100)]
     complete = []
+    handoff_display = []
+    for row in rows:
+        try:
+            handoff, actual = int(row['handoff_ns']), int(row['actual_present_ns'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if row.get('window') == '1' and handoff > 0 and actual >= handoff:
+            handoff_display.append(actual - handoff)
     for period, prev, row in slow:
         a, b = stages(prev), stages(row)
         if a is None or b is None:
@@ -63,8 +77,14 @@ def summarize(scene, repeat, rows):
             raise ValueError('Stage boundaries do not account for the display interval')
         call = int(row['present_return_ns']) - int(row['present_call_ns'])
         complete.append([period, handoff, *deltas, call])
-    result = dict(scene=scene, repeat=repeat, display_pairs=len(valid), slow_pairs=len(slow),
-                  complete_pairs=len(complete), low_1pct_fps=round(1e9/mean(x[0] for x in slow), 3))
+    result = dict(scene=scene, repeat=repeat, display_pairs=len(pairs), slow_pairs=len(slow),
+                  complete_pairs=len(complete), average_display_fps=round(1e9/mean(periods), 3),
+                  low_1pct_fps=round(1e9/mean(x[0] for x in slow), 3),
+                  display_p95_ms=round(percentile(periods, .95)/1e6, 6),
+                  display_p99_ms=round(percentile(periods, .99)/1e6, 6),
+                  handoff_to_display_avg_ms=round(mean(handoff_display)/1e6, 6) if handoff_display else '',
+                  handoff_to_display_p95_ms=round(percentile(handoff_display, .95)/1e6, 6) if handoff_display else '',
+                  handoff_to_display_p99_ms=round(percentile(handoff_display, .99)/1e6, 6) if handoff_display else '')
     names = ['display_ms', 'handoff_ms', *('delta_'+k+'_ms' for k in LABELS), 'present_call_ms']
     for i, name in enumerate(names):
         result[name] = round(mean(x[i] for x in complete)/1e6, 6) if complete else ''
