@@ -847,25 +847,25 @@ static bool lock_without_acquire(const uint32_t *t, uint64_t i, uint64_t n) {
 // malformed values instead of letting atoi("garbage") silently disable acquire ordering.
 static bool native_locks_enabled(void) {
     static int enabled = -1;
-    if (enabled >= 0) return enabled != 0;
+    int cached = __atomic_load_n(&enabled, __ATOMIC_ACQUIRE);
+    if (cached >= 0) return cached != 0;
 
     const char *e = getenv("LARECOMP_NATIVE_LOCKS");
-    if (!e) {
-        enabled = 1;
-        return true;
+    int selected = 1;
+    if (e) {
+        errno = 0;
+        char *end = NULL;
+        long value = strtol(e, &end, 10);
+        while (end && *end && isspace((unsigned char)*end)) end++;
+        if (errno == ERANGE || end == e || (end && *end) || (value != 0 && value != 1)) {
+            LOG("[native] invalid LARECOMP_NATIVE_LOCKS (expected 0 or 1); keeping acquire ordering enabled\\n");
+        } else {
+            selected = (int)value;
+        }
     }
-
-    errno = 0;
-    char *end = NULL;
-    long value = strtol(e, &end, 10);
-    while (end && *end && isspace((unsigned char)*end)) end++;
-    if (errno == ERANGE || end == e || (end && *end) || (value != 0 && value != 1)) {
-        LOG("[native] invalid LARECOMP_NATIVE_LOCKS (expected 0 or 1); keeping acquire ordering enabled\n");
-        enabled = 1;
-    } else {
-        enabled = (int)value;
-    }
-    return enabled != 0;
+    int expected = -1;
+    __atomic_compare_exchange_n(&enabled, &expected, selected, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&enabled, __ATOMIC_ACQUIRE) != 0;
 }
 
 static void prepare_module(Module *m) {
