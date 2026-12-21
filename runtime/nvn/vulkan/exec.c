@@ -514,8 +514,8 @@ void vk_wait_seq(uint64_t seq) {
 #endif
     VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &g_vk.timeline,
                               .pValues = &seq};
-    uint64_t t0 = SDL_GetTicksNS();
     bool already_done = seq_thread_on() && atomic_load(&done_cached) >= seq;
+    uint64_t t0 = already_done ? 0 : SDL_GetTicksNS();
     VkResult r = already_done ? VK_SUCCESS  // (finished already: no driver call)
                  : seq_thread_on() && seq_fences_on ? (seq_wait_done(seq) ? VK_SUCCESS  // (the waiter thread's word)
                                                        : seq_thread_broken ? VK_ERROR_DEVICE_LOST : VK_TIMEOUT)
@@ -526,7 +526,7 @@ void vk_wait_seq(uint64_t seq) {
     // Take one end timestamp and reuse it for every wait-time consumer. The previous
     // path read the host clock separately for the benchmark, cumulative overlay,
     // wait attribution and timing trace, adding avoidable clock calls to a hot path.
-    uint64_t elapsed = SDL_GetTicksNS() - t0;
+    uint64_t elapsed = already_done ? 0 : SDL_GetTicksNS() - t0;
     if (bench_on() && !already_done) bench_record(BP_GPU_WAIT_NS, elapsed);
     stat_wait_ns += elapsed;
     cum_wait += elapsed;
