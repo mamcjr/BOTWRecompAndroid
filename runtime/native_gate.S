@@ -25,11 +25,11 @@
     mov x14, #64
 1:  ldar \rk, [\rd]     // acquire the published key before loading its Cpu pointer
     cbz \rk, 3f         // an empty slot terminates this probe chain: no Cpu is published here
-    cmp \rk, \rt
-    b.eq 2f
+    eor \rk, \rk, \rt
+    cbz \rk, 2f         // exact thread-key match
     add \rd, \rd, #16  // tombstones (key 1) keep probing, like native.c
-    subs x14, x14, #1
-    b.ne 1b
+    sub x14, x14, #1     // preserve the guest's NZCV flags
+    cbnz x14, 1b
 3:  brk #0              // no matching thread slot within TAB_PROBES
 2:  ldr \rd, [\rd, #8]
 .endm
