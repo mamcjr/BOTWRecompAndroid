@@ -52,6 +52,7 @@ int main(void) {
     assert(s.long_frames == 3 && s.causes[6] == 1 && s.causes[7] == 2);
     assert(s.totals[BP_BUILDS] == 2 && s.totals[BP_FILE_BYTES] == 0);
     assert(s.display.samples == 1 && fabs(s.display.p50 - 50) < 1e-9);
+    assert(fabs(s.display_avg_ms - 50.0) < 1e-9);
     assert(s.headroom.samples == 2 && s.missing_display == 0 && isnan(trace[3].display));
     char path[256]; snprintf(path, sizeof path, "%s/frames.csv", dir);
     FILE *csv = fopen(path, "r"); assert(csv);

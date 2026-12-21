@@ -176,6 +176,7 @@ void bench_trace_finish(const char *dir, const char *scene, int repeat, BenchSta
         v[n++] = trace[i].display, sum += trace[i].display;
     stats->display = pct(v, n);
     stats->display_fps = sum > 0 ? n * 1000 / sum : NAN;
+    stats->display_avg_ms = n ? sum / n : NAN;
     stats->display_low1 = low_fps(v, n, .01); stats->display_low01 = low_fps(v, n, .001);
     for (int i = 0; i < n; i++) { stats->display_over_budget += v[i] > budget_ms; stats->display_over50 += v[i] > 50; }
     free(v);
@@ -229,6 +230,7 @@ void bench_trace_json(FILE *f, const BenchStats *s) {
     json_pct(f, "period_ms", s->display);
     fprintf(f, "\"frames\":%d,\"missing_feedback\":%d,\"fps\":", s->display_frames, s->missing_display);
     number(f, s->display_fps);
+    fputs(",\"average_frame_ms\":", f); number(f, s->display_avg_ms);
     fputs(",\"low_1pct_fps\":", f); number(f, s->display_low1);
     fputs(",\"low_01pct_fps\":", f); number(f, s->display_low01);
     fprintf(f, ",\"over_budget\":%d,\"over_50ms\":%d},\"long_frame_causes\":{", s->display_over_budget, s->display_over50);

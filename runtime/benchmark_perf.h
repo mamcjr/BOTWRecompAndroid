@@ -33,7 +33,7 @@ typedef struct { double p50, p95, p99; int samples; } BenchPct;
 typedef struct {
     uint64_t totals[BP_COUNT];
     int long_frames, causes[BENCH_REASONS], display_frames, missing_display;
-    double budget_ms, display_fps, display_low1, display_low01;
+    double budget_ms, display_fps, display_avg_ms, display_low1, display_low01;
     int display_over_budget, display_over50;
     BenchPct headroom, display;
 } BenchStats;
