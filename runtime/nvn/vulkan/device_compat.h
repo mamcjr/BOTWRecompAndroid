@@ -39,18 +39,19 @@ static inline VkImageUsageFlags vk_backend_swapchain_usage(VkImageUsageFlags sup
 
 static inline VkBool32 vk_backend_queue_supported(const VkQueueFamilyProperties *queue, VkResult result, VkBool32 present) {
     const VkQueueFlags required = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
-    return result == VK_SUCCESS && present && queue->queueCount && (queue->queueFlags & required) == required;
+    return queue && result == VK_SUCCESS && present && queue->queueCount && (queue->queueFlags & required) == required;
 }
 
 // Samplers use VK_FORMAT_UNDEFINED, so both bits are needed for the existing custom-border path.
 static inline VkBool32 vk_backend_border_supported(const VkPhysicalDeviceCustomBorderColorFeaturesEXT *features) {
-    return features->customBorderColors && features->customBorderColorWithoutFormat;
+    return features && features->customBorderColors && features->customBorderColorWithoutFormat;
 }
 
 static inline const char *vk_missing_backend_feature(const VkPhysicalDeviceVulkan11Features *v11,
                                                      const VkPhysicalDeviceVulkan12Features *v12,
                                                      const VkPhysicalDeviceVulkan13Features *v13) {
     (void)v11;  // (16-bit storage is optional: no shader declares it, and the Adreno 610 under Turnip lacks it)
+    if (!v12 || !v13) return "feature query unavailable";
     if (!v12->timelineSemaphore) return "timelineSemaphore";
     if (!v12->samplerMirrorClampToEdge) return "samplerMirrorClampToEdge";
     // (scalarBlockLayout: optional - no shader of ours needs it, device.c OPT_SBL; dynamicRendering: optional -
