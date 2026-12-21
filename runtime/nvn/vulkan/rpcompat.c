@@ -230,6 +230,12 @@ static void destroy_late(VkFramebuffer fb) {  // (lock held) once the work submi
     if (n == cap_late) {
         if (cap_late > INT_MAX / 2) return;
         int ncap = cap_late ? cap_late * 2 : 256;
+        if ((size_t)ncap > SIZE_MAX / sizeof *late) {
+            static _Atomic bool overflow_log;
+            if (!atomic_exchange_explicit(&overflow_log, true, memory_order_relaxed))
+                LOG("[vk] framebuffers (no dynamic rendering): deferred destroy queue size overflow\\n");
+            return;
+        }
         void *nl = realloc(late, (size_t)ncap * sizeof *late);
         if (!nl) {
             static _Atomic bool oom_log;
