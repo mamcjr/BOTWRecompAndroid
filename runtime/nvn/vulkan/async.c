@@ -112,8 +112,10 @@ static void *render_main(void *arg) {
 #endif
     // Keep the established ADPF signal by default. CPU-only timing is an explicit experiment:
     // excluding descheduling/waits can understate the work seen by Android's frequency governor.
-    const char *timing = getenv("LARECOMP_ADPF_CPU_TIME");
-    bool cpu_timing = timing && atoi(timing) != 0;
+    int cpu_timing_setting = 0;
+    if (!env_int_bounded("LARECOMP_ADPF_CPU_TIME", 0, 0, 1, &cpu_timing_setting))
+        LOG("[vk] invalid LARECOMP_ADPF_CPU_TIME; keeping elapsed-time ADPF accounting\\n");
+    bool cpu_timing = cpu_timing_setting != 0;
     pthread_mutex_lock(&q_lock);
     for (;;) {
         if (q_head == q_tail) vk_wd_set(WD_R_WAIT_GAME, 0);  // (freeze watchdog: where this thread is)
