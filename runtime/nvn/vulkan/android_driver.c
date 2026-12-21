@@ -17,7 +17,15 @@
 static bool driver_has_gpu(PFN_vkGetInstanceProcAddr gipa) {
     PFN_vkCreateInstance create = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
     if (!create) return false;
-    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
+    // Match the instance version to what this driver actually exposes. Requesting 1.3 here
+    // would reject otherwise usable Vulkan 1.1/1.2 drivers before device.c can check extensions.
+    uint32_t loader_api = VK_API_VERSION_1_0;
+    PFN_vkEnumerateInstanceVersion enumerate_version =
+        (PFN_vkEnumerateInstanceVersion)gipa(NULL, "vkEnumerateInstanceVersion");
+    if (!enumerate_version || enumerate_version(&loader_api) != VK_SUCCESS || loader_api < VK_API_VERSION_1_1)
+        return false;
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+                             .apiVersion = loader_api < VK_API_VERSION_1_3 ? loader_api : VK_API_VERSION_1_3};
     VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
     VkInstance inst;
     if (create(&ci, NULL, &inst) != VK_SUCCESS) return false;
