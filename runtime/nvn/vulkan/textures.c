@@ -2063,13 +2063,24 @@ static void views_forget(TexBackend *b) {
 
 VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uint32_t lv0, uint32_t nlv, uint32_t ly0,
                           uint32_t nly, VkComponentMapping sw, VkImageAspectFlags aspect) {
+    // Repeated bindings commonly request the same image view on the render thread.
+    // Validate the cached slot's full key before bypassing the bounded shared-table probe.
+    static __thread uint32_t last_view_slot = VIEW_TAB;
     uint64_t k1 = (uint64_t)type | (uint64_t)fmt << 8 | (uint64_t)lv0 << 40 | (uint64_t)nlv << 48 | (uint64_t)aspect << 56;
     uint64_t k2 = (uint64_t)ly0 | (uint64_t)nly << 16 | (uint64_t)sw.r << 32 | (uint64_t)sw.g << 40 | (uint64_t)sw.b << 48 | (uint64_t)sw.a << 56;
     uint64_t h = ((uint64_t)(uintptr_t)b * 0x9E3779B97F4A7C15ull) ^ (k1 * 0xC2B2AE3D27D4EB4Full) ^ (k2 * 0x165667B19E3779F9ull);
+    if (last_view_slot < VIEW_TAB) {
+        ViewEnt *last = &view_tab[last_view_slot];
+        if (last->b == b && last->k1 == k1 && last->k2 == k2 && last->view)
+            return last->view;
+    }
     uint32_t slot = (uint32_t)(h ^ (h >> 32)) & (VIEW_TAB - 1);
     for (int probe = 0; probe < 16; probe++, slot = (slot + 1) & (VIEW_TAB - 1)) {
         ViewEnt *e = &view_tab[slot];
-        if (e->b == b && e->k1 == k1 && e->k2 == k2) return e->view;
+        if (e->b == b && e->k1 == k1 && e->k2 == k2) {
+            last_view_slot = slot;
+            return e->view;
+        }
         if (!e->b) break;
     }
     extern uint64_t prof_views_created;
@@ -2086,6 +2097,7 @@ VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uin
     ViewEnt *e = &view_tab[slot];
     if (e->b) { defer((Dead){.view = e->view}); vk_view_gen++; }  // evict (16 probes taken)
     *e = (ViewEnt){b, k1, k2, v};
+    last_view_slot = slot;
     if (b->view_count < 4) b->view_slots[b->view_count++] = (uint16_t)slot;
     else b->view_count = 5;
     return v;
