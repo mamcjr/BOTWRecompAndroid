@@ -7,7 +7,7 @@ names = ["vk_driver_is_qualcomm", "vk_driver_is_turnip", "vk_driver_arm_major",
          "vk_driver_is_panvk", "vk_driver_is_radv"]
 sections = {}
 for index, name in enumerate(names):
-    start = source.index(("int " if name == "vk_driver_arm_major" else "bool ") + name + "(void)")
+    start = source.index(("int " if name == "vk_driver_arm_major" else "bool ") + name + "(void) {")
     candidates = [source.find("\nbool vk_driver_", start + 1), source.find("\nint vk_driver_", start + 1)]
     ends = [value for value in candidates if value >= 0]
     end = min(ends) if ends else len(source)
