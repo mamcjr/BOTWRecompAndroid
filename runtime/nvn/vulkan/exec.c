@@ -8046,20 +8046,40 @@ static void gres_premerge(unsigned stage_mask) {
     }
 }
 
+static pthread_once_t gcopy_margin_once = PTHREAD_ONCE_INIT;
+static uint64_t gcopy_margin = 4096;
+static void gcopy_margin_init(void) {
+    const char *e = getenv("LARECOMP_GMARGIN");
+    if (!e || !*e) return;
+    errno = 0;
+    char *end = NULL;
+    long value = strtol(e, &end, 10);
+    while (end && *end && isspace((unsigned char)*end)) end++;
+    // This is a diagnostic range expansion, not an arbitrary heap-size override.
+    if (errno != ERANGE && end != e && end && !*end && value >= 0 && value <= (1 << 20))
+        gcopy_margin = (uint64_t)value;
+    else
+        LOG("[vk] invalid LARECOMP_GMARGIN (expected 0..1048576); using 4096 bytes\n");
+}
+
 static int gcopy_ranges(unsigned stage_mask, bool store, GcRange *r) {
     int n = 0;
     // a margin before each bound range (LARECOMP_GMARGIN bytes, 4 KB): the lighting's shaders read a header 0x100-0x200
     // bytes before the light list's bound address (the light count: ~950k reads a frame outside the tables - zero
     // lights, a dark scene - LARECOMP_GMISS); on Turnip the heap itself is there
-    static long margin = -1;
-    if (margin < 0) { const char *e = getenv("LARECOMP_GMARGIN"); margin = e ? atol(e) : 4096; }
+    pthread_once(&gcopy_margin_once, gcopy_margin_init);
     for (int s = 0; s < 6; s++) {
         if (!(stage_mask & (1u << s))) continue;
         for (int i = 0; i < 16; i++) {  // heap offsets, 256-aligned
             uint64_t a = st.sbuf[s][i].addr, sz = st.sbuf[s][i].size;
-            if (!a || !sz || a < HEAP_BASE || a - HEAP_BASE + sz > HEAP_MAX) continue;
-            uint64_t lo = (a - HEAP_BASE) & ~255ull, hi = (a - HEAP_BASE + sz + 255) & ~255ull;
-            lo = lo > (uint64_t)margin ? (lo - (uint64_t)margin) & ~255ull : 0;
+            if (!a || !sz || a < HEAP_BASE) continue;
+            uint64_t off = a - HEAP_BASE;
+            if (off >= HEAP_MAX || sz > HEAP_MAX - off) continue;
+            uint64_t end = off + sz;
+            if (end > UINT64_MAX - 255) continue;
+            uint64_t lo = off & ~255ull, hi = (end + 255) & ~255ull;
+            if (hi > HEAP_MAX) hi = HEAP_MAX;
+            lo = lo > gcopy_margin ? (lo - gcopy_margin) & ~255ull : 0;
             int k = n++;
             while (k > 0 && r[k - 1].lo > lo) { r[k] = r[k - 1]; k--; }
             r[k] = (GcRange){lo, hi, store};
