@@ -32,6 +32,16 @@ checks = {
         "if (rc != 0)" in source and "cannot start core-0 slice worker" in source,
     "failed optional worker startup disables slicing":
         "c0_slice_ns = 0;" in source,
+    "guest thread started state is atomically published":
+        "__atomic_store_n(&t->started, true, __ATOMIC_RELEASE)" in source,
+    "guest thread started state is read with acquire ordering":
+        "__atomic_load_n(&t->started, __ATOMIC_ACQUIRE)" in source,
+    "reboot thread scan uses the synchronized started accessor":
+        "if (thread_started(t) && !t->finished) { live++; wake(t); }" in source,
+    "kernel option cache publishes with compare exchange":
+        "__atomic_compare_exchange_n(cache, &expected, selected" in source,
+    "host yield accepts only supported modes 0 through 2":
+        "parsed >= 0 && parsed <= 2" in source,
 }
 
 for name, ok in checks.items():
