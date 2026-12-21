@@ -104,8 +104,9 @@ static void native_bind(Cpu *c) {
     // Invalidate the old key before changing its Cpu pointer. If this thread
     // already occupied the slot with a different Cpu, publishing cpu first
     // would let a lock-free gate observe the old matching tp with the new Cpu.
-    // A zero key makes both C and the assembly lookup treat the slot as empty.
-    __atomic_store_n(&e->tp, 0, __ATOMIC_RELEASE);
+    // Use the tombstone key (1), not zero: zero terminates the assembly
+    // probe chain and could hide later colliding threads during this update.
+    __atomic_store_n(&e->tp, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&e->cpu, c, __ATOMIC_RELAXED);
     __atomic_store_n(&e->tp, tp, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&tab_lock);
