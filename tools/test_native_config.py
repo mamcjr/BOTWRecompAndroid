@@ -26,6 +26,14 @@ checks = {
         "using the device counter frequency\\n" in source,
     "native setting log uses a real newline":
         'using the saved setting\\n");' not in source,
+    "native thread-table keys are loaded atomically with acquire ordering":
+        "__atomic_load_n(&e[k].tp, __ATOMIC_ACQUIRE)" in source,
+    "native thread-table lookup stops only at a genuinely empty slot":
+        "if (!key) break;" in source,
+    "thread-table CPU pointer is read after the acquire key match":
+        "if (key == tp) return &e[k];" in source,
+    "reusable thread slots are checked with an atomic acquire load":
+        "__atomic_load_n(&s[k].tp, __ATOMIC_ACQUIRE) <= 1" in source,
 }
 
 failed = [name for name, passed in checks.items() if not passed]
