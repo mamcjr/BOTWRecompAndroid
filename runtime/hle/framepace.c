@@ -193,6 +193,9 @@ static int thermal_cap_on(void) {
     return env >= 0 ? env : g_settings.thermal_cap;
 }
 void framepace_thermal_sample(int thermal, float headroom) {
+    // Android may report an unavailable/invalid thermal headroom on some vendors. Treat
+    // non-finite forecasts as unavailable, not as an immediate overheat or a valid cool sample.
+    if (!isfinite(headroom)) headroom = -1.0f;
     static uint64_t last_ns;
     static int cool;  // readings in a row below both lines
     static int still;  // hot readings in a row once capped (120 fps: 60 -> 30)
