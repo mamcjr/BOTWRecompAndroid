@@ -263,7 +263,8 @@ static void done_note(uint64_t v) {
 // by what the waiter saw.
 #define SEQ_FENCES 64
 static int seq_thread = -1;
-static bool seq_thread_broken, seq_fences_on;
+static _Atomic bool seq_thread_broken;
+static bool seq_fences_on;
 static VkFence seq_fence[SEQ_FENCES];
 static pthread_mutex_t sw_m = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t sw_cv = PTHREAD_COND_INITIALIZER;
