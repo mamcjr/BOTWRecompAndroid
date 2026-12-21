@@ -989,6 +989,9 @@ static Range g_range[160];
 static int g_nrange;
 static bool range_ok(void *u, uint64_t a, uint64_t n, bool write) {
     (void)u;
+    // Reject wrapping spans before computing the exclusive end; otherwise a hostile
+    // pointer near UINT64_MAX could wrap into a low address and pass a range test.
+    if (n > UINT64_MAX - a) return false;
     uint64_t e = a + n;
     for (int i = 0; i < g_nrange; i++)
         if (a >= g_range[i].lo && e <= g_range[i].hi && (!write || g_range[i].wr)) return true;
