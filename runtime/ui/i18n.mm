@@ -366,7 +366,10 @@ static bool arabic_font(const char **path) {
             fclose(f);
             stbtt_fontinfo info;
             int off = read ? stbtt_GetFontOffsetForIndex(data.data(), 0) : -1;
-            if (off >= 0 && stbtt_InitFont(&info, data.data(), off) && stbtt_FindGlyphIndex(&info, 0x0627) != 0) {
+            // The renderer receives ArabicShaping presentation forms, not only base Arabic letters.
+            // Verify both before selecting a font; otherwise shaped text silently becomes tofu.
+            if (off >= 0 && stbtt_InitFont(&info, data.data(), off) &&
+                stbtt_FindGlyphIndex(&info, 0x0627) != 0 && stbtt_FindGlyphIndex(&info, 0xFE8D) != 0) {
                 chosen = 1;
                 chosen_path = candidate;
                 break;
