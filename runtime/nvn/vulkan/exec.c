@@ -6858,7 +6858,7 @@ bool vk_heap_place(uint64_t size) {
     }
     uint64_t align = g_vk.placed_align > 65536 ? g_vk.placed_align : 65536;
     if (size > UINT64_MAX - (align - 1)) {
-        LOG("[vk] heap placement: requested size overflows alignment (%llu / %llu)\\n",
+        LOG("[vk] heap placement: requested size overflows alignment (%llu / %llu)\n",
             (unsigned long long)size, (unsigned long long)align);
         return NOT_PLACED();
     }
