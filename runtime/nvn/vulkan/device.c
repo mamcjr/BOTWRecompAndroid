@@ -1420,6 +1420,42 @@ static bool swapchain_readback = true;  // (Android: false where the surface can
 static bool g_sc_fifo120;  // (the swapchain was made FIFO for Frame rate 120: made again when that changes)
 static bool want_fifo120(void) { return !getenv("LARECOMP_VK_PRESENT") && g_settings.present_fifo < 0 && fps_mode_now() == 5; }
 #endif
+static bool surface_present_modes(VkPresentModeKHR *modes, uint32_t *count) {
+    if (!modes || !count) return false;
+    *count = 0;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        uint32_t capacity = 0;
+        VkResult result = vkGetPhysicalDeviceSurfacePresentModesKHR(g_vk.phys, g_vk.surface, &capacity, NULL);
+        if (result != VK_SUCCESS || !capacity || capacity > 16) return false;
+        uint32_t written = capacity;
+        result = vkGetPhysicalDeviceSurfacePresentModesKHR(g_vk.phys, g_vk.surface, &written, modes);
+        if (result == VK_SUCCESS && written && written <= capacity) {
+            *count = written;
+            return true;
+        }
+        if (result != VK_INCOMPLETE) return false;
+    }
+    return false;
+}
+
+static bool surface_formats(VkSurfaceFormatKHR *formats, uint32_t *count) {
+    if (!formats || !count) return false;
+    *count = 0;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        uint32_t capacity = 0;
+        VkResult result = vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &capacity, NULL);
+        if (result != VK_SUCCESS || !capacity || capacity > 64) return false;
+        uint32_t written = capacity;
+        result = vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &written, formats);
+        if (result == VK_SUCCESS && written && written <= capacity) {
+            *count = written;
+            return true;
+        }
+        if (result != VK_INCOMPLETE) return false;
+    }
+    return false;
+}
+
 static VkPresentModeKHR present_mode(void) {
     // MAILBOX by default: the game paces itself (vi.c's emulated 60 Hz vsync), and with FIFO every submission
     // queued behind the one waiting for a window image, so the game's fence waits followed the presentation engine:
@@ -1524,42 +1560,6 @@ static void swapchain_surface_lost(VkSwapchainKHR old) {
 // Swapchain image enumeration can return VK_INCOMPLETE when the driver creates more
 // images than the first count query reported. Keep every write within the renderer's
 // fixed arrays and retry only after refreshing the count.
-static bool surface_present_modes(VkPresentModeKHR *modes, uint32_t *count) {
-    if (!modes || !count) return false;
-    *count = 0;
-    for (int attempt = 0; attempt < 3; attempt++) {
-        uint32_t capacity = 0;
-        VkResult result = vkGetPhysicalDeviceSurfacePresentModesKHR(g_vk.phys, g_vk.surface, &capacity, NULL);
-        if (result != VK_SUCCESS || !capacity || capacity > 16) return false;
-        uint32_t written = capacity;
-        result = vkGetPhysicalDeviceSurfacePresentModesKHR(g_vk.phys, g_vk.surface, &written, modes);
-        if (result == VK_SUCCESS && written && written <= capacity) {
-            *count = written;
-            return true;
-        }
-        if (result != VK_INCOMPLETE) return false;
-    }
-    return false;
-}
-
-static bool surface_formats(VkSurfaceFormatKHR *formats, uint32_t *count) {
-    if (!formats || !count) return false;
-    *count = 0;
-    for (int attempt = 0; attempt < 3; attempt++) {
-        uint32_t capacity = 0;
-        VkResult result = vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &capacity, NULL);
-        if (result != VK_SUCCESS || !capacity || capacity > 64) return false;
-        uint32_t written = capacity;
-        result = vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &written, formats);
-        if (result == VK_SUCCESS && written && written <= capacity) {
-            *count = written;
-            return true;
-        }
-        if (result != VK_INCOMPLETE) return false;
-    }
-    return false;
-}
-
 static bool swapchain_images(VkSwapchainKHR swapchain, VkImage *images, uint32_t *count) {
     if (!images || !count || swapchain == VK_NULL_HANDLE) return false;
     *count = 0;
