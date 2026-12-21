@@ -146,6 +146,13 @@ bool add_fonts(ImFontAtlas *atlas, float pd, bool again) {
         if (c->face[f] && !k_face[f].ranges) i18n_merge_fonts(atlas, px);  // (the menu language's other letters: ui/i18n.mm)
         else ok = false;
     }
+    if (i18n_is_rtl()) {
+        // ImGui's built-in text-bearing controls align Arabic labels from the right.
+        ImGuiStyle &style = ImGui::GetStyle();
+        style.ButtonTextAlign = ImVec2(1.0f, 0.5f);
+        style.SelectableTextAlign = ImVec2(1.0f, 0.5f);
+        style.WindowTitleAlign = ImVec2(1.0f, 0.5f);
+    }
     return ok;
 }
 
