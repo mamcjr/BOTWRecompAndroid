@@ -1646,7 +1646,7 @@ static void create_swapchain(void) {
         char *end = NULL;
         errno = 0;
         unsigned long requested = strtoul(sc_env, &end, 10);
-        if (errno != ERANGE && end != sc_env && end && *end == '\\0' &&
+        if (errno != ERANGE && end != sc_env && end && *end == '\0' &&
             requested >= caps.minImageCount && requested <= VK_MAX_SWAP_IMAGES &&
             (!caps.maxImageCount || requested <= caps.maxImageCount)) {
             count = (uint32_t)requested;
