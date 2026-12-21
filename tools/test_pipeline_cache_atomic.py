@@ -54,8 +54,16 @@ checks = {
     "cache mutex macros are portable off Android":
         "#define PCACHE_HOST_LOCK() ((void)0)" in source and
         "#define PCACHE_HOST_UNLOCK() ((void)0)" in source,
-    "snapshot releases cache mutex before disk I/O":
-        fn.index("PCACHE_HOST_UNLOCK();\n\n    if (!got_data") < fn.index('fopen(tmp, "wb")'),
+    "cache memory allocation is outside the host lock":
+        fn.index("void *next = realloc(data, capacity);") <
+        fn.index("PCACHE_HOST_LOCK();\\n        sz = capacity;"),
+    "driver data query is protected by host lock":
+        fn.index("PCACHE_HOST_LOCK();\\n        sz = capacity;") <
+        fn.index("vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data)") <
+        fn.index("PCACHE_HOST_UNLOCK();\\n\\n        if (result"),
+    "cache lock is released before file I/O":
+        fn.rfind("PCACHE_HOST_UNLOCK();", 0, fn.index("if (!got_data || !sz || sz > capacity)")) <
+        fn.index('fopen(tmp, "wb")'),
     "size query is protected by cache mutex":
         "pthread_mutex_lock(&g_pcache_save_lock)" in source[
             source.index("static bool vk_pipeline_cache_size_serialized(size_t *size)"):
