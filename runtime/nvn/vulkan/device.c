@@ -1289,7 +1289,7 @@ static bool vk_pipeline_cache_save_impl(void) {
     if (capacity > VK_BACKEND_PIPELINE_CACHE_MAX) {
         static bool told;
         if (!told) { told = true; LOG("[vk-cache] save skipped: %zu bytes exceeds the cache file limit\n", capacity); }
-        return;
+        return false;
     }
 
     void *data = NULL;
