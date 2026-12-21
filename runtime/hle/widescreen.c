@@ -447,7 +447,12 @@ float widescreen_hud_top(float x, float y) {
     if (g_game_version < 182) return 0;
     uint64_t now = renderer_present_count();
     uint64_t mf = atomic_load_explicit(&minimap_frame, memory_order_acquire);
-    int why = !in_world() ? 1 : framepace_in_menu() ? 2 : !frame_recent(now, mf, 3) ? 3 : 0;
+    // A Divine Beast has no disc: the game draws the Beast's hologram there instead, under the buttons and the thumb. Up too,
+    // but not while a talk's box is up (its answers sit there, #200). (1.9.0: coop.c rt_in_beast)
+    extern bool rt_in_beast(void);
+    uint64_t tf = atomic_load_explicit(&talk_frame, memory_order_acquire);
+    bool holo = rt_in_beast() && !frame_recent(now, tf, 30);
+    int why = !in_world() ? 1 : framepace_in_menu() ? 2 : !frame_recent(now, mf, 3) && !holo ? 3 : 0;
     if (ENV("LARECOMP_LOG_HUDTOP")) {  // (a test: each change of the group's place, and why)
         static int last = -1;
         if (why != last) {
@@ -520,10 +525,16 @@ static float hud_shift_wide(float x, float y, float row, float wide) {
 float widescreen_hud_shift(float x, float y) { return hud_shift_wide(x, y, -316.5f, load_wide()); }       // (a pane's centre, a scissor's)
 float widescreen_hud_shift_text(float x, float y) { return hud_shift_wide(x, y, -290.0f, load_wide()); }  // (a text's origin)
 
+// The minimap's disc is on screen, wherever it is
+bool widescreen_minimap_up(void) {
+    extern uint64_t renderer_present_count(void);
+    return frame_recent(renderer_present_count(), atomic_load_explicit(&minimap_frame, memory_order_acquire), 3);
+}
+
 // Where the minimap is on a w x h screen, moved up as above (its centre at layout 515, -245; about 100 units across):
 // a touch there opens the map (ui/touch_controls.mm). false: not up there now.
 bool widescreen_minimap_at(float w, float h, float *x, float *y, float *r) {
-    if (widescreen_hud_top(515.0f, -245.0f) == 0) return false;
+    if (widescreen_hud_top(515.0f, -245.0f) == 0 || !widescreen_minimap_up()) return false;
     float wide = load_wide();
     bool centred = ui_centred_wide(wide);
     float k = h / 720.0f, lx = 515.0f + (centred ? hud_shift_wide(515.0f, -245.0f, -316.5f, wide) : 0),

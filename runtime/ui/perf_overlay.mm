@@ -16,7 +16,8 @@
 // over the last 10 s (ui/low1.h), timed here from one game frame's overlay to the next. Each generated frame draws the
 // overlay too (vulkan/device.c vk_present_generated): those draws are skipped, so they don't hide a stutter.
 // LARECOMP_LOW1_LOG=1: its value in the log each second.
-// The driver's badge (orange, TURNIP's since the start): only when a driver the user chose runs, not the system's -
+// The power draw (OVERLAY_POWER, off by default): the battery's watts, off the charger only - on it the current is the
+// charger's. The driver's badge (orange, TURNIP's since the start): only when a driver the user chose runs, not the system's -
 // TURNIP, PANVK, RADV, ADRENO, MALI... (vulkan/device.c vk_driver_badge).
 #ifdef __ANDROID__
 #include <SDL3/SDL.h>
@@ -253,6 +254,7 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
 
     // what is shown (an item switched off reads "--")
     bool gen = fg == 1 || fg == 2;
+    float watts = items & OVERLAY_POWER && ds.plugged == 0 && ds.watts > 0.05f && ds.watts < 100 ? ds.watts : NAN;
     float fps = NAN, presented = NAN, ms = NAN, gms = NAN, soc = NAN, bat = NAN;
     int level = -1, thermal = -1;
     long rss = -1, total = 0, avail = 0;
@@ -308,12 +310,13 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
     // compact: Swap2's items, each as wide as its widest reading (so the panel keeps its size) and a gap apart; the
     // ones switched off left out; the 1% low after the frame time
     static const float CGAP = 14;
-    char cs[6][48];
-    float cw[6], csz[6] = {15, 13, 13, 13, 13, 13};
-    const uint32_t ccol[6] = {fcol, 0xFFFFFFFF, 0xFFFFCE78, 0xFFE3EAF5, 0xFFFFD477, 0xFFFFD477};
-    const int cbit[6] = {OVERLAY_FPS, OVERLAY_FPS, OVERLAY_LOW1, OVERLAY_MEMORY, OVERLAY_BATTERY, OVERLAY_BATTERY};
-    const char *widest[6] = {gen ? "88.8 > 88.8 FPS" : "88.8 FPS", "888.8 ms", "1% LOW 88.8", "RAM 8888 MB", "SoC 88.8\xc2\xb0",
-                             "BAT 88.8\xc2\xb0"};
+    enum { NC = 7 };
+    char cs[NC][48];
+    float cw[NC], csz[NC] = {15, 13, 13, 13, 13, 13, 13};
+    const uint32_t ccol[NC] = {fcol, 0xFFFFFFFF, 0xFFFFCE78, 0xFFE3EAF5, 0xFFFFD477, 0xFFFFD477, 0xFF9BE58A};
+    const int cbit[NC] = {OVERLAY_FPS, OVERLAY_FPS, OVERLAY_LOW1, OVERLAY_MEMORY, OVERLAY_BATTERY, OVERLAY_BATTERY, OVERLAY_POWER};
+    const char *widest[NC] = {gen ? "88.8 > 88.8 FPS" : "88.8 FPS", "888.8 ms", "1% LOW 88.8", "RAM 8888 MB", "SoC 88.8\xc2\xb0",
+                             "BAT 88.8\xc2\xb0", "88.8 W"};
     char low1s[24];
     snprintf(low1s, sizeof low1s, "1%% LOW %s", number(a, low1v));
     snprintf(cs[0], sizeof cs[0], "%s", f);
@@ -322,9 +325,10 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
     snprintf(cs[3], sizeof cs[3], "RAM %s", ram);
     snprintf(cs[4], sizeof cs[4], "SoC %s\xc2\xb0", number(a, soc));
     snprintf(cs[5], sizeof cs[5], "BAT %s\xc2\xb0", number(a, bat));
+    snprintf(cs[6], sizeof cs[6], "%s W", number(a, watts));
     float cx = 12;
     int shown_items = 0;
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < NC; i++) {
         cw[i] = 0;
         if (!(items & cbit[i])) continue;
         cw[i] = fmaxf(text_w(cs[i], csz[i]), text_w(widest[i], csz[i]));
@@ -361,7 +365,7 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
         text(f, 10, 21, FSZ, fcol);
     } else if (!detail) {
         float x = 12;
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < NC; i++) {
             if (!(items & cbit[i])) continue;
             text(cs[i], x, 23, csz[i], ccol[i]);
             x += cw[i] + CGAP;
@@ -398,6 +402,7 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
         else snprintf(lv, sizeof lv, "%d%%", level);
         snprintf(s, sizeof s, "SoC %s\xc2\xb0  BAT %s\xc2\xb0  %s", number(a, soc), number(b, bat), lv);
         text(s, 12, 246, 11, 0xFFFFD477);
+        if (items & OVERLAY_POWER) text(cs[6], 258 - text_w(cs[6], 11), 246, 11, ccol[6]);
         char fr[32], th[8];
         if (total <= 0) strcpy(fr, "--");
         else snprintf(fr, sizeof fr, "%.1f / %.1f GB", avail / 1024.0f, total / 1024.0f);
