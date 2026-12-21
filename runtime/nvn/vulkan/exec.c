@@ -1173,7 +1173,7 @@ static char dl_ring[64][128];
 static unsigned dl_n;
 static _Atomic int dl_on = -1;
 static void dl_note(const char *fmt, ...) {
-    if (!env_bool_cached(&dl_on, "LARECOMP_VK_DEVLOST_TRACE", 0)) return;
+    if (!env_int_cached(&dl_on, "LARECOMP_VK_DEVLOST_TRACE", 0)) return;
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(dl_ring[dl_n++ & 63], sizeof dl_ring[0], fmt, ap);
@@ -10692,14 +10692,14 @@ static void draw_(CmdRec *r, bool indexed) {
                 memcpy(sp.ptr, (const void *)(uintptr_t)v.addr, v.size);
                 memset((uint8_t *)sp.ptr + v.size, 0, reach - v.size);
                 VkDeviceSize zoff = sp.off;
-                if (!(ss_on && (ss.vb_known >> slot & 1) && ss.vb[slot] == sp.buf && ss.vo[slot] == zoff)) {
+                if (!(ss_enabled() && (ss.vb_known >> slot & 1) && ss.vb[slot] == sp.buf && ss.vo[slot] == zoff)) {
                     ss.vb[slot] = sp.buf; ss.vo[slot] = zoff; ss.vb_known |= 1u << slot;
                     vkCmdBindVertexBuffers(cb, slot, 1, &sp.buf, &zoff);
                 }
                 continue;
             }
             if (v.addr && v.size && guest_direct(v.addr, v.size, &dbuf, &doff)) {
-                if (ss_on && (ss.vb_known >> slot & 1) && ss.vb[slot] == dbuf && ss.vo[slot] == doff) continue;
+                if (ss_enabled() && (ss.vb_known >> slot & 1) && ss.vb[slot] == dbuf && ss.vo[slot] == doff) continue;
                 ss.vb[slot] = dbuf; ss.vo[slot] = doff; ss.vb_known |= 1u << slot;
                 vkCmdBindVertexBuffers(cb, slot, 1, &dbuf, &doff);
                 continue;
@@ -10726,7 +10726,7 @@ static void draw_(CmdRec *r, bool indexed) {
             else sp = guest_copy(v.addr, need ? need : 16);
         }
         VkDeviceSize off = sp.off;
-        if (ss_on && (ss.vb_known >> slot & 1) && ss.vb[slot] == sp.buf && ss.vo[slot] == off) continue;
+        if (ss_enabled() && (ss.vb_known >> slot & 1) && ss.vb[slot] == sp.buf && ss.vo[slot] == off) continue;
         ss.vb[slot] = sp.buf; ss.vo[slot] = off; ss.vb_known |= 1u << slot;
         vkCmdBindVertexBuffers(cb, slot, 1, &sp.buf, &off);
     }
