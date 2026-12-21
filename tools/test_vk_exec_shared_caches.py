@@ -10,7 +10,7 @@ def section(start, end):
 helpers = section("static int env_present_cached", "// Parse numeric environment overrides")
 device_trace = section("static char dl_ring[64][128];", "#ifdef __ANDROID__")
 cq = section("static void cq_resolve(int i)", "void cq_resolve_done")
-submit = section("void renderer_fence_seq(void)", "VkDescriptorSet vk_alloc_set")
+submit = section("uint64_t renderer_fence_seq(void)", "VkDescriptorSet vk_alloc_set")
 state = section("static _Atomic int ss_on", "// ---- write-backs:")
 writeback = section("static bool wb_on(void)", "static bool wb_eligible")
 checks = {
