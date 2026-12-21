@@ -293,19 +293,31 @@ bool framepace_thermal_capped(void) {
     return g_thermal_hot && thermal_cap_on() && (m == 2 || m == 4 || m == 5);
 }
 
+static int env_fps(const char *name, int def);
+static int env_fps_cached(_Atomic int *cache, const char *name, int def) {
+    int value = atomic_load_explicit(cache, memory_order_acquire);
+    if (value == -2) {
+        int selected = env_fps(name, def);
+        int expected = -2;
+        atomic_compare_exchange_strong_explicit(cache, &expected, selected,
+                                                memory_order_acq_rel, memory_order_acquire);
+        value = atomic_load_explicit(cache, memory_order_acquire);
+    }
+    return value;
+}
 int framepace_target(void) {
-    static int forced = -2, movie = -2, menu = -2, event = -2;
-    if (forced == -2) forced = env_fps("LARECOMP_FPS", -1);
-    if (movie == -2) movie = env_fps("LARECOMP_MOVIE_FPS", 30);
-    if (menu == -2) menu = env_fps("LARECOMP_MENU_FPS", 30);
-    if (event == -2) event = env_fps("LARECOMP_EVENT_FPS", -1);  // (-1: the setting - Cutscenes at 60 fps, else 30)
+    static _Atomic int forced = -2, movie = -2, menu = -2, event = -2;
+    int forced_fps = env_fps_cached(&forced, "LARECOMP_FPS", -1);
+    int movie_fps = env_fps_cached(&movie, "LARECOMP_MOVIE_FPS", 30);
+    int menu_fps = env_fps_cached(&menu, "LARECOMP_MENU_FPS", 30);
+    int event_fps = env_fps_cached(&event, "LARECOMP_EVENT_FPS", -1);  // (-1: the setting - Cutscenes at 60 fps, else 30)
     // (Video > Frame rate: 20, 30, 40 / 45, 60, 120; Auto is 60 here - the clock follows whatever the frames really take.
     // 40 / 45: whichever the screen shows evenly, vulkan/device.c vk_between_fps - the game in its 60 fps way)
     // (120: framepace_120_ok)
-    int fps = forced >= 0 ? forced : fps_mode_fps();
-    if (movie > 0 && __atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) > 0 && (fps == 0 || fps > movie)) fps = movie;
-    if (menu > 0 && (fps == 0 || fps > menu) && in_menu()) fps = menu;
-    int ev = event >= 0 ? event : g_settings.event_fps_unlock ? 0 : 30;
+    int fps = forced_fps >= 0 ? forced_fps : fps_mode_fps();
+    if (movie_fps > 0 && __atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) > 0 && (fps == 0 || fps > movie_fps)) fps = movie_fps;
+    if (menu_fps > 0 && (fps == 0 || fps > menu_fps) && in_menu()) fps = menu_fps;
+    int ev = event_fps >= 0 ? event_fps : g_settings.event_fps_unlock ? 0 : 30;
     if (ev > 0 && (fps == 0 || fps > ev) && in_event()) fps = ev;
     return fps;
 }
