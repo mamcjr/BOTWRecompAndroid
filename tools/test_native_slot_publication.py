@@ -27,6 +27,9 @@ checks = {
     "thread key is published after Cpu pointer": body.index("__atomic_store_n(&e->cpu") < body.index("__atomic_store_n(&e->tp"),
     "slot lookup fast path remains before mutex": body.index("tab_find(tp)") < body.index("pthread_mutex_lock(&tab_lock)"),
     "publication-race rationale is documented": "slot publication" in body,
+    "native lock override uses strict integer parsing": "strtol(e, &end, 10)" in native and "value != 0 && value != 1" in native,
+    "invalid native lock override keeps acquire ordering enabled": 'enabled = 1;' in native and 'invalid LARECOMP_NATIVE_LOCKS' in native,
+    "native lock rewrite no longer uses atoi": "atoi(getenv(\"LARECOMP_NATIVE_LOCKS\"))" not in native,
     "no plain Cpu pointer access remains in binder": "e->cpu =" not in body and "e->cpu ==" not in body,
 }
 failed = [k for k, v in checks.items() if not v]
