@@ -35,8 +35,8 @@ checks = {
         fn.index('remove("cache/vk_pipelines.bin")'),
     "failed commit removes temp file": "remove(tmp);" in fn,
     "failed commit is reported": "could not commit cache snapshot" in fn,
-    "Android save calls are serialized": "pthread_mutex_lock(&g_pcache_save_lock)" in wrapper and
-        "pthread_mutex_unlock(&g_pcache_save_lock)" in wrapper,
+    "Android save file writes are serialized": "pthread_mutex_lock(&g_pcache_file_lock)" in wrapper and
+        "pthread_mutex_unlock(&g_pcache_file_lock)" in wrapper,
     "all Android graphics and compute pipeline-cache calls are serialized":
         len(re.findall(
             r"#ifdef __ANDROID__\\s+vk_pipeline_cache_host_lock\\(\\);\\s+#endif\\s+"
@@ -56,6 +56,11 @@ checks = {
         "pthread_mutex_lock(&g_pcache_save_lock)" in source[
             source.index("static bool vk_pipeline_cache_size_serialized(size_t *size)"):
             source.index("static bool vk_pipeline_cache_save_serialized(void)")],
+    "pipeline-cache lock is released before disk I/O":
+        fn.index("pthread_mutex_unlock(&g_pcache_save_lock);\\n\\n    if (!got_data") < fn.index('fopen(tmp, "wb")'),
+    "disk writer uses a distinct mutex":
+        "static pthread_mutex_t g_pcache_file_lock = PTHREAD_MUTEX_INITIALIZER;" in source and
+        "pthread_mutex_lock(&g_pcache_file_lock)" in wrapper,
     "autosaver only advances its saved watermark after a committed snapshot":
         "if (!vk_pipeline_cache_save_serialized()) return;\n    pcs_saved = sz;" in source,
 }
