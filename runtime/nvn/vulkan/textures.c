@@ -1574,8 +1574,8 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
     // back at once with every 8th; a bisection over the GPU-drawn textures had pointed at that array). There are few
     // linear textures, and page tracking makes most checks free. LARECOMP_LIN_STAGGER=1: every 8th frame, as before.
     static int lin_every = -1;
-    if (lin_every < 0) lin_every = !getenv("LARECOMP_LIN_STAGGER");
-    if (!for_rt_load && b->uploaded && !b->dynamic && !(lin_every && (t->flags & 0x50)) &&
+    bool check_linear_every_frame = !cached_env_flag(&lin_every, "LARECOMP_LIN_STAGGER", 0, true);
+    if (!for_rt_load && b->uploaded && !b->dynamic && !(check_linear_every_frame && (t->flags & 0x50)) &&
         ((frame + ((uintptr_t)b >> 6)) & 7) && !__atomic_load_n(&b->check_suspect, __ATOMIC_ACQUIRE))
         return false;
     const FormatInfo *fi = t->layout.fmt;
@@ -1589,8 +1589,8 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
     if (full_hash_budget_frame != frame) { full_hash_budget_frame = frame; full_hash_budget = 4 << 20; }
     const uint8_t *mem = (const uint8_t *)(uintptr_t)t->addr;
     static int always_full = -1;
-    if (always_full < 0) always_full = getenv("LARECOMP_TEX_FULLHASH") ? 1 : 0;
-    bool full = for_rt_load || b->dynamic || !b->uploaded || always_full;
+    bool full_hash_always = cached_env_flag(&always_full, "LARECOMP_TEX_FULLHASH", 0, true) != 0;
+    bool full = for_rt_load || b->dynamic || !b->uploaded || full_hash_always;
     // (safety net: a full hash now and then - one larger than the frame's budget too, as the frame's first: a texture
     // over 4 MB never fit it, and a change its samples missed stayed unseen - TOTKRecompAndroid's 26 MB terrain atlas, 20 s)
     bool periodic = frame - b->full_frame >= 120 && (full_hash_budget >= total || full_hash_budget == (4u << 20));
