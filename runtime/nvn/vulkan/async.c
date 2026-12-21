@@ -13,6 +13,7 @@
 // the game's thread (a texture destroyed, a movie frame, the heap, a reset) first waits for the queue to empty
 // (vk_async_drain): those are rare, and so they run as before, with the render thread idle.
 #ifdef __ANDROID__
+#include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -59,13 +60,32 @@ void vk_present_now(NvnTexture *t, uint64_t asked);  // device.c: the window's h
 void nvn_sync_set_seq(uint64_t guest, uint64_t seq);
 uint64_t renderer_fence_seq(void);
 
+// Parse bounded integer environment settings without atoi's overflow/partial-string ambiguity.
+static bool env_int_bounded(const char *name, int fallback, int min, int max, int *out) {
+    const char *s = getenv(name);
+    if (!s || !*s) { *out = fallback; return true; }
+    errno = 0;
+    char *end = NULL;
+    long value = strtol(s, &end, 10);
+    if (errno == ERANGE || end == s || *end || value < min || value > max) {
+        *out = fallback;
+        return false;
+    }
+    *out = (int)value;
+    return true;
+}
+
 bool vk_async_on(void) {
     if (on < 0) {
-        const char *e = getenv("LARECOMP_VK_ASYNC");  // (on by default: =0 turns it off)
-        on = !e || atoi(e) != 0;
-        const char *a = getenv("LARECOMP_VK_ASYNC_AHEAD");
-        if (a && atoi(a) > 0) ahead = atoi(a);
-        if (on) LOG("[vk] async: command lists translated on a render thread (%d frame%s ahead)\n", ahead, ahead > 1 ? "s" : "");
+        int enabled = 1;
+        if (!env_int_bounded("LARECOMP_VK_ASYNC", 1, 0, 1, &enabled))
+            LOG("[vk] invalid LARECOMP_VK_ASYNC; using the default (on)\\n");
+        on = enabled;
+        // More than three queued presents adds input-to-display latency without useful overlap
+        // for this single render consumer. Keep the default at one frame.
+        if (!env_int_bounded("LARECOMP_VK_ASYNC_AHEAD", 1, 1, 3, &ahead))
+            LOG("[vk] invalid LARECOMP_VK_ASYNC_AHEAD (expected 1..3); using 1\\n");
+        if (on) LOG("[vk] async: command lists translated on a render thread (%d frame%s ahead)\\n", ahead, ahead > 1 ? "s" : "");
     }
     return on;
 }
