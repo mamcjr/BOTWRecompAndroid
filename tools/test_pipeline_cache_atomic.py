@@ -24,6 +24,11 @@ checks = {
     "bounded cache-growth retries": "attempt < 3" in fn,
     "cache load is bounded on every platform": "length <= (long)VK_BACKEND_PIPELINE_CACHE_MAX" in loader and
         "vk_backend_cache_compatible(data, (size_t)length, &g_vk.props)" in loader,
+    "cache size cap is checked before allocation": loader.index("length <= (long)VK_BACKEND_PIPELINE_CACHE_MAX") <
+        loader.index("data = malloc((size_t)length)"),
+    "cache data is not accepted after a short read": "fread(data, 1, (size_t)length, fp) == (size_t)length" in loader and
+        "if (!sz)" in loader and "data = NULL;" in loader,
+    "cache file handle is closed after every load attempt": "fclose(fp);" in loader,
     "cache load validates file seek and length": "fseek(fp, 0, SEEK_END) == 0" in loader and
         "fseek(fp, 0, SEEK_SET) == 0" in loader and "length >= 32" in loader,
     "cache load handles allocation and short-read failures": "data && fread(data, 1, (size_t)length, fp) == (size_t)length" in loader and
