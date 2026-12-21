@@ -283,13 +283,17 @@ static bool compat_group(VkExtensionProperties *ep, uint32_t ne, uint32_t api, i
     return true;
 }
 
-static bool env_on(const char *name) {
-    const char *v = getenv(name);
+static bool env_value_on(const char *v) {
     if (!v || !*v) return false;
     errno = 0;
     char *end = NULL;
     long parsed = strtol(v, &end, 10);
-    return errno != ERANGE && end != v && end && *end == '\0' && parsed != 0;
+    while (end && *end && isspace((unsigned char)*end)) end++;
+    return errno != ERANGE && end != v && end && !*end && parsed != 0;
+}
+
+static bool env_on(const char *name) {
+    return env_value_on(getenv(name));
 }
 
 // LARECOMP_GPU selects an enumerated physical-device index. Reject partial, overflowing,
@@ -422,7 +426,7 @@ static bool fp_guest_kept(void) {
     int value = __atomic_load_n(&kept, __ATOMIC_ACQUIRE);
     if (value < 0) {
         const char *e = getenv("LARECOMP_VK_GUEST_FPCR");
-        int selected = e && atoi(e) != 0;
+        int selected = env_value_on(e);
         int expected = -1;
         __atomic_compare_exchange_n(&kept, &expected, selected, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
         value = __atomic_load_n(&kept, __ATOMIC_ACQUIRE);
@@ -862,7 +866,7 @@ static void create_device(void) {
         bool xclipse = strstr(g_vk.props.deviceName, "Xclipse") || g_vk.props.vendorID == 0x144D;  // (Samsung)
         bool by_setting = g_settings.gpu_heap == 0 && !vk_driver_is_turnip();
         if (mali && !e) setenv("LARECOMP_VK_NO_GRES", "1", 0);
-        if (e ? !atoi(e) : xclipse || mali || by_setting) {
+        if (e ? !env_value_on(e) : xclipse || mali || by_setting) {
             g_vk.host_import = false;
             LOG("[vk] guest heap import left off (%s)\n", e ? "LARECOMP_VK_HOST_IMPORT=0" :
                 xclipse ? "Xclipse: its first submission fails" :
@@ -909,7 +913,7 @@ static void create_device(void) {
         ext[n_ext++] = VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME;
     }
     const char *pv = getenv("LARECOMP_PACE_VSYNC");
-    display_timing = has_ext(ep, ne, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) && (!pv || atoi(pv));
+    display_timing = has_ext(ep, ne, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) && (!pv || env_value_on(pv));
     if (display_timing) ext[n_ext++] = VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME;
     // (frame generation, lsfg/: its shaders read unbound slots - null descriptors)
     bool robustness2 = has_ext(ep, ne, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME) && !env_on("LARECOMP_NO_ROBUSTNESS2");
@@ -1225,7 +1229,7 @@ static void create_device(void) {
     const char *vbc = getenv("LARECOMP_VB_COMPACT");
     uint32_t max_vb = g_vk.props.limits.maxVertexInputBindings;
     bool maleoon = g_vk.props.vendorID == 0x19e5, few_vb = max_vb <= ZERO_BINDING;
-    g_vk.vb_compact = !g_vk.dyn_vi && (vbc && *vbc ? atoi(vbc) != 0 : maleoon || few_vb);
+    g_vk.vb_compact = !g_vk.dyn_vi && (vbc && *vbc ? env_value_on(vbc) : maleoon || few_vb);
     LOG("[vk-cap] vertex bindings: %u, %s (%s)\n", max_vb, g_vk.vb_compact ? "without gaps" : "by stream",
         g_vk.dyn_vi ? "dynamic vertex input" : vbc && *vbc ? "LARECOMP_VB_COMPACT" : maleoon ? "Maleoon"
         : few_vb ? "binding 16 out of range" : "driver default");
@@ -1680,9 +1684,9 @@ static void create_swapchain(void) {
     VkSurfaceTransformFlagBitsKHR transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     VkExtent2D real_ext = ext;
     const char *pre_e = getenv("LARECOMP_PREROTATE");
-    bool pre_want = pre_e ? atoi(pre_e) != 0 : g_vk.props.vendorID == 0x13B5;
+    bool pre_want = pre_e ? env_value_on(pre_e) : g_vk.props.vendorID == 0x13B5;
     const char *pre_b = getenv("LARECOMP_SWAP_B_PREROTATE");
-    if (pre_b && swap_b_now()) pre_want = atoi(pre_b) != 0;
+    if (pre_b && swap_b_now()) pre_want = env_value_on(pre_b);
     if (swap_ab()) LOG("[vk] swapchain A/B: %s\n", swap_b_now() ? "B" : "A");
     prerot = pre_want && (caps.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
                           caps.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR);
@@ -3368,7 +3372,7 @@ static void pcache_autosave_poll(void) {
     static int thread_ok = -1;
     if (thread_ok < 0) {
         const char *e = getenv("LARECOMP_PCACHE_SAVE_THREAD");
-        thread_ok = !(e && *e && atoi(e) == 0);
+        thread_ok = !(e && *e && !env_value_on(e));
         pthread_t t;
         if (thread_ok && pthread_create(&t, NULL, pcache_saver, NULL) == 0) {
             pthread_detach(t);
