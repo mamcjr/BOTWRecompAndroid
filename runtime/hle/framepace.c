@@ -89,7 +89,7 @@ static bool game_paused(void) {
 // The menus: the game is paused (pause menu, map), or the title screen's menu is up (screen 1 in the UI screen
 // manager [0x7001c05d88]: +0x28 count, +0x30 screens by id).
 static uint64_t ui_screen_manager(void) {
-    if (!KNOWN_GLOBALS) return 0;
+    if (!KNOWN_GLOBALS || !guest_span(UI_SCREENS, sizeof(uint64_t))) return 0;
     uint64_t holder = *(uint64_t *)(uintptr_t)UI_SCREENS;
     if (!guest_span(holder, sizeof(uint64_t))) return 0;
     uint64_t mgr = *(uint64_t *)(uintptr_t)holder;
