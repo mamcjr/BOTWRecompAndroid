@@ -167,12 +167,12 @@ uint32_t *vk_glsl_to_spirv_ex(const char *src, int stage, const char *name, size
     static __thread shaderc_compile_options_t o;
     if (!comp) comp = shaderc_compiler_initialize();
     if (!comp) {
-        LOG("[shader] shaderc_compiler_initialize failed\\n");
+        LOG("[shader] shaderc_compiler_initialize failed\n");
         return NULL;
     }
     if (!o) o = shaderc_compile_options_initialize();
     if (!o) {
-        LOG("[shader] shaderc_compile_options_initialize failed\\n");
+        LOG("[shader] shaderc_compile_options_initialize failed\n");
         return NULL;
     }
 #ifdef __ANDROID__  // (SPIR-V 1.6 for 1.3; 1.5 / 1.3 for a device below it, device.c COMPAT_EXT)
