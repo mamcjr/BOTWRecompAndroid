@@ -1097,8 +1097,8 @@ static Sub *sub(void) {
                 prof_gpu += (uint64_t)((double)(t[1] - t[0]) * g_vk.props.limits.timestampPeriod);
             s->ts = false;
         }
-        for (int i = 0; i < s->npools; i++) vkResetDescriptorPool(g_vk.dev, s->pools[i], 0);
-        if (s->cpool) vkResetCommandPool(g_vk.dev, s->cpool, 0);
+        for (int i = 0; i < s->npools; i++) VK_CHECK(vkResetDescriptorPool(g_vk.dev, s->pools[i], 0));
+        if (s->cpool) VK_CHECK(vkResetCommandPool(g_vk.dev, s->cpool, 0));
         s->cur_pool = 0;
         s->seq = submit_seq + 1;
         s->main_begun = s->upload_begun = false;
