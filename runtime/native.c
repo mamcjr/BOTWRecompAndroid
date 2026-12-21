@@ -124,11 +124,39 @@ void native_hle_c(Cpu *c, uint32_t i) {
 
 // ---- the rewriter
 static uint32_t enc_b(uint64_t from, uint64_t to) {
-    int64_t d = (int64_t)(to - from);
-    if (d & 3 || d < -(1ll << 27) || d >= (1ll << 27)) FATAL("[native] branch %llx -> %llx out of range\n", from, to);
-    return 0x14000000u | ((uint32_t)(d >> 2) & 0x3FFFFFFu);
+    if ((from | to) & 3)
+        FATAL("[native] unaligned branch %llx -> %llx\n", from, to);
+    int64_t imm;
+    if (to >= from) {
+        uint64_t delta = to - from;
+        if (delta >= (1ull << 27))
+            FATAL("[native] branch %llx -> %llx out of range\n", from, to);
+        imm = (int64_t)(delta >> 2);
+    } else {
+        uint64_t delta = from - to;
+        if (delta > (1ull << 27))
+            FATAL("[native] branch %llx -> %llx out of range\n", from, to);
+        imm = -(int64_t)(delta >> 2);
+    }
+    return 0x14000000u | ((uint32_t)imm & 0x3FFFFFFu);
 }
-static uint32_t enc_ldr_lit(int rt, uint64_t from, uint64_t to) { return 0x58000000u | (((uint32_t)((to - from) >> 2) & 0x7FFFF) << 5) | rt; }
+static uint32_t enc_ldr_lit(int rt, uint64_t from, uint64_t to) {
+    if (rt < 0 || rt > 31 || ((from | to) & 3))
+        FATAL("[native] invalid literal load register/alignment at %llx -> %llx\n", from, to);
+    int64_t imm;
+    if (to >= from) {
+        uint64_t delta = to - from;
+        if (delta >= (1ull << 20))
+            FATAL("[native] literal load %llx -> %llx out of range\n", from, to);
+        imm = (int64_t)(delta >> 2);
+    } else {
+        uint64_t delta = from - to;
+        if (delta > (1ull << 20))
+            FATAL("[native] literal load %llx -> %llx out of range\n", from, to);
+        imm = -(int64_t)(delta >> 2);
+    }
+    return 0x58000000u | (((uint32_t)imm & 0x7FFFFu) << 5) | (uint32_t)rt;
+}
 static uint32_t enc_stp_pre(int t1, int t2, int n, int off) { return 0xA9800000u | (((uint32_t)(off / 8) & 0x7F) << 15) | (t2 << 10) | (n << 5) | t1; }
 static uint32_t enc_ldp_post(int t1, int t2, int n, int off) { return 0xA8C00000u | (((uint32_t)(off / 8) & 0x7F) << 15) | (t2 << 10) | (n << 5) | t1; }
 static uint32_t enc_stp(int t1, int t2, int n, int off) { return 0xA9000000u | (((uint32_t)(off / 8) & 0x7F) << 15) | (t2 << 10) | (n << 5) | t1; }
