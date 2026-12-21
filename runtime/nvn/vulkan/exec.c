@@ -6994,6 +6994,13 @@ bool vk_heap_place(uint64_t size) {
 static VkDescriptorBufferInfo gmem_info(void) {
     static int off = -1;
     if (off < 0) off = getenv("LARECOMP_VK_NO_GMEM") != NULL || !g_vk.host_import;
+    // With global-memory imports disabled and no placed heap, the descriptor is the zero fallback.
+    // Avoid querying and aligning the guest heap size on every descriptor build in that case.
+    if (off && !gmem_buf) {
+        static uint32_t zero[1024];
+        VkSpan s = vk_transient_copy(zero, sizeof zero, 256);
+        return (VkDescriptorBufferInfo){s.buf, s.off, sizeof zero};
+    }
     uint64_t want = (kernel_heap_size() + 0xFFFF) & ~0xFFFFull;
     if (want > HEAP_MAX) want = HEAP_MAX;
     if (!off && want > gmem_size && !gmem_import(want)) {
