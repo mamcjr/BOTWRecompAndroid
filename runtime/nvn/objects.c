@@ -15,6 +15,7 @@
 
 void renderer_sync(void);
 
+#ifdef __ANDROID__
 // Read bounded diagnostic/benchmark overrides without atoi's overflow or partial-string ambiguity.
 // An invalid value keeps the feature's documented default rather than silently changing synchronization.
 static int env_int_range(const char *name, int fallback, int min, int max) {
@@ -30,6 +31,7 @@ static int env_int_range(const char *name, int fallback, int min, int max) {
     }
     return (int)parsed;
 }
+#endif
 
 static uint64_t next_debug_id = 1;
 
