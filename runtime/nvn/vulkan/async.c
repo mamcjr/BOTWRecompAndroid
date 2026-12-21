@@ -252,7 +252,8 @@ static void mark_fences(uint64_t p, uint64_t id, int depth) {
         } else if (r->op == CMD_FENCE_SYNC && r->x[1]) {
             mark_fence(r, id);
         }
-        if (!r->size) return;
+        if (!r->size)
+            FATAL("vk: zero-sized fence-list record before CMD_END\\n");
         if (p > UINT64_MAX - r->size)
             FATAL("vk: fence-list address overflow\\n");
         p += r->size;
@@ -387,7 +388,8 @@ static void snap_add(Snap *s, uint64_t p, int depth) {
         const CmdRec *r = (const CmdRec *)(uintptr_t)p;
         if (r->op == CMD_END) return;
         if (r->op == CMD_JUMP) { p = r->x[0]; continue; }
-        if (!r->size) return;
+        if (!r->size)
+            FATAL("vk: zero-sized command record before CMD_END\\n");
         if (r->size < sizeof(CmdRec))
             FATAL("vk: invalid command record size %u\n", r->size);
         if (r->op == CMD_CALL && depth < 8) {
