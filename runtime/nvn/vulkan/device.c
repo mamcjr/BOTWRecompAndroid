@@ -100,7 +100,7 @@ static void create_instance(void) {
     PFN_vkEnumerateInstanceVersion enumerate_version =
         (PFN_vkEnumerateInstanceVersion)vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion");
     if (!enumerate_version || enumerate_version(&loader_api) != VK_SUCCESS || loader_api < VK_API_VERSION_1_1)
-        FATAL("Vulkan 1.1 or newer is required by this renderer.\\n");
+        FATAL("Vulkan 1.1 or newer is required by this renderer.\n");
     instance_api = loader_api < VK_API_VERSION_1_3 ? loader_api : VK_API_VERSION_1_3;
 #endif
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "LARecomp",
