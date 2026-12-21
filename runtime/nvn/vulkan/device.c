@@ -550,8 +550,10 @@ static void pick_device(void) {
         have_api = true;
         uint32_t nq = 0, present_queue = UINT32_MAX;
         VkQueueFamilyProperties *qp = NULL;
-        if (!queue_family_properties(pd[i], &qp, &nq))
-            FATAL("could not query Vulkan queue information safely\n");
+        if (!queue_family_properties(pd[i], &qp, &nq)) {
+            LOG("[vk-cap] skipping %s: queue-family query failed or ran out of memory\n", p.deviceName);
+            continue;
+        }
         for (uint32_t q = 0; q < nq; q++) {
             VkBool32 present = VK_FALSE;
             VkResult result = vkGetPhysicalDeviceSurfaceSupportKHR(pd[i], q, g_vk.surface, &present);
