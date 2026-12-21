@@ -1386,7 +1386,9 @@ static Chunk *chunks;
 static int nchunks, active = -1;
 
 static int new_chunk(uint64_t size) {
-    chunks = realloc(chunks, (nchunks + 1) * sizeof *chunks);
+    Chunk *grown = realloc(chunks, ((size_t)nchunks + 1) * sizeof *chunks);
+    if (!grown) FATAL("[vk] cannot allocate transient ring metadata for chunk %d\\n", nchunks + 1);
+    chunks = grown;
     Chunk *c = &chunks[nchunks];
     memset(c, 0, sizeof *c);
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
