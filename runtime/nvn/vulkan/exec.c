@@ -63,6 +63,18 @@ static int env_bool_cached(_Atomic int *cache, const char *name, int default_val
     }
     return value;
 }
+static int env_int_cached(_Atomic int *cache, const char *name, int default_value) {
+    int value = atomic_load_explicit(cache, memory_order_acquire);
+    if (value < 0) {
+        const char *e = getenv(name);
+        int selected = e ? atoi(e) : default_value;
+        int expected = -1;
+        atomic_compare_exchange_strong_explicit(cache, &expected, selected,
+                                                memory_order_release, memory_order_acquire);
+        value = atomic_load_explicit(cache, memory_order_acquire);
+    }
+    return value;
+}
 
 // Parse numeric environment overrides without accepting signs, trailing junk or overflow.
 static bool env_u64(const char *name, uint64_t *value, bool allow_zero) {
@@ -585,16 +597,21 @@ static void tl_add(int64_t t, const char *what, uint64_t a, uint64_t b) {
 }
 void vk_tl(const char *what, uint64_t a, uint64_t b) { tl_add((int64_t)plat_now_ns(), what, a, b); }
 #endif
-static int counter_mode = -1;  // 0 cpu, 1 frozen, 2 gpu
+static _Atomic int counter_mode = -1;  // 0 cpu, 1 frozen, 2 gpu
 static uint64_t stat_counters_gpu;
 
 static int vk_counter_mode(void) {
-    if (counter_mode < 0) {
+    int value = atomic_load_explicit(&counter_mode, memory_order_acquire);
+    if (value < 0) {
         const char *e = getenv("LARECOMP_VK_COUNTER");
-        counter_mode = e && !strcmp(e, "cpu") ? 0 : e && !strcmp(e, "frozen") ? 1 : e && !strcmp(e, "legacy") ? 3 : 2;
-        if (counter_mode == 2 && !g_vk.props.limits.timestampComputeAndGraphics) counter_mode = 0;
+        int selected = e && !strcmp(e, "cpu") ? 0 : e && !strcmp(e, "frozen") ? 1 : e && !strcmp(e, "legacy") ? 3 : 2;
+        if (selected == 2 && !g_vk.props.limits.timestampComputeAndGraphics) selected = 0;
+        int expected = -1;
+        atomic_compare_exchange_strong_explicit(&counter_mode, &expected, selected,
+                                                memory_order_release, memory_order_acquire);
+        value = atomic_load_explicit(&counter_mode, memory_order_acquire);
     }
-    return counter_mode;
+    return value;
 }
 
 // ---- frame pacing: the game's own 30 fps mode when we can't hold 60
@@ -866,10 +883,10 @@ void vk_pace_frame(void) {
 static uint64_t pace_end_counter(const uint64_t *start_entry, const uint64_t *entry, uint64_t value) {
     if (!start_entry || (const uint8_t *)entry - (const uint8_t *)start_entry != 16) return value;
 #ifdef __ANDROID__
-    static int fast = -1;
-    if (fast < 0) fast = getenv("LARECOMP_FAST_COUNTERS") ? atoi(getenv("LARECOMP_FAST_COUNTERS")) : 0;
+    static _Atomic int fast = -1;
+    int fast_mode = env_int_cached(&fast, "LARECOMP_FAST_COUNTERS", 0);
     // (Frame rate 45 as 60: the game in its 60 fps way)
-    if ((!pace_slow && pace_on > 0 && (fast || fps_mode_now() == 2 || fps_mode_now() == 4 || fps_mode_now() == 5)) || fast == 2) {  // (2: with LARECOMP_PACE=0 too, a test)
+    if ((!pace_slow && pace_on > 0 && (fast_mode || fps_mode_now() == 2 || fps_mode_now() == 4 || fps_mode_now() == 5)) || fast_mode == 2) {  // (2: with LARECOMP_PACE=0 too, a test)
         uint64_t max = start_entry[1] + ns_to_gpu_ticks(PACE_FAST_NS);
         return value > max ? max : value;
     }
