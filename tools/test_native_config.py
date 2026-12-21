@@ -23,9 +23,9 @@ checks = {
     "tick frequency override rejects trailing junk and zero":
         "!*end && value > 0" in source,
     "invalid tick frequency keeps the hardware counter":
-        "using the device counter frequency\\\\n" in source,
+        "using the device counter frequency\\n" in source,
     "native setting log uses a real newline":
-        'using the saved setting\\\\n");' not in source,
+        'using the saved setting\\n");' not in source,
 }
 
 failed = [name for name, passed in checks.items() if not passed]
