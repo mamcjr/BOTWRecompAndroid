@@ -450,7 +450,7 @@ static int cached_env_flag(int *cache, const char *name, int default_value, bool
         const char *e = getenv(name);
         int selected = presence_only ? (e != NULL) : (e ? atoi(e) != 0 : default_value);
         int expected = -1;
-        __atomic_compare_exchange_n(cache, &expected, selected, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
+        __atomic_compare_exchange_n(cache, &expected, selected, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
         value = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
     }
     return value;
@@ -465,7 +465,7 @@ static bool bc_off(void) {
         int selected = e ? (atoi(e) != 0 || !*e) : g_vk.phys && vk_driver_is_panvk();
         int expected = -1;
         bool published = __atomic_compare_exchange_n(&off, &expected, selected, false,
-                                                       __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
+                                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
         value = __atomic_load_n(&off, __ATOMIC_ACQUIRE);
         if (published && value && !e)
             LOG("[vk] PanVK: BC textures decoded on the CPU (its BC hangs the GPU when drawn into)\n");
@@ -1265,7 +1265,7 @@ static bool tex_periodic(void) {
         const char *e = getenv("LARECOMP_TEX_PERIODIC");
         int selected = e ? atoi(e) != 0 : !vk_low_ram();
         int expected = -1;
-        __atomic_compare_exchange_n(&on, &expected, selected, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
+        __atomic_compare_exchange_n(&on, &expected, selected, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
         value = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
     }
     if (!value) {
@@ -1295,7 +1295,7 @@ static int tex_discard_mode(void) {  // 0 off, 1 contents kept (pageout / cold),
         int selected = e ? atoi(e) : vk_low_ram() ? 1 : 0;
         if (selected < 0 || selected > 2) selected = 1;
         int expected = -1;
-        __atomic_compare_exchange_n(&on, &expected, selected, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
+        __atomic_compare_exchange_n(&on, &expected, selected, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
         value = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
     }
     if (value) {
