@@ -7,8 +7,8 @@ source = (root / "runtime/nvn/vulkan/device.c").read_text()
 start = source.index("static bool vk_pipeline_cache_save_impl(void)")
 end = source.index("// ================================================================== swapchain", start)
 fn = source[start:end]
-wrapper_start = source.index("void vk_pipeline_cache_save(void)")
-wrapper_end = source.index("// ================================================================== swapchain", wrapper_start)
+wrapper_start = source.index("static bool vk_pipeline_cache_save_serialized(void)")
+wrapper_end = source.index("void vk_pipeline_cache_save(void)", wrapper_start)
 wrapper = source[wrapper_start:wrapper_end]
 
 checks = {
