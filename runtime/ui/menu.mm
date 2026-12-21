@@ -993,9 +993,10 @@ static void tab_display(void) {
     opt_toggle("Native game code (experimental)", &g_settings.native_code, false,
                "Runs the game's own code directly on the phone's CPU instead of the game code built at setup: no build "
                "needed. An experiment - report what goes wrong. Applies the next time the game starts.");
-    opt_toggle("Pipeline prewarming (experimental)", &g_settings.pipe_prewarm, false,
-               "Records graphics pipelines used in the world and builds them on background workers while a save loads, so "
-               "fewer draws wait or skip on first entry. Off by default. Applies the next time a save loads.");
+    opt_toggle("Pipeline prewarming", &g_settings.pipe_prewarm, false,
+               "Learns graphics pipelines as you play and builds recorded ones on background workers during loading, then "
+               "continues gradually in the background while you play. Enabled by default to reduce first-use shader "
+               "stutter. Turn it off only if background compilation causes problems. Applies the next time a save loads.");
     opt_toggle("Switch-style core turns (experimental)", &g_settings.core_turns, false,
                "The game's threads that share a CPU core take turns, as on the Switch, on cores 0 to 2 instead of only "
                "core 0. Try it if the game freezes after a few minutes, mostly in fights with many effects (#401). An "
