@@ -58,7 +58,7 @@ checks = {
         "__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)" in source,
     "guest thread creation is serialized with reboot":
         "pthread_mutex_lock(&g_klock);" in source[source.index("static void thread_start"):source.index("KThread *kernel_create_main_thread")] and
-        "if (g_rt_unwind)" in source[source.index("static void thread_start"):source.index("KThread *kernel_create_main_thread")] and
+        "__atomic_load_n(&g_rt_unwind, __ATOMIC_ACQUIRE)" in source[source.index("static void thread_start"):source.index("KThread *kernel_create_main_thread")] and
         "pthread_create(&t->host, &attr, thread_main, t)" in source[source.index("static void thread_start"):source.index("KThread *kernel_create_main_thread")],
     "kernel reboot unwind flag uses atomic publication":
         "__atomic_store_n(&g_rt_unwind, 1, __ATOMIC_RELEASE)" in source and
