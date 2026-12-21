@@ -1251,7 +1251,7 @@ void plat_warm_thread_pin(void) {
         }
     if (!k || k == n) return;
     int r = sched_setaffinity(0, sizeof set, &set);
-    LOG("[android] background warm thread on %d efficiency cores (%ld MHz): %s\\n",
+    LOG("[android] background warm thread on %d efficiency cores (%ld MHz): %s\n",
         k, slowest / 1000, r ? strerror(errno) : "ok");
 }
 
