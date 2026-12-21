@@ -691,7 +691,7 @@ void kernel_log_stuck_stacks(void (*fmt)(char *out, size_t cap, uint64_t a)) {
     extern const char *hle_slot_name(uint64_t pc);
     pthread_mutex_lock(&g_thread_log_lock);
     for (KThread *t = thread_list_head(); t; t = t->anext) {
-        if (!thread_started(t) || t->finished) continue;
+        if (!thread_started(t) || thread_finished(t)) continue;
         pthread_mutex_lock(&c0_m);
         bool is_holder = t == c0_holder;
         bool holds_turn = t->core0_held;
@@ -1219,8 +1219,8 @@ static int prof_svc = -1;
 static void svc_entry(Cpu *c, uint32_t imm, uint64_t pc);
 
 // The game's threads: those in one svc for longer than svc_ns, with its arguments, caller and what they wait on, and
-// where each of the others is (its guest lr; core 0's holder on Android). No global kernel lock (a stuck thread may hold
-// g_klock); core ownership is snapshotted under c0_m only. The list only grows during a boot. Also from the freeze
+// where each of the others is (its guest lr; core 0's holder on Android). No g_klock (a stuck thread may hold it);
+// the list lifetime lock only excludes kernel_reset, and core ownership is snapshotted under c0_m. Also from the freeze
 // watchdog (vulkan/watchdog.c), once no frame finishes.
 void kernel_log_threads(uint64_t svc_ns) {
     pthread_mutex_lock(&g_thread_log_lock);
