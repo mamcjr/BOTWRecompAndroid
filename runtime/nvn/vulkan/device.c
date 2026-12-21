@@ -34,8 +34,6 @@ static size_t g_pcache_loaded_bytes;  // (the pipeline cache file read at start:
 static pthread_mutex_t g_pcache_save_lock = PTHREAD_MUTEX_INITIALIZER;
 // Keep the shared temporary filename single-writer without blocking pipeline compilation during disk I/O.
 static pthread_mutex_t g_pcache_file_lock = PTHREAD_MUTEX_INITIALIZER;
-void vk_pipeline_cache_host_lock(void) { pthread_mutex_lock(&g_pcache_save_lock); }
-void vk_pipeline_cache_host_unlock(void) { pthread_mutex_unlock(&g_pcache_save_lock); }
 #endif
 #ifdef __ANDROID__
 #define PCACHE_HOST_LOCK() pthread_mutex_lock(&g_pcache_save_lock)
