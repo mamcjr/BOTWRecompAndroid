@@ -149,7 +149,9 @@ bool framepace_on_title(void) {
     bool on = mgr && !game_paused() && VF(uint32_t, mgr, 0x28) > 1 &&
               guest_span(screens, 16) && *(uint64_t *)(uintptr_t)(screens + 8);
     static _Atomic int last = -1;
-    if (getenv("LARECOMP_LOG_TITLE") && on != atomic_exchange_explicit(&last, on, memory_order_relaxed))
+    static int log_title = INT_MIN;
+    if (env_int_cached(&log_title, "LARECOMP_LOG_TITLE", 0) &&
+        on != atomic_exchange_explicit(&last, on, memory_order_relaxed))
         LOG("[framepace] title screen %d (screens %u, menu %d)\n", on, mgr ? VF(uint32_t, mgr, 0x28) : 0, in_menu());
     return on;
 }
