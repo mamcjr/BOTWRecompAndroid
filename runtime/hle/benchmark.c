@@ -647,7 +647,7 @@ void benchmark_frame(double period, double busy, double game, double render, dou
     if (previous_long) gpu = -1;
     previous_long = long_frame;
     if (long_frame || gpu <= 0) gpu = -1;
-    bench_trace_frame(cur_step, win_on, period, busy, game, render, gpu);
+    bench_trace_frame(cur_step, atomic_load_explicit(&win_on, memory_order_acquire), period, busy, game, render, gpu);
     if (!atomic_load_explicit(&win_on, memory_order_acquire)) return;
     int index = atomic_load_explicit(&win_n, memory_order_relaxed);
     if (index >= win_cap) return;
@@ -691,7 +691,8 @@ static void next_or_exit(void) {
 }
 
 static void end_scene(Result *r, bool ok, const char *step, const char *why) {
-    hold_time = hold_weather = win_on = false;
+    hold_time = hold_weather = false;
+    atomic_store_explicit(&win_on, false, memory_order_release);
     if (!r) {
         r = &results[nresults];
         *r = (Result){.scene = cur_scene, .repeat = cur_repeat};
