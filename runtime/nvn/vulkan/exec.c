@@ -8470,15 +8470,25 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
     uint64_t lo = (addr - HEAP_BASE) & ~(VC_PAGE - 1), hi = (addr - HEAP_BASE + size + VC_PAGE - 1) & ~(VC_PAGE - 1);
     if (hi > (gmem_buf ? gmem_size : HEAP_MAX)) return false;
     uint64_t pend = vk_pending_seq(), frame = renderer_present_count();
-    uint64_t h = (lo * 0x9E3779B97F4A7C15ull) ^ (hi * 0xC2B2AE3D27D4EB4Full);
-    uint32_t slot = (uint32_t)(h ^ (h >> 32)) & (VC_TAB - 1), free_slot = ~0u, old_slot = ~0u;
+    // Guest vertex/index ranges commonly repeat across adjacent draws. Keep the last successful slot
+    // per render thread; validate its live key before bypassing the bounded probe on a repeated range.
+    static __thread uint32_t last_slot = ~0u;
+    uint32_t free_slot = ~0u, old_slot = ~0u;
     VcEnt *e = NULL;
-    for (int probe = 0; probe < 16; probe++, slot = (slot + 1) & (VC_TAB - 1)) {
-        VcEnt *c = &vc_tab[slot];
-        if (c->buf && c->lo == lo && c->hi == hi) { e = c; break; }
-        if (!c->buf && free_slot == ~0u) free_slot = slot;
-        if (c->buf && c->used_seq < pend && c->frame + VC_KEEP_FRAMES <= frame &&
-            (old_slot == ~0u || c->used_seq < vc_tab[old_slot].used_seq)) old_slot = slot;
+    if (last_slot < VC_TAB) {
+        VcEnt *last = &vc_tab[last_slot];
+        if (last->buf && last->lo == lo && last->hi == hi) e = last;
+    }
+    if (!e) {
+        uint64_t h = (lo * 0x9E3779B97F4A7C15ull) ^ (hi * 0xC2B2AE3D27D4EB4Full);
+        uint32_t slot = (uint32_t)(h ^ (h >> 32)) & (VC_TAB - 1);
+        for (int probe = 0; probe < 16; probe++, slot = (slot + 1) & (VC_TAB - 1)) {
+            VcEnt *c = &vc_tab[slot];
+            if (c->buf && c->lo == lo && c->hi == hi) { e = c; break; }
+            if (!c->buf && free_slot == ~0u) free_slot = slot;
+            if (c->buf && c->used_seq < pend && c->frame + VC_KEEP_FRAMES <= frame &&
+                (old_slot == ~0u || c->used_seq < vc_tab[old_slot].used_seq)) old_slot = slot;
+        }
     }
     if (!e) {  // a new range: its own device-local buffer (gen 0: copied whole at the submission)
         if (vc_npend == VC_TAB) return false;
@@ -8502,6 +8512,7 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
         e->lo = lo; e->hi = hi;
         vc_bytes += hi - lo;
     }
+    last_slot = (uint32_t)(e - vc_tab);
     if (e->epoch != vc_epoch) {  // (pages turned GPU-written since: is this range one of them?)
         e->gpu = false;
         for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE && !e->gpu; p++) e->gpu = vc_page_gpu[p];
