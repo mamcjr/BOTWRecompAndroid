@@ -78,18 +78,20 @@ static bool env_int_bounded(const char *name, int fallback, int min, int max, in
     return true;
 }
 
+static pthread_once_t async_config_once = PTHREAD_ONCE_INIT;
+static void async_config_init(void) {
+    int enabled = 1;
+    if (!env_int_bounded("LARECOMP_VK_ASYNC", 1, 0, 1, &enabled))
+        LOG("[vk] invalid LARECOMP_VK_ASYNC; using the default (on)\n");
+    on = enabled;
+    // More than three queued presents adds input-to-display latency without useful overlap
+    // for this single render consumer. Keep the default at one frame.
+    if (!env_int_bounded("LARECOMP_VK_ASYNC_AHEAD", 1, 1, 3, &ahead))
+        LOG("[vk] invalid LARECOMP_VK_ASYNC_AHEAD (expected 1..3); using 1\n");
+    if (on) LOG("[vk] async: command lists translated on a render thread (%d frame%s ahead)\n", ahead, ahead > 1 ? "s" : "");
+}
 bool vk_async_on(void) {
-    if (on < 0) {
-        int enabled = 1;
-        if (!env_int_bounded("LARECOMP_VK_ASYNC", 1, 0, 1, &enabled))
-            LOG("[vk] invalid LARECOMP_VK_ASYNC; using the default (on)\n");
-        on = enabled;
-        // More than three queued presents adds input-to-display latency without useful overlap
-        // for this single render consumer. Keep the default at one frame.
-        if (!env_int_bounded("LARECOMP_VK_ASYNC_AHEAD", 1, 1, 3, &ahead))
-            LOG("[vk] invalid LARECOMP_VK_ASYNC_AHEAD (expected 1..3); using 1\n");
-        if (on) LOG("[vk] async: command lists translated on a render thread (%d frame%s ahead)\n", ahead, ahead > 1 ? "s" : "");
-    }
+    pthread_once(&async_config_once, async_config_init);
     return on;
 }
 
@@ -437,10 +439,18 @@ static void snap_add(Snap *s, uint64_t p, int depth) {
     }
     FATAL("vk: command list traversal exceeded its record limit (possible cycle)\\n");
 }
+static pthread_once_t cmd_hist_once = PTHREAD_ONCE_INIT;
+static int cmd_hist_enabled_value;
+static void cmd_hist_init(void) {
+    const char *e = getenv("LARECOMP_CMD_HIST");
+    cmd_hist_enabled_value = e && atoi(e) != 0;
+}
+static bool cmd_hist_enabled(void) {
+    pthread_once(&cmd_hist_once, cmd_hist_init);
+    return cmd_hist_enabled_value != 0;
+}
 static uint8_t *snap_list(uint64_t handle, Snap *s) {
-    static int hist = -1;
-    if (hist < 0) hist = getenv("LARECOMP_CMD_HIST") && atoi(getenv("LARECOMP_CMD_HIST")) != 0;
-    s->hist = hist;
+    s->hist = cmd_hist_enabled();
     bool pool = snap_pool_on();
     s->b = snap_buf_get(0x10000, pool);
     s->cap = snap_cap(s->b);
@@ -460,17 +470,18 @@ static uint8_t *snap_list(uint64_t handle, Snap *s) {
     return s->b;
 }
 
+static pthread_once_t no_copy_once = PTHREAD_ONCE_INIT;
+static int no_copy_enabled;
+static void no_copy_init(void) { no_copy_enabled = getenv("LARECOMP_NO_LIST_COPY") != NULL; }
+
 void vk_async_execute(uint64_t handle) {
-    static int no_copy = -1;
-    if (no_copy < 0) no_copy = getenv("LARECOMP_NO_LIST_COPY") != NULL;
+    pthread_once(&no_copy_once, no_copy_init);
     Snap s = {0};
-    uint8_t *copy = no_copy ? NULL : snap_list(handle, &s);
+    uint8_t *copy = no_copy_enabled ? NULL : snap_list(handle, &s);
     if (copy) handle = (uint64_t)(uintptr_t)copy;
     {
-        static int hist = -1;
         static _Atomic uint64_t lists;
-        if (hist < 0) hist = getenv("LARECOMP_CMD_HIST") && atoi(getenv("LARECOMP_CMD_HIST")) != 0;
-        if (hist && copy) {
+        if (cmd_hist_enabled() && copy) {
             uint64_t k = atomic_fetch_add_explicit(&lists, 1, memory_order_relaxed) + 1;
             if (!(k % 3000)) hist_report(3000);
         }
