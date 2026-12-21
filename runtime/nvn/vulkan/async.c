@@ -507,7 +507,7 @@ void vk_async_execute(uint64_t handle) {
     if (copy) handle = (uint64_t)(uintptr_t)copy;
     {
         static _Atomic uint64_t lists;
-        if (cmd_hist_enabled() && copy) {
+        if (copy && s.hist) {
             uint64_t k = atomic_fetch_add_explicit(&lists, 1, memory_order_relaxed) + 1;
             if (!(k % 3000)) hist_report(3000);
         }
