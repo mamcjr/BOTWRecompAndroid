@@ -90,6 +90,21 @@ static void push(const QEvent &e) {
             return;
         }
     }
+    // A stuck/very busy input source must not leave seconds of stale pointer or
+    // stick samples queued behind newer input. Under pressure, discard only the
+    // oldest coalescible sample; never discard keys, buttons or text.
+    constexpr size_t QEVENT_SOFT_LIMIT = 4096;
+    if (q_events.size() >= QEVENT_SOFT_LIMIT &&
+        (e.kind == QEvent::MOUSE_POS || e.kind == QEvent::ANALOG || e.kind == QEvent::WHEEL)) {
+        auto stale = q_events.begin();
+        while (stale != q_events.end() && stale->kind != QEvent::MOUSE_POS &&
+               stale->kind != QEvent::ANALOG && stale->kind != QEvent::WHEEL) ++stale;
+        if (stale == q_events.end()) {
+            pthread_mutex_unlock(&q_lock);
+            return;  // preserve the ordered key/button/text backlog
+        }
+        q_events.erase(stale);
+    }
     q_events.push_back(e);
     pthread_mutex_unlock(&q_lock);
 }
