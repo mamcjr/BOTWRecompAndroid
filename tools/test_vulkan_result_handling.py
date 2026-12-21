@@ -14,6 +14,10 @@ present_at = device_source.index("VkResult r = vkQueuePresentKHR(g_vk.queue, &pi
 present_end = device_source.index("cur_frame.ok = false;", present_at)
 present = device_source[present_at:present_end]
 
+acquire_at = device_source.index("if (r == VK_TIMEOUT || r == VK_NOT_READY) {")
+acquire_end = device_source.index("cur_frame.acquired = acquire_sem[slot];", acquire_at)
+acquire = device_source[acquire_at:acquire_end]
+
 checks = {
     "timeline semaphore query checks its VkResult":
         "VK_CHECK(vkGetSemaphoreCounterValue(g_vk.dev, g_vk.timeline, &v));" in completed,
@@ -27,6 +31,10 @@ checks = {
         "if (r == VK_ERROR_OUT_OF_DATE_KHR) recreate_swapchain();" in present,
     "Android surface-lost remains recoverable":
         "#ifdef __ANDROID__\n        && r != VK_ERROR_SURFACE_LOST_KHR" in present,
+    "unexpected image-acquire errors use VK_CHECK":
+        "if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) VK_CHECK(r);" in acquire,
+    "bounded acquire timeout remains a skipped frame":
+        "if (r == VK_TIMEOUT || r == VK_NOT_READY) return false;" in acquire,
 }
 for name, ok in checks.items():
     print(("PASS" if ok else "FAIL") + ": " + name)
