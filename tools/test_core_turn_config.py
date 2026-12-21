@@ -25,6 +25,13 @@ checks = {
         "(uint64_t)value * 1000000ull" in source,
     "core zero disable still disables all core turns":
         "if (!c0_on) core_locks = 0;" in source,
+    "slice worker requests detached creation before starting":
+        "pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED)" in source and
+        "pthread_create(&th, &attr, core0_slicer, NULL)" in source,
+    "slice worker startup result is checked":
+        "if (rc != 0)" in source and "cannot start core-0 slice worker" in source,
+    "failed optional worker startup disables slicing":
+        "c0_slice_ns = 0;" in source,
 }
 
 for name, ok in checks.items():
