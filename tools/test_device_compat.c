@@ -67,6 +67,7 @@ int main(void) {
     assert(vk_arm_driver_major(NULL)==-1);
     assert(vk_backend_adreno_number("Adreno (TM) 710")==710);
     assert(vk_backend_adreno_number("Adreno830v2")==830);
+    assert(vk_backend_adreno_number("Adreno 999999999999999999999999")==INT_MAX);
     assert(vk_backend_adreno_number("Mali-G610")==0);
     assert(vk_backend_turnip_heap_ram_guard("Adreno (TM) 710",7500));
     assert(vk_backend_turnip_heap_ram_guard("Adreno 640",7400));
