@@ -10714,11 +10714,11 @@ static void draw_(CmdRec *r, bool indexed) {
                 if (scan_isz == 2) { const uint16_t *q = scan_src; for (uint32_t i = 0; i < icount; i++) if (q[i] > max_index && q[i] != (uint16_t)scan_restart) max_index = q[i]; }
                 else { const uint32_t *q = scan_src; for (uint32_t i = 0; i < icount; i++) if (q[i] > max_index && q[i] != scan_restart) max_index = q[i]; }
                 if (max_index == UINT32_MAX)
-                    FATAL("[vk] indexed draw maximum vertex index cannot be incremented safely\\n");
+                    FATAL("[vk] indexed draw maximum vertex index cannot be incremented safely\n");
                 max_index += 1;
                 if (base_vertex > 0) {
                     if ((uint32_t)base_vertex > UINT32_MAX - max_index)
-                        FATAL("[vk] indexed draw base vertex overflows the vertex range\\n");
+                        FATAL("[vk] indexed draw base vertex overflows the vertex range\n");
                     max_index += (uint32_t)base_vertex;
                 }
                 scan_src = NULL;
@@ -12031,10 +12031,10 @@ static void exec_list(uint64_t handle, int depth) {
         case CMD_DRAW_ELEMENTS: frame_draws++; draw(r, true); split_long_pass(); break;
         case CMD_UPDATE_UNIFORM_BUFFER: {
             if (r->x[2] > UINT64_MAX - r->x[0])
-                FATAL("[vk] uniform-buffer update address overflows\\n");
+                FATAL("[vk] uniform-buffer update address overflows\n");
             uint64_t dst = r->x[0] + r->x[2], sz = r->x[3];
             if (sz > UINT64_MAX - dst)
-                FATAL("[vk] uniform-buffer update range overflows\\n");
+                FATAL("[vk] uniform-buffer update range overflows\n");
             if (ct_on()) LOG("[ct] ubo-update %llx + %llx size %llx%s\n", (unsigned long long)r->x[0], (unsigned long long)r->x[2],
                              (unsigned long long)sz, sz && memcmp((const void *)(uintptr_t)dst, x, sz) ? "" : " (same)");
             if (sz && memcmp((const void *)(uintptr_t)dst, x, sz)) {
