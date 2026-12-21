@@ -185,12 +185,14 @@ static uint64_t push(int type, uint64_t a, void *p) {
         pthread_mutex_lock(&q_lock);
     }
     uint64_t id = ++q_tail;  // (ids 1, 2, ...: the request at index id - 1)
-    atomic_store_explicit(&q_watch_queued, q_tail, memory_order_relaxed);
     {
         extern void vk_tl(const char *what, uint64_t a, uint64_t b);
         vk_tl(type == REQ_EXEC ? "game: list sent" : type == REQ_PRESENT ? "game: present sent" : "game: fence sent", id, 0);
     }
     q[(id - 1) % QN] = (Req){type, a, p, id};
+    // Publish only after the request slot is fully initialized; watchdog snapshots
+    // must never report a queued id whose payload has not been written yet.
+    atomic_store_explicit(&q_watch_queued, id, memory_order_relaxed);
     // Capture admission after any queue-full wait. The consumer still needs q_lock to pop it.
     if (type == REQ_PRESENT && g_benchmark && bench_present_stages_on())
         bench_present_enqueued(a, plat_now_ns());
