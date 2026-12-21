@@ -146,6 +146,21 @@ static bool log_on(void) {
     return v;
 }
 
+// Bound the optional heartbeat interval: malformed values fall back to the
+// default, while zero/negative and huge values cannot cause per-submit hammering
+// or effectively disable the heartbeat through unsigned conversion.
+static int beat_interval_ms(void) {
+    const char *e = getenv("LARECOMP_GPU_FLOOR_BEAT_MS");
+    if (!e || !*e) return 8;
+    errno = 0;
+    char *end = NULL;
+    long value = strtol(e, &end, 10);
+    if (errno || end == e || *end) return 8;
+    if (value < 1) return 1;
+    if (value > 1000) return 1000;
+    return (int)value;
+}
+
 // ---- the beat: a kernel context of its own with KGSL_CONTEXT_PWR_CONSTRAINT and one CP_NOP now and then
 static pthread_mutex_t beat_mu = PTHREAD_MUTEX_INITIALIZER;
 static int beat_state;  // 0 not set up, 1 ready, -1 off (failed, or switched off)
@@ -200,7 +215,7 @@ static int beat_setup(void) {  // (beat_mu held)
     }
     beat_level = 1;
     LOG("[gpufloor] beat: kernel context %u with KGSL_CONTEXT_PWR_CONSTRAINT, one CP_NOP at most every %d ms\n", beat_ctx,
-        getenv("LARECOMP_GPU_FLOOR_BEAT_MS") ? atoi(getenv("LARECOMP_GPU_FLOOR_BEAT_MS")) : 8);
+        beat_interval_ms());
     return 1;
 fail:
     close(beat_fd);  // (closing the descriptor destroys its context and frees its memory)
@@ -210,8 +225,8 @@ fail:
 
 void vk_gpu_floor_beat(void) {  // (exec.c, each submission, on the render thread)
     if (!atomic_load_explicit(&beat_wanted, memory_order_relaxed) || beat_state < 0) return;
-    static long ms = -1;
-    if (ms < 0) ms = getenv("LARECOMP_GPU_FLOOR_BEAT_MS") ? atol(getenv("LARECOMP_GPU_FLOOR_BEAT_MS")) : 8;
+    static int ms;
+    if (!ms) ms = beat_interval_ms();
     uint64_t now = plat_now_ns();
     if (beat_state && now - beat_last < (uint64_t)ms * 1000000ull) return;
     pthread_mutex_lock(&beat_mu);
