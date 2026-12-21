@@ -18,6 +18,20 @@ checks = {
     "driver destruction occurs after releasing the shared lock": body.index("DEAD_UNLOCK();") < body.index("vkDestroyImageView") < body.index("vmaDestroyImage"),
     "deferred-list growth remains overflow guarded": "next_cap > SIZE_MAX / sizeof *dead" in source and "if (!next)" in source,
 }
+
+rpcompat = (Path(__file__).resolve().parents[1] / "runtime/nvn/vulkan/rpcompat.c").read_text()
+rp_start = rpcompat.index("void vk_rp_collect(uint64_t done)")
+rp_end = rpcompat.index("\\n}", rp_start) + 2
+rp_body = rpcompat[rp_start:rp_end]
+
+checks.update({
+    "framebuffer cleanup has a fixed scan budget": "LATE_SCAN_BUDGET = 256" in rp_body,
+    "framebuffer cleanup has a fixed destruction budget": "LATE_DESTROY_BUDGET = 64" in rp_body,
+    "framebuffer scan rotates across calls": "late_scan_cursor++;" in rp_body,
+    "framebuffer entries are removed with swap-delete": "late[late_scan_cursor] = late[--n];" in rp_body,
+    "framebuffer destruction happens after releasing the shared lock": rp_body.index("pthread_mutex_unlock(&lock);") < rp_body.index("vkDestroyFramebuffer"),
+})
+
 for name, passed in checks.items():
     print(f"{'PASS' if passed else 'FAIL'}: {name}")
 if not all(checks.values()):
