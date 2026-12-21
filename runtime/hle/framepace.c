@@ -141,7 +141,7 @@ const char *framepace_event_name(void) {
     uint64_t ev = active_event();
     if (!guest_span(ev, 0x70)) return "";
     uint64_t s = *(uint64_t *)(uintptr_t)(ev + 0x68);
-    if (s < GUEST_LO || s + 32 >= GUEST_HI) return "";
+    if (!guest_span(s, 33)) return "";
     const char *p = (const char *)(uintptr_t)s;
     size_t n = 0;
     while (n < 32 && p[n] >= 0x20 && p[n] < 0x7f) n++;
