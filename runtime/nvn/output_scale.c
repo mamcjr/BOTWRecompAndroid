@@ -59,7 +59,12 @@ static void dyn_update(double now, double gpu_ms) {
     g_dyn_n++;
     if (isfinite(gpu_ms) && gpu_ms >= 0 && gpu_ms <= 250) { g_dyn_gpu_sum += gpu_ms; g_dyn_gpu_n++; }
     if (g_dyn_n < 30) return;  // decide every ~half second
-    double avg_dt = g_dyn_dt_sum / g_dyn_n, avg_gpu = g_dyn_gpu_n ? g_dyn_gpu_sum / g_dyn_gpu_n : -1;
+    double avg_dt = g_dyn_dt_sum / g_dyn_n;
+    // A few successful timestamp reads are not representative of the whole decision window.
+    // Require at least 75% coverage before treating the GPU average as evidence of a GPU bottleneck;
+    // otherwise use the conservative no-timing path and probe recovery only while below native scale.
+    bool gpu_coverage = g_dyn_gpu_n * 4 >= g_dyn_n * 3;
+    double avg_gpu = gpu_coverage ? g_dyn_gpu_sum / g_dyn_gpu_n : -1;
     g_dyn_dt_sum = g_dyn_gpu_sum = 0;
     g_dyn_n = g_dyn_gpu_n = 0;
     if (now < g_dyn_cool_until) return;
