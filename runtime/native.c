@@ -52,7 +52,7 @@ bool native_wanted(void) {
     long value = strtol(e, &end, 10);
     while (end && *end && isspace((unsigned char)*end)) end++;
     if (errno == ERANGE || end == e || (end && *end) || (value != 0 && value != 1)) {
-        LOG("[native] invalid LARECOMP_NATIVE (expected 0 or 1); using the saved setting\\n");
+        LOG("[native] invalid LARECOMP_NATIVE (expected 0 or 1); using the saved setting\n");
         return g_settings.native_code;
     }
     return value == 1;
@@ -191,8 +191,19 @@ static void tick_init(void) {
     uint64_t f;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
     const char *e = getenv("LARECOMP_TICK_HZ");
-    bool forced = e && strtoull(e, NULL, 0) > 0;
-    if (forced) f = strtoull(e, NULL, 0);
+    bool forced = false;
+    if (e && *e) {
+        errno = 0;
+        char *end = NULL;
+        unsigned long long value = strtoull(e, &end, 0);
+        while (end && *end && isspace((unsigned char)*end)) end++;
+        if (errno != ERANGE && end != e && end && !*end && value > 0) {
+            f = (uint64_t)value;
+            forced = true;
+        } else {
+            LOG("[native] invalid LARECOMP_TICK_HZ; using the device counter frequency\\n");
+        }
+    }
     g_tick_mul = forced || (f && f != SWITCH_HZ) ? (uint64_t)(((__uint128_t)SWITCH_HZ << 32) / (f ? f : SWITCH_HZ)) : 0;
     LOG("[native] the game's code runs on the CPU (counter %llu Hz%s%s)\n", (unsigned long long)f,
         f == SWITCH_HZ ? ", as the Switch's" : ": not the Switch's 19.2 MHz - its reads are scaled to it",
