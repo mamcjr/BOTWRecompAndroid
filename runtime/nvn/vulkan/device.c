@@ -500,8 +500,8 @@ static bool physical_devices(VkPhysicalDevice **out, uint32_t *count) {
     return false;
 }
 
-// Queue-family counts are queried separately from their properties. Retry if the count grows
-// between calls; never iterate a driver-reported count beyond the allocated array.
+// Queue-family enumeration has no VkResult. Re-query the count after filling the
+// bounded allocation so a count increase between calls is detected and retried.
 static bool queue_family_properties(VkPhysicalDevice pd, VkQueueFamilyProperties **out, uint32_t *count) {
     if (!out || !count) return false;
     *out = NULL;
@@ -509,12 +509,19 @@ static bool queue_family_properties(VkPhysicalDevice pd, VkQueueFamilyProperties
     for (int attempt = 0; attempt < 3; attempt++) {
         uint32_t capacity = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(pd, &capacity, NULL);
-        if (!capacity) return true;
+        if (!capacity) {
+            uint32_t confirmed = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(pd, &confirmed, NULL);
+            if (!confirmed) return true;
+            continue;
+        }
         VkQueueFamilyProperties *items = calloc(capacity, sizeof *items);
         if (!items) return false;
         uint32_t written = capacity;
         vkGetPhysicalDeviceQueueFamilyProperties(pd, &written, items);
-        if (written <= capacity) {
+        uint32_t confirmed = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(pd, &confirmed, NULL);
+        if (written <= capacity && confirmed <= capacity) {
             *out = items;
             *count = written;
             return true;
