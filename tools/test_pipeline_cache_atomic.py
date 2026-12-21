@@ -7,6 +7,9 @@ root = Path(__file__).resolve().parents[1]
 source = (root / "runtime/nvn/vulkan/device.c").read_text()
 exec_source = (root / "runtime/nvn/vulkan/exec.c").read_text()
 header = (root / "runtime/nvn/vulkan/vk.h").read_text()
+load_start = source.index('    FILE *fp = fopen(PCACHE_FILE, "rb");')
+load_end = source.index("    VkPipelineCacheCreateInfo pc =", load_start)
+loader = source[load_start:load_end]
 start = source.index("static bool vk_pipeline_cache_save_impl(void)")
 end = source.index("static bool vk_pipeline_cache_size_serialized(size_t *size)", start)
 fn = source[start:end]
