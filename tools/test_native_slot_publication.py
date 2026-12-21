@@ -15,7 +15,8 @@ tab_bound = native[native.index("#define TAB_PROBES"):native.index("#define TAB_
 checks = {
     "native C and assembly share a 64-slot probe bound": "#define TAB_PROBES 64" in tab_bound and "mov x14, #64" in lookup,
     "empty slot traps instead of returning a null Cpu": "cbz \\rk, 3f" in lookup and "3:  brk #0" in lookup,
-    "probe counter bounds collision traversal": "subs x14, x14, #1" in lookup and "b.ne 1b" in lookup,
+    "probe counter bounds collision traversal": "sub x14, x14, #1" in lookup and "cbnz x14, 1b" in lookup,
+    "lookup preserves guest condition flags": "cmp \\rk, \\rt" not in lookup and "subs x14" not in lookup,
     "matching key is checked before advancing": lookup.index("cmp \\rk, \\rt") < lookup.index("add \\rd, \\rd, #16"),
     "tombstones continue probing": "tombstones (key 1) keep probing" in lookup,
     "svc and patch gates preserve x14": gate.count("str x14, [sp, #40]") == 2 and gate.count("ldr x14, [sp, #40]") == 2,
