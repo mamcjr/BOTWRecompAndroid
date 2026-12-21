@@ -14,6 +14,7 @@ static uint8_t g_main[0x1000] __attribute__((aligned(16))), g_heap[0x1000] __att
 static uint64_t g_big_main, g_big_size;  // (the sample file's run: a larger zeroed region)
 static bool fake_ok(void *u, uint64_t a, uint64_t n, bool w) {
     (void)u, (void)w;
+    if (n > UINT64_MAX - a) return false;
     uint64_t e = a + n;
     if (a >= (uintptr_t)g_main && e <= (uintptr_t)g_main + sizeof g_main) return true;
     if (a >= (uintptr_t)g_heap && e <= (uintptr_t)g_heap + sizeof g_heap) return true;
@@ -36,6 +37,9 @@ static void run(const char *text, int ticks, uint64_t keys) {
 }
 
 int main(int argc, char **argv) {
+    check("range: overflowing address span is rejected", !fake_ok(NULL, UINT64_MAX - 3, 8, false));
+    check("range: maximum non-overflowing empty span is rejected outside mapped regions",
+          !fake_ok(NULL, UINT64_MAX, 0, false));
     // ---- parser
     {
         const char *t = "{Master}\n00000000 00000000\n\n[One]\r\n04000000 00000010 DEADBEEF\r\nnot hex\n[Two]\n\n  580f0000 02ca1a78  \n[Bad name\n00000000\n[Three]\n";
