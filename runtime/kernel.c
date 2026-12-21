@@ -99,12 +99,18 @@ void kernel_signal(KObject *o) {
 
 // ------------------------------------------------------------------ time
 
+static pthread_once_t tick_scale_once = PTHREAD_ONCE_INIT;
+static double tick_scale_value = 1.0;
+static void tick_scale_init(void) {
+    const char *e = getenv("LARECOMP_TICK_SCALE");
+    if (e) tick_scale_value = atof(e);
+}
 uint64_t rt_ticks(void) {
     // 19.2 MHz system tick (running the game's own code: the counter its rewritten reads see, native.c)
     if (native_on()) return native_ticks();
     uint64_t ns = plat_now_ns();
-    static double scale = -1;
-    if (scale < 0) scale = getenv("LARECOMP_TICK_SCALE") ? atof(getenv("LARECOMP_TICK_SCALE")) : 1.0;
+    pthread_once(&tick_scale_once, tick_scale_init);
+    double scale = tick_scale_value;
     if (scale != 1.0) ns = (uint64_t)(ns * scale);
     return (uint64_t)((__uint128_t)ns * 192 / 10000);
 }
