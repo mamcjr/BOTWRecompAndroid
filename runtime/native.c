@@ -917,7 +917,10 @@ static void prepare_module(Module *m) {
     }
     if (area > UINT64_MAX - asize)
         FATAL("[native] generated code address range overflow at %llx\n", (unsigned long long)area);
-    if (ntaken < 8) taken[ntaken].lo = area, taken[ntaken++].hi = area + asize;
+    if (ntaken >= (int)(sizeof taken / sizeof taken[0]))
+        FATAL("[native] too many generated-code reservations (limit %zu)\n", sizeof taken / sizeof taken[0]);
+    taken[ntaken].lo = area;
+    taken[ntaken++].hi = area + asize;
     plat_commit(area, asize);
     uint64_t at = area;
     unsigned nsvc = 0, ntls = 0, ncnt = 0, nfrq = 0, nlock = 0;
