@@ -852,7 +852,7 @@ static void thread_start(KThread *t) {
     // Serialize creation/publication with kernel_stop_threads and kernel_reset. The child may
     // start immediately, but it cannot enter kernel code needing g_klock until this is published.
     pthread_mutex_lock(&g_klock);
-    if (g_rt_unwind) {
+    if (__atomic_load_n(&g_rt_unwind, __ATOMIC_ACQUIRE)) {
         pthread_mutex_unlock(&g_klock);
         pthread_attr_destroy(&attr);
         return;  // a reboot already began; do not create a thread into the old kernel
@@ -977,7 +977,7 @@ static uint32_t block_current(int64_t timeout_ns) {
     }
 #endif
     while (t->wait_kind != WAIT_NONE) {
-        if (g_rt_unwind) {  // reboot: give up the wait (the thread unwinds when its svc returns)
+        if (__atomic_load_n(&g_rt_unwind, __ATOMIC_ACQUIRE)) {  // reboot: give up the wait (the thread unwinds when its svc returns)
             t->wait_kind = WAIT_NONE;
             t->wait_result = R_CANCELLED;
             break;
