@@ -17,6 +17,8 @@ int main(void) {
     put32(cache+8,gpu.vendorID); put32(cache+12,gpu.deviceID);
     memcpy(cache+16,gpu.pipelineCacheUUID,VK_UUID_SIZE);
     assert(vk_backend_cache_compatible(cache,sizeof cache,&gpu));
+    assert(vk_backend_cache_compatible(cache,32,&gpu));
+    assert(vk_backend_cache_compatible(cache,VK_BACKEND_PIPELINE_CACHE_MAX,&gpu));
     assert(!vk_backend_cache_compatible(NULL,sizeof cache,&gpu));
     assert(!vk_backend_cache_compatible(cache,sizeof cache,NULL));
     assert(!vk_backend_cache_compatible(cache,31,&gpu));
@@ -26,6 +28,7 @@ int main(void) {
     cache[12]^=1; assert(!vk_backend_cache_compatible(cache,sizeof cache,&gpu)); cache[12]^=1;
     cache[8]^=1; assert(!vk_backend_cache_compatible(cache,sizeof cache,&gpu)); cache[8]^=1;
     cache[16]^=1; assert(!vk_backend_cache_compatible(cache,sizeof cache,&gpu)); cache[16]^=1;
+    cache[31]^=1; assert(!vk_backend_cache_compatible(cache,sizeof cache,&gpu)); cache[31]^=1;
 
     assert(vk_backend_composite_alpha(VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR|VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)==VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
     assert(vk_backend_composite_alpha(VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)==VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR);
