@@ -8753,7 +8753,26 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
                 VkFormat tfmt;
                 VkImageView view;
             } memo[1024];
-            uint64_t vh = e->has_view ? hash_words(0, &e->view, sizeof e->view) : 0, frame = vk_frame_counter();
+            static __thread struct {
+                NvnTexEntry *entry;
+                NvnTexture *tex;
+                NvnTextureView view;
+                uint64_t hash;
+                bool has_view;
+            } last_view_hash;
+            uint64_t vh;
+            if (last_view_hash.entry == e && last_view_hash.tex == e->tex && last_view_hash.has_view == e->has_view &&
+                (!e->has_view || memcmp(&last_view_hash.view, &e->view, sizeof e->view) == 0)) {
+                vh = last_view_hash.hash;
+            } else {
+                vh = e->has_view ? hash_words(0, &e->view, sizeof e->view) : 0;
+                last_view_hash.entry = e;
+                last_view_hash.tex = e->tex;
+                last_view_hash.has_view = e->has_view;
+                if (e->has_view) last_view_hash.view = e->view;
+                last_view_hash.hash = vh;
+            }
+            uint64_t frame = vk_frame_counter();
             uint32_t ms = (uint32_t)((((uintptr_t)e->tex >> 4) ^ vh ^ (uint64_t)st_->type * 0x9E3779B97F4A7C15ull) & 1023);
             if (!nomemo && memo[ms].tex == e->tex && memo[ms].vh == vh && memo[ms].frame == frame && memo[ms].gen == vk_view_gen &&
                 memo[ms].type == st_->type && memo[ms].has_view == e->has_view) {
