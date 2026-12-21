@@ -458,14 +458,16 @@ static int cached_env_flag(int *cache, const char *name, int default_value, bool
 
 static bool bc_off(void) {
     static int off = -1;
-    extern bool vk_driver_is_panvk(void);
-    const char *e = getenv("LARECOMP_NO_BC");
-    int selected = e ? (atoi(e) != 0 || !*e) : g_vk.phys && vk_driver_is_panvk();
-    int value = cached_setting(&off, -1, selected);
-    if (value && !e) {
-        static atomic_bool logged;
-        bool expected = false;
-        if (atomic_compare_exchange_strong(&logged, &expected, true))
+    int value = __atomic_load_n(&off, __ATOMIC_ACQUIRE);
+    if (value < 0) {
+        extern bool vk_driver_is_panvk(void);
+        const char *e = getenv("LARECOMP_NO_BC");
+        int selected = e ? (atoi(e) != 0 || !*e) : g_vk.phys && vk_driver_is_panvk();
+        int expected = -1;
+        bool published = __atomic_compare_exchange_n(&off, &expected, selected, false,
+                                                       __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
+        value = __atomic_load_n(&off, __ATOMIC_ACQUIRE);
+        if (published && value && !e)
             LOG("[vk] PanVK: BC textures decoded on the CPU (its BC hangs the GPU when drawn into)\n");
     }
     return value != 0;
@@ -1258,9 +1260,15 @@ static uint64_t full_hash_budget, full_hash_budget_frame;
 // texture back in.
 static bool tex_periodic(void) {
     static int on = -1;
-    extern bool vk_low_ram(void);
-    const char *e = getenv("LARECOMP_TEX_PERIODIC");
-    int value = cached_setting(&on, -1, e ? atoi(e) != 0 : !vk_low_ram());
+    int value = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
+    if (value < 0) {
+        extern bool vk_low_ram(void);
+        const char *e = getenv("LARECOMP_TEX_PERIODIC");
+        int selected = e ? atoi(e) != 0 : !vk_low_ram();
+        int expected = -1;
+        __atomic_compare_exchange_n(&on, &expected, selected, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
+        value = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
+    }
     if (!value) {
         static atomic_bool logged;
         bool expected = false;
@@ -1281,11 +1289,16 @@ static bool tex_periodic(void) {
 // (before Linux 5.4): MADV_COLD, the same contents kept, reclaimed first under pressure.
 static int tex_discard_mode(void) {  // 0 off, 1 contents kept (pageout / cold), 2 zero pages (DONTNEED)
     static int on = -1;
-    extern bool vk_low_ram(void);
-    const char *e = getenv("LARECOMP_TEX_DISCARD");
-    int selected = e ? atoi(e) : vk_low_ram() ? 1 : 0;
-    if (selected < 0 || selected > 2) selected = 1;
-    int value = cached_setting(&on, -1, selected);
+    int value = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
+    if (value < 0) {
+        extern bool vk_low_ram(void);
+        const char *e = getenv("LARECOMP_TEX_DISCARD");
+        int selected = e ? atoi(e) : vk_low_ram() ? 1 : 0;
+        if (selected < 0 || selected > 2) selected = 1;
+        int expected = -1;
+        __atomic_compare_exchange_n(&on, &expected, selected, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
+        value = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
+    }
     if (value) {
         static atomic_bool logged;
         bool expected = false;
