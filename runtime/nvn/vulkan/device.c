@@ -1387,16 +1387,6 @@ void vk_pipeline_cache_save(void) {
     (void)vk_pipeline_cache_save_serialized();
 }
 
-void vk_pipeline_cache_save(void) {
-#ifdef __ANDROID__
-    pthread_mutex_lock(&g_pcache_save_lock);
-#endif
-    vk_pipeline_cache_save_impl();
-#ifdef __ANDROID__
-    pthread_mutex_unlock(&g_pcache_save_lock);
-#endif
-}
-
 // ================================================================== swapchain
 static bool swapchain_readback = true;  // (Android: false where the surface can't be a transfer source)
 #ifdef __ANDROID__
