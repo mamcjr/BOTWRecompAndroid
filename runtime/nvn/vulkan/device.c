@@ -2,6 +2,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -1591,6 +1592,10 @@ static void create_swapchain(void) {
 #else
     VK_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_vk.phys, g_vk.surface, &caps));
 #endif
+    if (!caps.minImageCount || caps.minImageCount > VK_MAX_SWAP_IMAGES ||
+        (caps.maxImageCount && caps.maxImageCount < caps.minImageCount))
+        FATAL("Invalid Vulkan surface image-count limits (min %u, max %u, renderer max %d).\n",
+              caps.minImageCount, caps.maxImageCount, VK_MAX_SWAP_IMAGES);
     int w, h;
     SDL_GetWindowSizeInPixels(window, &w, &h);
 #ifdef __ANDROID__
@@ -1632,15 +1637,28 @@ static void create_swapchain(void) {
 #endif
     for (uint32_t i = 0; i < nf; i++)
         if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; break; }
-    uint32_t count = caps.minImageCount + 1;
+    uint32_t count = caps.minImageCount < VK_MAX_SWAP_IMAGES ? caps.minImageCount + 1 : caps.minImageCount;
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > 8) count = 8;  // (asked for: the driver may make more, up to VK_MAX_SWAP_IMAGES)
     if (count < caps.minImageCount) count = caps.minImageCount;
     const char *sc_env = getenv("LARECOMP_SWAP_IMAGES");  // (a test switch: as many as a driver that makes more)
-    if (sc_env && atoi(sc_env) > 0) count = (uint32_t)atoi(sc_env);
+    if (sc_env && *sc_env) {
+        char *end = NULL;
+        errno = 0;
+        unsigned long requested = strtoul(sc_env, &end, 10);
+        if (errno != ERANGE && end != sc_env && end && *end == '\\0' &&
+            requested >= caps.minImageCount && requested <= VK_MAX_SWAP_IMAGES &&
+            (!caps.maxImageCount || requested <= caps.maxImageCount)) {
+            count = (uint32_t)requested;
+        } else {
+            LOG("[vk-cap] ignoring invalid LARECOMP_SWAP_IMAGES value\n");
+        }
+    }
+    if (count < caps.minImageCount || count > VK_MAX_SWAP_IMAGES ||
+        (caps.maxImageCount && count > caps.maxImageCount))
+        FATAL("Requested swapchain image count %u is outside surface/renderer limits (min %u, max %u, renderer max %d).\n",
+              count, caps.minImageCount, caps.maxImageCount, VK_MAX_SWAP_IMAGES);
 #ifdef __ANDROID__  // (only the usages and composition the surface supports: drivers differ)
-    if (count > VK_MAX_SWAP_IMAGES)
-        FATAL("Surface needs %u swapchain images; renderer supports at most %d.\n", caps.minImageCount, VK_MAX_SWAP_IMAGES);
     VkImageUsageFlags usage = vk_backend_swapchain_usage(caps.supportedUsageFlags);
     VkCompositeAlphaFlagBitsKHR alpha = vk_backend_composite_alpha(caps.supportedCompositeAlpha);
     if (!usage || !alpha) FATAL("Vulkan surface lacks supported color rendering or composition (usage %#x alpha %#x).\n",
