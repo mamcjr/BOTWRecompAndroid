@@ -2560,10 +2560,25 @@ static VkCompareOp compare_op(uint32_t f) {
     }
 }
 
-static VkSampler make_sampler(const NvnSamplerDesc *d, bool compare);
+static pthread_once_t sampler_env_once = PTHREAD_ONCE_INIT;
+static float sampler_lod_min;
+static bool sampler_test;
+static void sampler_env_init(void) {
+    const char *e = getenv("LARECOMP_LOD_MIN");
+    if (e && *e) {
+        errno = 0;
+        char *end = NULL;
+        float value = strtof(e, &end);
+        if (errno != ERANGE && end != e && end && !*end && isfinite(value) && value >= 0.0f && value <= 1000.0f)
+            sampler_lod_min = value;
+    }
+    sampler_test = getenv("LARECOMP_SAMPLER_TEST") != NULL;
+}
+
+static VkSampler make_sampler(const NvnSamplerDesc *d, bool compare, bool force_nearest);
 
 VkSampler vk_sampler(NvnSamplerDesc *d) {
-    if (!d->backend) d->backend = (void *)make_sampler(d, true);
+    if (!d->backend) d->backend = (void *)make_sampler(d, true, false);
     return (VkSampler)d->backend;
 }
 
@@ -2651,21 +2666,17 @@ VkSampler vk_sampler_nearest(NvnSamplerDesc *d, bool compare) {
     return s;
 }
 
-static bool g_force_nearest;  // (make_sampler_nearest)
 static VkSampler make_sampler_nearest(const NvnSamplerDesc *d, bool compare) {
-    g_force_nearest = true;
-    VkSampler s = make_sampler(d, compare);
-    g_force_nearest = false;
-    return s;
+    return make_sampler(d, compare, true);
 }
 
-static VkSampler make_sampler(const NvnSamplerDesc *d, bool compare) {
+static VkSampler make_sampler(const NvnSamplerDesc *d, bool compare, bool force_nearest) {
     VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     si.magFilter = d->mag_filter == 1 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     uint32_t mf = d->min_filter;
     si.minFilter = (mf == 1 || mf == 3 || mf == 5) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     si.mipmapMode = mf == 4 || mf == 5 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    if (g_force_nearest) si.magFilter = si.minFilter = VK_FILTER_NEAREST, si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    if (force_nearest) si.magFilter = si.minFilter = VK_FILTER_NEAREST, si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
     VkSamplerAddressMode modes[3];
     bool border = false;
     for (int i = 0; i < 3; i++) {
@@ -2689,13 +2700,10 @@ static VkSampler make_sampler(const NvnSamplerDesc *d, bool compare) {
     if (si.maxLod < si.minLod) si.maxLod = si.minLod;
     si.mipLodBias = d->lod_bias;
     if (d->max_aniso > 1) { si.anisotropyEnable = VK_TRUE; si.maxAnisotropy = fminf(d->max_aniso, 16); }
-    static float lodmin = -1;
-    if (lodmin < 0) lodmin = getenv("LARECOMP_LOD_MIN") ? (float)atof(getenv("LARECOMP_LOD_MIN")) : 0;
-    if (lodmin > 0 && mf > 1) si.minLod = fmaxf(si.minLod, lodmin);
-    static int stest = -1;
-    if (stest < 0) stest = getenv("LARECOMP_SAMPLER_TEST") != NULL;
-    if (stest && mf > 1) { si.minLod = 0; si.maxLod = VK_LOD_CLAMP_NONE; si.anisotropyEnable = VK_TRUE; si.maxAnisotropy = 16; }
-    if (g_force_nearest) { si.anisotropyEnable = VK_FALSE; si.maxAnisotropy = 1.0f; }
+    pthread_once(&sampler_env_once, sampler_env_init);
+    if (sampler_lod_min > 0 && mf > 1) si.minLod = fmaxf(si.minLod, sampler_lod_min);
+    if (sampler_test && mf > 1) { si.minLod = 0; si.maxLod = VK_LOD_CLAMP_NONE; si.anisotropyEnable = VK_TRUE; si.maxAnisotropy = 16; }
+    if (force_nearest) { si.anisotropyEnable = VK_FALSE; si.maxAnisotropy = 1.0f; }
     if (d->compare_mode && compare) {
         si.compareEnable = VK_TRUE;
         si.compareOp = getenv("LARECOMP_NO_SHADOW") ? VK_COMPARE_OP_ALWAYS : compare_op(d->compare_func);
