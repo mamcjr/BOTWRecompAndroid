@@ -15,7 +15,8 @@ checks = {
     "only non-empty regions are submitted": "vk_copies_nonempty(regions, n, kept)" in helper,
     "temporary storage is released after command recording": helper.index("vkCmdCopyBuffer(cb, src, dst, k, kept);") < helper.index("free(kept);"),
     "fast path avoids allocation when all regions are non-empty": "vkCmdCopyBuffer(cb, src, dst, n, regions);" in helper,
-    "diagnostic uses a single newline escape": r'(exec.c:%d)\\n"' not in helper and r'(exec.c:%d)\n"' in helper,
+    "LOG diagnostic uses a single newline escape": r'(exec.c:%d)\\n"' not in helper and r'(exec.c:%d)\n"' in helper,
+    "FATAL diagnostics use single newline escapes": all(r"\\n" not in line for line in helper.splitlines() if "FATAL(" in line),
 }
 for name, passed in checks.items():
     print(f"{'PASS' if passed else 'FAIL'}: {name}")
