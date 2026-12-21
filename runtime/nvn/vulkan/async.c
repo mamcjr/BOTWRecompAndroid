@@ -451,7 +451,7 @@ static void cmd_hist_init(void) {
     if (errno != ERANGE && end != e && end && !*end && (value == 0 || value == 1))
         cmd_hist_enabled_value = (int)value;
     else
-        LOG("[vk] invalid LARECOMP_CMD_HIST (expected 0 or 1); command history disabled\\n");
+        LOG("[vk] invalid LARECOMP_CMD_HIST (expected 0 or 1); command history disabled\n");
 }
 static bool cmd_hist_enabled(void) {
     pthread_once(&cmd_hist_once, cmd_hist_init);
