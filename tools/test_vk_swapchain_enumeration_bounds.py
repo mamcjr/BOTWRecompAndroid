@@ -12,7 +12,7 @@ def section(start_marker: str, end_marker: str) -> str:
 modes = section("static bool surface_present_modes(", "static bool surface_formats(")
 formats = section("static bool surface_formats(", "static VkPresentModeKHR present_mode(")
 images = section("static bool swapchain_images(", "static void create_swapchain(")
-create = section("static void create_swapchain(", "// ----")
+create = section("static void create_swapchain(", "int vk_between_fps(")
 
 checks = {
     "present modes validate output pointers": "!modes || !count" in modes,
