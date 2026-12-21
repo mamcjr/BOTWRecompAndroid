@@ -10,7 +10,16 @@ gate = Path("runtime/native_gate.S").read_text(encoding="utf-8")
 lookup_start = gate.index(".macro CPU_LOOKUP")
 lookup_end = gate.index(".endm", lookup_start)
 lookup = gate[lookup_start:lookup_end]
+native = s
+tab_bound = native[native.index("#define TAB_PROBES"):native.index("#define TAB_PROBES") + 32]
 checks = {
+    "native C and assembly share a 64-slot probe bound": "#define TAB_PROBES 64" in tab_bound and "mov x14, #64" in lookup,
+    "empty slot traps instead of returning a null Cpu": "cbz \\rk, 3f" in lookup and "3:  brk #0" in lookup,
+    "probe counter bounds collision traversal": "subs x14, x14, #1" in lookup and "b.ne 1b" in lookup,
+    "matching key is checked before advancing": lookup.index("cmp \\rk, \\rt") < lookup.index("add \\rd, \\rd, #16"),
+    "tombstones continue probing": "tombstones (key 1) keep probing" in lookup,
+    "svc and patch gates preserve x14": gate.count("str x14, [sp, #40]") == 2 and gate.count("ldr x14, [sp, #40]") == 2,
+    "HLE gate preserves x14": "str x14, [sp, #16]" in gate and "ldr x14, [sp, #16]" in gate,
     "assembly acquires slot key before reading Cpu": "ldar \\rk, [\\rd]" in lookup,
     "fast-path Cpu read is acquire atomic": "__atomic_load_n(&e->cpu, __ATOMIC_ACQUIRE)" in body,
     "Cpu pointer is release-published": "__atomic_store_n(&e->cpu, c, __ATOMIC_RELEASE)" in body,
