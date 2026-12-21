@@ -20,6 +20,8 @@ checks = {
     "rejects trailing characters": "if (*end || (!allow_zero && !parsed))" in parser,
     "supports explicit zero only when requested": "(!allow_zero && !parsed)" in parser,
     "warm-memory override has a finite ceiling": "parsed <= 65536u" in warm,
+    "compute warmup cap uses checked parser": 'env_u64("LARECOMP_CS_WARM_MAX", &cap_override, true)' in source,
+    "compute warmup cap has a finite ceiling": "cap_override <= 1000000u" in source,
     "invalid warm-memory override falls back to default": ": 1280u;" in warm,
     "buffer-cache override is checked": 'env_u64("LARECOMP_VC_BUDGET_MB", &override_mb, false)' in vc,
     "buffer-cache override is capped before shifting": "if (override_mb > 16384u) override_mb = 16384u;" in vc and "b = override_mb << 20;" in vc,
