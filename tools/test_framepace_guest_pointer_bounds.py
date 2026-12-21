@@ -5,6 +5,10 @@ from pathlib import Path
 source = (Path(__file__).resolve().parents[1] / "runtime/hle/framepace.c").read_text(encoding="utf-8")
 
 checks = {
+    "keyframed quaternion pointer is range-checked before dereference":
+        "if (!guest_span(q, 4 * sizeof(float))) return 0.0f;" in source,
+    "keyframed quaternion components reject non-finite values":
+        "if (!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2]) || !isfinite(v[3])) return 0.0f;" in source,
     "frame pacing environment parser uses checked strtol conversion":
         "long value = strtol(e, &end, 10);" in source,
     "frame pacing environment parser rejects conversion overflow":
