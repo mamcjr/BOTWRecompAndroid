@@ -1295,47 +1295,49 @@ static void create_device(void) {
 static bool vk_pipeline_cache_save_impl(void) {
     if (!g_vk.pcache) return false;
 
-    // Vulkan requires external host synchronization for a pipeline cache. Hold the shared
-    // cache mutex only while querying/copying the driver's cache, not while writing the file.
-    PCACHE_HOST_LOCK();
+    // Vulkan requires external host synchronization for a pipeline cache. Keep the lock
+    // around driver calls only; allocating up to the cache limit must not stall pipeline builds.
     size_t capacity = 0;
-    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &capacity, NULL) != VK_SUCCESS || !capacity) {
-        PCACHE_HOST_UNLOCK();
-        return false;
-    }
+    PCACHE_HOST_LOCK();
+    VkResult size_result = vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &capacity, NULL);
+    PCACHE_HOST_UNLOCK();
+    if (size_result != VK_SUCCESS || !capacity) return false;
+
     // The loader rejects larger files too. Avoid a large temporary allocation under memory pressure.
     if (capacity > VK_BACKEND_PIPELINE_CACHE_MAX) {
         static bool told;
         if (!told) { told = true; LOG("[vk-cache] save skipped: %zu bytes exceeds the cache file limit\n", capacity); }
-        PCACHE_HOST_UNLOCK();
         return false;
     }
 
     void *data = NULL;
     size_t sz = 0;
     bool got_data = false;
-    // The cache can grow between the size query and data retrieval (another render thread may
-    // create pipelines). Retry a bounded number of times, resizing only to a fresh driver-reported
-    // requirement (or a bounded growth step when the reported size still fits).
+    // The cache may grow while memory is allocated. Reacquire the cache lock for each driver
+    // query, refresh its size on VK_INCOMPLETE, then resize outside the lock and retry.
     for (unsigned attempt = 0; attempt < 3; attempt++) {
         void *next = realloc(data, capacity);
         if (!next) {
             free(data);
             LOG("[vk-cache] save skipped: cannot allocate %zu bytes\n", capacity);
-            PCACHE_HOST_UNLOCK();
             return false;
         }
         data = next;
+
+        PCACHE_HOST_LOCK();
         sz = capacity;
         VkResult result = vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data);
+        size_t required = 0;
+        VkResult required_result = VK_SUCCESS;
+        if (result == VK_INCOMPLETE)
+            required_result = vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &required, NULL);
+        PCACHE_HOST_UNLOCK();
+
         if (result == VK_SUCCESS && sz <= capacity) {
             got_data = true;
             break;
         }
-        if (result != VK_INCOMPLETE) break;
-
-        size_t required = 0;
-        if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &required, NULL) != VK_SUCCESS ||
+        if (result != VK_INCOMPLETE || required_result != VK_SUCCESS ||
             !required || required > VK_BACKEND_PIPELINE_CACHE_MAX) break;
         if (required > capacity) {
             capacity = required;
@@ -1346,7 +1348,6 @@ static bool vk_pipeline_cache_save_impl(void) {
             break;
         }
     }
-    PCACHE_HOST_UNLOCK();
 
     if (!got_data || !sz || sz > capacity) {
         free(data);
