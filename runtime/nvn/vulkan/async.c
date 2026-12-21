@@ -79,13 +79,13 @@ bool vk_async_on(void) {
     if (on < 0) {
         int enabled = 1;
         if (!env_int_bounded("LARECOMP_VK_ASYNC", 1, 0, 1, &enabled))
-            LOG("[vk] invalid LARECOMP_VK_ASYNC; using the default (on)\\n");
+            LOG("[vk] invalid LARECOMP_VK_ASYNC; using the default (on)\n");
         on = enabled;
         // More than three queued presents adds input-to-display latency without useful overlap
         // for this single render consumer. Keep the default at one frame.
         if (!env_int_bounded("LARECOMP_VK_ASYNC_AHEAD", 1, 1, 3, &ahead))
-            LOG("[vk] invalid LARECOMP_VK_ASYNC_AHEAD (expected 1..3); using 1\\n");
-        if (on) LOG("[vk] async: command lists translated on a render thread (%d frame%s ahead)\\n", ahead, ahead > 1 ? "s" : "");
+            LOG("[vk] invalid LARECOMP_VK_ASYNC_AHEAD (expected 1..3); using 1\n");
+        if (on) LOG("[vk] async: command lists translated on a render thread (%d frame%s ahead)\n", ahead, ahead > 1 ? "s" : "");
     }
     return on;
 }
