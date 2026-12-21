@@ -1493,9 +1493,11 @@ static bool tex_check_queue(TexBackend *b, const uint8_t *mem, uint64_t size, ui
     return ok;
 }
 void tex_check_kick(void) {  // (each present: the checks queued since the last wake)
-    if (!tcheck_started) return;
+    // tcheck_started is written under this mutex during lazy worker startup.
+    // Read it under the same lock rather than racing the first queued check.
     pthread_mutex_lock(&tcheck_lock);
-    if (tcheck_tail != tcheck_head) pthread_cond_signal(&tcheck_more);
+    if (tcheck_started > 0 && tcheck_tail != tcheck_head)
+        pthread_cond_signal(&tcheck_more);
     pthread_mutex_unlock(&tcheck_lock);
 }
 static void tex_check_forget(TexBackend *b) {  // (before b is freed)
