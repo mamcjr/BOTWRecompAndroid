@@ -1272,7 +1272,7 @@ static bool tex_periodic(void) {
     if (value < 0) {
         extern bool vk_low_ram(void);
         const char *e = getenv("LARECOMP_TEX_PERIODIC");
-        int selected = env_int_value(e, !vk_low_ram()) != 0;
+        int selected = e ? env_int_value(e, 0) != 0 : !vk_low_ram();
         int expected = -1;
         __atomic_compare_exchange_n(&on, &expected, selected, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
         value = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
@@ -1301,7 +1301,7 @@ static int tex_discard_mode(void) {  // 0 off, 1 contents kept (pageout / cold),
     if (value < 0) {
         extern bool vk_low_ram(void);
         const char *e = getenv("LARECOMP_TEX_DISCARD");
-        int selected = env_int_value(e, vk_low_ram() ? 1 : 0);
+        int selected = e ? env_int_value(e, 0) : vk_low_ram() ? 1 : 0;
         if (selected < 0 || selected > 2) selected = 1;
         int expected = -1;
         __atomic_compare_exchange_n(&on, &expected, selected, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
