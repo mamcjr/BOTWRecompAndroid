@@ -46,6 +46,7 @@ settings_source = (root / "runtime/settings.c").read_text(encoding="utf-8")
 ui_source = (root / "runtime/ui/i18n.mm").read_text(encoding="utf-8")
 assert 'strcmp(loc[0]->language, "ar")' in settings_source, "Arabic app locale override is missing"
 assert 'android/icu/text/ArabicShaping' in ui_source and 'android/icu/text/Bidi' in ui_source, "Arabic shaping/bidi integration is missing"
-assert 'b.AddText(shaped.c_str())' in ui_source, "shaped Arabic glyphs are not included in the font atlas"
+assert "for (unsigned c = 0xFB50; c <= 0xFEFF; c++) b.AddChar" in ui_source, "Arabic presentation-form glyphs are not included in the font atlas"
+assert "if (!strcmp(t->code, \"ar\")) value = arabic_shape_bidi(value.c_str())" in ui_source, "Arabic text is not shaped on demand"
 
 print(f"Arabic launcher translations: {len(arabic)} entries; {len(arabic_resources)} Android resources; keys and placeholders valid.")
