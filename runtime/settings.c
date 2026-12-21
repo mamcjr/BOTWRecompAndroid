@@ -97,7 +97,7 @@ Settings g_settings = {
     .native_code = false,       // (an experiment: runtime/native.c)
     .pipe_prewarm = true,       // (Android: warm recorded Vulkan pipelines during loading screens to reduce first-use shader stutter)
     .core_turns = false,        // (an experiment for #401: kernel.c core0_init)
-    .sync_lag = true,           // (a few more fps; the CPU's reads of GPU results a frame old: nvn/objects.c nvnSyncWait)
+    .sync_lag = false,          // (low-latency default: avoid reading GPU write-backs a frame late; Sync lag remains opt-in)
     .out_lines = 720,           // (Android performance default: render the scene + HUD at 720 lines before upscaling;
                                 // reduces scene and post-processing pixel cost on mid-range Adreno GPUs)
     .scale_filter = SCALE_FILTER_BILINEAR,  // (the present's bilinear sampling, as it always was)
