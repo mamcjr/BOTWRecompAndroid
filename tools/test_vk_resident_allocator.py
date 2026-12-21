@@ -23,6 +23,17 @@ checks = {
     "old repeated atoi parsing is absent": "atoi(e)" not in body,
     "resident lookup rejects empty and out-of-heap guest ranges": "if (hi <= lo || hi > HEAP_MAX) return NULL;" in gres_body,
 }
+gcopy_start = source.index("static pthread_once_t gcopy_margin_once")
+gcopy_end = source.index("\\nstatic void gcopy_prepare", gcopy_start)
+gcopy_body = source[gcopy_start:gcopy_end]
+checks.update({
+    "GMARGIN uses checked one-time parsing": "pthread_once(&gcopy_margin_once, gcopy_margin_init)" in gcopy_body and "strtol(e, &end, 10)" in gcopy_body,
+    "GMARGIN is bounded to one MiB": "value >= 0 && value <= (1 << 20)" in gcopy_body,
+    "guest range addition is checked by subtraction": "sz > HEAP_MAX - off" in gcopy_body,
+    "aligned end cannot overflow": "end > UINT64_MAX - 255" in gcopy_body,
+    "aligned range is clamped to guest heap": "if (hi > HEAP_MAX) hi = HEAP_MAX;" in gcopy_body,
+    "old unchecked margin conversion is absent": "atol(e)" not in gcopy_body,
+})
 failed = [name for name, ok in checks.items() if not ok]
 for name, ok in checks.items():
     print(("PASS" if ok else "FAIL") + ": " + name)
