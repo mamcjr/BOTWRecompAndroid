@@ -10,7 +10,7 @@ checks = {
     "async settings reject overflow":
         "errno == ERANGE" in source,
     "async settings trim trailing whitespace after numeric values":
-        "while (end && *end && (*end == ' ' || *end == '\\\\t' || *end == '\\\\r' || *end == '\\\\n')) end++;" in source,
+        "while (end && *end && (*end == ' ' || *end == '\\t' || *end == '\\r' || *end == '\\n')) end++;" in source,
     "async settings reject partial numeric values":
         "!end || *end" in source,
     "async enable flag accepts only zero or one":
