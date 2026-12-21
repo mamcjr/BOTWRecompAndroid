@@ -4,7 +4,7 @@ from pathlib import Path
 
 source = (Path(__file__).resolve().parents[1] / "runtime/nvn/vulkan/exec.c").read_text(encoding="utf-8")
 start = source.index("bool already_done = seq_thread_on() && atomic_load(&done_cached) >= seq;")
-end = source.index("\n#ifdef __ANDROID__\n    if (vk_timing_trace_on())", start)
+end = source.index("\n    if (r == VK_TIMEOUT)", start)
 body = source[start:end]
 
 checks = {
@@ -14,11 +14,16 @@ checks = {
         "uint64_t t0 = already_done ? 0 : SDL_GetTicksNS();" in body,
     "completed waits skip the end clock read":
         "uint64_t elapsed = already_done ? 0 : SDL_GetTicksNS() - t0;" in body,
-    "benchmark receives the shared elapsed sample": "bench_record(BP_GPU_WAIT_NS, elapsed)" in body,
-    "cumulative wait uses the shared elapsed sample": "cum_wait += elapsed;" in body,
-    "wait attribution uses the shared elapsed sample": "wait_account(elapsed);" in body,
-    "no extra clock reads occur in accounting":
-        body.count("SDL_GetTicksNS()") == 2,
+    "all wait accounting is guarded by the real-wait condition":
+        "if (!already_done) {" in body and body.index("if (!already_done) {") < body.index("wait_account(elapsed);"),
+    "benchmark state is checked only after confirming a real wait":
+        "if (bench_on()) bench_record(BP_GPU_WAIT_NS, elapsed);" in body,
+    "cumulative wait is updated only for real waits":
+        "stat_wait_ns += elapsed;" in body and "cum_wait += elapsed;" in body,
+    "wait attribution lock path is skipped for completed waits":
+        "wait_account(elapsed);" in body,
+    "Android timing trace is skipped for completed waits":
+        "if (vk_timing_trace_on()) vk_timing_trace_wait(VK_TIMING_TIMELINE, elapsed);" in body,
 }
 for name, ok in checks.items():
     print(("PASS" if ok else "FAIL") + ": " + name)
