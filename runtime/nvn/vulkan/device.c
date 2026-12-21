@@ -33,16 +33,16 @@ static size_t g_pcache_loaded_bytes;  // (the pipeline cache file read at start:
 // Serialize vkGetPipelineCacheData snapshots only. The cache is created without the external-sync flag,
 // so Vulkan internally synchronizes concurrent vkCreate*Pipelines calls; never hold this mutex around them.
 // The separate file mutex below prevents autosave/lifecycle writers sharing the same .tmp path.
-static pthread_mutex_t g_pcache_save_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_pcache_query_lock = PTHREAD_MUTEX_INITIALIZER;
 // Keep the shared temporary filename single-writer without blocking pipeline compilation during disk I/O.
 static pthread_mutex_t g_pcache_file_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif
 #ifdef __ANDROID__
-#define PCACHE_HOST_LOCK() pthread_mutex_lock(&g_pcache_save_lock)
-#define PCACHE_HOST_UNLOCK() pthread_mutex_unlock(&g_pcache_save_lock)
+#define PCACHE_QUERY_LOCK() pthread_mutex_lock(&g_pcache_query_lock)
+#define PCACHE_QUERY_UNLOCK() pthread_mutex_unlock(&g_pcache_query_lock)
 #else
-#define PCACHE_HOST_LOCK() ((void)0)
-#define PCACHE_HOST_UNLOCK() ((void)0)
+#define PCACHE_QUERY_LOCK() ((void)0)
+#define PCACHE_QUERY_UNLOCK() ((void)0)
 #endif
 
 VkG g_vk;
@@ -1295,12 +1295,12 @@ static void create_device(void) {
 static bool vk_pipeline_cache_save_impl(void) {
     if (!g_vk.pcache) return false;
 
-    // Vulkan requires external host synchronization for a pipeline cache. Keep the lock
-    // around driver calls only; allocating up to the cache limit must not stall pipeline builds.
+    // Serialize cache-data queries with one another. With flags=0, Vulkan internally synchronizes
+    // cache access against concurrent pipeline creation; this lock is only for competing snapshots.
     size_t capacity = 0;
-    PCACHE_HOST_LOCK();
+    PCACHE_QUERY_LOCK();
     VkResult size_result = vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &capacity, NULL);
-    PCACHE_HOST_UNLOCK();
+    PCACHE_QUERY_UNLOCK();
     if (size_result != VK_SUCCESS || !capacity) return false;
 
     // The loader rejects larger files too. Avoid a large temporary allocation under memory pressure.
@@ -1313,7 +1313,7 @@ static bool vk_pipeline_cache_save_impl(void) {
     void *data = NULL;
     size_t sz = 0;
     bool got_data = false;
-    // The cache may grow while memory is allocated. Reacquire the cache lock for each driver
+    // The cache may grow while memory is allocated. Reacquire the query lock for each driver
     // query, refresh its size on VK_INCOMPLETE, then resize outside the lock and retry.
     for (unsigned attempt = 0; attempt < 3; attempt++) {
         void *next = realloc(data, capacity);
@@ -1324,14 +1324,14 @@ static bool vk_pipeline_cache_save_impl(void) {
         }
         data = next;
 
-        PCACHE_HOST_LOCK();
+        PCACHE_QUERY_LOCK();
         sz = capacity;
         VkResult result = vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data);
         size_t required = 0;
         VkResult required_result = VK_SUCCESS;
         if (result == VK_INCOMPLETE)
             required_result = vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &required, NULL);
-        PCACHE_HOST_UNLOCK();
+        PCACHE_QUERY_UNLOCK();
 
         if (result == VK_SUCCESS && sz <= capacity) {
             got_data = true;
@@ -1385,12 +1385,12 @@ static bool vk_pipeline_cache_save_impl(void) {
 static bool vk_pipeline_cache_size_serialized(size_t *size) {
     if (!size) return false;
 #ifdef __ANDROID__
-    pthread_mutex_lock(&g_pcache_save_lock);
+    pthread_mutex_lock(&g_pcache_query_lock);
 #endif
     VkResult result = g_vk.pcache
         ? vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, size, NULL) : VK_ERROR_UNKNOWN;
 #ifdef __ANDROID__
-    pthread_mutex_unlock(&g_pcache_save_lock);
+    pthread_mutex_unlock(&g_pcache_query_lock);
 #endif
     return result == VK_SUCCESS && *size != 0;
 }
