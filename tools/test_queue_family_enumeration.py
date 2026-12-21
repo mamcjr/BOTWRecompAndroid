@@ -22,8 +22,11 @@ checks = {
     "bad device is skipped instead of aborting enumeration":
         'LOG("[vk-cap] skipping %s: queue-family query failed or ran out of memory\\n", p.deviceName);' in source and
         'FATAL("could not query Vulkan queue information safely' not in source,
-    "present-mode result clamped": "if (n > sizeof m / sizeof *m) n = sizeof m / sizeof *m;" in source,
-    "surface-format result clamped": "if (nf > sizeof fmts / sizeof *fmts) nf = sizeof fmts / sizeof *fmts;" in source,
+    "Android device selection uses safe queue helper": "queue_family_properties(pd[i], &qp, &nq)" in source,
+    "desktop device setup uses safe queue helper": "queue_family_properties(g_vk.phys, &qp, &nq)" in source,
+    "both device paths use bounded queue helper": source.count("queue_family_properties(") >= 3,
+    "surface present modes use bounded retry helper": "surface_present_modes(m, &n)" in source,
+    "surface formats use bounded retry helper": "surface_formats(fmts, &nf)" in source,
 }
 for name, ok in checks.items():
     if not ok:
