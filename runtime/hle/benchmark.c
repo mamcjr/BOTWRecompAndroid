@@ -24,6 +24,7 @@
 #include <dirent.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <time.h>
 #include <stdlib.h>
 #include <string.h>
@@ -121,8 +122,8 @@ static const char *cur_step = "start";
 static const char *cache_at_start = "unknown";  // cold or warm: SPIR-V cache misses before the first window
 static float (*win)[5];  // period, busy, game, render, GPU: ms a frame (-1: not known, a frame too long for the pacer)
 static int win_cap;
-static volatile int win_n;
-static volatile bool win_on;
+static _Atomic int win_n;
+static _Atomic bool win_on;
 
 // ------------------------------------------------------------------ the report
 static double median(double *v, int n) {
@@ -577,7 +578,8 @@ void benchmark_boot(void) {
     }
     for (;;) {
         char why[120] = "";
-        hold_time = hold_weather = win_on = false;
+        hold_time = hold_weather = false;
+        atomic_store_explicit(&win_on, false, memory_order_release);
         time_mgr = 0, state = thermal_max < 0 ? S_TITLE : S_COOL, boot_t = phase_t = press_t = event_t = 0, good = 0;
         if (prepare_save(&scenes[cur_scene], why, sizeof why)) break;
         Result *r = &results[nresults++];
@@ -646,10 +648,12 @@ void benchmark_frame(double period, double busy, double game, double render, dou
     previous_long = long_frame;
     if (long_frame || gpu <= 0) gpu = -1;
     bench_trace_frame(cur_step, win_on, period, busy, game, render, gpu);
-    if (!win_on || win_n >= win_cap) return;
-    float *r = win[win_n];
+    if (!atomic_load_explicit(&win_on, memory_order_acquire)) return;
+    int index = atomic_load_explicit(&win_n, memory_order_relaxed);
+    if (index >= win_cap) return;
+    float *r = win[index];
     r[0] = (float)period, r[1] = (float)busy, r[2] = (float)game, r[3] = (float)render, r[4] = (float)gpu;
-    win_n = win_n + 1;
+    atomic_store_explicit(&win_n, index + 1, memory_order_release);
 }
 
 // ------------------------------------------------------------------ the sequence, each presented frame
@@ -900,7 +904,8 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
             building_t0 = vk_skipped_building_total();
             if (!strcmp(cache_at_start, "unknown")) cache_at_start = vk_spirv_misses() ? "cold" : "warm";
             render_cpu_start = render_cpu_ns();
-            win_n = 0, win_on = true;
+            atomic_store_explicit(&win_n, 0, memory_order_relaxed);
+            atomic_store_explicit(&win_on, true, memory_order_release);
             phase_t = plat_now_ns();
             state = S_WINDOW;
         }
@@ -917,12 +922,12 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
             }
         }
         if (bad) end_scene(NULL, false, "window", bad);
-        else if (since >= window_s) { win_on = false; state = S_MEASURED; phase_t = t; set_step("drain"); }
+        else if (since >= window_s) { atomic_store_explicit(&win_on, false, memory_order_release); state = S_MEASURED; phase_t = t; set_step("drain"); }
         break;
     }
     case S_MEASURED: {
         if (since < 1) break;  // drain delayed display-timing feedback for the window
-        if (!win_n) { end_scene(NULL, false, "window", "no frames recorded"); break; }
+        if (!atomic_load_explicit(&win_n, memory_order_acquire)) { end_scene(NULL, false, "window", "no frames recorded"); break; }
         Result *r = measure();
         r->cam_err = hypot(ey, ep);
         r->moved = hypot(pos[0] - pos0[0], pos[2] - pos0[2]);
