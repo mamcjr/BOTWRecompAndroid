@@ -36,6 +36,8 @@ source += '''
     // dynamic rendering, synchronization2,
     // demote and terminate (v13: other ways, device.c) and int64 flags are absent: do not reject this at preflight.
     if (vk_missing_backend_feature(&v11, &v12, &v13)) return 1;
+    if (!equal(vk_missing_backend_feature(&v11, NULL, &v13), "feature query unavailable")) return 22;
+    if (!equal(vk_missing_backend_feature(&v11, &v12, NULL), "feature query unavailable")) return 23;
 '''
 for index, (group, field) in enumerate(features, 2):
     source += f'''
@@ -55,6 +57,7 @@ source += '''
     border.customBorderColors = VK_TRUE;
     if (!vk_backend_border_supported(&border)) return 14;
     VkQueueFamilyProperties queue = {.queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT, .queueCount = 1};
+    if (vk_backend_queue_supported(NULL, VK_SUCCESS, VK_TRUE)) return 24;
     if (!vk_backend_queue_supported(&queue, VK_SUCCESS, VK_TRUE)) return 15;
     queue.queueCount = 0;
     if (vk_backend_queue_supported(&queue, VK_SUCCESS, VK_TRUE)) return 16;
@@ -81,7 +84,7 @@ const fs = require('fs');
 WebAssembly.instantiate(fs.readFileSync(process.argv[2])).then(({instance}) => {
   const code = instance.exports.check();
   if (code) throw new Error(`Vulkan preflight check ${code} failed`);
-  console.log('15 Vulkan compatibility checks passed (production C)');
+  console.log('24 Vulkan compatibility checks passed (production C)');
 }).catch(e => {console.error(e); process.exit(1);});
 ''')
 subprocess.run(['node', str(out / 'run.cjs'), str(out / 'test.wasm')], check=True)
