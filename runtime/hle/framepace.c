@@ -490,7 +490,7 @@ typedef struct {
     float put_r;       // the step length they were scaled for
 } PhysWorld;
 static PhysWorld g_phys[PHYS_WORLDS];
-static int g_phys_tick = -1;
+static int g_phys_tick = INT_MIN;
 
 RT_ON_RESET(phys_tick_reset) { memset(g_phys, 0, sizeof g_phys); }
 
