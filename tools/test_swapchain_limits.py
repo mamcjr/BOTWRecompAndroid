@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Static regression checks for Vulkan surface and swapchain image limits."""
+from pathlib import Path
+
+source = (Path(__file__).resolve().parents[1] / "runtime/nvn/vulkan/device.c").read_text()
+start = source.index("static void create_swapchain(void)")
+end = source.index("static void recreate_swapchain(void)", start)
+block = source[start:end]
+
+checks = {
+    "errno support included for strict numeric parsing": "#include <errno.h>" in source,
+    "zero surface minimum rejected": "!caps.minImageCount" in block,
+    "surface minimum cannot exceed renderer array": "caps.minImageCount > VK_MAX_SWAP_IMAGES" in block,
+    "invalid surface max/min relation rejected": "caps.maxImageCount && caps.maxImageCount < caps.minImageCount" in block,
+    "default image count avoids unsigned overflow": "caps.minImageCount < VK_MAX_SWAP_IMAGES ? caps.minImageCount + 1" in block,
+    "override uses checked strtoul": "strtoul(sc_env, &end, 10)" in block and "errno = 0;" in block,
+    "override rejects numeric overflow": "errno != ERANGE" in block,
+    "override requires full numeric token": "end != sc_env" in block and "*end == '\\0'" in block,
+    "override respects surface minimum": "requested >= caps.minImageCount" in block,
+    "override respects renderer maximum": "requested <= VK_MAX_SWAP_IMAGES" in block,
+    "override respects surface maximum": "!caps.maxImageCount || requested <= caps.maxImageCount" in block,
+    "final count validated on every platform": "count > VK_MAX_SWAP_IMAGES" in block and "caps.maxImageCount && count > caps.maxImageCount" in block,
+    "unsafe atoi override removed": "atoi(sc_env)" not in block,
+}
+for name, ok in checks.items():
+    if not ok:
+        raise SystemExit(f"FAIL: {name}")
+print(f"{len(checks)} swapchain-limit source checks passed")
