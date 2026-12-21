@@ -79,6 +79,12 @@ static bool guest_span(uint64_t addr, size_t size) {
     return addr >= GUEST_LO && addr <= GUEST_HI && size <= GUEST_HI - addr;
 }
 
+// The pause-state global is game memory too; keep all reads behind the same range check.
+static bool game_paused(void) {
+    return KNOWN_GLOBALS && guest_span(PAUSE_STATE, sizeof(uint32_t)) &&
+           *(uint32_t *)(uintptr_t)PAUSE_STATE != 0;
+}
+
 // ------------------------------------------------------------------ the frame rate
 // The menus: the game is paused (pause menu, map), or the title screen's menu is up (screen 1 in the UI screen
 // manager [0x7001c05d88]: +0x28 count, +0x30 screens by id).
@@ -92,7 +98,7 @@ static uint64_t ui_screen_manager(void) {
 
 static bool in_menu(void) {
     if (!KNOWN_GLOBALS) return false;
-    if (*(uint32_t *)(uintptr_t)PAUSE_STATE) return true;
+    if (game_paused()) return true;
     uint64_t mgr = ui_screen_manager();
     if (!mgr || VF(uint32_t, mgr, 0x28) <= 1) return false;
     uint64_t screens = VF(uint64_t, mgr, 0x30);
@@ -104,14 +110,14 @@ bool framepace_in_menu(void) { return g_game_version >= 182 && in_menu(); }
 
 // The menu flag is only the UI screen stack (not the pause state): the title's menu, or a screen the game puts over the
 // world (an item pickup's popup, #620) - widescreen_in_menu tells them apart by the world being drawn.
-bool framepace_menu_screens_only(void) { return g_game_version >= 182 && !*(uint32_t *)(uintptr_t)PAUSE_STATE && in_menu(); }
+bool framepace_menu_screens_only(void) { return g_game_version >= 182 && !game_paused() && in_menu(); }
 
 // (widescreen.c) the title screen's menu is up - screen 1 in the UI screen manager, as in_menu - and the game isn't paused
 bool framepace_on_title(void) {
     if (g_game_version < 182) return false;
     uint64_t mgr = ui_screen_manager();
     uint64_t screens = mgr ? VF(uint64_t, mgr, 0x30) : 0;
-    bool on = mgr && !*(uint32_t *)(uintptr_t)PAUSE_STATE && VF(uint32_t, mgr, 0x28) > 1 &&
+    bool on = mgr && !game_paused() && VF(uint32_t, mgr, 0x28) > 1 &&
               guest_span(screens, 16) && *(uint64_t *)(uintptr_t)(screens + 8);
     static int last = -1;
     if (getenv("LARECOMP_LOG_TITLE") && on != last) {
@@ -569,7 +575,7 @@ uint32_t framepace_interval(void) { return g_vfr_iv; }
 // not found) the pause shows in the clock: a paused game updates it twice a frame, so a second update since the last
 // present, or two in the frame before, says so. Called once an update.
 static bool paused_now(void) {
-    if (KNOWN_GLOBALS) return *(uint32_t *)(uintptr_t)PAUSE_STATE != 0;
+    if (KNOWN_GLOBALS) return game_paused();
     extern uint64_t renderer_present_count(void);
     static uint64_t seen;
     static int calls, before;
