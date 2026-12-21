@@ -27,6 +27,10 @@ for key, value in arabic:
 assert not bad, "printf placeholder mismatch: " + repr(bad)
 
 assert any("\u0627" <= ch <= "\u064a" for _, value in arabic for ch in value), "Arabic text missing"
+locale_root = ET.parse(root / "android/botwrecompandroid/app/src/main/res/xml/locales_config.xml").getroot()
+locales = {node.attrib.get("{http://schemas.android.com/apk/res/android}name") for node in locale_root.findall("locale")}
+assert "ar" in locales, "Arabic is missing from Android's per-app language list"
+
 base_xml = ET.parse(root / "android/botwrecompandroid/app/src/main/res/values/strings.xml").getroot()
 arabic_xml = ET.parse(root / "android/botwrecompandroid/app/src/main/res/values-ar/strings.xml").getroot()
 base_resources = {node.attrib["name"]: node.text or "" for node in base_xml.findall("string")}
