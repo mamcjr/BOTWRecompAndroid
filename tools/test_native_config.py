@@ -18,6 +18,14 @@ checks = {
         "return g_settings.native_code;" in source,
     "native override documents why malformed values must not enable prototype execution":
         "malformed launcher/environment setting" in source,
+    "tick frequency override checks conversion overflow":
+        "errno != ERANGE" in source and "strtoull(e, &end, 0)" in source,
+    "tick frequency override rejects trailing junk and zero":
+        "!*end && value > 0" in source,
+    "invalid tick frequency keeps the hardware counter":
+        "using the device counter frequency\\\\n" in source,
+    "native setting log uses a real newline":
+        'using the saved setting\\\\n");' not in source,
 }
 
 failed = [name for name, passed in checks.items() if not passed]
