@@ -19,6 +19,8 @@ keys = [key for key, _ in arabic]
 assert len(keys) == len(set(keys)), "duplicate Arabic translation keys"
 missing = sorted(set(keys) - english_keys)
 assert not missing, "Arabic keys absent from the English source table: " + repr(missing)
+untranslated = sorted(english_keys - set(keys))
+assert not untranslated, "English launcher keys missing Arabic translations: " + repr(untranslated)
 
 bad = []
 for key, value in arabic:
