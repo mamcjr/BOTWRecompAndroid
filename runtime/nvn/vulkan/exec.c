@@ -437,7 +437,7 @@ static VkFence seq_fence_for(uint64_t seq) {
         pthread_cond_broadcast(&done_cv);
         pthread_cond_broadcast(&sw_cv);
         pthread_mutex_unlock(&sw_m);
-        LOG("[vk] GPU fence ring could not retire a slot; falling back to timeline waits\\n");
+        LOG("[vk] GPU fence ring could not retire a slot; falling back to timeline waits\n");
         return VK_NULL_HANDLE;
     }
     VkFence f = seq_fence[seq % SEQ_FENCES];
@@ -1397,7 +1397,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
         uint64_t trace_start = vk_timing_trace_on() ? SDL_GetTicksNS() : 0;
 #endif
 #ifdef __ANDROID__
-        WdMark wd_mark = vk_wd_enter(WD_R_SUBMIT, submit_seq + 1);  // (freeze watchdog; seq_fence_for may wait inside it)
+        WdMark wd_mark = vk_wd_enter(WD_R_SUBMIT, submit_seq + 1);  // (freeze watchdog around vkQueueSubmit2)
 #endif
         VkResult sr = vkQueueSubmit2(g_vk.queue, 1, &si, submit_fence);  // (the waiter thread's)
 #ifdef __ANDROID__
