@@ -204,35 +204,38 @@ static uint64_t stub_svc(uint32_t *s, uint64_t at, uint64_t site, uint32_t imm) 
     memcpy(&s[10], &(uint64_t){(uint64_t)(uintptr_t)native_svc_gate}, 8);
     return 80;
 }
-// mrs xN, tpidr_el0 / tpidrro_el0 (load) or msr tpidr_el0, xN (store): xN <-> [Cpu + off], the Cpu from g_native_tab
+// mrs xN, tpidr_el0 / tpidrro_el0 (load) or msr tpidr_el0, xN (store): xN <-> [Cpu + off], the Cpu from g_native_tab.
+// Preserve x12 and x23 too: they participate in the hash calculation but are ordinary guest registers.
 static uint64_t stub_tls(uint32_t *s, uint64_t at, uint64_t site, int n, int off, bool store) {
     int t[4], k = 0;  // four temporaries, none of them xN
     for (int r = 13; r <= 17 && k < 4; r++)
         if (r != n) t[k++] = r;
     int a = t[0], b = t[1], c = t[2], d = t[3];
-    s[0] = enc_stp_pre(a, b, SP, -32);
+    s[0] = enc_stp_pre(a, b, SP, -48);
     s[1] = enc_stp(c, d, SP, 16);
-    s[2] = MRS_TPIDR | a;
-    s[3] = 0xCA400000u | (a << 16) | (12 << 10) | (a << 5) | b;
-    s[4] = 0xD3400000u | (12 << 16) | (23 << 10) | (b << 5) | b;
-    s[5] = enc_ldr_lit(c, at + 20, at + 84);
-    s[6] = 0x8B000000u | (b << 16) | (4 << 10) | (c << 5) | b;
-    s[7] = 0xD2800000u | (64u << 5) | d;                       // movz xd, #64
-    s[8] = 0xC8DFFC00u | (b << 5) | c;                       // ldar xc, [xb] (acquire the published key)
-    s[9] = 0xCA000000u | (a << 16) | (c << 5) | c;
-    s[10] = 0xB4000000u | (5 << 5) | c;                        // cbz xc, match
-    s[11] = 0x91004000u | (b << 5) | b;
-    s[12] = 0xD1000400u | (d << 5) | d;                        // sub xd, xd, #1; NZCV unchanged
-    s[13] = 0xB5FFFF60u | d;                                   // cbnz xd, lookup
-    s[14] = 0xD4200000u;                                       // brk #0: no slot in 64 probes
-    s[15] = enc_ldr(a, b, 8);
-    s[16] = enc_ldp(c, d, SP, 16);
-    s[17] = enc_ldp_post(a, b, SP, 32);
-    s[18] = store ? enc_str(n, a, off) : enc_ldr(n, a, off);
-    s[19] = enc_b(at + 76, site + 4);
-    s[20] = 0xD503201Fu;
-    memcpy(&s[21], &(uint64_t){(uint64_t)(uintptr_t)g_native_tab}, 8);
-    return 92;
+    s[2] = enc_stp(12, 23, SP, 32);
+    s[3] = MRS_TPIDR | a;
+    s[4] = 0xCA400000u | (a << 16) | (12 << 10) | (a << 5) | b;
+    s[5] = 0xD3400000u | (12 << 16) | (23 << 10) | (b << 5) | b;
+    s[6] = enc_ldr_lit(c, at + 24, at + 92);
+    s[7] = 0x8B000000u | (b << 16) | (4 << 10) | (c << 5) | b;
+    s[8] = 0xD2800000u | (64u << 5) | d;                       // movz xd, #64
+    s[9] = 0xC8DFFC00u | (b << 5) | c;                       // ldar xc, [xb] (acquire the published key)
+    s[10] = 0xCA000000u | (a << 16) | (c << 5) | c;
+    s[11] = 0xB4000000u | (5 << 5) | c;                        // cbz xc, match
+    s[12] = 0x91004000u | (b << 5) | b;
+    s[13] = 0xD1000400u | (d << 5) | d;                        // sub xd, xd, #1; NZCV unchanged
+    s[14] = 0xB5FFFF60u | d;                                   // cbnz xd, lookup
+    s[15] = 0xD4200000u;                                       // brk #0: no slot in 64 probes
+    s[16] = enc_ldr(a, b, 8);
+    s[17] = enc_ldp(c, d, SP, 16);
+    s[18] = enc_ldp(12, 23, SP, 32);
+    s[19] = enc_ldp_post(a, b, SP, 48);
+    s[20] = store ? enc_str(n, a, off) : enc_ldr(n, a, off);
+    s[21] = enc_b(at + 84, site + 4);
+    s[22] = 0xD503201Fu;
+    memcpy(&s[23], &(uint64_t){(uint64_t)(uintptr_t)g_native_tab}, 8);
+    return 100;
 }
 // ---- the Switch's tick rate. The game counts the system counter at 19.2 MHz (the sdk reads it inline, svc
 // GetSystemTick answers it: rt_ticks). Snapdragon's counter runs at that rate, MediaTek's at 13 MHz (POCO X8 Pro Max's
@@ -926,9 +929,9 @@ static void prepare_module(Module *m) {
     }
     bool is_main = m->base == MAIN_BASE;
     uint64_t nfix = sizeof fixes / sizeof *fixes;
-    if (nsites > (UINT64_MAX - nfix * 128 - 0x3FFF) / 96)
+    if (nsites > (UINT64_MAX - nfix * 128 - 0x3FFF) / 104)
         FATAL("[native] generated code size overflow for module at %llx\n", (unsigned long long)m->base);
-    uint64_t raw_size = nsites * 96 + nfix * 128;
+    uint64_t raw_size = nsites * 104 + nfix * 128;
     uint64_t asize = (raw_size + 0x3FFF) & ~0x3FFFull;
     if (!asize) asize = 0x4000;
     // After the module - and after code mods' modules, which sit right after main (runtime/codemods.h) - and clear of
