@@ -21,11 +21,13 @@ if end < 0:
     raise SystemExit("FAIL: function body unterminated")
 body = source[opening + 1:end - 1]
 checks = {
-    "eight-entry TLS cache exists": "recent[8]" in body and "static __thread" in body,
+    "eight-entry valid TLS cache exists": "recent[8]" in body and "static __thread" in body and "recent[i].valid" in body,
     "TLS replacement cursor exists": "static __thread unsigned recent_next;" in body,
     "TLS scan occurs before shared cache": body.index("if (recent[i].f == f) return recent[i].ok;") < body.index("for (int i = 0; i < n; i++)"),
     "TLS cache uses bounded round-robin slots": "recent_next++ & 7" in body,
-    "shared format cache remains bounded": "cache[64]" in body and "if (n < 64)" in body,
+    "shared format cache remains bounded": "cache[64]" in body and "if (!found && n < 64)" in body,
+    "shared cache accesses are mutex-protected": "static pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;" in body and body.count("pthread_mutex_lock(&cache_lock);") == 2 and body.count("pthread_mutex_unlock(&cache_lock);") == 3,
+    "capability query stays outside cache mutex": body.index("pthread_mutex_unlock(&cache_lock);") < body.index("format_supports(f,") < body.rindex("pthread_mutex_lock(&cache_lock);"),
     "Vulkan linear-filter capability query preserved": "format_supports(f, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)" in body,
     "fallback environment override preserved": 'getenv("LARECOMP_NO_FILTER_FALLBACK")' in body,
     "unsupported-format diagnostic preserved": 'LOG("[vk] format %d can\'t be filtered linearly' in body,
