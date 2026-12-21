@@ -354,8 +354,19 @@ static void core0_init(void) {
     }
     if (c0_on && c0_slice_ns) {
         pthread_t th;
-        pthread_create(&th, NULL, core0_slicer, NULL);
-        pthread_detach(th);
+        pthread_attr_t attr;
+        int rc = pthread_attr_init(&attr);
+        if (rc == 0) {
+            rc = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            if (rc == 0) rc = pthread_create(&th, &attr, core0_slicer, NULL);
+            pthread_attr_destroy(&attr);
+        }
+        if (rc != 0) {
+            // Slicing is optional; do not report it as active when its worker
+            // could not be created. Core-turn serialization itself remains on.
+            c0_slice_ns = 0;
+            LOG("[kernel] cannot start core-0 slice worker (%d); cooperative slicing disabled\\n", rc);
+        }
     }
 }
 // A thread's priority for its core's turn: its own, or a higher one it inherits while it holds a mutex a thread of
