@@ -1309,7 +1309,7 @@ void vk_pipeline_cache_save(void) {
 #endif
             } else {
                 remove(tmp);
-                LOG("[vk-cache] save skipped: could not commit cache snapshot\\n");
+                LOG("[vk-cache] save skipped: could not commit cache snapshot\n");
             }
         }
     }
