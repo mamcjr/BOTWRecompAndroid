@@ -22,7 +22,7 @@ typedef unsigned int uint32_t;
 #define CBPATCH_BUFFER_INDEX 23
 enum { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-       UNUSED_STORAGE_IMAGE, UNUSED_SAMPLER };
+       UNUSED_STORAGE_IMAGE, UNUSED_SAMPLER, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT };
 typedef struct { uint32_t set, binding, type; } VkBindingInfo;
 '''
 test = r'''
@@ -32,13 +32,13 @@ int check(unsigned seed, int count, unsigned set) {
     VkBindingInfo binds[MAX_BIND], original[MAX_BIND];
     rng = seed;
     for (int i = 0; i < count; i++) {
-        binds[i] = (VkBindingInfo){(next() >> 16) % 3, (next() >> 16) % 100, (next() >> 16) % 6};
+        binds[i] = (VkBindingInfo){(next() >> 16) % 3, (next() >> 16) % 100, (next() >> 16) % 7};
         original[i] = binds[i];
     }
     // Include all special bindings and boundary cases regularly, across both sets.
     const unsigned boundary[] = {0, 16, 17, 18, 19, 20, 21, 22, 23, 31, 32, 95};
     for (int i = 0; i < count && i < 12; i++) {
-        binds[i].binding = boundary[i]; binds[i].type = seed % 6; binds[i].set = set;
+        binds[i].binding = boundary[i]; binds[i].type = seed % 7; binds[i].set = set;
         original[i] = binds[i];
     }
     int legacy[MAX_BIND], n = 0;
@@ -47,7 +47,8 @@ int check(unsigned seed, int count, unsigned set) {
         if (b->set != set) continue;
         int ubo = b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
                   b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-        if (b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && b->binding >= 32) legacy[n++] = i;
+        if ((b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+             b->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) && b->binding >= 32) legacy[n++] = i;
         else if (ubo && b->binding < 17) legacy[n++] = i;
         else if (b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) legacy[n++] = i;
     }
