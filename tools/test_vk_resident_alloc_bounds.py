@@ -15,6 +15,7 @@ checks = {
     "requests larger than heap are rejected": "if (len > cap || ga_res_top > cap) return ~0ull;" in body,
     "top allocation uses subtraction-based capacity check": "len <= cap - ga_res_top" in body,
     "gap allocation avoids addition overflow": "len > cap - at" in body and "len > UINT64_MAX - at" in body,
+    "existing resident extents are validated before arithmetic": "e->hi < e->lo" in body and "span > UINT64_MAX - 255" in body and "e->off > UINT64_MAX - span" in body and "ee > cap" in body,
     "old repeated unchecked atoi parsing is absent": "atoi(e)" not in body,
 }
 failed = [name for name, ok in checks.items() if not ok]
