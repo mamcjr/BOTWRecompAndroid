@@ -523,8 +523,11 @@ static void init(void) {
 }
 
 static void drain_events(ImGuiIO &io) {
+    // Keep two reusable buffers: swapping a freshly constructed local vector used to
+    // discard q_events' capacity every frame, forcing allocations on the next input burst.
+    // This render-thread buffer retains the previous frame's capacity across swaps.
+    static std::vector<QEvent> ev;
     pthread_mutex_lock(&q_lock);
-    std::vector<QEvent> ev;
     ev.swap(q_events);
     pthread_mutex_unlock(&q_lock);
     for (const QEvent &q : ev) {
@@ -549,6 +552,7 @@ static void drain_events(ImGuiIO &io) {
         case QEvent::TEXT: io.AddInputCharactersUTF8(q.text); break;
         }
     }
+    ev.clear();  // retain capacity for the next render frame
 }
 
 // Section header in the big font (Android: the Sheikah look's heading).
