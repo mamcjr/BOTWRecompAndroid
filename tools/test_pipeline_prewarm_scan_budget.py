@@ -10,6 +10,7 @@ tick = source[start:end]
 checks = {
     "prewarm scan has a fixed per-tick upper bound": "prog_cache.capacity < 64 ? prog_cache.capacity : 64" in tick,
     "scan loop is bounded by scan_cap": "scanned < scan_cap" in tick,
+    "cursor is reset safely if program-cache capacity shrinks": "if (scan_cap && pw_prog_scan >= prog_cache.capacity) pw_prog_scan = 0;" in tick,
     "scan starts at the rotating cursor": "size_t j = pw_prog_scan;" in tick,
     "cursor advances exactly one slot per inspected entry": "pw_prog_scan = (pw_prog_scan + 1) % prog_cache.capacity;" in tick,
     "zero-capacity cache performs no modulo operation": tick.index("scanned < scan_cap") < tick.index("pw_prog_scan = (pw_prog_scan + 1) % prog_cache.capacity;"),
