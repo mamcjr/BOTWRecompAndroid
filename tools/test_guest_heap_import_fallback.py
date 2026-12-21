@@ -12,6 +12,10 @@ info_start = source.index("static VkDescriptorBufferInfo gmem_info(void)")
 info_end = source.index("\n// Compute dispatches that use global memory", info_start)
 info_body = source[info_start:info_end]
 
+heap_start = source.index("bool vk_heap_place(uint64_t size)")
+heap_end = source.index("\\n#undef NOT_PLACED", heap_start)
+heap_body = source[heap_start:heap_end]
+
 bind_check = "if (vkBindBufferMemory(g_vk.dev, buf, mem, 0) != VK_SUCCESS)"
 bind_start = import_body.index(bind_check)
 bind_end = import_body.index("\n    }", bind_start) + len("\n    }")
@@ -35,6 +39,12 @@ checks = {
     "unavailable import uses the existing zero-buffer fallback":
         "static uint32_t zero[1024];" in info_body
         and "vk_transient_copy(zero, sizeof zero, 256)" in info_body,
+    "guest heap alignment rounding rejects uint64 overflow before addition":
+        "size > UINT64_MAX - (align - 1)" in heap_body
+        and heap_body.index("size > UINT64_MAX - (align - 1)") < heap_body.index("size = (size + align - 1)"),
+    "alignment overflow diagnostic uses a real newline escape":
+        'requested size overflows alignment (%llu / %llu)\\\\n' not in heap_body
+        and 'requested size overflows alignment (%llu / %llu)\\n' in heap_body,
 }
 
 failed = [name for name, ok in checks.items() if not ok]
