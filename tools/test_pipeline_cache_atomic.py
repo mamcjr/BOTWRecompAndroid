@@ -38,6 +38,10 @@ checks = {
         "pthread_mutex_unlock(&g_pcache_save_lock)" in wrapper,
     "autosaver size query uses the same lock": "if (!vk_pipeline_cache_size_serialized(&sz)) return;" in source and
         "static bool vk_pipeline_cache_size_serialized(size_t *size)" in source,
+    "cache size query is serialized": source.count("void vk_pipeline_cache_save(void)") == 1 and
+        "pthread_mutex_lock(&g_pcache_save_lock)" in source[
+            source.index("static bool vk_pipeline_cache_size_serialized(size_t *size)"):
+            source.index("static bool vk_pipeline_cache_save_serialized(void)")],
     "autosaver only advances its saved watermark after a committed snapshot":
         "if (!vk_pipeline_cache_save_serialized()) return;\n    pcs_saved = sz;" in source,
 }
