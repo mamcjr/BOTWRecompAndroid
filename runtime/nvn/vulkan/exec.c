@@ -1422,35 +1422,40 @@ VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {
 // 2026-11-08). Leave 6 GB devices on the normal path. Video > "RAM saving" (g_settings.low_ram: Automatic / On / Off)
 // chooses, read once as the app starts; LARECOMP_LOW_RAM=1 / 0 overrides both.
 // What Automatic picks on this device, and its MemTotal in MB (the menu says it)
-bool vk_low_ram_auto(long *total_mb) {
-    static long total_kb = -1;
-    if (total_kb < 0) {
-        total_kb = 0;
-        FILE *f = fopen("/proc/meminfo", "r");
-        if (f) {
-            if (fscanf(f, "MemTotal: %ld kB", &total_kb) != 1) total_kb = 0;
-            fclose(f);
-        }
+static pthread_once_t low_ram_auto_once = PTHREAD_ONCE_INIT;
+static long low_ram_total_kb;
+static void low_ram_auto_init(void) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (f) {
+        if (fscanf(f, "MemTotal: %ld kB", &low_ram_total_kb) != 1 || low_ram_total_kb < 0)
+            low_ram_total_kb = 0;
+        fclose(f);
     }
+}
+bool vk_low_ram_auto(long *total_mb) {
+    pthread_once(&low_ram_auto_once, low_ram_auto_init);
+    long total_kb = low_ram_total_kb;
     if (total_mb) *total_mb = total_kb >> 10;
     return total_kb && total_kb < 4L * 1024 * 1024;
 }
 
-bool vk_low_ram(void) {
-    static int low = -1;
-    if (low < 0) {
-        const char *e = getenv("LARECOMP_LOW_RAM");
-        long total_mb = 0;
-        bool autolow = vk_low_ram_auto(&total_mb);
-        int set = -1;
+static pthread_once_t low_ram_once = PTHREAD_ONCE_INIT;
+static bool low_ram_value;
+static void low_ram_init(void) {
+    const char *e = getenv("LARECOMP_LOW_RAM");
+    long total_mb = 0;
+    bool autolow = vk_low_ram_auto(&total_mb);
+    int set = -1;
 #ifdef __ANDROID__
-        set = g_settings.low_ram;
+    set = g_settings.low_ram;
 #endif
-        low = e ? atoi(e) != 0 : set >= 0 ? set != 0 : autolow;
-        LOG("[vk] RAM saving %s (%ld MB; %s)\n", low ? "on: smaller buffers" : "off", total_mb,
-            e ? "LARECOMP_LOW_RAM" : set >= 0 ? "chosen in Video" : "automatic");
-    }
-    return low;
+    low_ram_value = e ? atoi(e) != 0 : set >= 0 ? set != 0 : autolow;
+    LOG("[vk] RAM saving %s (%ld MB; %s)\n", low_ram_value ? "on: smaller buffers" : "off", total_mb,
+        e ? "LARECOMP_LOW_RAM" : set >= 0 ? "chosen in Video" : "automatic");
+}
+bool vk_low_ram(void) {
+    pthread_once(&low_ram_once, low_ram_init);
+    return low_ram_value;
 }
 #define CHUNK_SIZE (vk_low_ram() ? 16ull << 20 : 64ull << 20)
 #define RING_KEEP (vk_low_ram() ? 2 : 4)
