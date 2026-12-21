@@ -1531,16 +1531,32 @@ static void prerot_release(void) {  // (after g_vk.sc_views are destroyed: the l
 // Settings > Video > Output resolution's "Scaling to the screen: Display" (g_settings.out_display): the window images
 // at the final image's lines so the game draws its last pass and menus at that size and the display compositor scales
 // them up. LARECOMP_SWAP_H / LARECOMP_SWAP_AB / LARECOMP_SWAP_B_PREROTATE for in-run tests.
-static bool swap_ab(void) {
-    static int ab = -1;
-    if (ab < 0) { const char *e = getenv("LARECOMP_SWAP_AB"); ab = e ? atoi(e) : 0; }
-    return ab > 0;
+static int swap_ab_seconds(void) {
+    static int seconds = -1;
+    int value = __atomic_load_n(&seconds, __ATOMIC_ACQUIRE);
+    if (value < 0) {
+        const char *e = getenv("LARECOMP_SWAP_AB");
+        int selected = 0;
+        if (e && *e) {
+            errno = 0;
+            char *end = NULL;
+            long parsed = strtol(e, &end, 10);
+            if (errno != ERANGE && end != e && !*end && parsed > 0 && parsed <= 86400)
+                selected = (int)parsed;
+        }
+        int expected = -1;
+        __atomic_compare_exchange_n(&seconds, &expected, selected, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
+        value = __atomic_load_n(&seconds, __ATOMIC_ACQUIRE);
+    }
+    return value;
 }
+static bool swap_ab(void) { return swap_ab_seconds() > 0; }
 static bool swap_b_now(void) {
     static Uint64 t0;
     if (!t0) t0 = SDL_GetTicks() | 1;
-    if (!swap_ab()) return true;
-    return (SDL_GetTicks() - t0) / 1000 / (Uint64)atoi(getenv("LARECOMP_SWAP_AB")) % 2 == 1;
+    int interval = swap_ab_seconds();
+    if (interval <= 0) return true;
+    return (SDL_GetTicks() - t0) / 1000 / (Uint64)interval % 2 == 1;
 }
 static int swap_lines(int screen_h) {
     static int env = -1;
