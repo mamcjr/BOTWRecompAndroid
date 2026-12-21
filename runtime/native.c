@@ -864,7 +864,7 @@ static bool native_locks_enabled(void) {
         }
     }
     int expected = -1;
-    __atomic_compare_exchange_n(&enabled, &expected, selected, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
+    __atomic_compare_exchange_n(&enabled, &expected, selected, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     return __atomic_load_n(&enabled, __ATOMIC_ACQUIRE) != 0;
 }
 
