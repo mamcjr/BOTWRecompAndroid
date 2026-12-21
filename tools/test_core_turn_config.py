@@ -56,6 +56,9 @@ checks = {
         "__atomic_store_n(&t->finished, true, __ATOMIC_RELEASE)" in source,
     "watchdog completion reads use acquire ordering":
         "__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)" in source,
+    "watchdog signal handler installation is serialized":
+        "pthread_once(&c0_where_once, c0_where_install)" in source and
+        "static bool c0_where_installed;" in source,
 }
 
 for name, ok in checks.items():
