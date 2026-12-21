@@ -1444,19 +1444,11 @@ static VkPresentModeKHR present_mode(void) {
                           : !e || !strcmp(e, "mailbox") ? VK_PRESENT_MODE_MAILBOX_KHR
                           : !strcmp(e, "immediate") ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
     uint32_t n = 0;
-    VkResult query = vkGetPhysicalDeviceSurfacePresentModesKHR(g_vk.phys, g_vk.surface, &n, NULL);
-    if (query != VK_SUCCESS || !n) {
-        LOG("[vk] present-mode count query failed: %d; using FIFO\n", query);
-        return VK_PRESENT_MODE_FIFO_KHR;
-    }
     VkPresentModeKHR m[16] = {0};
-    if (n > sizeof m / sizeof *m) n = sizeof m / sizeof *m;
-    query = vkGetPhysicalDeviceSurfacePresentModesKHR(g_vk.phys, g_vk.surface, &n, m);
-    if (query != VK_SUCCESS && query != VK_INCOMPLETE) {
-        LOG("[vk] present-mode query failed: %d; using FIFO\n", query);
+    if (!surface_present_modes(m, &n)) {
+        LOG("[vk] bounded present-mode enumeration failed; using FIFO\n");
         return VK_PRESENT_MODE_FIFO_KHR;
     }
-    if (n > sizeof m / sizeof *m) n = sizeof m / sizeof *m;
     for (uint32_t i = 0; i < n; i++) if (m[i] == want) return want;
     return VK_PRESENT_MODE_FIFO_KHR;
 }
@@ -1532,6 +1524,42 @@ static void swapchain_surface_lost(VkSwapchainKHR old) {
 // Swapchain image enumeration can return VK_INCOMPLETE when the driver creates more
 // images than the first count query reported. Keep every write within the renderer's
 // fixed arrays and retry only after refreshing the count.
+static bool surface_present_modes(VkPresentModeKHR *modes, uint32_t *count) {
+    if (!modes || !count) return false;
+    *count = 0;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        uint32_t capacity = 0;
+        VkResult result = vkGetPhysicalDeviceSurfacePresentModesKHR(g_vk.phys, g_vk.surface, &capacity, NULL);
+        if (result != VK_SUCCESS || !capacity || capacity > 16) return false;
+        uint32_t written = capacity;
+        result = vkGetPhysicalDeviceSurfacePresentModesKHR(g_vk.phys, g_vk.surface, &written, modes);
+        if (result == VK_SUCCESS && written && written <= capacity) {
+            *count = written;
+            return true;
+        }
+        if (result != VK_INCOMPLETE) return false;
+    }
+    return false;
+}
+
+static bool surface_formats(VkSurfaceFormatKHR *formats, uint32_t *count) {
+    if (!formats || !count) return false;
+    *count = 0;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        uint32_t capacity = 0;
+        VkResult result = vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &capacity, NULL);
+        if (result != VK_SUCCESS || !capacity || capacity > 64) return false;
+        uint32_t written = capacity;
+        result = vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &written, formats);
+        if (result == VK_SUCCESS && written && written <= capacity) {
+            *count = written;
+            return true;
+        }
+        if (result != VK_INCOMPLETE) return false;
+    }
+    return false;
+}
+
 static bool swapchain_images(VkSwapchainKHR swapchain, VkImage *images, uint32_t *count) {
     if (!images || !count || swapchain == VK_NULL_HANDLE) return false;
     *count = 0;
@@ -1590,21 +1618,9 @@ static void create_swapchain(void) {
 #endif
     if (!ext.width || !ext.height) return;  // minimised
     uint32_t nf = 0;
-#ifdef __ANDROID__
-    VK_CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &nf, NULL));
-    if (!nf) FATAL("Vulkan driver reports no display surface formats. Check the selected driver.\n");
     VkSurfaceFormatKHR fmts[64];
-    if (nf > 64) nf = 64;
-    VkResult format_result = vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &nf, fmts);
-    if (nf > sizeof fmts / sizeof *fmts) nf = sizeof fmts / sizeof *fmts;
-    if ((format_result != VK_SUCCESS && format_result != VK_INCOMPLETE) || !nf)
-        FATAL("Vulkan surface format query failed: %d.\n", format_result);
-#else
-    vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &nf, NULL);
-    VkSurfaceFormatKHR fmts[64];
-    if (nf > 64) nf = 64;
-    vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &nf, fmts);
-#endif
+    if (!surface_formats(fmts, &nf))
+        FATAL("Vulkan surface format enumeration failed or exceeded the renderer limit (64).\n");
     // scanout shows the bytes the game wrote (see the raw views in the present pass): a UNORM swapchain like Metal's
     VkSurfaceFormatKHR sf = fmts[0];
 #ifdef __ANDROID__
