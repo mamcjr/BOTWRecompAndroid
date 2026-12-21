@@ -91,6 +91,10 @@ static void native_bind(Cpu *c) {
     // the key: otherwise the lock-free fast path races with slot publication.
     if (e && __atomic_load_n(&e->cpu, __ATOMIC_ACQUIRE) == c) return;
     pthread_mutex_lock(&tab_lock);
+    // The lock-free lookup above is only a hint: another thread may have
+    // retired and reused that slot before this writer acquired tab_lock.
+    // Revalidate under the writer lock before updating or selecting a slot.
+    e = tab_find(tp);
     if (!e) {
         NativeTabEnt *s = &g_native_tab[tab_idx(tp)];
         for (int k = 0; k < TAB_PROBES && !e; k++)
