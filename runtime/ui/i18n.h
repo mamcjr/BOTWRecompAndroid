@@ -1,6 +1,7 @@
 // The menus' text in the phone's language (Android; settings_menu_language): each English string looked up in that
 // language's ui/i18n_<lang>.inc - Brazilian Portuguese and the game's other languages (Spanish, French, German,
-// Italian, Dutch, Russian, Japanese, Korean, Simplified and Traditional Chinese) -, anything not in it shown as written.
+// Italian, Dutch, Russian, Japanese, Korean, Simplified and Traditional Chinese), plus Arabic for app menus only.
+// Anything not in the selected table is shown as written.
 // Elsewhere tr() is the string itself. Display text only: labels used as ImGui IDs stay the English ones.
 #pragma once
 #include <string>
