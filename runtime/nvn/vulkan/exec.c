@@ -8664,23 +8664,35 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
             extern uint64_t vk_frame_counter(void);
             static int nomemo = -1;
             if (nomemo < 0) nomemo = getenv("LARECOMP_VK_NO_TEX_MEMO") != NULL;
-            static struct { NvnTexture *tex; uint64_t vh, frame; uint32_t gen; uint8_t type, has_view; VkFormat tfmt; VkImageView view; } memo[1024];
+            static struct {
+                NvnTexture *tex;
+                uint64_t vh, frame;
+                uint32_t gen, width, height;
+                uint8_t type, has_view;
+                float sx, sy;
+                VkFormat tfmt;
+                VkImageView view;
+            } memo[1024];
             uint64_t vh = e->has_view ? hash_words(0, &e->view, sizeof e->view) : 0, frame = vk_frame_counter();
             uint32_t ms = (uint32_t)((((uintptr_t)e->tex >> 4) ^ vh ^ (uint64_t)st_->type * 0x9E3779B97F4A7C15ull) & 1023);
             if (!nomemo && memo[ms].tex == e->tex && memo[ms].vh == vh && memo[ms].frame == frame && memo[ms].gen == vk_view_gen &&
                 memo[ms].type == st_->type && memo[ms].has_view == e->has_view) {
                 view = memo[ms].view;
                 tfmt = memo[ms].tfmt;
+                sc[0] = memo[ms].sx; sc[1] = memo[ms].sy;
+                wh[0] = memo[ms].width; wh[1] = memo[ms].height;
             } else {
                 NvnTexture *rt = naliases ? alias_read(e->tex) : e->tex;
                 view = vk_view(rt, &e->view, e->has_view, false, st_->type);
                 tfmt = rt && rt->backend ? vk_sampled_format(rt, &e->view, e->has_view) : VK_FORMAT_UNDEFINED;
+                renderer_texture_scale(e->tex, &sc[0], &sc[1]);
+                wh[0] = e->tex->width; wh[1] = e->tex->height;
                 memo[ms].tex = e->tex; memo[ms].vh = vh; memo[ms].frame = frame; memo[ms].gen = vk_view_gen;
                 memo[ms].type = (uint8_t)st_->type; memo[ms].has_view = e->has_view; memo[ms].tfmt = tfmt; memo[ms].view = view;
+                memo[ms].sx = sc[0]; memo[ms].sy = sc[1];
+                memo[ms].width = wh[0]; memo[ms].height = wh[1];
             }
-            renderer_texture_scale(e->tex, &sc[0], &sc[1]);
             if (e->tex == scene_up.t && stage == 1) { view = scene_up_view(e); sc[0] = scene_up.sx; sc[1] = scene_up.sy; }
-            wh[0] = e->tex->width; wh[1] = e->tex->height;
             for (int k = 0; k < nfeedback; k++)
                 if (e->tex == feedback_tex[k] && is_attachment_entry(e) && (st_->type == TEXTYPE_2D || st_->type == TEXTYPE_2D_ARRAY)) {
                     view = feedback_view[k];
