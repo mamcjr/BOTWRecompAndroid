@@ -19,10 +19,10 @@ for name, body in sections.items():
     checks[name + " reads with acquire ordering"] = "atomic_load_explicit" in body and "memory_order_acquire" in body
 checks["all driver IDs remain queried from Vulkan properties"] = all("vkGetPhysicalDeviceProperties2(g_vk.phys, &p)" in body for body in sections.values())
 info_start = source.index("const char *vk_driver_info(void) {")
-info_end = source.index("\\nbool vk_driver_is_radv(void) {", info_start)
+info_end = source.index("\nbool vk_driver_is_radv(void) {", info_start)
 info = source[info_start:info_end]
 checks["driver information string is protected during first publication"] = "static pthread_mutex_t info_lock" in info and "pthread_mutex_lock(&info_lock)" in info and "pthread_mutex_unlock(&info_lock)" in info
-checks["driver information remains immutable after initialization"] = "if (!info[0] && g_vk.phys)" in info and "return ready ? info : \\"unknown\\";" in info
+checks["driver information remains immutable after initialization"] = 'if (!info[0] && g_vk.phys)' in info and 'return ready ? info : "unknown";' in info
 failed = [name for name, ok in checks.items() if not ok]
 for name, ok in checks.items():
     print(("PASS" if ok else "FAIL") + ": " + name)
