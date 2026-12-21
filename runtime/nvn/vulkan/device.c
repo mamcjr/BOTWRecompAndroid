@@ -1439,10 +1439,18 @@ static VkPresentModeKHR present_mode(void) {
                           : !e || !strcmp(e, "mailbox") ? VK_PRESENT_MODE_MAILBOX_KHR
                           : !strcmp(e, "immediate") ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
     uint32_t n = 0;
-    vkGetPhysicalDeviceSurfacePresentModesKHR(g_vk.phys, g_vk.surface, &n, NULL);
-    VkPresentModeKHR m[16];
-    if (n > 16) n = 16;
-    vkGetPhysicalDeviceSurfacePresentModesKHR(g_vk.phys, g_vk.surface, &n, m);
+    VkResult query = vkGetPhysicalDeviceSurfacePresentModesKHR(g_vk.phys, g_vk.surface, &n, NULL);
+    if (query != VK_SUCCESS || !n) {
+        LOG("[vk] present-mode count query failed: %d; using FIFO\\n", query);
+        return VK_PRESENT_MODE_FIFO_KHR;
+    }
+    VkPresentModeKHR m[16] = {0};
+    if (n > sizeof m / sizeof *m) n = sizeof m / sizeof *m;
+    query = vkGetPhysicalDeviceSurfacePresentModesKHR(g_vk.phys, g_vk.surface, &n, m);
+    if (query != VK_SUCCESS && query != VK_INCOMPLETE) {
+        LOG("[vk] present-mode query failed: %d; using FIFO\\n", query);
+        return VK_PRESENT_MODE_FIFO_KHR;
+    }
     if (n > sizeof m / sizeof *m) n = sizeof m / sizeof *m;
     for (uint32_t i = 0; i < n; i++) if (m[i] == want) return want;
     return VK_PRESENT_MODE_FIFO_KHR;
