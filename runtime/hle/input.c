@@ -793,12 +793,22 @@ static void fill_state(Cpu *c) {
     if (id == 0 && !g_pad_obj) g_pad_obj = c->x[1] - 8;
     // These switches are process configuration, not per-poll state. Cache them on
     // the first player-1 sample so normal controller polling avoids getenv().
-    static bool input_env_checked;
+    static _Atomic int input_env_state;
     static const char *watch_pad_spec, *input_log_spec;
-    if (id == 0 && !input_env_checked) {
-        watch_pad_spec = getenv("LARECOMP_WATCH_PAD");
-        input_log_spec = getenv("LARECOMP_INPUT");
-        input_env_checked = true;
+    if (id == 0) {
+        int state = atomic_load_explicit(&input_env_state, memory_order_acquire);
+        if (state != 2) {
+            int expected = 0;
+            if (atomic_compare_exchange_strong_explicit(&input_env_state, &expected, 1,
+                                                        memory_order_acq_rel, memory_order_acquire)) {
+                watch_pad_spec = getenv("LARECOMP_WATCH_PAD");
+                input_log_spec = getenv("LARECOMP_INPUT");
+                atomic_store_explicit(&input_env_state, 2, memory_order_release);
+            } else {
+                while (atomic_load_explicit(&input_env_state, memory_order_acquire) != 2)
+                    __asm__ volatile("yield");
+            }
+        }
     }
     if (id == 0 && !g_watch_lo && watch_pad_spec) {
         unsigned lo = 0x98 + 0x10, hi = 0x98 + 0x48;  // offsets from the controller manager
