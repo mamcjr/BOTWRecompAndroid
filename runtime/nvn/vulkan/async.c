@@ -119,7 +119,7 @@ static void *render_main(void *arg) {
     // excluding descheduling/waits can understate the work seen by Android's frequency governor.
     int cpu_timing_setting = 0;
     if (!env_int_bounded("LARECOMP_ADPF_CPU_TIME", 0, 0, 1, &cpu_timing_setting))
-        LOG("[vk] invalid LARECOMP_ADPF_CPU_TIME; keeping elapsed-time ADPF accounting\\n");
+        LOG("[vk] invalid LARECOMP_ADPF_CPU_TIME; keeping elapsed-time ADPF accounting\n");
     bool cpu_timing = cpu_timing_setting != 0;
     pthread_mutex_lock(&q_lock);
     for (;;) {
@@ -168,7 +168,7 @@ static uint64_t push(int type, uint64_t a, void *p) {
             // Do not publish a started renderer when no consumer exists: every
             // subsequent producer would otherwise wait forever on q_less.
             pthread_mutex_unlock(&q_lock);
-            FATAL("[vk] cannot start async render thread: %d\\n", create_rc);
+            FATAL("[vk] cannot start async render thread: %d\n", create_rc);
         }
         atomic_store_explicit(&g_vk_render_started, true, memory_order_release);
     }
@@ -271,12 +271,12 @@ static void mark_fences(uint64_t p, uint64_t id, int depth) {
             mark_fence(r, id);
         }
         if (!r->size)
-            FATAL("vk: zero-sized fence-list record before CMD_END\\n");
+            FATAL("vk: zero-sized fence-list record before CMD_END\n");
         if (p > UINT64_MAX - r->size)
-            FATAL("vk: fence-list address overflow\\n");
+            FATAL("vk: fence-list address overflow\n");
         p += r->size;
     }
-    FATAL("vk: fence-list traversal exceeded its record limit (possible cycle)\\n");
+    FATAL("vk: fence-list traversal exceeded its record limit (possible cycle)\n");
 }
 
 // A copy of a submitted list, the lists it calls inlined: NVN reads the lists (in control memory) when they are
@@ -407,7 +407,7 @@ static void snap_add(Snap *s, uint64_t p, int depth) {
         if (r->op == CMD_END) return;
         if (r->op == CMD_JUMP) { p = r->x[0]; continue; }
         if (!r->size)
-            FATAL("vk: zero-sized command record before CMD_END\\n");
+            FATAL("vk: zero-sized command record before CMD_END\n");
         if (r->size < sizeof(CmdRec))
             FATAL("vk: invalid command record size %u\n", r->size);
         if (r->op == CMD_CALL && depth < 8) {
@@ -437,7 +437,7 @@ static void snap_add(Snap *s, uint64_t p, int depth) {
             FATAL("vk: command list address overflow\n");
         p += r->size;
     }
-    FATAL("vk: command list traversal exceeded its record limit (possible cycle)\\n");
+    FATAL("vk: command list traversal exceeded its record limit (possible cycle)\n");
 }
 static pthread_once_t cmd_hist_once = PTHREAD_ONCE_INIT;
 static int cmd_hist_enabled_value;
