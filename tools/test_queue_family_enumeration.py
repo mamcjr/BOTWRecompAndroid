@@ -13,7 +13,7 @@ checks = {
     "outputs initialized": "*out = NULL;" in helper and "*count = 0;" in helper,
     "allocation checked": "if (!items) return false;" in helper,
     "capacity passed to second query": "uint32_t written = capacity;" in helper,
-    "count checked before publishing array": "if (written <= capacity)" in helper,
+    "count checked before publishing array": "if (written <= capacity && confirmed <= capacity)" in helper,
     "count re-queried after filling array": "uint32_t confirmed = 0;" in helper and
         "vkGetPhysicalDeviceQueueFamilyProperties(pd, &confirmed, NULL);" in helper,
     "growth between queries triggers retry": "confirmed <= capacity" in helper and "free(items);" in helper,
