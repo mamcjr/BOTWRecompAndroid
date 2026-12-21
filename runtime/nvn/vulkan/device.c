@@ -2279,6 +2279,13 @@ void vk_frame_end(const char *shot_path) {
 #else
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) recreate_swapchain();
 #endif
+    // Out-of-date (and Android surface-lost) are handled as recoverable window events above.
+    // Do not silently swallow device loss or allocation/driver errors from presentation.
+    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR && r != VK_ERROR_OUT_OF_DATE_KHR
+#ifdef __ANDROID__
+        && r != VK_ERROR_SURFACE_LOST_KHR
+#endif
+    ) VK_CHECK(r);
     cur_frame.ok = false;
     if (shot_path) {
         vk_wait_seq(seq);
