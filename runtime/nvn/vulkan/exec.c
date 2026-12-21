@@ -1489,18 +1489,22 @@ static void ring_retire(void) {
 
 VkSpan vk_transient(uint64_t size, uint64_t align) {
     if (align < 16) align = 16;
+    if (align & (align - 1)) FATAL("[vk] transient allocation alignment is not a power of two (%llu)\\n",
+                                   (unsigned long long)align);
     uint64_t pending = vk_pending_seq();
     if (active >= 0) {
         Chunk *c = &chunks[active];
-        uint64_t off = (c->used + align - 1) & ~(align - 1);
-        if (off + size <= c->size) {
-            c->used = off + size;
+        if (c->used <= UINT64_MAX - (align - 1)) {
+            uint64_t off = (c->used + align - 1) & ~(align - 1);
+            if (off <= c->size && size <= c->size - off) {
+                c->used = off + size;
             c->seq = pending;
 #ifdef __ANDROID__
             if (mali_transient_trim) c->used_s = g_exec_s;
 #endif
-            stat_upload_bytes += size;
-            return (VkSpan){c->buf, off, c->ptr + off};
+                stat_upload_bytes += size;
+                return (VkSpan){c->buf, off, c->ptr + off};
+            }
         }
     }
     uint64_t done = vk_completed_seq();
