@@ -18,6 +18,7 @@ int main(void) {
     memcpy(cache+16,gpu.pipelineCacheUUID,VK_UUID_SIZE);
     assert(vk_backend_cache_compatible(cache,sizeof cache,&gpu));
     assert(!vk_backend_cache_compatible(NULL,sizeof cache,&gpu));
+    assert(!vk_backend_cache_compatible(cache,sizeof cache,NULL));
     assert(!vk_backend_cache_compatible(cache,31,&gpu));
     assert(!vk_backend_cache_compatible(cache,VK_BACKEND_PIPELINE_CACHE_MAX+1u,&gpu));
     cache[8]^=1; assert(!vk_backend_cache_compatible(cache,sizeof cache,&gpu)); cache[8]^=1;
