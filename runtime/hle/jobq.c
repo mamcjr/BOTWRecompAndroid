@@ -23,6 +23,7 @@
 // what cost the frames was the workers' lock traffic, and mode 2 (no wait, only the trip through the gate between the
 // passes) already removes most of it (1% low 29.4-29.7). The overlay's 1% Low, free run with the camera turning: median
 // 16.8 -> 20.1 fps. 1.8.2: the same function (same words around the site), not measured.
+#include <errno.h>
 #include <sched.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -39,7 +40,18 @@ uint64_t plat_now_ns(void);
 
 int rt_jobq_mode(void) {
     static int m = -1;
-    if (m < 0) m = getenv("LARECOMP_JOBQ_WAIT") ? atoi(getenv("LARECOMP_JOBQ_WAIT")) : 1;
+    if (m < 0) {
+        const char *e = getenv("LARECOMP_JOBQ_WAIT");
+        m = 1;
+        if (e && *e) {
+            errno = 0;
+            char *end = NULL;
+            long value = strtol(e, &end, 10);
+            if (errno == ERANGE || end == e || *end || value < 0 || value > 3) {
+                LOG("[jobq] invalid LARECOMP_JOBQ_WAIT (expected 0..3); using 1\\n");
+            } else m = (int)value;
+        }
+    }
     return m;
 }
 
@@ -86,8 +98,12 @@ void rt_jobq_pass(Cpu *c) {
     if (!since) since = now;
     __atomic_add_fetch(&stat.passes, 1, __ATOMIC_RELAXED);
     if (mode == 2) return;
-    const volatile uint8_t *flag = (const volatile uint8_t *)(uintptr_t)(c->x[21] + 0x98);
-    const volatile int32_t *cursor = (const volatile int32_t *)(uintptr_t)(c->x[21] + 0x94);
+    // The queue is a guest pointer supplied by translated game code. Validate both fields
+    // together before forming either host pointer (GUEST_HI is exclusive).
+    uint64_t queue = (uint64_t)c->x[21];
+    if (queue < GUEST_LO || queue > GUEST_HI || 0x99 > GUEST_HI - queue) return;
+    const volatile uint8_t *flag = (const volatile uint8_t *)(uintptr_t)(queue + 0x98);
+    const volatile int32_t *cursor = (const volatile int32_t *)(uintptr_t)(queue + 0x94);
     bool released = false;
     for (unsigned i = 1; *flag && *cursor <= 0 && !g_rt_unwind; i++) {
         if (i & 63) { spin_hint(); continue; }
