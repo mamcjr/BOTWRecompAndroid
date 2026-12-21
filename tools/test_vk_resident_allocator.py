@@ -4,7 +4,6 @@ from pathlib import Path
 
 source = Path("runtime/nvn/vulkan/exec.c").read_text(encoding="utf-8")
 gres_start = source.index("static GaRes *gres_get(uint64_t lo, uint64_t hi, bool create) {")
-gres_end = source.index("\\n", gres_start)
 gres_body = source[gres_start:source.index("    for (int i = 0; i < ga_nres; i++)", gres_start)]
 start = source.index("static uint64_t ga_res_alloc(uint64_t len) {")
 end = source.index("\n// The live resident entry covering heap", start)
@@ -24,7 +23,7 @@ checks = {
     "resident lookup rejects empty and out-of-heap guest ranges": "if (hi <= lo || hi > HEAP_MAX) return NULL;" in gres_body,
 }
 gcopy_start = source.index("static pthread_once_t gcopy_margin_once")
-gcopy_end = source.index("\\nstatic void gcopy_prepare", gcopy_start)
+gcopy_end = source.index("\nstatic void gcopy_prepare", gcopy_start)
 gcopy_body = source[gcopy_start:gcopy_end]
 checks.update({
     "GMARGIN uses checked one-time parsing": "pthread_once(&gcopy_margin_once, gcopy_margin_init)" in gcopy_body and "strtol(e, &end, 10)" in gcopy_body,
