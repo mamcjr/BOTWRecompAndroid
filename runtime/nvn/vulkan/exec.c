@@ -469,7 +469,7 @@ uint64_t vk_completed_seq(void) {
             return atomic_load_explicit(&done_cached, memory_order_acquire);
     }
     uint64_t v = 0;
-    vkGetSemaphoreCounterValue(g_vk.dev, g_vk.timeline, &v);
+    VK_CHECK(vkGetSemaphoreCounterValue(g_vk.dev, g_vk.timeline, &v));
     if (every) {
         done_note(v);
         atomic_store_explicit(&done_asked, now, memory_order_relaxed);
