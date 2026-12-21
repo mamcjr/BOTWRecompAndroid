@@ -156,7 +156,7 @@ static int beat_interval_ms(void) {
     char *end = NULL;
     long value = strtol(e, &end, 10);
     if (errno || end == e || *end) return 8;
-    if (value < 1) return 1;
+    if (value < 4) return 4;
     if (value > 1000) return 1000;
     return (int)value;
 }
