@@ -12,6 +12,7 @@ queue = s[qstart:qend]
 checks = {
     "write-back multiplication checks UINT64 overflow": "a > UINT64_MAX / b" in helper,
     "overflow reports the affected size category": 'write-back %s size overflows' in helper,
+    "write-back diagnostic uses one real newline escape": 'write-back %s size overflows\\n' in helper and 'write-back %s size overflows\\\\n' not in helper,
     "format and dimensions are validated before sizing": "!qfi || !qfi->bpb || !t->width || !t->height" in queue,
     "padded dimensions are validated before sizing": "!ql.wb || !ql.hb" in queue,
     "image byte count uses checked multiplication": 'wb_size_mul(wb_size_mul(t->width, t->height, "image"), qbpb, "image")' in queue,
