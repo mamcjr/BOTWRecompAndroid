@@ -525,6 +525,7 @@ static void prewarm_tick(void) {
     // Bound render-thread bookkeeping: a full cache walk can itself hitch on large program caches.
     // The rotating cursor eventually visits every slot without monopolizing one frame.
     const size_t scan_cap = prog_cache.capacity < 64 ? prog_cache.capacity : 64;
+    if (scan_cap && pw_prog_scan >= prog_cache.capacity) pw_prog_scan = 0;
     for (size_t scanned = 0; scanned < scan_cap; scanned++) {
         size_t j = pw_prog_scan;
         pw_prog_scan = (pw_prog_scan + 1) % prog_cache.capacity;
