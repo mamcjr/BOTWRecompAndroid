@@ -1290,10 +1290,10 @@ void vk_pipeline_cache_save(void) {
 
     void *data = NULL;
     size_t sz = 0;
-    VkResult cache_result = VK_INCOMPLETE;
+    bool got_data = false;
     // The cache can grow between the size query and data retrieval (another render thread may
-    // create pipelines). Retry a bounded number of times, resizing only to the driver's reported
-    // requirement and never beyond the same limit enforced by the loader.
+    // create pipelines). Retry a bounded number of times, resizing only to a fresh driver-reported
+    // requirement (or a bounded growth step when the reported size still fits).
     for (unsigned attempt = 0; attempt < 3; attempt++) {
         void *next = realloc(data, capacity);
         if (!next) {
@@ -1303,15 +1303,26 @@ void vk_pipeline_cache_save(void) {
         }
         data = next;
         sz = capacity;
-        cache_result = vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data);
-        if (cache_result == VK_SUCCESS && sz <= capacity) break;
-        if (cache_result != VK_INCOMPLETE || sz <= capacity || sz > VK_BACKEND_PIPELINE_CACHE_MAX) {
-            cache_result = VK_ERROR_UNKNOWN;
+        VkResult result = vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data);
+        if (result == VK_SUCCESS && sz <= capacity) {
+            got_data = true;
             break;
         }
-        capacity = sz;
+        if (result != VK_INCOMPLETE) break;
+
+        size_t required = 0;
+        if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &required, NULL) != VK_SUCCESS ||
+            !required || required > VK_BACKEND_PIPELINE_CACHE_MAX) break;
+        if (required > capacity) {
+            capacity = required;
+        } else if (capacity < VK_BACKEND_PIPELINE_CACHE_MAX) {
+            capacity = capacity > VK_BACKEND_PIPELINE_CACHE_MAX / 2
+                           ? VK_BACKEND_PIPELINE_CACHE_MAX : capacity * 2;
+        } else {
+            break;
+        }
     }
-    if (cache_result != VK_SUCCESS || !sz || sz > capacity) {
+    if (!got_data || !sz || sz > capacity) {
         free(data);
         LOG("[vk-cache] save skipped: pipeline cache changed during snapshot\n");
         return;
