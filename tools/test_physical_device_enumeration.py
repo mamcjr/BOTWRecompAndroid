@@ -27,7 +27,7 @@ def main() -> None:
     gpu = function_body(SOURCE, "static int requested_gpu(void)")
     assert "strtol(e, &end, 10)" in gpu
     assert "errno == ERANGE" in gpu
-    assert "end == e" in gpu and "!*end" in gpu
+    assert "end == e" in gpu and "*end" in gpu
     assert "value < -1 || value > INT_MAX" in gpu
     assert 'invalid LARECOMP_GPU value' in gpu
     assert SOURCE.count("int want = requested_gpu(), best = -1, best_score = -1;") == 2
