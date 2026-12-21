@@ -34,7 +34,16 @@ static int kernel_env_cached(int *cache, const char *name, int default_value, bo
     int value = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
     if (value < 0) {
         const char *e = getenv(name);
-        int selected = presence_only ? (e != NULL) : (e ? atoi(e) : default_value);
+        int selected = default_value;
+        if (presence_only) {
+            selected = e != NULL;
+        } else if (e) {
+            errno = 0;
+            char *end = NULL;
+            long parsed = strtol(e, &end, 10);
+            if (errno != ERANGE && end != e && !*end && parsed >= 0 && parsed <= 2)
+                selected = (int)parsed;
+        }
         int expected = -1;
         __atomic_compare_exchange_n(cache, &expected, selected, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
         value = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
