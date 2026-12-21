@@ -841,6 +841,31 @@ static bool lock_without_acquire(const uint32_t *t, uint64_t i, uint64_t n) {
     return lock;
 }
 
+// The native lock rewrite is enabled by default. Only an explicit 0 disables it; reject
+// malformed values instead of letting atoi("garbage") silently disable acquire ordering.
+static bool native_locks_enabled(void) {
+    static int enabled = -1;
+    if (enabled >= 0) return enabled != 0;
+
+    const char *e = getenv("LARECOMP_NATIVE_LOCKS");
+    if (!e) {
+        enabled = 1;
+        return true;
+    }
+
+    errno = 0;
+    char *end = NULL;
+    long value = strtol(e, &end, 10);
+    while (end && *end && isspace((unsigned char)*end)) end++;
+    if (errno == ERANGE || end == e || (end && *end) || (value != 0 && value != 1)) {
+        LOG("[native] invalid LARECOMP_NATIVE_LOCKS (expected 0 or 1); keeping acquire ordering enabled\\n");
+        enabled = 1;
+    } else {
+        enabled = (int)value;
+    }
+    return enabled != 0;
+}
+
 static void prepare_module(Module *m) {
     uint32_t *text = (uint32_t *)(uintptr_t)(m->base + m->text_off);
     uint64_t nw = m->text_size / 4, nsites = 0;
@@ -873,8 +898,7 @@ static void prepare_module(Module *m) {
     plat_commit(area, asize);
     uint64_t at = area;
     unsigned nsvc = 0, ntls = 0, ncnt = 0, nfrq = 0, nlock = 0;
-    static int acq = -1;  // (LARECOMP_NATIVE_LOCKS=0: the locks left as they are)
-    if (acq < 0) acq = getenv("LARECOMP_NATIVE_LOCKS") ? atoi(getenv("LARECOMP_NATIVE_LOCKS")) != 0 : 1;
+    bool acq = native_locks_enabled();  // (LARECOMP_NATIVE_LOCKS=0: the locks left as they are)
     for (uint64_t i = 0; i < nw; i++) {
         uint32_t w = text[i];
         uint64_t site = (uint64_t)(uintptr_t)&text[i];
