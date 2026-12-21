@@ -730,7 +730,17 @@ void vk_pace_frame(void) {
             if (atomic_compare_exchange_strong_explicit(&budget30_state, &expected, 1,
                                                         memory_order_acq_rel, memory_order_acquire)) {
                 const char *e = getenv("LARECOMP_ADPF30_MS");
-                budget30 = e ? atof(e) : 0;
+                budget30 = 0;
+                if (e && *e) {
+                    errno = 0;
+                    char *end = NULL;
+                    double parsed = strtod(e, &end);
+                    while (end && *end && isspace((unsigned char)*end)) end++;
+                    if (errno != ERANGE && end != e && end && !*end && parsed >= 0.0 && parsed <= 1000.0)
+                        budget30 = parsed;
+                    else
+                        LOG("[vk] invalid LARECOMP_ADPF30_MS (expected 0..1000 ms); using the default frame budget\\n");
+                }
                 atomic_store_explicit(&budget30_state, 2, memory_order_release);
             } else {
                 while (atomic_load_explicit(&budget30_state, memory_order_acquire) != 2)
