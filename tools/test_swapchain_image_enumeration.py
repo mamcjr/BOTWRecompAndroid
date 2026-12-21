@@ -16,7 +16,7 @@ checks = {
     "zero capacity rejected": "|| !capacity" in helper,
     "fixed array capacity enforced": "capacity > VK_MAX_SWAP_IMAGES" in helper,
     "written count checked before publishing": "written <= capacity" in helper and "*count = written;" in helper,
-    "incomplete result retries": "result == VK_INCOMPLETE" in helper,
+    "incomplete result retries": "if (result != VK_INCOMPLETE) return false;" in helper and "attempt < 3" in helper,
     "other Vulkan errors fail safely": "if (result != VK_INCOMPLETE) return false;" in helper,
     "Android caller uses checked helper": "swapchain_images(g_vk.swapchain, g_vk.sc_images, &g_vk.sc_count)" in source,
     "desktop caller uses checked helper": source.count("swapchain_images(g_vk.swapchain, g_vk.sc_images, &g_vk.sc_count)") == 2,
