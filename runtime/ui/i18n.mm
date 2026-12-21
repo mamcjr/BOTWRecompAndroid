@@ -114,10 +114,32 @@ static std::string arabic_shape_bidi(const char *text) {
         return text;
     }
     jstring input = env->NewStringUTF(text);
+    if (!input || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(shaping); env->DeleteLocalRef(bidi);
+        return text;
+    }
     jobject shaper = env->NewObject(shaping, ctor, (jint)8); // ArabicShaping.LETTERS_SHAPE
-    jstring shaped = input && shaper ? (jstring)env->CallObjectMethod(shaper, shape, input) : NULL;
+    if (!shaper || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(input); env->DeleteLocalRef(shaping); env->DeleteLocalRef(bidi);
+        return text;
+    }
+    jstring shaped = (jstring)env->CallObjectMethod(shaper, shape, input);
+    if (!shaped || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(input); env->DeleteLocalRef(shaper);
+        env->DeleteLocalRef(shaping); env->DeleteLocalRef(bidi);
+        return text;
+    }
     jobject bi = env->NewObject(bidi, bctor);
-    if (shaped && bi) env->CallVoidMethod(bi, set_para, shaped, (jbyte)1, NULL); // base level: RTL
+    if (!bi || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(input); env->DeleteLocalRef(shaper); env->DeleteLocalRef(shaped);
+        env->DeleteLocalRef(shaping); env->DeleteLocalRef(bidi);
+        return text;
+    }
+    env->CallVoidMethod(bi, set_para, shaped, (jbyte)1, NULL); // base level: RTL
     jstring visual = shaped && bi && !env->ExceptionCheck()
         ? (jstring)env->CallObjectMethod(bi, reorder, (jint)2) // Bidi.DO_MIRRORING
         : NULL;
