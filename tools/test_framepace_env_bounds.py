@@ -21,6 +21,14 @@ checks = {
     ),
     "the no-limit sentinel remains accepted": "value < -1 || value > FPS_CEILING" in helper,
     "the frame-period calculation retains its zero guard": "(fps > 0 ? fps : FPS_CEILING)" in source,
+    "frame pacing option cache is atomically published": "__atomic_compare_exchange_n(&on, &expected, selected" in source,
+    "shared environment option cache parses only after its sentinel check":
+        "static int env_int_cached(int *cache" in source and
+        source.index("if (value == INT_MIN)") < source.index("int selected = env_int(name, def);"),
+    "physics tick cache uses the matching atomic sentinel": "static int g_phys_tick = INT_MIN;" in source,
+    "physics tick remains gated by frame pacing and high-FPS fixes":
+        "fixes_on() && framepace_on() &&" in source and
+        'env_int_cached(&g_phys_tick, "LARECOMP_PHYS_TICK", 1)' in source,
 }
 
 failed = [name for name, ok in checks.items() if not ok]
