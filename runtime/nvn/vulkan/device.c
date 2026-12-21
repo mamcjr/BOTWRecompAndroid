@@ -2248,9 +2248,9 @@ void vk_async_drain(void);
 // vk_async_on and vk_async_is_render_thread were ~4% of the render thread, simpleperf 2026-10-31; a thread-local
 // costs a dynamic TLS resolve per read in this dlopened library)
 extern pthread_t g_vk_render_thread;
-extern bool g_vk_render_started;
+extern _Atomic bool g_vk_render_started;
 uint64_t renderer_present_count(void) {
-    if (g_vk_render_started && pthread_equal(pthread_self(), g_vk_render_thread)) return total_frames;
+    if (atomic_load_explicit(&g_vk_render_started, memory_order_acquire) && pthread_equal(pthread_self(), g_vk_render_thread)) return total_frames;
     return vk_async_on() ? g_game_frames : total_frames;
 }
 #else
