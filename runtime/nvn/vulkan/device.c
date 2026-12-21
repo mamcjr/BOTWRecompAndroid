@@ -1529,6 +1529,27 @@ static void swapchain_surface_lost(VkSwapchainKHR old) {
 }
 #endif
 
+// Swapchain image enumeration can return VK_INCOMPLETE when the driver creates more
+// images than the first count query reported. Keep every write within the renderer's
+// fixed arrays and retry only after refreshing the count.
+static bool swapchain_images(VkSwapchainKHR swapchain, VkImage *images, uint32_t *count) {
+    if (!images || !count || swapchain == VK_NULL_HANDLE) return false;
+    *count = 0;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        uint32_t capacity = 0;
+        VkResult result = vkGetSwapchainImagesKHR(g_vk.dev, swapchain, &capacity, NULL);
+        if (result != VK_SUCCESS || !capacity || capacity > VK_MAX_SWAP_IMAGES) return false;
+        uint32_t written = capacity;
+        result = vkGetSwapchainImagesKHR(g_vk.dev, swapchain, &written, images);
+        if (result == VK_SUCCESS && written && written <= capacity) {
+            *count = written;
+            return true;
+        }
+        if (result != VK_INCOMPLETE) return false;
+    }
+    return false;
+}
+
 static void create_swapchain(void) {
     VkSurfaceCapabilitiesKHR caps;
 #ifdef __ANDROID__
@@ -1637,10 +1658,8 @@ static void create_swapchain(void) {
     g_vk.sc_format = sf.format;
     g_vk.sc_extent = ext;
 #ifdef __ANDROID__
-    VK_CHECK(vkGetSwapchainImagesKHR(g_vk.dev, g_vk.swapchain, &g_vk.sc_count, NULL));
-    if (g_vk.sc_count > VK_MAX_SWAP_IMAGES)
-        FATAL("Driver created %u swapchain images; renderer supports at most %d.\n", g_vk.sc_count, VK_MAX_SWAP_IMAGES);
-    VK_CHECK(vkGetSwapchainImagesKHR(g_vk.dev, g_vk.swapchain, &g_vk.sc_count, g_vk.sc_images));
+    if (!swapchain_images(g_vk.swapchain, g_vk.sc_images, &g_vk.sc_count))
+        FATAL("Could not enumerate swapchain images safely (renderer limit: %d).\n", VK_MAX_SWAP_IMAGES);
     if (prerot) {
         for (uint32_t i = 0; i < g_vk.sc_count; i++) {
             prerot_img[i] = g_vk.sc_images[i];
@@ -1661,8 +1680,8 @@ static void create_swapchain(void) {
             real_ext.height, transform, prerot_mode, ext.width, ext.height);
     }
 #else
-    g_vk.sc_count = VK_MAX_SWAP_IMAGES;
-    vkGetSwapchainImagesKHR(g_vk.dev, g_vk.swapchain, &g_vk.sc_count, g_vk.sc_images);
+    if (!swapchain_images(g_vk.swapchain, g_vk.sc_images, &g_vk.sc_count))
+        FATAL("Could not enumerate swapchain images safely (renderer limit: %d).\n", VK_MAX_SWAP_IMAGES);
 #endif
     for (uint32_t i = 0; i < g_vk.sc_count; i++) {
         VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = g_vk.sc_images[i],
