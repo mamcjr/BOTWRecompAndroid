@@ -229,7 +229,8 @@ static ImVector<ImWchar> *g_gl_ranges;
 static bool cp_cjk(unsigned c) {
     return (c >= 0x2E80 && c <= 0x9FFF) || (c >= 0xAC00 && c <= 0xD7AF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF00 && c <= 0xFFEF);
 }
-static bool cp_cyr(unsigned c) { return c >= 0x400 && c <= 0x52F; }\nstatic bool cp_ar(unsigned c) { return (c >= 0x0600 && c <= 0x06FF) || (c >= 0x0750 && c <= 0x077F) || (c >= 0x08A0 && c <= 0x08FF) || (c >= 0xFB50 && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFF); }
+static bool cp_cyr(unsigned c) { return c >= 0x400 && c <= 0x52F; }
+static bool cp_ar(unsigned c) { return (c >= 0x0600 && c <= 0x06FF) || (c >= 0x0750 && c <= 0x077F) || (c >= 0x08A0 && c <= 0x08FF) || (c >= 0xFB50 && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFF); }
 // (the shipped Baloo 2 and Karla have these: ui_theme.mm's ranges)
 static bool cp_shipped(unsigned c) { return c < 0x180 || (c >= 0x2010 && c <= 0x203A) || (c >= 0x2190 && c <= 0x2193) || c == 0x2713; }
 
