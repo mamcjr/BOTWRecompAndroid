@@ -15,7 +15,7 @@ static inline uint32_t vk_backend_read_le32(const uint8_t *p) {
 }
 // Only the public header is checked; opaque driver payload integrity is not established here.
 static inline VkBool32 vk_backend_cache_compatible(const uint8_t *p, size_t size, const VkPhysicalDeviceProperties *gpu) {
-    if (!p || size < 32 || size > VK_BACKEND_PIPELINE_CACHE_MAX) return VK_FALSE;
+    if (!p || !gpu || size < 32 || size > VK_BACKEND_PIPELINE_CACHE_MAX) return VK_FALSE;
     if (vk_backend_read_le32(p) != 32 || vk_backend_read_le32(p + 4) != VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
         vk_backend_read_le32(p + 8) != gpu->vendorID || vk_backend_read_le32(p + 12) != gpu->deviceID) return VK_FALSE;
     for (unsigned i = 0; i < VK_UUID_SIZE; i++) if (p[16 + i] != gpu->pipelineCacheUUID[i]) return VK_FALSE;
