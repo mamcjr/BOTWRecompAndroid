@@ -4,7 +4,7 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
 source = (root / "runtime/nvn/vulkan/device.c").read_text()
-start = source.index("static void vk_pipeline_cache_save_impl(void)")
+start = source.index("static bool vk_pipeline_cache_save_impl(void)")
 end = source.index("// ================================================================== swapchain", start)
 fn = source[start:end]
 wrapper_start = source.index("void vk_pipeline_cache_save(void)")
