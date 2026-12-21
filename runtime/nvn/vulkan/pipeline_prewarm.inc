@@ -524,6 +524,7 @@ static void prewarm_tick(void) {
     for (size_t j = 0; j < prog_cache.capacity; j++) {
         Prog *pr = prog_cache.entries[j].object;
         if (!pr || atomic_load(&pr->state) != 1 || !pr->pw_id.vs_h || !pr->layout) continue;
+        if (stuck_shader(pr->code[1])) continue;  // (its build ran past the ceiling: not on the workers)
         for (uint16_t cur = pw_find_prog_head(pr->pw_id.vs_h); cur; cur = pw_next_plus_1[cur - 1]) {
             unsigned idx = (unsigned)(cur - 1);
             if (pw_attempted[idx]) continue;
