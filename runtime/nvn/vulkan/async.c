@@ -37,6 +37,9 @@ static Req q[QN];
 static uint64_t q_head, q_tail;   // q_tail: next id to queue (ids start at 1), q_head: next to run
 static uint64_t q_done;           // the last id the render thread finished
 static int q_presents;            // PRESENT requests queued and not finished (the game's lead)
+// Lock-free watchdog snapshots: never mix atomic reads with the queue's non-atomic fields.
+static _Atomic uint64_t q_watch_queued, q_watch_done;
+static _Atomic int q_watch_presents;
 static pthread_mutex_t q_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t q_more = PTHREAD_COND_INITIALIZER, q_less = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t p_lock = PTHREAD_MUTEX_INITIALIZER;  // producers: an id, its list's fences and its push together
@@ -145,7 +148,11 @@ static void *render_main(void *arg) {
         pthread_mutex_lock(&q_lock);
         q_head++;
         q_done = r.id;
-        if (r.type == REQ_PRESENT) q_presents--;
+        atomic_store_explicit(&q_watch_done, r.id, memory_order_relaxed);
+        if (r.type == REQ_PRESENT) {
+            q_presents--;
+            atomic_store_explicit(&q_watch_presents, q_presents, memory_order_relaxed);
+        }
         pthread_cond_broadcast(&q_less);
     }
     return NULL;
@@ -178,6 +185,7 @@ static uint64_t push(int type, uint64_t a, void *p) {
         pthread_mutex_lock(&q_lock);
     }
     uint64_t id = ++q_tail;  // (ids 1, 2, ...: the request at index id - 1)
+    atomic_store_explicit(&q_watch_queued, q_tail, memory_order_relaxed);
     {
         extern void vk_tl(const char *what, uint64_t a, uint64_t b);
         vk_tl(type == REQ_EXEC ? "game: list sent" : type == REQ_PRESENT ? "game: present sent" : "game: fence sent", id, 0);
@@ -186,7 +194,10 @@ static uint64_t push(int type, uint64_t a, void *p) {
     // Capture admission after any queue-full wait. The consumer still needs q_lock to pop it.
     if (type == REQ_PRESENT && g_benchmark && bench_present_stages_on())
         bench_present_enqueued(a, plat_now_ns());
-    if (type == REQ_PRESENT) q_presents++;
+    if (type == REQ_PRESENT) {
+        q_presents++;
+        atomic_store_explicit(&q_watch_presents, q_presents, memory_order_relaxed);
+    }
     pthread_cond_signal(&q_more);
     pthread_mutex_unlock(&q_lock);
     return id;
@@ -228,12 +239,12 @@ void vk_async_drain(void) {
     vk_wd_leave(wm);
 }
 
-// The freeze watchdog's look at the queue: no lock (the render thread may be stuck holding it), plain reads - a stale
-// number is fine there. queued: requests ever queued, done: the last the render thread finished.
+// The freeze watchdog's lock-free snapshot: the renderer may be stuck holding q_lock, so
+// these dedicated atomics avoid both blocking and mixed atomic/non-atomic access to queue state.
 void vk_async_wd_info(uint64_t *queued, uint64_t *done, int *presents) {
-    *queued = __atomic_load_n(&q_tail, __ATOMIC_RELAXED);
-    *done = __atomic_load_n(&q_done, __ATOMIC_RELAXED);
-    *presents = __atomic_load_n(&q_presents, __ATOMIC_RELAXED);
+    *queued = atomic_load_explicit(&q_watch_queued, memory_order_relaxed);
+    *done = atomic_load_explicit(&q_watch_done, memory_order_relaxed);
+    *presents = atomic_load_explicit(&q_watch_presents, memory_order_relaxed);
 }
 
 // The fences a command list signals (CMD_FENCE_SYNC, in it or in the lists it calls) get the list's request: a wait
