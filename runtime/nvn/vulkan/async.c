@@ -164,8 +164,11 @@ static uint64_t push(int type, uint64_t a, void *p) {
         g_vk_render_started = true;
     }
     if (q_tail - q_head >= QN || (type == REQ_PRESENT && q_presents >= ahead)) {
+        // Snapshot while holding q_lock: q_head/q_tail are producer-consumer state,
+        // and reading them after unlock races both the render thread and other producers.
+        uint64_t backlog = q_tail - q_head;
         pthread_mutex_unlock(&q_lock);
-        WdMark wm = vk_wd_enter(WD_G_QUEUE_FULL, q_tail - q_head);
+        WdMark wm = vk_wd_enter(WD_G_QUEUE_FULL, backlog);
         kernel_blocking_begin();
         pthread_mutex_lock(&q_lock);
         while (q_tail - q_head >= QN || (type == REQ_PRESENT && q_presents >= ahead)) pthread_cond_wait(&q_less, &q_lock);
