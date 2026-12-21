@@ -1304,6 +1304,19 @@ static int s_game_cpu = -1, s_render_cpu = -1;
 static pthread_mutex_t adpf_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // Caller holds adpf_lock, including initialization and session replacement.
+// Parse ADPF tuning overrides without atoi overflow or accepting trailing garbage.
+static int adpf_env_int(const char *name, int fallback, int min_value, int max_value) {
+    const char *e = getenv(name);
+    if (!e || !*e) return fallback;
+    errno = 0;
+    char *end = NULL;
+    long value = strtol(e, &end, 10);
+    if (errno || end == e || *end) return fallback;
+    if (value < min_value) return min_value;
+    if (value > max_value) return max_value;
+    return (int)value;
+}
+
 static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uint64_t gpu_ns, uint64_t game_ns) {
     static APerformanceHintManager *(*get_manager)(void);
     static APerformanceHintSession *(*create)(APerformanceHintManager *, const int32_t *, size_t, int64_t);
@@ -1355,10 +1368,9 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
     // vsync, target ~13.3 ms for 60 fps; LARECOMP_ADPF_MARGIN=n to change, =0 to disable; LARECOMP_ADPF_TARGET_US=n)
     static int target_override_us = -1, margin_pct = -1;
     if (target_override_us < 0) {
-        const char *to = getenv("LARECOMP_ADPF_TARGET_US");
-        target_override_us = to ? atoi(to) : 0;
-        const char *mp = getenv("LARECOMP_ADPF_MARGIN");
-        margin_pct = mp ? atoi(mp) : 20;
+        target_override_us = adpf_env_int("LARECOMP_ADPF_TARGET_US", 0, 0, 1000000);
+        if (target_override_us > 0 && target_override_us < 1000) target_override_us = 1000;
+        margin_pct = adpf_env_int("LARECOMP_ADPF_MARGIN", 20, 0, 100);
     }
     if (target_override_us > 0) target_ns = (uint64_t)target_override_us * 1000ull;
     else if (margin_pct > 0 && margin_pct < 100) target_ns = target_ns * (100 - margin_pct) / 100;
