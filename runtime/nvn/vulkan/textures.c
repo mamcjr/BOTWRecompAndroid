@@ -456,13 +456,17 @@ static int cached_setting(int *cache, int unset, int selected) {
 
 static bool bc_off(void) {
     static int off = -1;
-    if (off < 0) {
-        extern bool vk_driver_is_panvk(void);
-        const char *e = getenv("LARECOMP_NO_BC");
-        off = e ? atoi(e) != 0 || !*e : g_vk.phys && vk_driver_is_panvk();
-        if (off && !e) LOG("[vk] PanVK: BC textures decoded on the CPU (its BC hangs the GPU when drawn into)\n");
+    extern bool vk_driver_is_panvk(void);
+    const char *e = getenv("LARECOMP_NO_BC");
+    int selected = e ? (atoi(e) != 0 || !*e) : g_vk.phys && vk_driver_is_panvk();
+    int value = cached_setting(&off, -1, selected);
+    if (value && !e) {
+        static atomic_bool logged;
+        bool expected = false;
+        if (atomic_compare_exchange_strong(&logged, &expected, true))
+            LOG("[vk] PanVK: BC textures decoded on the CPU (its BC hangs the GPU when drawn into)\n");
     }
-    return off;
+    return value != 0;
 }
 
 static bool bc_cpu_device(void) {
@@ -1252,13 +1256,16 @@ static uint64_t full_hash_budget, full_hash_budget_frame;
 // texture back in.
 static bool tex_periodic(void) {
     static int on = -1;
-    if (on < 0) {
-        extern bool vk_low_ram(void);
-        const char *e = getenv("LARECOMP_TEX_PERIODIC");
-        on = e ? atoi(e) != 0 : !vk_low_ram();
-        if (!on) LOG("[vk] textures: no periodic full hash of unwritten ones (low RAM)\n");
+    extern bool vk_low_ram(void);
+    const char *e = getenv("LARECOMP_TEX_PERIODIC");
+    int value = cached_setting(&on, -1, e ? atoi(e) != 0 : !vk_low_ram());
+    if (!value) {
+        static atomic_bool logged;
+        bool expected = false;
+        if (atomic_compare_exchange_strong(&logged, &expected, true))
+            LOG("[vk] textures: no periodic full hash of unwritten ones (low RAM)\n");
     }
-    return on;
+    return value != 0;
 }
 
 // Low RAM (exec.c vk_low_ram; LARECOMP_TEX_DISCARD=1 / 0): a sampled texture's guest bytes go back to the OS once
@@ -1272,15 +1279,19 @@ static bool tex_periodic(void) {
 // (before Linux 5.4): MADV_COLD, the same contents kept, reclaimed first under pressure.
 static int tex_discard_mode(void) {  // 0 off, 1 contents kept (pageout / cold), 2 zero pages (DONTNEED)
     static int on = -1;
-    if (on < 0) {
-        extern bool vk_low_ram(void);
-        const char *e = getenv("LARECOMP_TEX_DISCARD");
-        on = e ? atoi(e) : vk_low_ram() ? 1 : 0;
-        if (on < 0 || on > 2) on = 1;
-        if (on) LOG("[vk] textures: guest bytes given back after upload (low RAM; %s)\n",
-                    on == 2 ? "zero pages, LARECOMP_TEX_DISCARD=2" : "to swap, contents kept");
+    extern bool vk_low_ram(void);
+    const char *e = getenv("LARECOMP_TEX_DISCARD");
+    int selected = e ? atoi(e) : vk_low_ram() ? 1 : 0;
+    if (selected < 0 || selected > 2) selected = 1;
+    int value = cached_setting(&on, -1, selected);
+    if (value) {
+        static atomic_bool logged;
+        bool expected = false;
+        if (atomic_compare_exchange_strong(&logged, &expected, true))
+            LOG("[vk] textures: guest bytes given back after upload (low RAM; %s)\n",
+                value == 2 ? "zero pages, LARECOMP_TEX_DISCARD=2" : "to swap, contents kept");
     }
-    return on;
+    return value;
 }
 static bool tex_discard(void) { return tex_discard_mode() != 0; }
 static int tex_alias_logs;
@@ -1395,8 +1406,9 @@ static void texture_snapshot_forget(TexBackend *b) {
 }
 static bool texture_unchanged(TexBackend *b, const uint8_t *mem, uint64_t size) {
     static int enabled = -1;
-    if (enabled < 0) { const char *e = getenv("LARECOMP_TEX_SNAPSHOTS"); enabled = !e || atoi(e) != 0; }
-    if (!enabled || !size || size > (1u << 20)) return false;
+    const char *e = getenv("LARECOMP_TEX_SNAPSHOTS");
+    int use_snapshots = cached_setting(&enabled, -1, !e || atoi(e) != 0);
+    if (!use_snapshots || !size || size > (1u << 20)) return false;
     TextureSnapshot *e = &texture_snapshots[((uintptr_t)b >> 6) & 7];
     if (e->owner == b && e->hash == b->data_hash && e->size == size && !memcmp(e->bytes, mem, size)) return true;
     if (e->size != size) {
@@ -1413,8 +1425,8 @@ uint64_t prof_tex_checks, prof_tex_samples, prof_tex_full, prof_tex_full_bytes, 
 // Opt-in CPU measurements only: no GPU queries, flushes or waits. Called on the texture upload path.
 static bool texture_trace_on(void) {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("LARECOMP_TEXTURE_TRACE"); on = e && atoi(e) != 0; }
-    return on;
+    const char *e = getenv("LARECOMP_TEXTURE_TRACE");
+    return cached_setting(&on, -1, e && atoi(e) != 0) != 0;
 }
 enum { TEX_TRACE_NATIVE, TEX_TRACE_BC, TEX_TRACE_ASTC };
 static void texture_trace_record(int kind, uint64_t source, uint64_t upload, uint64_t decode_ns) {
