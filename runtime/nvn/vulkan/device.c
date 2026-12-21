@@ -1276,11 +1276,10 @@ static void create_device(void) {
     }
     VkPipelineCacheCreateInfo pc = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = sz,
                                     .pInitialData = data};
-    if (vkCreatePipelineCache(g_vk.dev, &pc, NULL, &g_vk.pcache) != VK_SUCCESS) {
-#ifdef __ANDROID__
-        LOG("[vk-cache] driver rejected pipeline cache; retrying empty\n");
+    VkResult cache_create_result = vkCreatePipelineCache(g_vk.dev, &pc, NULL, &g_vk.pcache);
+    if (cache_create_result != VK_SUCCESS) {
+        LOG("[vk-cache] initial cache rejected (%d); retrying empty\n", cache_create_result);
         pc.pInitialData = NULL;
-#endif
         pc.initialDataSize = 0;
         VK_CHECK(vkCreatePipelineCache(g_vk.dev, &pc, NULL, &g_vk.pcache));
     }
