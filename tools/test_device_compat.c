@@ -36,12 +36,14 @@ int main(void) {
 
     VkQueueFamilyProperties q={.queueFlags=VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT,.queueCount=1};
     assert(vk_backend_queue_supported(&q,VK_SUCCESS,VK_TRUE));
+    assert(!vk_backend_queue_supported(NULL,VK_SUCCESS,VK_TRUE));
     assert(!vk_backend_queue_supported(&q,VK_ERROR_SURFACE_LOST_KHR,VK_TRUE));
     assert(!vk_backend_queue_supported(&q,VK_SUCCESS,VK_FALSE));
     q.queueCount=0; assert(!vk_backend_queue_supported(&q,VK_SUCCESS,VK_TRUE));
     q.queueCount=1; q.queueFlags=VK_QUEUE_GRAPHICS_BIT; assert(!vk_backend_queue_supported(&q,VK_SUCCESS,VK_TRUE));
 
     VkPhysicalDeviceCustomBorderColorFeaturesEXT border={0};
+    assert(!vk_backend_border_supported(NULL));
     assert(!vk_backend_border_supported(&border));
     border.customBorderColors=VK_TRUE; assert(!vk_backend_border_supported(&border));
     border.customBorderColorWithoutFormat=VK_TRUE; assert(vk_backend_border_supported(&border));
@@ -50,6 +52,8 @@ int main(void) {
     VkPhysicalDeviceVulkan12Features v12={.timelineSemaphore=VK_TRUE,.samplerMirrorClampToEdge=VK_TRUE};
     VkPhysicalDeviceVulkan13Features v13={.maintenance4=VK_TRUE};
     assert(vk_missing_backend_feature(&v11,&v12,&v13)==NULL);
+    assert(!strcmp(vk_missing_backend_feature(&v11,NULL,&v13),"feature query unavailable"));
+    assert(!strcmp(vk_missing_backend_feature(&v11,&v12,NULL),"feature query unavailable"));
     v12.timelineSemaphore=VK_FALSE; assert(!strcmp(vk_missing_backend_feature(&v11,&v12,&v13),"timelineSemaphore"));
     v12.timelineSemaphore=VK_TRUE; v12.samplerMirrorClampToEdge=VK_FALSE;
     assert(!strcmp(vk_missing_backend_feature(&v11,&v12,&v13),"samplerMirrorClampToEdge"));
