@@ -28,6 +28,9 @@ checks = {
         "__atomic_compare_exchange_n(cache, &expected, selected" in helper,
     "environment is read only on the first cache miss":
         helper.index("if (value < 0)") < helper.index("getenv(name)"),
+    "cached texture options use checked strtol parsing":
+        "static int env_int_value(const char *e, int def)" in source and
+        "errno == ERANGE || end == e || *end" in source,
     "texture scaling hot path does not call getenv":
         'cached_env_flag(&on, "LARECOMP_NO_SCALE"' in scale and "getenv(" not in scale,
     "frame-clear option is lazily cached":
