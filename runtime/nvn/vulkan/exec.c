@@ -2095,6 +2095,7 @@ static void start_translator(void) {
 }
 
 static pthread_once_t workers_once = PTHREAD_ONCE_INIT;
+static _Atomic int shader_workers_env = -1;
 static bool workers_ok;
 static void start_workers(void) {
     // first entry into an area builds dozens of pipelines at once: use most of the CPU (draws wait for them)
@@ -2104,8 +2105,7 @@ static void start_workers(void) {
     n = cores / 2;
     if (n > 4) n = 4;  // leave CPU capacity for the game and Vulkan translation
 #endif
-    const char *workers = getenv("LARECOMP_SHADER_WORKERS");
-    if (workers) n = atoi(workers);
+    n = env_int_cached(&shader_workers_env, "LARECOMP_SHADER_WORKERS", n);
     if (n < 1) n = 1;
     if (n > 16) n = 16;
     for (int i = 0; i < n; i++) {
