@@ -320,7 +320,7 @@ int framepace_target(void) {
 static int env_fps(const char *name, int def) {
     int value = env_int(name, def);
     if (value < -1 || value > FPS_CEILING) {
-        LOG("[framepace] invalid %s (expected -1..%d); using %d\\n", name, FPS_CEILING, def);
+        LOG("[framepace] invalid %s (expected -1..%d); using %d\n", name, FPS_CEILING, def);
         return def;
     }
     return value;
