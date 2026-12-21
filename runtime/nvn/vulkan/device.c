@@ -46,6 +46,19 @@ static pthread_mutex_t g_pcache_file_lock = PTHREAD_MUTEX_INITIALIZER;
 #define PCACHE_QUERY_UNLOCK() ((void)0)
 #endif
 
+static _Atomic int vk_trace_cache = -1;
+static bool vk_trace_enabled(void) {
+    int value = atomic_load_explicit(&vk_trace_cache, memory_order_acquire);
+    if (value < 0) {
+        int selected = getenv("LARECOMP_VK_TRACE") != NULL;
+        int expected = -1;
+        atomic_compare_exchange_strong_explicit(&vk_trace_cache, &expected, selected,
+                                                memory_order_acq_rel, memory_order_acquire);
+        value = atomic_load_explicit(&vk_trace_cache, memory_order_acquire);
+    }
+    return value != 0;
+}
+
 VkG g_vk;
 #ifdef __ANDROID__
 // (2026-12-11, from LASRecompAndroid 94a33fe8 / Swap2-Native) The pipeline cache, one file per driver:
@@ -1969,9 +1982,7 @@ static bool frame_begin_timed(const float clear[4], uint64_t render_start) {
     if (!g_vk.swapchain || b_flip || (uint32_t)sw != g_vk.sc_extent.width || (uint32_t)sh != g_vk.sc_extent.height)
         recreate_swapchain();
     if (!g_vk.swapchain) return false;
-    static int trace = -1;
-    if (trace < 0) trace = getenv("LARECOMP_VK_TRACE") != NULL;
-    if (trace) LOG("[vk] frame begin %dx%d (swapchain %ux%u)\n", w, h, g_vk.sc_extent.width, g_vk.sc_extent.height);
+    if (vk_trace_enabled()) LOG("[vk] frame begin %dx%d (swapchain %ux%u)\n", w, h, g_vk.sc_extent.width, g_vk.sc_extent.height);
     slot = (slot + 1) % FRAMES;
     if (!acquire_sem[slot]) acquire_sem[slot] = binary_semaphore();
 #ifdef __ANDROID__
@@ -2798,8 +2809,7 @@ void vk_shaders_init(void);
 // exit() from any thread: let the GPU finish, keep the pipeline cache, then end the process without the DLL
 // teardown (driver / validation-layer threads can stall it for minutes while the game's threads still run).
 static void quick_exit_handler(void) {
-    static int trace = -1;
-    if (trace < 0) trace = getenv("LARECOMP_VK_TRACE") != NULL;
+    bool trace = vk_trace_enabled();
     if (g_vk.dev) {
         vk_shader_build_report("exit");
 #ifndef __ANDROID__
