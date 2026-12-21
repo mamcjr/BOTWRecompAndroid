@@ -1700,7 +1700,7 @@ NVN(nvnQueuePresentTexture) {
             int catchup = catchup_env > 0 ? catchup_env : fps_mode_now() == 5 && framepace_target() == 120 ? 3 : 1;
             bool on_grid = last && t1 < target + period * (uint64_t)catchup;
             last = on_grid ? target : t1;
-            framepace_presented(last, on_grid);
+            framepace_presented(last, t1, on_grid);
             // The grid's phase against the display (vulkan/device.c backend_vsync_offset): the next frame queued half
             // a vsync before one - at once when the grid starts again (after a long frame, a hitch anyway), else by
             // 0.25 ms a frame once it is 0.5 ms off (the render thread's share of a frame changed, the grid drifted).
