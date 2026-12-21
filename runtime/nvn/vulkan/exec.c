@@ -5438,8 +5438,10 @@ static uint32_t draw_writes(const Prog *pr) {
     return w;
 }
 
-// LARECOMP_FEEDBACK_SNAP_LARGE=1 (Turnip default; =0 disables): a large depth-writing draw (>= 256 vertices/indices)
-// that samples a color target it also writes reads a fresh snapshot copy instead of sampling in place (up to 8/frame).
+// LARECOMP_FEEDBACK_SNAP_LARGE=1 (off by default): a large depth-writing draw (>= 256 vertices/indices) that samples a
+// color target it also writes reads a fresh snapshot copy instead of sampling in place (up to 8/frame). It was the Turnip
+// default in 0.8.1 and 0.8.2, brought from the TOTK port for that game's dark shrine floor blocks; here no such defect is
+// known, and its 24 copies a frame (8 draws, up to 3 targets each) are the first suspect for the frames lost since (#805).
 static uint32_t fb_draw_count;
 static Prog *fetch_base;  // (the normal program of the variant this draw was given: draw_ falls back if the new pass lacks a view)
 static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
@@ -5452,13 +5454,8 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
     static int snap_large = -1;
     if (snap_large < 0) {
         const char *e = getenv("LARECOMP_FEEDBACK_SNAP_LARGE");
-#ifdef __ANDROID__
-        snap_large = e ? atoi(e) != 0 : g_vk.is_turnip;
-#else
         snap_large = e && atoi(e) != 0;
-#endif
-        if (snap_large) LOG("[vk] large depth-writing draws that sample their own colour targets read copies (%s)\n",
-                            e ? "LARECOMP_FEEDBACK_SNAP_LARGE" : "Turnip default");
+        if (snap_large) LOG("[vk] large depth-writing draws that sample their own colour targets read copies (LARECOMP_FEEDBACK_SNAP_LARGE)\n");
     }
     static uint64_t large_frame;
     static int large_draws;
