@@ -1,9 +1,9 @@
 // Features already requested unconditionally by this backend. Diagnose them before vkCreateDevice.
 #pragma once
 #include <stdbool.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 #if !defined(VK_VERSION_1_0)
 #include <vulkan/vulkan_core.h>
@@ -66,7 +66,16 @@ static inline int vk_backend_adreno_number(const char *name) {
     const char *a = name ? strstr(name, "Adreno") : NULL;
     if (!a) return 0;
     while (*a && (*a < '0' || *a > '9')) a++;
-    return atoi(a);
+    if (!*a) return 0;
+    // Device/driver strings are external input. Parse with saturation rather than atoi(),
+    // whose out-of-range conversion is not defined by the C standard.
+    int number = 0;
+    while (*a >= '0' && *a <= '9') {
+        int digit = *a++ - '0';
+        if (number > (INT_MAX - digit) / 10) return INT_MAX;
+        number = number * 10 + digit;
+    }
+    return number;
 }
 static inline bool vk_backend_turnip_heap_ram_guard(const char *name, long total_mb) {
     int n = vk_backend_adreno_number(name);
