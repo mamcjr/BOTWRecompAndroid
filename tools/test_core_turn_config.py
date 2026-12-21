@@ -36,6 +36,9 @@ checks = {
         "__atomic_store_n(&t->started, true, __ATOMIC_RELEASE)" in source,
     "guest thread started state is read with acquire ordering":
         "__atomic_load_n(&t->started, __ATOMIC_ACQUIRE)" in source,
+    "thread state accessors are declared before watchdog use":
+        source.index("static bool thread_started(const KThread *t);") <
+        source.index("void kernel_log_stuck_stacks"),
     "reboot thread scan uses the synchronized started accessor":
         "if (thread_started(t) && !thread_finished(t)) { live++; wake(t); }" in source,
     "kernel option cache publishes with compare exchange":
