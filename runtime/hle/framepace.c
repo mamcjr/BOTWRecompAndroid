@@ -277,10 +277,10 @@ bool framepace_thermal_capped(void) {
 
 int framepace_target(void) {
     static int forced = -2, movie = -2, menu = -2, event = -2;
-    if (forced == -2) forced = env_int("LARECOMP_FPS", -1);
-    if (movie == -2) movie = env_int("LARECOMP_MOVIE_FPS", 30);
-    if (menu == -2) menu = env_int("LARECOMP_MENU_FPS", 30);
-    if (event == -2) event = env_int("LARECOMP_EVENT_FPS", -1);  // (-1: the setting - Cutscenes at 60 fps, else 30)
+    if (forced == -2) forced = env_fps("LARECOMP_FPS", -1);
+    if (movie == -2) movie = env_fps("LARECOMP_MOVIE_FPS", 30);
+    if (menu == -2) menu = env_fps("LARECOMP_MENU_FPS", 30);
+    if (event == -2) event = env_fps("LARECOMP_EVENT_FPS", -1);  // (-1: the setting - Cutscenes at 60 fps, else 30)
     // (Video > Frame rate: 20, 30, 40 / 45, 60, 120; Auto is 60 here - the clock follows whatever the frames really take.
     // 40 / 45: whichever the screen shows evenly, vulkan/device.c vk_between_fps - the game in its 60 fps way)
     // (120: framepace_120_ok)
@@ -295,6 +295,18 @@ int framepace_target(void) {
 // No limit still stops at 300 fps: shorter steps lose precision in the game's float clocks (the time of day, 0..360,
 // takes 1/30 of a minute times the step each frame).
 #define FPS_CEILING 300
+
+// Environment overrides are diagnostic/user inputs, not trusted frame-rate values.
+// Keep them in the same safe range as the no-limit ceiling so an accidental huge
+// integer cannot request a near-zero frame period or destabilize VFR calculations.
+static int env_fps(const char *name, int def) {
+    int value = env_int(name, def);
+    if (value < -1 || value > FPS_CEILING) {
+        LOG("[framepace] invalid %s (expected -1..%d); using %d\\n", name, FPS_CEILING, def);
+        return def;
+    }
+    return value;
+}
 
 uint64_t framepace_period_ns(void) {
     int fps = framepace_target();
