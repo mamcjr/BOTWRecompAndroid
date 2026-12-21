@@ -303,6 +303,8 @@ static VkFramebuffer get_fb(VkRenderPass rp, const VkImageView *v, uint32_t nv, 
 // A view is gone (textures.c vk_collect_dead: the GPU is past its last use, and so past every framebuffer holding it)
 void vk_rp_forget_view(VkImageView v) {
     if (g_vk.dyn_render || !v) return;
+    VkFramebuffer ready[FB_MAX];
+    int nready = 0;
     pthread_mutex_lock(&lock);
     uint32_t s = vset_slot(v);
     if (vset_full || (s != ~0u && vset[s].v == v && vset[s].n)) {
@@ -312,7 +314,7 @@ void vk_rp_forget_view(VkImageView v) {
             bool has = false;
             for (int j = 0; j < FB_VIEWS && !has; j++) has = e->v[j] == v;
             if (!has) continue;
-            vkDestroyFramebuffer(g_vk.dev, e->fb, NULL);
+            ready[nready++] = e->fb;
             for (int j = 0; j < FB_VIEWS; j++) {  // (the other views' counts)
                 if (!e->v[j] || e->v[j] == v) continue;
                 uint32_t o = vset_slot(e->v[j]);
@@ -324,6 +326,10 @@ void vk_rp_forget_view(VkImageView v) {
         if (s != ~0u && vset[s].v == v) vset[s].n = 0;  // (the slot stays taken: other views' probes run through it)
     }
     pthread_mutex_unlock(&lock);
+
+    // The caller has already established that the GPU is past every framebuffer holding this view.
+    for (int i = 0; i < nready; i++)
+        vkDestroyFramebuffer(g_vk.dev, ready[i], NULL);
 }
 
 // The framebuffers dropped with a full table, destroyed once the GPU is past them (textures.c vk_collect_dead)
