@@ -125,10 +125,16 @@ static bool prewarm_learn(void) {
 static bool prewarm_ensure_storage(void) {
     unsigned cap = prewarm_cap();
     if (pw_records && pw_alloc_cap == cap) return true;
+    // Do not discard the learned list until replacement storage is available.
+    // A smaller cap cannot hold the current index; keep the old allocation intact.
+    if (pw_count > cap) return false;
+    PwRecord *next = calloc(cap, sizeof *next);
+    if (!next) return false;
+    if (pw_records && pw_count) memcpy(next, pw_records, (size_t)pw_count * sizeof *next);
     free(pw_records);
-    pw_records = calloc(cap, sizeof *pw_records);
-    pw_alloc_cap = pw_records ? cap : 0;
-    return pw_records != NULL;
+    pw_records = next;
+    pw_alloc_cap = cap;
+    return true;
 }
 
 static void prewarm_clear_records(void) {
