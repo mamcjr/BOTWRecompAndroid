@@ -16,6 +16,9 @@ checks = {
     "count checked before publishing array": "if (written <= capacity)" in helper,
     "array freed on retry": "free(items);" in helper,
     "caller uses safe helper": "queue_family_properties(pd[i], &qp, &nq)" in source,
+    "bad device is skipped instead of aborting enumeration":
+        'LOG("[vk-cap] skipping %s: queue-family query failed or ran out of memory\\n", p.deviceName);' in source and
+        "FATAL(\\"could not query Vulkan queue information safely" not in source,
     "present-mode result clamped": "if (n > sizeof m / sizeof *m) n = sizeof m / sizeof *m;" in source,
     "surface-format result clamped": "if (nf > sizeof fmts / sizeof *fmts) nf = sizeof fmts / sizeof *fmts;" in source,
 }
