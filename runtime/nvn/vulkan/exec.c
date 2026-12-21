@@ -34,6 +34,7 @@
 #include "panvk_cs_hangs.h"
 #include "shader_meta_cache.h"
 #include "vk.h"
+#include "device_compat.h"
 #include "gp_attachments.h"
 #ifdef __ANDROID__
 #include "bc_astc_policy.h"
@@ -6594,7 +6595,12 @@ static bool cbwin_wanted(void) {
     }
     bool gp = atomic_load_explicit(&gmem_placed, memory_order_relaxed);
     bool gc = atomic_load_explicit(&gcopy_mode, memory_order_relaxed);
-    bool on = cur >= 0 ? (cur && (gp || gc)) : (!gp && gc && vk_driver_is_mali());
+    // The snapshot-backed CB window cuts repeated 64 KB constant-buffer copies to one
+    // submission-scoped copy. Keep the placed-heap path opt-in, but use it by default
+    // on Adreno 7xx in copy mode too; LARECOMP_CB_WINDOW=0 remains the safe opt-out.
+    int adreno = vk_backend_adreno_number(g_vk.props.deviceName);
+    bool cbwin_default = !gp && gc && (vk_driver_is_mali() || (adreno >= 700 && adreno < 800));
+    bool on = cur >= 0 ? (cur && (gp || gc)) : cbwin_default;
     if (on) atomic_store_explicit(&cbwin_retire_armed, true, memory_order_release);
     return on;
 }
