@@ -77,11 +77,15 @@ static int env_int(const char *name, int def) {
 
 bool framepace_on(void) {
     static int on = -1;
-    if (on < 0) {
-        if (g_game_version >= 182) on = env_int("LARECOMP_FRAMEPACE", 1) != 0;
-        else on = g_game_version == 160 && env_int("LARECOMP_FRAMEPACE", 0) != 0;  // (1.6.0: only when asked for)
+    int value = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
+    if (value < 0) {
+        int selected = g_game_version >= 182 ? env_int("LARECOMP_FRAMEPACE", 1) != 0 :
+                       g_game_version == 160 && env_int("LARECOMP_FRAMEPACE", 0) != 0;
+        int expected = -1;
+        __atomic_compare_exchange_n(&on, &expected, selected, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
+        value = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
     }
-    return on;
+    return value != 0;
 }
 
 // Guest pointers read from game-owned managers can be stale while screens/events are being replaced.
@@ -397,8 +401,14 @@ static uint64_t g_game_frames;  // rt_vfr_update calls: the game's frames
 
 static int fixes_on(void) {
     static int on = -1;
-    if (on < 0) on = env_int("LARECOMP_HIGH_FPS_FIXES", 1) != 0;
-    return on;
+    int value = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
+    if (value < 0) {
+        int selected = env_int("LARECOMP_HIGH_FPS_FIXES", 1) != 0;
+        int expected = -1;
+        __atomic_compare_exchange_n(&on, &expected, selected, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
+        value = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
+    }
+    return value;
 }
 static float frame_ratio(void) { return fixes_on() ? g_frame_ratio : 1.0f; }
 
