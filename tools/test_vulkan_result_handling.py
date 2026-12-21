@@ -35,6 +35,13 @@ checks = {
         "if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) VK_CHECK(r);" in acquire,
     "bounded acquire timeout remains a skipped frame":
         "if (r == VK_TIMEOUT || r == VK_NOT_READY) return false;" in acquire,
+    "swapchain recreation checks device idle":
+        "static void recreate_swapchain(void)" in device_source and
+        "VK_CHECK(vkDeviceWaitIdle(g_vk.dev));\\n    create_swapchain();" in device_source,
+    "Android surface recreation checks device idle":
+        "WdMark wd_mark = vk_wd_enter(WD_R_SWAPCHAIN, 1);  // (freeze watchdog)\\n    VK_CHECK(vkDeviceWaitIdle(g_vk.dev));" in device_source,
+    "backend reset checks device idle":
+        "vk_async_drain();\\n#endif\\n    VK_CHECK(vkDeviceWaitIdle(g_vk.dev));" in device_source,
 }
 for name, ok in checks.items():
     print(("PASS" if ok else "FAIL") + ": " + name)
