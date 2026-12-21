@@ -9098,7 +9098,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
                     for (int k = 0; k < nseen && !known; k++) known = seen[k] == si;
                     if (!known) {
                         seen[nseen++] = si;
-                        LOG("[vk] gmem off: stage %d shader %p %s (%d such shaders)\\n", stage, (const void *)si,
+                        LOG("[vk] gmem off: stage %d shader %p %s (%d such shaders)\n", stage, (const void *)si,
                             si->uses_gmem_store ? "STORES" : "loads", nseen);
                     }
                 }
