@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Static regression checks for failure-safe, serialized Vulkan pipeline-cache snapshots."""
 from pathlib import Path
+import re
 
 root = Path(__file__).resolve().parents[1]
 source = (root / "runtime/nvn/vulkan/device.c").read_text()
@@ -37,8 +38,12 @@ checks = {
     "Android save calls are serialized": "pthread_mutex_lock(&g_pcache_save_lock)" in wrapper and
         "pthread_mutex_unlock(&g_pcache_save_lock)" in wrapper,
     "all Android graphics and compute pipeline-cache calls are serialized":
-        (root / "runtime/nvn/vulkan/exec.c").read_text().count("vk_pipeline_cache_host_lock();") == 5 and
-        (root / "runtime/nvn/vulkan/exec.c").read_text().count("vk_pipeline_cache_host_unlock();") == 5,
+        len(re.findall(
+            r"#ifdef __ANDROID__\\s+vk_pipeline_cache_host_lock\\(\\);\\s+#endif\\s+"
+            r"(?:VkResult\\s+\\w+\\s*=\\s*)?vkCreate(?:Graphics|Compute)Pipelines"
+            r"\\(g_vk\\.dev,\\s*g_vk\\.pcache,[^;]*;\\s+#ifdef __ANDROID__\\s+"
+            r"vk_pipeline_cache_host_unlock\\(\\);\\s+#endif",
+            (root / "runtime/nvn/vulkan/exec.c").read_text(), re.S)) == 5,
     "cache host-lock API is declared only for Android":
         "#ifdef __ANDROID__\\nvoid vk_pipeline_cache_host_lock(void);\\nvoid vk_pipeline_cache_host_unlock(void);\\n#endif" in
         (root / "runtime/nvn/vulkan/vk.h").read_text(),
