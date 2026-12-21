@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+"""Source-level regression checks for safe Switch-style core-turn configuration."""
+from pathlib import Path
+
+source = (Path(__file__).resolve().parents[1] / "runtime/kernel.c").read_text(encoding="utf-8")
+
+checks = {
+    "core-turn overrides use checked strtol":
+        "long value = strtol(e, &end, base);" in source,
+    "core-turn parser rejects numeric overflow":
+        "errno == ERANGE" in source,
+    "core-turn parser rejects trailing characters":
+        "end == e || *end" in source,
+    "core lock mask is restricted to four supported bits":
+        'core_env_long("LARECOMP_CORE_LOCKS", 0, 0, 15, 1, &value)' in source,
+    "invalid core mask falls back to core zero only":
+        "invalid LARECOMP_CORE_LOCKS (expected mask 0..15); using core 0 only" in source,
+    "priority handoff is restricted to a boolean":
+        'core_env_long("LARECOMP_TURN_PRIO", 10, 0, 1, 0, &value)' in source,
+    "invalid priority setting disables priority handoff":
+        "invalid LARECOMP_TURN_PRIO (expected 0 or 1); disabling priority handoff" in source,
+    "cooperative slice is bounded to one through sixty thousand ms":
+        'core_env_long("LARECOMP_C0_SLICE_MS", 10, 1, 60000, 0, &value)' in source,
+    "slice duration conversion uses a 64-bit multiplier":
+        "(uint64_t)value * 1000000ull" in source,
+    "core zero disable still disables all core turns":
+        "if (!c0_on) core_locks = 0;" in source,
+}
+
+for name, ok in checks.items():
+    print(("PASS" if ok else "FAIL") + ": " + name)
+
+if not all(checks.values()):
+    raise SystemExit(1)
+print(f"{len(checks)}/{len(checks)} source checks passed")
