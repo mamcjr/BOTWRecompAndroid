@@ -154,8 +154,14 @@ static void *render_main(void *arg) {
 static uint64_t push(int type, uint64_t a, void *p) {
     pthread_mutex_lock(&q_lock);
     if (!g_vk_render_started) {
+        int create_rc = pthread_create(&g_vk_render_thread, NULL, render_main, NULL);
+        if (create_rc != 0) {
+            // Do not publish a started renderer when no consumer exists: every
+            // subsequent producer would otherwise wait forever on q_less.
+            pthread_mutex_unlock(&q_lock);
+            FATAL("[vk] cannot start async render thread: %d\\n", create_rc);
+        }
         g_vk_render_started = true;
-        pthread_create(&g_vk_render_thread, NULL, render_main, NULL);
     }
     if (q_tail - q_head >= QN || (type == REQ_PRESENT && q_presents >= ahead)) {
         pthread_mutex_unlock(&q_lock);
