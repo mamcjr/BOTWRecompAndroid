@@ -258,6 +258,8 @@ static pthread_mutex_t g_thread_log_lock = PTHREAD_MUTEX_INITIALIZER;  // watchd
 static KThread *thread_list_head(void) {
     return __atomic_load_n(&g_threads, __ATOMIC_ACQUIRE);
 }
+static bool thread_started(const KThread *t);
+static bool thread_finished(const KThread *t);
 
 void rt_unwind_point(void) {
     if (__builtin_expect(__atomic_load_n(&g_rt_unwind, __ATOMIC_RELAXED), 0) && t_cur) longjmp(t_cur->unwind, 1);
