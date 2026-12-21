@@ -179,25 +179,30 @@ static const char *rejected_note(void) {
 static char g_compat_missing[640];  // (what a rejected GPU lacked: the fatal message names it all)
 
 // Query device extensions defensively: drivers can fail enumeration, report changing counts,
-// or the process can be under memory pressure. Never pass a null allocation to has_ext().
+// or the process can be under memory pressure. Retry VK_INCOMPLETE with a fresh count, bounded to avoid
+// looping forever on a broken driver. Never pass a partial list to has_ext().
 static bool device_extensions(VkPhysicalDevice pd, VkExtensionProperties **out, uint32_t *count) {
     if (!out || !count) return false;
     *out = NULL;
     *count = 0;
-    VkResult r = vkEnumerateDeviceExtensionProperties(pd, NULL, count, NULL);
-    if (r != VK_SUCCESS) return false;
-    if (!*count) return true;
-    VkExtensionProperties *items = calloc(*count, sizeof *items);
-    if (!items) return false;
-    uint32_t written = *count;
-    r = vkEnumerateDeviceExtensionProperties(pd, NULL, &written, items);
-    if (r != VK_SUCCESS) {
+    for (int attempt = 0; attempt < 3; attempt++) {
+        uint32_t capacity = 0;
+        VkResult r = vkEnumerateDeviceExtensionProperties(pd, NULL, &capacity, NULL);
+        if (r != VK_SUCCESS) return false;
+        if (!capacity) return true;
+        VkExtensionProperties *items = calloc(capacity, sizeof *items);
+        if (!items) return false;
+        uint32_t written = capacity;
+        r = vkEnumerateDeviceExtensionProperties(pd, NULL, &written, items);
+        if (r == VK_SUCCESS && written <= capacity) {
+            *out = items;
+            *count = written;
+            return true;
+        }
         free(items);
-        return false;
+        if (r != VK_INCOMPLETE) return false;
     }
-    *out = items;
-    *count = written;
-    return true;
+    return false;
 }
 
 // Whether a device below 1.3 has every extension it needs (missing ones logged)
