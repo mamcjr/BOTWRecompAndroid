@@ -37,6 +37,7 @@ checks = {
     "native lock override uses strict integer parsing": "strtol(e, &end, 10)" in native and "value != 0 && value != 1" in native,
     "invalid native lock override keeps acquire ordering enabled": 'enabled = 1;' in native and 'invalid LARECOMP_NATIVE_LOCKS' in native,
     "native lock rewrite no longer uses atoi": "atoi(getenv(\"LARECOMP_NATIVE_LOCKS\"))" not in native,
+    "native lock diagnostic has a real newline escape": 'enabled\\n");' in native and 'enabled\\\\n");' not in native,
     "no plain Cpu pointer access remains in binder": "e->cpu =" not in body and "e->cpu ==" not in body,
 }
 failed = [k for k, v in checks.items() if not v]
