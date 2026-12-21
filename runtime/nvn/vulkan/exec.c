@@ -1171,19 +1171,30 @@ static void gp_report_attachments(void) {
 // dump ends with the command list that faulted).
 static char dl_ring[64][128];
 static unsigned dl_n;
+static pthread_mutex_t dl_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int dl_on = -1;
 static void dl_note(const char *fmt, ...) {
     if (!env_int_cached(&dl_on, "LARECOMP_VK_DEVLOST_TRACE", 0)) return;
     va_list ap;
     va_start(ap, fmt);
+    pthread_mutex_lock(&dl_lock);
     vsnprintf(dl_ring[dl_n++ & 63], sizeof dl_ring[0], fmt, ap);
+    pthread_mutex_unlock(&dl_lock);
     va_end(ap);
 }
 void vk_dl_note_upload(void *img, uint32_t w, uint32_t h, uint32_t lv) { dl_note("  upload %p %ux%u lv%u", img, w, h, lv); }
 void vk_devlost_dump(void) {
-    if (!dl_on) return;
+    if (!env_int_cached(&dl_on, "LARECOMP_VK_DEVLOST_TRACE", 0)) return;
+    char snapshot[64][128];
+    unsigned count;
+    pthread_mutex_lock(&dl_lock);
+    count = dl_n < 64 ? dl_n : 64;
+    unsigned first = dl_n > 64 ? dl_n - 64 : 0;
+    for (unsigned i = 0; i < count; i++)
+        memcpy(snapshot[i], dl_ring[(first + i) & 63], sizeof snapshot[i]);
+    pthread_mutex_unlock(&dl_lock);
     LOG("[vk] last GPU operations before the device loss (oldest first):\n");
-    for (unsigned i = dl_n > 64 ? dl_n - 64 : 0; i < dl_n; i++) LOG("[vk]   %s\n", dl_ring[i & 63]);
+    for (unsigned i = 0; i < count; i++) LOG("[vk]   %s\n", snapshot[i]);
 }
 #ifdef __ANDROID__
 // Describe the boundary after the existing GPU mark. Adding a timestamp here would change the interval.
