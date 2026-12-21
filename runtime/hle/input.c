@@ -464,9 +464,14 @@ bool input_raw_pad_key(int dev, int keycode, bool down) {
     for (int i = 0; i < MAX_RAW; i++) {
         struct RawPad *p = &raw_pads[i];
         if (p->dev != dev || !p->joy) continue;
-        if (bit >= 0) p->keys = down ? p->keys | 1u << bit : p->keys & ~(1u << bit);
-        else p->trig_key[trig] = down;
-        raw_apply(p);
+        if (bit >= 0) {
+            uint32_t mask = 1u << bit;
+            uint32_t next = down ? p->keys | mask : p->keys & ~mask;
+            if (next != p->keys) p->keys = next, raw_apply(p);
+        } else if (p->trig_key[trig] != down) {
+            p->trig_key[trig] = down;
+            raw_apply(p);
+        }
         took = true;
     }
     pthread_mutex_unlock(&raw_lock);
@@ -480,13 +485,18 @@ void input_raw_pad_axes(int dev, float lx, float ly, float rx, float ry, float l
     for (int i = 0; i < MAX_RAW; i++) {
         struct RawPad *p = &raw_pads[i];
         if (p->dev != dev || !p->joy) continue;
-        // SDL's sticks: down is positive too
-        p->axis[SDL_GAMEPAD_AXIS_LEFTX] = lx, p->axis[SDL_GAMEPAD_AXIS_LEFTY] = ly;
-        p->axis[SDL_GAMEPAD_AXIS_RIGHTX] = rx, p->axis[SDL_GAMEPAD_AXIS_RIGHTY] = ry;
-        p->axis[SDL_GAMEPAD_AXIS_LEFT_TRIGGER] = lt, p->axis[SDL_GAMEPAD_AXIS_RIGHT_TRIGGER] = rt;
-        p->hat = (hx < -0.5f ? 1u << SDL_GAMEPAD_BUTTON_DPAD_LEFT : 0) | (hx > 0.5f ? 1u << SDL_GAMEPAD_BUTTON_DPAD_RIGHT : 0) |
-                 (hy < -0.5f ? 1u << SDL_GAMEPAD_BUTTON_DPAD_UP : 0) | (hy > 0.5f ? 1u << SDL_GAMEPAD_BUTTON_DPAD_DOWN : 0);
-        raw_apply(p);
+        // SDL's sticks: down is positive too. Android can resend an unchanged
+        // motion snapshot; don't push identical state through the virtual SDL pad.
+        float axes[SDL_GAMEPAD_AXIS_COUNT] = {lx, ly, rx, ry, lt, rt};
+        uint32_t hat = (hx < -0.5f ? 1u << SDL_GAMEPAD_BUTTON_DPAD_LEFT : 0) | (hx > 0.5f ? 1u << SDL_GAMEPAD_BUTTON_DPAD_RIGHT : 0) |
+                       (hy < -0.5f ? 1u << SDL_GAMEPAD_BUTTON_DPAD_UP : 0) | (hy > 0.5f ? 1u << SDL_GAMEPAD_BUTTON_DPAD_DOWN : 0);
+        bool changed = p->hat != hat;
+        p->hat = hat;
+        for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT; a++) {
+            if (p->axis[a] != axes[a]) changed = true;
+            p->axis[a] = axes[a];
+        }
+        if (changed) raw_apply(p);
     }
     pthread_mutex_unlock(&raw_lock);
 }
