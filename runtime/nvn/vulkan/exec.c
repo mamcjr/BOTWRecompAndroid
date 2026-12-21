@@ -312,6 +312,8 @@ static void done_note(uint64_t v) {
 // by what the waiter saw.
 #define SEQ_FENCES 64
 static int seq_thread = -1;
+static _Atomic int seq_thread_env = -1;
+static _Atomic int seq_fences_env = -1;
 static _Atomic bool seq_thread_broken;
 static bool seq_fences_on;
 static VkFence seq_fence[SEQ_FENCES];
@@ -351,13 +353,12 @@ static void *seq_waiter(void *arg) {
 static pthread_once_t seq_thread_once = PTHREAD_ONCE_INIT;
 static void seq_thread_init(void) {
         extern bool vk_low_ram(void);
-        const char *e = getenv("LARECOMP_SEQ_THREAD");
         extern bool vk_driver_is_turnip(void);  // (device.c: Mesa's emulated timeline, KGSL - every Turnip phone)
         extern bool vk_driver_is_mali(void);    // (device.c: its timeline value read blocks in the kernel - same stall)
-        seq_thread = e ? atoi(e) != 0 : vk_low_ram() || vk_driver_is_turnip() || vk_driver_is_mali();
+        int automatic = vk_low_ram() || vk_driver_is_turnip() || vk_driver_is_mali();
+        seq_thread = env_bool_cached(&seq_thread_env, "LARECOMP_SEQ_THREAD", automatic);
         if (seq_thread) {
-            const char *f = getenv("LARECOMP_SEQ_FENCES");
-            seq_fences_on = !f || atoi(f) != 0;
+            seq_fences_on = env_bool_cached(&seq_fences_env, "LARECOMP_SEQ_FENCES", 1);
             VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
             int made = 0;
             for (; made < SEQ_FENCES; made++)
