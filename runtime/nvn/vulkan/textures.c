@@ -443,11 +443,13 @@ static VkBcPool g_bc_pool;
 // Mali-G68 lists BC, but the game's draws into its BC textures hang the GPU at the boot logo; decoded on the CPU
 // there, as on Arm's own driver, which has no BC
 // Publish lazily initialized process-wide option caches without racing texture work on
-// the game and render threads. The selected value is immutable after first publication.
-static int cached_setting(int *cache, int unset, int selected) {
+// the game and render threads. Environment parsing happens only on the first call, not per texture.
+static int cached_env_flag(int *cache, const char *name, int default_value, bool presence_only) {
     int value = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
-    if (value == unset) {
-        int expected = unset;
+    if (value < 0) {
+        const char *e = getenv(name);
+        int selected = presence_only ? (e != NULL) : (e ? atoi(e) != 0 : default_value);
+        int expected = -1;
         __atomic_compare_exchange_n(cache, &expected, selected, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
         value = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
     }
@@ -592,7 +594,7 @@ static bool rs_stale(const TexBackend *b) {
 // exposure chains (sampled with normalized coordinates, they work at any size). LARECOMP_NO_SCALE=1: none scaled.
 static uint8_t tex_scale_group(const NvnTexture *t) {
     static int on = -1;
-    int enabled = cached_setting(&on, -1, getenv("LARECOMP_NO_SCALE") == NULL);
+    int enabled = !cached_env_flag(&on, "LARECOMP_NO_SCALE", 0, true);
     if (!enabled) return RS_NONE;
     if ((t->target != 1 && t->target != 4) || t->samples > 1 || !(t->flags & 9) || t->width < 32 || t->height < 16) return RS_NONE;
     float a = (float)t->width / (float)t->height;
@@ -628,7 +630,7 @@ void vk_level_change_check(void) {
 // frame to frame, as on the Switch, where nothing clears them: opt-in, LARECOMP_FRAME_CLEAR=1.)
 bool renderer_texture_frame_fresh(NvnTexture *t) {
     static int on = -1;
-    int enabled = cached_setting(&on, -1, getenv("LARECOMP_FRAME_CLEAR") != NULL);
+    int enabled = cached_env_flag(&on, "LARECOMP_FRAME_CLEAR", 0, true);
     TexBackend *b = t ? (TexBackend *)t->backend : NULL;
     uint64_t total_frames = renderer_present_count();
     if (!enabled || !b || !b->scalable || b->frame_cleared == total_frames + 1) return false;
@@ -639,7 +641,7 @@ bool renderer_texture_frame_fresh(NvnTexture *t) {
 bool renderer_texture_level_fresh(NvnTexture *t) {
     TexBackend *b = t ? (TexBackend *)t->backend : NULL;
     static int keep = -1;
-    int preserve = cached_setting(&keep, -1, getenv("LARECOMP_KEEP_TARGETS") != NULL);
+    int preserve = cached_env_flag(&keep, "LARECOMP_KEEP_TARGETS", 0, true);
     if (!b || preserve || b->level_gen == g_level_gen) return false;
     if (!b->scalable) { b->level_gen = g_level_gen; return false; }
     bool fresh = b->level_gen != 0;
@@ -1406,8 +1408,7 @@ static void texture_snapshot_forget(TexBackend *b) {
 }
 static bool texture_unchanged(TexBackend *b, const uint8_t *mem, uint64_t size) {
     static int enabled = -1;
-    const char *e = getenv("LARECOMP_TEX_SNAPSHOTS");
-    int use_snapshots = cached_setting(&enabled, -1, !e || atoi(e) != 0);
+    int use_snapshots = cached_env_flag(&enabled, "LARECOMP_TEX_SNAPSHOTS", 1, false);
     if (!use_snapshots || !size || size > (1u << 20)) return false;
     TextureSnapshot *e = &texture_snapshots[((uintptr_t)b >> 6) & 7];
     if (e->owner == b && e->hash == b->data_hash && e->size == size && !memcmp(e->bytes, mem, size)) return true;
@@ -1425,8 +1426,7 @@ uint64_t prof_tex_checks, prof_tex_samples, prof_tex_full, prof_tex_full_bytes, 
 // Opt-in CPU measurements only: no GPU queries, flushes or waits. Called on the texture upload path.
 static bool texture_trace_on(void) {
     static int on = -1;
-    const char *e = getenv("LARECOMP_TEXTURE_TRACE");
-    return cached_setting(&on, -1, e && atoi(e) != 0) != 0;
+    return cached_env_flag(&on, "LARECOMP_TEXTURE_TRACE", 0, false) != 0;
 }
 enum { TEX_TRACE_NATIVE, TEX_TRACE_BC, TEX_TRACE_ASTC };
 static void texture_trace_record(int kind, uint64_t source, uint64_t upload, uint64_t decode_ns) {
@@ -1588,15 +1588,13 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
     // hasn't written since the last check is not hashed at all (dynamic textures were fully hashed every frame,
     // ~2.4 MB a frame in the overworld). The periodic full hash stays as a safety net. LARECOMP_VK_TEX_WATCH=0: off.
     static int watch = -1;
-    const char *watch_env = getenv("LARECOMP_VK_TEX_WATCH");
-    bool watch_enabled = cached_setting(&watch, -1, !watch_env || atoi(watch_env) != 0) != 0;
+    bool watch_enabled = cached_env_flag(&watch, "LARECOMP_VK_TEX_WATCH", 1, false) != 0;
     // Pages the CPU wrote are hashed whole, never only sampled: this check takes the written-since mark, so a change the
     // sample missed was then never seen until the periodic full hash, which a large texture waits long for (its budget).
     // In TOTK the font's glyph cache (R8 2048x4096, written a few letters at a time) kept new letters missing.
     // LARECOMP_TEX_WATCH_FULL=0: sampled, as before.
     static int watch_full = -1;
-    const char *watch_full_env = getenv("LARECOMP_TEX_WATCH_FULL");
-    bool watch_full_enabled = cached_setting(&watch_full, -1, !watch_full_env || atoi(watch_full_env) != 0) != 0;
+    bool watch_full_enabled = cached_env_flag(&watch_full, "LARECOMP_TEX_WATCH_FULL", 1, false) != 0;
     bool tracked = false;
     uint32_t prev_wgen = b->wgen, now = 0;
     if (watch_enabled && !always_full) {
