@@ -130,10 +130,15 @@ static bool prewarm_ensure_storage(void) {
     if (pw_count > cap) return false;
     PwRecord *next = calloc(cap, sizeof *next);
     if (!next) return false;
+    // The background/event thread may be flushing this list. Serialize the
+    // pointer swap and old-allocation release with that reader.
+    pthread_mutex_lock(&pw_save_lock);
     if (pw_records && pw_count) memcpy(next, pw_records, (size_t)pw_count * sizeof *next);
-    free(pw_records);
+    PwRecord *old = pw_records;
     pw_records = next;
     pw_alloc_cap = cap;
+    free(old);
+    pthread_mutex_unlock(&pw_save_lock);
     return true;
 }
 
@@ -341,9 +346,14 @@ static void pw_save_job(void *arg) {
 
 // Any thread (the event thread when the app goes to the background): what is recorded and not in the file yet, now.
 void vk_prewarm_flush_now(void) {
-    unsigned n = atomic_load_explicit(&pw_published, memory_order_acquire);
-    if (!pw_records || !n || n <= atomic_load_explicit(&pw_saved_count, memory_order_relaxed)) return;
+    // Acquire before reading pw_records: the render owner can replace/free its
+    // allocation while the event thread is asked to flush during backgrounding.
     pthread_mutex_lock(&pw_save_lock);
+    unsigned n = atomic_load_explicit(&pw_published, memory_order_acquire);
+    if (!pw_records || !n || n <= atomic_load_explicit(&pw_saved_count, memory_order_relaxed)) {
+        pthread_mutex_unlock(&pw_save_lock);
+        return;
+    }
     bool ok = pw_write_file(pw_records, n);  // (records below pw_published are complete and never change)
     pthread_mutex_unlock(&pw_save_lock);
     LOG("[vk] pipeline prewarm list: %u records %s (background)\n", n, ok ? "saved" : "NOT saved");
