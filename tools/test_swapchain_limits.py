@@ -21,6 +21,16 @@ checks = {
     "override respects surface maximum": "!caps.maxImageCount || requested <= caps.maxImageCount" in block,
     "final count validated before platform-specific usage": "count > VK_MAX_SWAP_IMAGES" in block and "caps.maxImageCount && count > caps.maxImageCount" in block and block.index("count > VK_MAX_SWAP_IMAGES") < block.index("VkImageUsageFlags usage"),
     "unsafe atoi override removed": "atoi(sc_env)" not in block,
+    "A/B interval parser uses strict strtol":
+        "static int swap_ab_seconds(void)" in source and "strtol(e, &end, 10)" in source,
+    "A/B interval is bounded to a positive value":
+        "parsed > 0 && parsed <= 86400" in source,
+    "A/B toggle uses the validated interval and cannot divide by zero":
+        "int interval = swap_ab_seconds();" in source and
+        "if (interval <= 0) return true;" in source and
+        "(Uint64)interval % 2" in source,
+    "A/B interval is safely published across callers":
+        "__atomic_compare_exchange_n(&seconds, &expected, selected" in source,
 }
 for name, ok in checks.items():
     if not ok:
