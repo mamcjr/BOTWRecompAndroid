@@ -1178,8 +1178,9 @@ static int prof_svc = -1;
 static void svc_entry(Cpu *c, uint32_t imm, uint64_t pc);
 
 // The game's threads: those in one svc for longer than svc_ns, with its arguments, caller and what they wait on, and
-// where each of the others is (its guest lr; core 0's holder on Android). No lock (a stuck thread may hold g_klock):
-// the list only grows during a boot. Also from the freeze watchdog (vulkan/watchdog.c), once no frame finishes.
+// where each of the others is (its guest lr; core 0's holder on Android). No global kernel lock (a stuck thread may hold
+// g_klock); core ownership is snapshotted under c0_m only. The list only grows during a boot. Also from the freeze
+// watchdog (vulkan/watchdog.c), once no frame finishes.
 void kernel_log_threads(uint64_t svc_ns) {
     uint64_t now = plat_now_ns();
     LOG("[watchdog] threads:\n");
