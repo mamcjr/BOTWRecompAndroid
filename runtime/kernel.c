@@ -849,8 +849,17 @@ static void thread_start(KThread *t) {
         pthread_attr_destroy(&attr);
         FATAL("[kernel] cannot set host thread stack size: %d\n", rc);
     }
+    // Serialize creation/publication with kernel_stop_threads and kernel_reset. The child may
+    // start immediately, but it cannot enter kernel code needing g_klock until this is published.
+    pthread_mutex_lock(&g_klock);
+    if (g_rt_unwind) {
+        pthread_mutex_unlock(&g_klock);
+        pthread_attr_destroy(&attr);
+        return;  // a reboot already began; do not create a thread into the old kernel
+    }
     __atomic_store_n(&t->started, true, __ATOMIC_RELEASE);
     rc = pthread_create(&t->host, &attr, thread_main, t);
+    pthread_mutex_unlock(&g_klock);
     pthread_attr_destroy(&attr);
     if (rc != 0)
         FATAL("[kernel] cannot start guest host thread: %d\n", rc);
