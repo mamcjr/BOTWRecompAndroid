@@ -15,7 +15,7 @@ vc = source[vc_start:vc_end]
 
 checks = {
     "uses checked unsigned conversion": "strtoull(e, &end, 10)" in parser,
-    "rejects signed input": "*e == '-' || *e == '+' " in parser,
+    "rejects signed input": "*e == '-' || *e == '+'" in parser,
     "rejects overflow": "errno == ERANGE" in parser,
     "rejects trailing characters": "if (*end || (!allow_zero && !parsed))" in parser,
     "supports explicit zero only when requested": "(!allow_zero && !parsed)" in parser,
