@@ -2712,7 +2712,8 @@ bool vk_format_filters_linear(VkFormat f) {
     static struct { VkFormat f; bool ok; } cache[64];
     static int n;
     for (int i = 0; i < n; i++) if (cache[i].f == f) {
-        recent[recent_next++ & 7] = (typeof(recent[0])){f, cache[i].ok};
+        unsigned slot = recent_next++ & 7;
+        recent[slot].f = f; recent[slot].ok = cache[i].ok;
         return cache[i].ok;
     }
     bool ok = format_supports(f, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) || getenv("LARECOMP_NO_FILTER_FALLBACK");
@@ -2721,7 +2722,8 @@ bool vk_format_filters_linear(VkFormat f) {
         LOG("[vk] format %d can't be filtered linearly on this GPU: its textures sampled nearest\n", f);
     }
     if (n < 64) cache[n].f = f, cache[n].ok = ok, n++;
-    recent[recent_next++ & 7] = (typeof(recent[0])){f, ok};
+    unsigned slot = recent_next++ & 7;
+    recent[slot].f = f; recent[slot].ok = ok;
     return ok;
 }
 
