@@ -52,6 +52,10 @@ checks = {
         "pthread_mutex_lock(&g_thread_log_lock);" in source[source.index("void kernel_reset"):],
     "kernel reset atomically clears the thread list":
         "__atomic_store_n(&g_threads, NULL, __ATOMIC_RELEASE)" in source,
+    "guest thread completion is release-published":
+        "__atomic_store_n(&t->finished, true, __ATOMIC_RELEASE)" in source,
+    "watchdog completion reads use acquire ordering":
+        "__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)" in source,
 }
 
 for name, ok in checks.items():
