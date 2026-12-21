@@ -55,8 +55,15 @@ int main(void) {
     test_target = 30;
     g_settings.res_mode = RES_DYNAMIC;
     g_settings.out_lines = 720;
+
+    // Missing GPU timestamps must not make a CPU-bound 45 ms frame lower resolution.
+    // This is the Adreno 710 fallback case when timestamp queries are unavailable.
     for (int i = 1; i <= 30; i++)
-        output_scale(2400, 1080, false, i / 30.0, 30.0, &(OutScale){0});
+        output_scale(2400, 1080, false, i * 0.045, NAN, &(OutScale){0});
+    assert(fabs(output_scale_dynamic_factor() - 1.0) < 0.0001);
+
+    for (int i = 1; i <= 30; i++)
+        output_scale(2400, 1080, false, 1.4 + i / 30.0, 30.0, &(OutScale){0});
     double gpu_bound = output_scale_dynamic_factor();
     assert(gpu_bound < 1.0 && gpu_bound >= 0.5);
 
