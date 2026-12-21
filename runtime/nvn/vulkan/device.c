@@ -294,7 +294,7 @@ static int requested_gpu(void) {
     char *end = NULL;
     long value = strtol(e, &end, 10);
     if (errno == ERANGE || end == e || !end || *end || value < -1 || value > INT_MAX) {
-        LOG("[vk] invalid LARECOMP_GPU value; using automatic device selection\\n");
+        LOG("[vk] invalid LARECOMP_GPU value; using automatic device selection\n");
         return -1;
     }
     return (int)value;
