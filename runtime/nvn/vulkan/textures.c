@@ -1995,7 +1995,7 @@ static void views_forget(TexBackend *b) {
         int left = 0;
         for (int i = 0; i < VIEW_TAB; i++)
             if (view_tab[i].b == b) { defer((Dead){.view = view_tab[i].view}); view_tab[i].b = NULL; view_tab[i].view = VK_NULL_HANDLE; left++; }
-        if (check && b->view_count <= 4 && left) LOG("[vk] views_forget: %d view(s) not in the texture's slots\n", left);
+        if (check_views && b->view_count <= 4 && left) LOG("[vk] views_forget: %d view(s) not in the texture's slots\n", left);
     }
     b->view_count = 0;
 }
