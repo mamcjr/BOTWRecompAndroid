@@ -21,6 +21,9 @@ int main(void) {
     assert(!vk_backend_cache_compatible(cache,sizeof cache,NULL));
     assert(!vk_backend_cache_compatible(cache,31,&gpu));
     assert(!vk_backend_cache_compatible(cache,VK_BACKEND_PIPELINE_CACHE_MAX+1u,&gpu));
+    put32(cache,31); assert(!vk_backend_cache_compatible(cache,sizeof cache,&gpu)); put32(cache,32);
+    put32(cache+4,0); assert(!vk_backend_cache_compatible(cache,sizeof cache,&gpu)); put32(cache+4,VK_PIPELINE_CACHE_HEADER_VERSION_ONE);
+    cache[12]^=1; assert(!vk_backend_cache_compatible(cache,sizeof cache,&gpu)); cache[12]^=1;
     cache[8]^=1; assert(!vk_backend_cache_compatible(cache,sizeof cache,&gpu)); cache[8]^=1;
     cache[16]^=1; assert(!vk_backend_cache_compatible(cache,sizeof cache,&gpu)); cache[16]^=1;
 
