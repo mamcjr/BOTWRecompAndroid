@@ -30,7 +30,9 @@
 
 static size_t g_pcache_loaded_bytes;  // (the pipeline cache file read at start: the autosave's first size to grow from)
 #ifdef __ANDROID__
-// Serialize autosave-thread snapshots with lifecycle/background saves that share the same .tmp path.
+// Serialize vkGetPipelineCacheData snapshots only. The cache is created without the external-sync flag,
+// so Vulkan internally synchronizes concurrent vkCreate*Pipelines calls; never hold this mutex around them.
+// The separate file mutex below prevents autosave/lifecycle writers sharing the same .tmp path.
 static pthread_mutex_t g_pcache_save_lock = PTHREAD_MUTEX_INITIALIZER;
 // Keep the shared temporary filename single-writer without blocking pipeline compilation during disk I/O.
 static pthread_mutex_t g_pcache_file_lock = PTHREAD_MUTEX_INITIALIZER;
