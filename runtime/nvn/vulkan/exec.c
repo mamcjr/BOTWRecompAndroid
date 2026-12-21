@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #ifdef __ANDROID__
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #endif
 #include <unistd.h>
 #ifdef __ANDROID__
@@ -1708,12 +1709,53 @@ static __thread bool g_helper_build;  // (a helper thread: build_helper_start)
 static _Atomic int g_helpers_active;  // (jobs_all_idle counts them: a helper still building keeps a reset waiting)
 static _Atomic int g_helpers_pipe;    // (of them, those in a pipeline's build: jobs_drain waits only so long for these)
 static void build_pipeline(void *arg);
+#ifdef __ANDROID__
+// The helper a draw waits for goes on the fast cores (cpu_capacity at least half of the best one's), one of them idle
+// while the render thread waits: a new thread starts on a little core, and on a Dimensity 1080 (2 fast cores, 6 with a
+// quarter of their speed) the waits of a load doubled, 0.5 to 1.0 s (0.75 here). Past the ceiling it may use every core again
+// (helper_release): one hung in the driver doesn't keep a fast core from the game. LARECOMP_BUILD_HELPER_BIG=0: off.
+static _Atomic int helper_tid;  // (the last one started)
+static uint64_t helper_all_cores;  // (a bit for each core)
+static void set_cores(int tid, uint64_t mask) { syscall(__NR_sched_setaffinity, tid, sizeof mask, &mask); }
+static uint64_t helper_fast_cores(void) {  // (render thread first; 0: nothing to pick)
+    static uint64_t fast;
+    static bool init;
+    if (init) return fast;
+    init = true;
+    const char *e = getenv("LARECOMP_BUILD_HELPER_BIG");
+    long cap[64] = {0}, best = 0;
+    int n = 0, m = 0;
+    if ((e && !atoi(e)) || syscall(__NR_sched_getaffinity, 0, sizeof helper_all_cores, &helper_all_cores) <= 0) return 0;
+    for (int c = 0; c < 64; c++) {
+        char path[96];
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", c);
+        FILE *f = fopen(path, "re");
+        if (!f) continue;
+        if (fscanf(f, "%ld", &cap[c]) != 1) cap[c] = 0;
+        fclose(f);
+        if (cap[c] > best) best = cap[c];
+        n++;
+    }
+    uint64_t set = 0;
+    for (int c = 0; c < 64; c++)
+        if (cap[c] && cap[c] * 2 >= best && (helper_all_cores >> c & 1)) set |= 1ull << c, m++;
+    if (m && m < n) fast = set;
+    LOG("[vk] waited-on builds: helper threads on %d of %d cores\n", fast ? m : n, n);
+    return fast;
+}
+static void helper_release(void) {
+    int tid = atomic_load(&helper_tid);
+    if (tid && helper_fast_cores()) set_cores(tid, helper_all_cores);
+}
+#endif
 typedef struct { void (*fn)(void *); void *arg; } HelperJob;
 static void *build_helper(void *a) {
     HelperJob h = *(HelperJob *)a;
     free(a);
 #ifdef __ANDROID__
     vk_fp_thread("vk-build-wait");  // (made from the render thread: its FPCR - device.c vk_fp_host)
+    atomic_store(&helper_tid, gettid());
+    if (helper_fast_cores()) set_cores(0, helper_fast_cores());
 #endif
     g_inline_steal = true;  // (the jobs it starts run here too, as they did on the render thread)
     g_helper_build = true;
@@ -1728,6 +1770,9 @@ static bool build_helper_start(void (*fn)(void *), void *arg) {
     HelperJob *h = malloc(sizeof *h);
     if (!h) return false;
     h->fn = fn, h->arg = arg;
+#ifdef __ANDROID__
+    helper_fast_cores();  // (read here once, before a helper asks)
+#endif
     atomic_fetch_add(&g_helpers_active, 1);
     if (fn == build_pipeline) atomic_fetch_add(&g_helpers_pipe, 1);
     pthread_t t;
@@ -2227,6 +2272,9 @@ static void wait_built_job(_Atomic int *state, _Atomic int *urgent_flag, void *s
                 (unsigned long long)wd_arg, (long long)((plat_now_ns() - t0) / 1000000ll));
             if (wd_arg && stuck_per_shader()) stuck_add(wd_arg, state);
             else stuck[nstuck < 16 ? nstuck++ : 15] = state;
+#ifdef __ANDROID__
+            helper_release();
+#endif
             break;
         }
         struct timespec until;
