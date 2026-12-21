@@ -14,8 +14,8 @@ bool framepace_on(void);
 bool framepace_in_menu(void);
 // 1.8.2: the title screen's menu is up
 bool framepace_on_title(void);
-// The present (nvn/objects.c): a frame went out at t (plat_now_ns), on its pace's grid or not.
-void framepace_presented(uint64_t t, bool on_grid);
+// The present (nvn/objects.c): grid timestamp t and actual post-wait timestamp real_t (both plat_now_ns), on-grid status.
+void framepace_presented(uint64_t t, uint64_t real_t, bool on_grid);
 
 // Called by the game code (tools/patches.py): the frame loop's vsync wait (1: skip it, 0: run the game's own), and
 // its clock's update (x19 of ksys::VFR::updateInterval).
