@@ -719,18 +719,19 @@ void kernel_log_stuck_stacks(void (*fmt)(char *out, size_t cap, uint64_t a)) {
     pthread_mutex_unlock(&g_thread_log_lock);
 }
 
+static pthread_once_t c0_where_once = PTHREAD_ONCE_INIT;
+static bool c0_where_installed;
+static void c0_where_install(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = c0_where_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    c0_where_installed = sigaction(SIGUSR2, &sa, NULL) == 0;
+}
 static bool thread_where(KThread *h, uint64_t *pc, uint64_t *lr, uint64_t *frames, int max, int *nframes) {
-    static bool installed;
-    if (!installed) {
-        struct sigaction sa;
-        memset(&sa, 0, sizeof sa);
-        sa.sa_sigaction = c0_where_handler;
-        sa.sa_flags = SA_SIGINFO | SA_RESTART;
-        sigemptyset(&sa.sa_mask);
-        if (sigaction(SIGUSR2, &sa, NULL)) return false;
-        installed = true;
-    }
-    if (!h) return false;
+    pthread_once(&c0_where_once, c0_where_install);
+    if (!c0_where_installed || !h) return false;
     uint64_t before = __atomic_load_n(&c0_where.seq, __ATOMIC_ACQUIRE);
     if (pthread_kill(h->host, SIGUSR2)) return false;
     for (int i = 0; i < 40 && __atomic_load_n(&c0_where.seq, __ATOMIC_ACQUIRE) == before; i++) {
