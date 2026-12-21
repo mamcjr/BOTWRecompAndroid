@@ -880,22 +880,43 @@ static void prepare_module(Module *m) {
     }
     bool is_main = m->base == MAIN_BASE;
     uint64_t nfix = sizeof fixes / sizeof *fixes;
-    uint64_t asize = (nsites * 96 + nfix * 128 + 0x3FFF) & ~0x3FFFull;
+    if (nsites > (UINT64_MAX - nfix * 128 - 0x3FFF) / 96)
+        FATAL("[native] generated code size overflow for module at %llx\n", (unsigned long long)m->base);
+    uint64_t raw_size = nsites * 96 + nfix * 128;
+    uint64_t asize = (raw_size + 0x3FFF) & ~0x3FFFull;
     if (!asize) asize = 0x4000;
     // After the module - and after code mods' modules, which sit right after main (runtime/codemods.h) - and clear of
     // the areas already placed this boot
     static struct { uint64_t lo, hi; } taken[8];
     static int ntaken;
     if (m == &g_modules[0]) ntaken = 0;
+    if (m->size > UINT64_MAX - m->base)
+        FATAL("[native] module address range overflow at %llx\n", (unsigned long long)m->base);
     uint64_t end = m->base + m->size;
-    for (int k = 0; k < g_nmodules; k++)
-        if (g_modules[k].base >= end && g_modules[k].base < end + 0x100000) end = g_modules[k].base + g_modules[k].size;
+    for (int k = 0; k < g_nmodules; k++) {
+        uint64_t other_base = g_modules[k].base;
+        if (other_base >= end && other_base - end < 0x100000) {
+            if (g_modules[k].size > UINT64_MAX - other_base)
+                FATAL("[native] adjacent module address range overflow at %llx\n", (unsigned long long)other_base);
+            end = other_base + g_modules[k].size;
+        }
+    }
+    if (end > UINT64_MAX - 0xFFFF)
+        FATAL("[native] code area alignment overflow at %llx\n", (unsigned long long)end);
     uint64_t area = (end + 0xFFFF) & ~0xFFFFull;
     for (bool moved = true; moved;) {
         moved = false;
-        for (int k = 0; k < ntaken; k++)
-            if (area < taken[k].hi && area + asize > taken[k].lo) area = (taken[k].hi + 0xFFFF) & ~0xFFFFull, moved = true;
+        for (int k = 0; k < ntaken; k++) {
+            if (area < taken[k].hi && (area > UINT64_MAX - asize || area + asize > taken[k].lo)) {
+                if (taken[k].hi > UINT64_MAX - 0xFFFF)
+                    FATAL("[native] reserved code area alignment overflow\n");
+                area = (taken[k].hi + 0xFFFF) & ~0xFFFFull;
+                moved = true;
+            }
+        }
     }
+    if (area > UINT64_MAX - asize)
+        FATAL("[native] generated code address range overflow at %llx\n", (unsigned long long)area);
     if (ntaken < 8) taken[ntaken].lo = area, taken[ntaken++].hi = area + asize;
     plat_commit(area, asize);
     uint64_t at = area;
