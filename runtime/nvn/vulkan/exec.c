@@ -523,13 +523,16 @@ void vk_wait_seq(uint64_t seq) {
 #ifdef __ANDROID__
     vk_wd_leave(wd_mark);
 #endif
+    // Take one end timestamp and reuse it for every wait-time consumer. The previous
+    // path read the host clock separately for the benchmark, cumulative overlay,
+    // wait attribution and timing trace, adding avoidable clock calls to a hot path.
     uint64_t elapsed = SDL_GetTicksNS() - t0;
     if (bench_on() && !already_done) bench_record(BP_GPU_WAIT_NS, elapsed);
     stat_wait_ns += elapsed;
-    cum_wait += SDL_GetTicksNS() - t0;
-    wait_account(SDL_GetTicksNS() - t0);
+    cum_wait += elapsed;
+    wait_account(elapsed);
 #ifdef __ANDROID__
-    if (vk_timing_trace_on()) vk_timing_trace_wait(VK_TIMING_TIMELINE, SDL_GetTicksNS() - t0);
+    if (vk_timing_trace_on()) vk_timing_trace_wait(VK_TIMING_TIMELINE, elapsed);
 #endif
     if (r == VK_TIMEOUT) LOG("[vk] GPU did not finish submission %llu within 10 s (device lost?)\n", (unsigned long long)seq);
     else if (r == VK_SUCCESS) done_note(seq), cq_resolve_done(seq);  // (the game reads its timing counters after waiting)
