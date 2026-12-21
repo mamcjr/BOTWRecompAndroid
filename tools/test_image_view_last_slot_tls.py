@@ -24,6 +24,7 @@ checks = {
     "last slot is thread-local and bounded by the table size": "static __thread uint32_t last_view_slot = VIEW_TAB;" in body and "if (last_view_slot < VIEW_TAB)" in body,
     "fast path validates image backend and both complete key words": "last->b == b && last->k1 == k1 && last->k2 == k2 && last->view" in body,
     "validated fast path returns the cached image view": "if (last->b == b && last->k1 == k1 && last->k2 == k2 && last->view)\n            return last->view;" in body,
+    "hash computation is deferred until after the TLS fast path": body.index("return last->view;") < body.index("uint64_t h ="),
     "original bounded 16-slot probe remains as fallback": "for (int probe = 0; probe < 16; probe++, slot = (slot + 1) & (VIEW_TAB - 1))" in body,
     "shared-table hits refresh the thread-local slot": "last_view_slot = slot;\n            return e->view;" in body,
     "newly created views refresh the thread-local slot": "*e = (ViewEnt){b, k1, k2, v};\n    last_view_slot = slot;" in body,
