@@ -21,6 +21,13 @@ checks = {
         "q_presents >= ahead" in source,
     "invalid settings retain safe defaults":
         "using the default (on)" in source and "using 1" in source,
+    "render thread creation is checked before publishing started state":
+        "int create_rc = pthread_create(&g_vk_render_thread, NULL, render_main, NULL);" in source and
+        source.index("if (create_rc != 0)") < source.index("g_vk_render_started = true;", source.index("if (!g_vk_render_started)")),
+    "thread startup failure unlocks the queue before fatal reporting":
+        "pthread_mutex_unlock(&q_lock);\\n            FATAL(\"[vk] cannot start async render thread" in source,
+    "thread startup failure explains the missing consumer deadlock":
+        "no consumer exists" in source,
     "ADPF CPU timing override is parsed as a bounded boolean":
         'env_int_bounded("LARECOMP_ADPF_CPU_TIME", 0, 0, 1, &cpu_timing_setting)' in source,
     "ADPF keeps elapsed-time accounting when override is invalid":
