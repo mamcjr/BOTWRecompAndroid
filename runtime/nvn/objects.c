@@ -26,7 +26,7 @@ static int env_int_range(const char *name, int fallback, int min, int max) {
     long parsed = strtol(value, &end, 10);
     while (end && *end && isspace((unsigned char)*end)) end++;
     if (errno == ERANGE || end == value || (end && *end) || parsed < min || parsed > max) {
-        LOG("[nvn] invalid %s; using %d\\n", name, fallback);
+        LOG("[nvn] invalid %s; using %d\n", name, fallback);
         return fallback;
     }
     return (int)parsed;
