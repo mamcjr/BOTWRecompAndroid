@@ -37,7 +37,7 @@ checks = {
     "guest thread started state is read with acquire ordering":
         "__atomic_load_n(&t->started, __ATOMIC_ACQUIRE)" in source,
     "reboot thread scan uses the synchronized started accessor":
-        "if (thread_started(t) && !t->finished) { live++; wake(t); }" in source,
+        "if (thread_started(t) && !thread_finished(t)) { live++; wake(t); }" in source,
     "kernel option cache publishes with compare exchange":
         "__atomic_compare_exchange_n(cache, &expected, selected" in source,
     "host yield accepts only supported modes 0 through 2":
@@ -56,6 +56,10 @@ checks = {
         "__atomic_store_n(&t->finished, true, __ATOMIC_RELEASE)" in source,
     "watchdog completion reads use acquire ordering":
         "__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)" in source,
+    "guest thread creation is serialized with reboot":
+        "pthread_mutex_lock(&g_klock);" in source[source.index("static void thread_start"):source.index("KThread *kernel_create_main_thread")] and
+        "if (g_rt_unwind)" in source[source.index("static void thread_start"):source.index("KThread *kernel_create_main_thread")] and
+        "pthread_create(&t->host, &attr, thread_main, t)" in source[source.index("static void thread_start"):source.index("KThread *kernel_create_main_thread")],
     "watchdog signal handler installation is serialized":
         "pthread_once(&c0_where_once, c0_where_install)" in source and
         "static bool c0_where_installed;" in source,
