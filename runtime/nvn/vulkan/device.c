@@ -1382,14 +1382,10 @@ static bool vk_pipeline_cache_save_impl(void) {
 
 static bool vk_pipeline_cache_size_serialized(size_t *size) {
     if (!size) return false;
-#ifdef __ANDROID__
-    pthread_mutex_lock(&g_pcache_query_lock);
-#endif
+    PCACHE_QUERY_LOCK();
     VkResult result = g_vk.pcache
         ? vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, size, NULL) : VK_ERROR_UNKNOWN;
-#ifdef __ANDROID__
-    pthread_mutex_unlock(&g_pcache_query_lock);
-#endif
+    PCACHE_QUERY_UNLOCK();
     return result == VK_SUCCESS && *size != 0;
 }
 
