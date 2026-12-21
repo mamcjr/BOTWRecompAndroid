@@ -142,7 +142,9 @@ bool framepace_on_title(void) {
 // +0x1d2b8). Some of their waits count frames: the new game's opening gave Link control 2 s early at 60 fps.
 static uint64_t active_event(void) {
     if (!KNOWN_GLOBALS) return 0;
-    uint64_t manager = *(uint64_t *)(uintptr_t)GV(0x7001cd8db8ull, 0x7001e3a638ull);
+    uint64_t manager_global = GV(0x7001cd8db8ull, 0x7001e3a638ull);
+    if (!guest_span(manager_global, sizeof(uint64_t))) return 0;
+    uint64_t manager = *(uint64_t *)(uintptr_t)manager_global;
     if (!guest_span(manager, 0x1d2c0)) return 0;
     uint64_t event = *(uint64_t *)(uintptr_t)(manager + 0x1d2b8);
     return guest_span(event, sizeof(uint64_t)) ? event : 0;
@@ -177,7 +179,17 @@ const char *framepace_event_name(void) {
 static volatile int g_thermal_hot;  // (1: capped now - 120 fps: to 60; 2: to 30)
 static int thermal_cap_on(void) {
     static int env = -2;
-    if (env == -2) env = getenv("LARECOMP_THERMAL_CAP") ? atoi(getenv("LARECOMP_THERMAL_CAP")) != 0 : -1;
+    if (env == -2) {
+        const char *e = getenv("LARECOMP_THERMAL_CAP");
+        if (e && *e) {
+            int value = env_int("LARECOMP_THERMAL_CAP", -1);
+            if (value == 0 || value == 1) env = value;
+            else {
+                env = -1;
+                LOG("[framepace] invalid LARECOMP_THERMAL_CAP (expected 0 or 1); using the saved setting\\n");
+            }
+        } else env = -1;
+    }
     return env >= 0 ? env : g_settings.thermal_cap;
 }
 void framepace_thermal_sample(int thermal, float headroom) {
