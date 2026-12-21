@@ -24,6 +24,12 @@ def function_body(source: str, signature: str) -> str:
 
 
 def main() -> None:
+    env = function_body(SOURCE, "static bool env_on(const char *name)")
+    assert "strtol(v, &end, 10)" in env
+    assert "errno != ERANGE" in env
+    assert "end != v" in env and "*end == '\\0'" in env
+    assert "parsed != 0" in env
+    assert "atoi(v)" not in env
     gpu = function_body(SOURCE, "static int requested_gpu(void)")
     assert "strtol(e, &end, 10)" in gpu
     assert "errno == ERANGE" in gpu
