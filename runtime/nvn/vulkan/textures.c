@@ -1149,7 +1149,18 @@ NvnTexture *vk_texture_at(uint64_t addr) {
 }
 
 static void live_add(NvnTexture *t, TexBackend *b) {
-    if (g_nlive == g_cap_live) { g_cap_live = g_cap_live ? g_cap_live * 2 : 1024; g_live = realloc(g_live, g_cap_live * sizeof *g_live); }
+    if (g_nlive == g_cap_live) {
+        if (g_cap_live > INT_MAX / 2)
+            FATAL("[texture] live texture registry capacity overflow\\n");
+        int next_cap = g_cap_live ? g_cap_live * 2 : 1024;
+        if ((size_t)next_cap > SIZE_MAX / sizeof *g_live)
+            FATAL("[texture] live texture registry allocation overflow\\n");
+        NvnTexture **next = realloc(g_live, (size_t)next_cap * sizeof *g_live);
+        if (!next)
+            FATAL("[texture] cannot grow live texture registry to %d entries\\n", next_cap);
+        g_live = next;
+        g_cap_live = next_cap;
+    }
     g_live[g_nlive++] = t;
     b->reg = g_nlive;
 }
