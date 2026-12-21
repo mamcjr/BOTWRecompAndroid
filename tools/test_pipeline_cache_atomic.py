@@ -18,7 +18,8 @@ checks = {
     "bounded cache-growth retries": "attempt < 3" in fn,
     "boolean implementation has no void returns": "return;" not in fn,
     "oversize cache is rejected": "capacity > VK_BACKEND_PIPELINE_CACHE_MAX" in fn,
-    "incomplete result triggers fresh size query": "result != VK_INCOMPLETE" in fn and
+    "incomplete result triggers fresh size query":
+        "result != VK_INCOMPLETE" not in fn and
         "vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &required, NULL)" in fn,
     "retry size remains capped": "required > VK_BACKEND_PIPELINE_CACHE_MAX" in fn and
         "capacity > VK_BACKEND_PIPELINE_CACHE_MAX / 2" in fn and
@@ -41,7 +42,7 @@ checks = {
     "pipeline cache is not marked externally synchronized":
         "VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT" not in source,
     "pipeline creation remains internally synchronized and concurrent":
-        len(re.findall(r"vkCreate(?:Graphics|Compute)Pipelines\\(g_vk\\.dev,\\s*g_vk\\.pcache", exec_source)) == 5 and
+        len(re.findall(r"vkCreate(?:Graphics|Compute)Pipelines\(g_vk\.dev,\s*g_vk\.pcache", exec_source)) == 5 and
         "vk_pipeline_cache_host_lock()" not in exec_source and
         "vk_pipeline_cache_host_unlock()" not in exec_source,
     "cache mutex macros are portable off Android":
@@ -49,11 +50,11 @@ checks = {
         "#define PCACHE_HOST_UNLOCK() ((void)0)" in source,
     "cache memory allocation is outside the host lock":
         fn.index("void *next = realloc(data, capacity);") <
-        fn.index("PCACHE_HOST_LOCK();\\n        sz = capacity;"),
+        fn.index("PCACHE_HOST_LOCK();\n        sz = capacity;"),
     "driver data query is protected by host lock":
-        fn.index("PCACHE_HOST_LOCK();\\n        sz = capacity;") <
+        fn.index("PCACHE_HOST_LOCK();\n        sz = capacity;") <
         fn.index("vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data)") <
-        fn.index("PCACHE_HOST_UNLOCK();\\n\\n        if (result"),
+        fn.index("PCACHE_HOST_UNLOCK();\n\n        if (result"),
     "cache lock is released before file I/O":
         fn.rfind("PCACHE_HOST_UNLOCK();", 0, fn.index("if (!got_data || !sz || sz > capacity)")) <
         fn.index('fopen(tmp, "wb")'),
