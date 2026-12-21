@@ -327,7 +327,12 @@ static void *seq_waiter(void *arg) {
     for (;;) {
         pthread_mutex_lock(&sw_m);
         uint64_t done;
-        while ((done = atomic_load(&done_cached)) >= atomic_load(&sw_submitted)) pthread_cond_wait(&sw_cv, &sw_m);
+        while (!seq_thread_broken && (done = atomic_load(&done_cached)) >= atomic_load(&sw_submitted))
+            pthread_cond_wait(&sw_cv, &sw_m);
+        if (seq_thread_broken) {
+            pthread_mutex_unlock(&sw_m);
+            return NULL;
+        }
         pthread_mutex_unlock(&sw_m);
         uint64_t want = done + 1;
         VkResult r;
@@ -337,15 +342,19 @@ static void *seq_waiter(void *arg) {
                                       .pSemaphores = &g_vk.timeline, .pValues = &want};
             r = vkWaitSemaphores(g_vk.dev, &wi, 1000000000ull);
         }
+        if (atomic_load(&seq_thread_broken)) return NULL;
         if (r == VK_SUCCESS) {
             pthread_mutex_lock(&sw_m);
-            done_note(want);
+            if (!seq_thread_broken) done_note(want);
             pthread_cond_broadcast(&done_cv);
+            bool broken = seq_thread_broken;
             pthread_mutex_unlock(&sw_m);
+            if (broken) return NULL;
         } else if (r != VK_TIMEOUT) {  // (device lost: the callers' own waits report it)
             pthread_mutex_lock(&sw_m);
             seq_thread_broken = true;
             pthread_cond_broadcast(&done_cv);
+            pthread_cond_broadcast(&sw_cv);
             pthread_mutex_unlock(&sw_m);
             return NULL;
         }
@@ -420,7 +429,17 @@ static bool seq_wait_done(uint64_t seq) {
 // The fence for submission seq, unsignalled: its slot's last user (seq - SEQ_FENCES) finished first
 static VkFence seq_fence_for(uint64_t seq) {
     if (!seq_thread_on() || !seq_fences_on) return VK_NULL_HANDLE;
-    if (seq > SEQ_FENCES && !seq_wait_done(seq - SEQ_FENCES)) return VK_NULL_HANDLE;
+    if (seq > SEQ_FENCES && !seq_wait_done(seq - SEQ_FENCES)) {
+        // The old slot was not proven complete. Do not let the waiter mistake its
+        // still-signalled fence for this submission: fall back to the timeline.
+        pthread_mutex_lock(&sw_m);
+        seq_thread_broken = true;
+        pthread_cond_broadcast(&done_cv);
+        pthread_cond_broadcast(&sw_cv);
+        pthread_mutex_unlock(&sw_m);
+        LOG("[vk] GPU fence ring could not retire a slot; falling back to timeline waits\\n");
+        return VK_NULL_HANDLE;
+    }
     VkFence f = seq_fence[seq % SEQ_FENCES];
     VK_CHECK(vkResetFences(g_vk.dev, 1, &f));
     return f;
@@ -1351,6 +1370,10 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = (uint32_t)n, .pCommandBufferInfos = cbs,
                         .signalSemaphoreInfoCount = signal ? 2 : 1, .pSignalSemaphoreInfos = sig,
                         .waitSemaphoreInfoCount = wait ? 1 : 0, .pWaitSemaphoreInfos = &wt};
+    // Select the fence before deciding whether this submission must signal the timeline.
+    // If fence-ring retirement fails, seq_fence_for() breaks the waiter and this very
+    // submission must carry the timeline signal so subsequent waits can safely fall back.
+    VkFence submit_fence = seq_fence_for(submit_seq + 1);
     {   // With the waiter thread on fences nothing reads the timeline, so it isn't signalled: each signal of Mesa's
         // emulated one (Turnip over KGSL) waited in the kernel for the GPU - Galaxy Tab A9+ 14.8 / 15.7 -> 19.7 fps in
         // the world, the GPU's idle inside a frame ~14 -> ~7.5 ms (2026-11-14). LARECOMP_SEQ_NO_TIMELINE=0: signalled.
@@ -1376,7 +1399,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
 #ifdef __ANDROID__
         WdMark wd_mark = vk_wd_enter(WD_R_SUBMIT, submit_seq + 1);  // (freeze watchdog; seq_fence_for may wait inside it)
 #endif
-        VkResult sr = vkQueueSubmit2(g_vk.queue, 1, &si, seq_fence_for(submit_seq + 1));  // (the waiter thread's)
+        VkResult sr = vkQueueSubmit2(g_vk.queue, 1, &si, submit_fence);  // (the waiter thread's)
 #ifdef __ANDROID__
         vk_wd_leave(wd_mark);
         tl_add((int64_t)plat_now_ns(), wait || signal ? "render: submitted (present)" : "render: submitted", submit_seq + 1, 0);
