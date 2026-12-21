@@ -265,11 +265,27 @@ static bool seq_thread_on(void) {
             const char *f = getenv("LARECOMP_SEQ_FENCES");
             seq_fences_on = !f || atoi(f) != 0;
             VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-            for (int i = 0; i < SEQ_FENCES && seq_fences_on; i++)
-                if (vkCreateFence(g_vk.dev, &fi, NULL, &seq_fence[i]) != VK_SUCCESS) seq_fences_on = false;
+            int made = 0;
+            for (; made < SEQ_FENCES; made++)
+                if (vkCreateFence(g_vk.dev, &fi, NULL, &seq_fence[made]) != VK_SUCCESS) {
+                    seq_fences_on = false;
+                    break;
+                }
+            if (!seq_fences_on) {
+                for (int i = 0; i < made; i++) {
+                    vkDestroyFence(g_vk.dev, seq_fence[i], NULL);
+                    seq_fence[i] = VK_NULL_HANDLE;
+                }
+            }
             pthread_t th;
-            if (pthread_create(&th, NULL, seq_waiter, NULL)) seq_thread = 0;
-            else pthread_detach(th);
+            if (pthread_create(&th, NULL, seq_waiter, NULL)) {
+                seq_thread = 0;
+                for (int i = 0; i < made; i++) {
+                    if (seq_fence[i]) vkDestroyFence(g_vk.dev, seq_fence[i], NULL);
+                    seq_fence[i] = VK_NULL_HANDLE;
+                }
+                seq_fences_on = false;
+            } else pthread_detach(th);
             LOG("[vk] GPU progress: %s\n", !seq_thread ? "asked of the driver"
                                            : seq_fences_on ? "a thread of its own waits on a fence per submission"
                                                            : "a thread of its own waits on the timeline");
@@ -307,7 +323,7 @@ static VkFence seq_fence_for(uint64_t seq) {
     if (!seq_thread_on() || !seq_fences_on) return VK_NULL_HANDLE;
     if (seq > SEQ_FENCES && !seq_wait_done(seq - SEQ_FENCES)) return VK_NULL_HANDLE;
     VkFence f = seq_fence[seq % SEQ_FENCES];
-    vkResetFences(g_vk.dev, 1, &f);
+    VK_CHECK(vkResetFences(g_vk.dev, 1, &f));
     return f;
 }
 
