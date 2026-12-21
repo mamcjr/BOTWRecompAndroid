@@ -228,7 +228,7 @@ void vk_async_wait_id(uint64_t id) {
 
 // Until every request queued so far has run (the render thread is idle after it).
 void vk_async_drain(void) {
-    if (!g_vk_render_started || vk_async_is_render_thread()) return;
+    if (!atomic_load_explicit(&g_vk_render_started, memory_order_acquire) || vk_async_is_render_thread()) return;
     pthread_mutex_lock(&q_lock);
     uint64_t id = q_tail;
     bool done = q_done >= id;
