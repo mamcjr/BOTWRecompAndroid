@@ -1299,13 +1299,17 @@ void vk_pipeline_cache_save(void) {
         FILE *f = fopen(tmp, "wb");
         if (f) {
             bool ok = fwrite(data, 1, sz, f) == sz;
-            fclose(f);
-            if (ok) {
-                remove(PCACHE_FILE);
-                rename(tmp, PCACHE_FILE);
+            if (fflush(f) != 0) ok = false;
+            if (fclose(f) != 0) ok = false;
+            // Rename within the same directory replaces the old snapshot atomically on POSIX.
+            // Never unlink the last known-good cache before the new file is safely written.
+            if (ok && rename(tmp, PCACHE_FILE) == 0) {
 #ifdef __ANDROID__
                 remove("cache/vk_pipelines.bin");  // (the old single file: this driver's own is written now)
 #endif
+            } else {
+                remove(tmp);
+                LOG("[vk-cache] save skipped: could not commit cache snapshot\\n");
             }
         }
     }
