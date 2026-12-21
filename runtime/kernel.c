@@ -365,7 +365,7 @@ static void core0_init(void) {
             // Slicing is optional; do not report it as active when its worker
             // could not be created. Core-turn serialization itself remains on.
             c0_slice_ns = 0;
-            LOG("[kernel] cannot start core-0 slice worker (%d); cooperative slicing disabled\\n", rc);
+            LOG("[kernel] cannot start core-0 slice worker (%d); cooperative slicing disabled\n", rc);
         }
     }
 }
