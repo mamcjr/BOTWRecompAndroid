@@ -617,18 +617,22 @@ typedef struct { int64_t t; const char *what; uint64_t a, b; } TlEv;
 static TlEv tl_ev[8192];
 static int tl_n;
 static long tl_from = -2;
-static pthread_mutex_t tl_lock = PTHREAD_MUTEX_INITIALIZER;
+// Keep disabled timeline tracing out of the normal render path.
+static _Atomic int tl_disabled;
 static int tl_cmp(const void *x, const void *y) {
     const TlEv *p = x, *q = y;
     return p->t < q->t ? -1 : p->t > q->t;
 }
 static void tl_add(int64_t t, const char *what, uint64_t a, uint64_t b) {
+    if (atomic_load_explicit(&tl_disabled, memory_order_relaxed)) return;
     // The first-use sentinel and the final transition to disabled are both shared by the
     // game and render threads. Snapshot under the mutex, then query the present counter
     // without holding it (renderer_present_count may itself enter renderer code).
     pthread_mutex_lock(&tl_lock);
-    if (tl_from == -2)
+    if (tl_from == -2) {
         tl_from = getenv("LARECOMP_FRAME_TIMELINE") ? atol(getenv("LARECOMP_FRAME_TIMELINE")) : -1;
+        if (tl_from < 0) atomic_store_explicit(&tl_disabled, 1, memory_order_relaxed);
+    }
     long from = tl_from;
     pthread_mutex_unlock(&tl_lock);
     if (from < 0) return;
@@ -647,12 +651,16 @@ static void tl_add(int64_t t, const char *what, uint64_t a, uint64_t b) {
                 (unsigned long long)tl_ev[i].a, (unsigned long long)tl_ev[i].b);
         tl_n = 0;
         tl_from = -1;
+        atomic_store_explicit(&tl_disabled, 1, memory_order_relaxed);
     } else if ((long)f < from + 4 && tl_n < 8192) {
         tl_ev[tl_n++] = (TlEv){t, what, a, b};
     }
     pthread_mutex_unlock(&tl_lock);
 }
-void vk_tl(const char *what, uint64_t a, uint64_t b) { tl_add((int64_t)plat_now_ns(), what, a, b); }
+void vk_tl(const char *what, uint64_t a, uint64_t b) {
+    if (atomic_load_explicit(&tl_disabled, memory_order_relaxed)) return;
+    tl_add((int64_t)plat_now_ns(), what, a, b);
+}
 #endif
 static _Atomic int counter_mode = -1;  // 0 cpu, 1 frozen, 2 gpu
 static uint64_t stat_counters_gpu;
