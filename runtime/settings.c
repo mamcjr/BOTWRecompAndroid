@@ -152,6 +152,7 @@ const char *settings_menu_language(void) {
         }
         static const char *const own[] = {"pt", "es", "fr", "de", "it", "nl", "ru", "ja", "ko"};
         lang = "en";
+        if (!strcmp(l, "ar")) lang = "ar";
         for (size_t i = 0; i < sizeof own / sizeof *own; i++)
             if (!strcmp(l, own[i])) lang = own[i];
         if (!strcmp(l, "zh"))  // (Taiwan, Hong Kong, Macau: traditional characters)
