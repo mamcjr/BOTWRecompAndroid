@@ -48,6 +48,8 @@ Settings g_settings = {
     .ambient_occlusion = true,
     .local_lights = true,
     .light_shafts = true,
+    .grass = true,
+    .dyn_min = 50,
     .coop_port = 47000,
     .coop_enemyhp = 50,
 #ifdef __ANDROID__
@@ -261,6 +263,8 @@ void settings_reset_defaults(void) {
     g_settings.ambient_occlusion = d->ambient_occlusion;
     g_settings.local_lights = d->local_lights;
     g_settings.light_shafts = d->light_shafts;
+    g_settings.grass = d->grass;
+    g_settings.dyn_min = d->dyn_min;
     g_settings.volume = d->volume;
     g_settings.music_volume = d->music_volume;
     g_settings.effects_volume = d->effects_volume;
@@ -275,6 +279,7 @@ void settings_reset_defaults(void) {
     g_settings.lsfg = d->lsfg;
     g_settings.lsfg_mult = d->lsfg_mult;
     g_settings.lsfg_flow = d->lsfg_flow;
+    g_settings.fg_engine = d->fg_engine;
 #ifdef __ANDROID__
     g_settings.touch_controls = d->touch_controls;
     g_settings.overlay_style = d->overlay_style;
@@ -339,6 +344,7 @@ void settings_load(void) {
         else if (!strcmp(key, "pad_gyro_axes")) g_settings.pad_gyro_axes = atoi(val) >= 0 && atoi(val) <= 3 ? atoi(val) : 0;
         else if (!strcmp(key, "pad_gyro_axes_rev")) g_settings.pad_gyro_axes_rev = atoi(val), pad_gyro_axes_rev_key = true;
         else if (!strcmp(key, "frame_generation")) g_settings.lsfg = atoi(val) != 0;
+        else if (!strcmp(key, "frame_generation_engine")) g_settings.fg_engine = !strcmp(val, "s2nfg") ? FG_S2NFG : FG_LSFG;
         else if (!strcmp(key, "frame_generation_mult")) g_settings.lsfg_mult = atoi(val);
         else if (!strcmp(key, "frame_generation_flow")) g_settings.lsfg_flow = atoi(val);
 #ifdef __ANDROID__
@@ -398,6 +404,12 @@ void settings_load(void) {
         else if (!strcmp(key, "touch_scheme")) g_settings.touch_scheme = atoi(val);
         else if (!strcmp(key, "touch_aim_sens")) g_settings.touch_aim_sens = (float)atof(val);
         else if (!strcmp(key, "touch_talk")) g_settings.touch_talk = atoi(val) != 0;
+        else if (!strcmp(key, "touch_lock_toggle")) g_settings.touch_lock_toggle = atoi(val) != 0;
+        else if (!strcmp(key, "touch_run_toggle")) g_settings.touch_run_toggle = atoi(val) != 0;
+        else if (!strcmp(key, "touch_auto_run")) g_settings.touch_auto_run = atoi(val) != 0;
+        else if (!strcmp(key, "touch_dpad")) g_settings.touch_dpad = atoi(val) != 0;
+        else if (!strcmp(key, "touch_hide_events")) g_settings.touch_hide_events = atoi(val) != 0;
+        else if (!strcmp(key, "touch_ride")) g_settings.touch_ride = atoi(val) != 0;
         else if (!strcmp(key, "touch_minimap_top")) g_settings.touch_minimap_top = atoi(val) != 0;
         else if (!strcmp(key, "touch_sizes") || !strcmp(key, "touch_icons_sizes")) {  // (a size per control)
             bool two = key[6] == 'i';
@@ -427,11 +439,16 @@ void settings_load(void) {
             g_settings.upscaler = !strcmp(val, "bilinear") ? UPSCALE_BILINEAR
 #ifndef __APPLE__
                                 : !strcmp(val, "sgsr1") ? UPSCALE_SGSR1
+                                : !strcmp(val, "bicubic") ? UPSCALE_BICUBIC
+                                : !strcmp(val, "bicubic_sharp") ? UPSCALE_BICUBIC_SHARP
+#ifdef __ANDROID__
+                                : !strcmp(val, "s2nsr") ? UPSCALE_S2NSR
+#endif
 #endif
                                 : UPSCALE_SHARP;
         else if (!strcmp(key, "output")) {  // ("auto", "screen", or the final image's lines: 1080 / 900 / 720 / 540)
             int n = atoi(val);
-            g_settings.out_lines = !strcmp(val, "auto") ? OUT_AUTO : n == 1080 || n == 900 || n == 720 || n == 540 ? n : 0;
+            g_settings.out_lines = !strcmp(val, "auto") ? OUT_AUTO : out_lines_ok(n) ? n : 0;
             output_key = true;
         }
         else if (!strcmp(key, "output_scaling")) g_settings.out_display = !strcmp(val, "display");
@@ -449,6 +466,8 @@ void settings_load(void) {
         else if (!strcmp(key, "ambient_occlusion")) g_settings.ambient_occlusion = atoi(val) != 0;
         else if (!strcmp(key, "local_lights")) g_settings.local_lights = atoi(val) != 0;
         else if (!strcmp(key, "light_shafts")) g_settings.light_shafts = atoi(val) != 0;
+        else if (!strcmp(key, "grass")) g_settings.grass = atoi(val) != 0;
+        else if (!strcmp(key, "dynamic_min")) g_settings.dyn_min = atoi(val) < 50 ? 50 : atoi(val) > 100 ? 100 : atoi(val);
         else if (!strcmp(key, "language")) {  // ("auto" or one of the game's codes; anything else: auto)
             g_settings.language = LANG_AUTO;
             const char *v = !strcmp(val, "zh-CN") ? "zh-Hans" : !strcmp(val, "zh-TW") ? "zh-Hant" : val;  // (saved before #15)
@@ -509,6 +528,7 @@ static void settings_save_locked(void) {
                 g_settings.pad_gyro_axes_rev >= PAD_GYRO_AXES_REV ? g_settings.pad_gyro_axes_rev : PAD_GYRO_AXES_REV);
     fprintf(f, "frame_generation = %d\nframe_generation_mult = %d\nframe_generation_flow = %d\n", g_settings.lsfg,
             g_settings.lsfg_mult, g_settings.lsfg_flow);
+    fprintf(f, "frame_generation_engine = %s\n", g_settings.fg_engine == FG_S2NFG ? "s2nfg" : "lsfg");
 #ifdef __ANDROID__
     fprintf(f, "overlay = %s\n", g_settings.overlay_style == 1 ? "compact" : g_settings.overlay_style == 2 ? "fps" : "full");
     fprintf(f, "overlay_bg = %d\noverlay_fps_color = %d\n", g_settings.overlay_bg, g_settings.overlay_fps_color ? 1 : 0);
@@ -546,6 +566,8 @@ static void settings_save_locked(void) {
     fprintf(f, "touch_cam_direct = %d\ntouch_cam_sens = %.2f\ntouch_cam_sens_y = %.2f\ntouch_cam_aim = %.2f\n",
             g_settings.touch_cam_direct, g_settings.touch_cam_sens, g_settings.touch_cam_sens_y, g_settings.touch_cam_aim);
     fprintf(f, "touch_minimap_top = %d\n", g_settings.touch_minimap_top ? 1 : 0);
+    fprintf(f, "touch_lock_toggle = %d\ntouch_run_toggle = %d\ntouch_auto_run = %d\n", g_settings.touch_lock_toggle, g_settings.touch_run_toggle, g_settings.touch_auto_run);
+    fprintf(f, "touch_dpad = %d\ntouch_hide_events = %d\ntouch_ride = %d\n", g_settings.touch_dpad, g_settings.touch_hide_events, g_settings.touch_ride);
     fprintf(f, "stick_deadzone = %.2f\n", g_settings.stick_deadzone);
     fprintf(f, "stick_anti_deadzone = %.2f\n", g_settings.stick_anti_deadzone);
     fprintf(f, "vibration = %d\nvibration_phone = %d\n", g_settings.vibration, g_settings.vibration_phone ? 1 : 0);
@@ -563,7 +585,9 @@ static void settings_save_locked(void) {
     fprintf(f, "\n");
 #endif
     fprintf(f, "upscaler = %s\n", g_settings.upscaler == UPSCALE_METALFX ? "metalfx" : g_settings.upscaler == UPSCALE_FSR1 ? "fsr1" :
-                                   g_settings.upscaler == UPSCALE_SGSR1 ? "sgsr1" : "bilinear");
+                                   g_settings.upscaler == UPSCALE_SGSR1 ? "sgsr1" : g_settings.upscaler == UPSCALE_BICUBIC ? "bicubic" :
+                                   g_settings.upscaler == UPSCALE_BICUBIC_SHARP ? "bicubic_sharp" :
+                                   g_settings.upscaler == UPSCALE_S2NSR ? "s2nsr" : "bilinear");
     if (g_settings.out_lines > 0) fprintf(f, "output = %d\n", g_settings.out_lines);
     else fprintf(f, "output = %s\n", g_settings.out_lines == OUT_AUTO ? "auto" : "screen");
 #ifdef __ANDROID__
@@ -578,6 +602,7 @@ static void settings_save_locked(void) {
     fprintf(f, "bloom = %d\ndepth_of_field = %d\nambient_occlusion = %d\nlocal_lights = %d\nlight_shafts = %d\n",
             g_settings.bloom, g_settings.depth_of_field, g_settings.ambient_occlusion, g_settings.local_lights,
             g_settings.light_shafts);
+    fprintf(f, "grass = %d\ndynamic_min = %d\n", g_settings.grass ? 1 : 0, g_settings.dyn_min);
     if (g_settings.res_mode == RES_DYNAMIC) fprintf(f, "resolution = dynamic\n");
     else if (g_settings.res_mode == RES_Q75) fprintf(f, "resolution = 75%%\n");
     else if (g_settings.res_mode == RES_Q25) fprintf(f, "resolution = 25%%\n");

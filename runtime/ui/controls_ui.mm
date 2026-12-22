@@ -119,6 +119,30 @@ static void touch_layout_draw(void) {
                        "In a conversation only the stick, A and B stay on the screen. Off: all the buttons stay."))
             settings_save();
     }
+    if (opt_toggle("Tap to keep the shield up", &g_settings.touch_lock_toggle, false,
+                   "A tap on the shield / lock-on button (ZL) keeps it held until the next tap, leaving a thumb free to attack and "
+                   "dodge. Held longer, it lets go with the finger as before. A talk, a cutscene or a menu ends it."))
+        settings_save();
+    if (opt_toggle("Tap to keep sprinting", &g_settings.touch_run_toggle, false,
+                   "While moving, a tap on the sprint button (B) keeps Link sprinting until the next tap or until the stick is let "
+                   "go. Held longer, it works as before."))
+        settings_save();
+    if (opt_toggle("Run with the stick", &g_settings.touch_auto_run, false,
+                   "Push the left stick well past its edge to sprint. Let go there while pushing up, on the arrows, and Link keeps "
+                   "running forward on his own: touch the stick to stop."))
+        settings_save();
+    if (icons && opt_toggle("Always show the D-pad", &g_settings.touch_dpad, false,
+                            "The action layout's D-pad stays on the screen, not only with Magnesis: hold up for the runes, left for "
+                            "the shields (the arrows with the bow drawn) or right for the weapons, and slide to choose."))
+        settings_save();
+    if (icons && opt_toggle("Riding layout", &g_settings.touch_ride, false,
+                            "On a horse or the Master Cycle, A (spur, throttle) takes the attack button's large place and the attack "
+                            "takes A's. Needs game version 1.9.0."))
+        settings_save();
+    if (opt_toggle("Hide in cutscenes", &g_settings.touch_hide_events, false,
+                   "The touch controls leave the screen while a cutscene plays. Touch the screen to bring them back for a few "
+                   "seconds, to skip it for example. Needs game version 1.8.2 or 1.9.0."))
+        settings_save();
     if (opt_toggle("Minimap at the top", &g_settings.touch_minimap_top, false,  // (hle/widescreen.c, #254)
                    "While the touch controls are on the screen, the minimap and its gauges move to the top right, away from "
                    "the buttons. Off: they stay in their usual place, under the buttons."))

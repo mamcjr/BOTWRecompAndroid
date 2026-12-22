@@ -1,0 +1,105 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+precision highp float;
+precision highp int;
+// The GPU's passes around the NPU in the 3D scene's upscale (s2nsr.c, Video > Upscaler: S2NSR). After Swap2-Native's fsr/ndsr_npu.comp. PASS 0 packs the scene for
+// the NPU, PASS 1 or 2 makes the upscaled scene from it and the NPU's result. The network works at the input's size and gives a correction (a residual) there; the
+// upscale itself is the GPU's (a lighter FSR 1 EASU), with the residual added: a resize by a non-integer factor costs more on the Hexagon NPU than the network does.
+// enc: 0 the input holds linear colour, taken to its square root for the NPU; 1 it holds square roots; 2 (BOTW's scene, already display-encoded): as it is, in and out.
+// PASS 0 (over the input): the texel as RGBA8 into buffer A, one word a texel, rows of stride texels: the network is built for one size, and a smaller input takes its
+// top-left corner.
+// PASS 1 (over the output; no weights): EASU at the output pixel's input position, plus strength x the residual of buffer B (uint8 a channel, real = (q - 128) / 255).
+// PASS 2 (over the output; the trained network): bicubic of the input plus the residual of B on a grid of twice the input's size (16 bytes an input texel: colour
+// channel c's 2x2 sub-pixels in its word c, byte i * 2 + j for sub-pixel row i, column j), sampled as PyTorch's F.interpolate samples them, as they were trained.
+// The residual is an earlier frame's (the NPU's newest finished result): with warp, the output pixel's point (its scene depth) goes through r into that frame's clip
+// space, and the residual is sampled where the point was then; a point off that frame's screen or behind its camera gets none. used: the part of the input (and of the
+// output) the game drew this frame, its dynamic resolution's: the camera's picture is that part, not the whole image; rused: the same of the residual's frame
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(constant_id = 0) const int PASS = 0;
+layout(set = 0, binding = 0) uniform sampler2D src;
+layout(set = 0, binding = 1, std430) buffer InA { uint a[]; };
+layout(set = 0, binding = 2, std430) readonly buffer InB { uint b[]; };
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D dst;
+layout(set = 0, binding = 4) uniform sampler2D depthTex;   // the scene's depth at the input's size (warp; else the input, unread)
+// stride: the buffers' row in texels (the network's width, at least isz.x); r: row-major on the CPU (cam_reproj), so this column-major mat4 is its transpose
+layout(push_constant) uniform Pc { ivec2 isz, osz; int enc; float strength; int stride, warp; ivec2 rsz; int yup, pad; mat4 r; vec2 used, rused; } pc;
+ivec2 g_last;
+mediump vec3 EasuLightTap(ivec2 p) { return texelFetch(src, clamp(p, ivec2(0), g_last), 0).rgb; }
+#include "fsr_easu_light.h"
+vec3 res_at(ivec2 t) { t = clamp(t, ivec2(0), pc.isz - 1); return (unpackUnorm4x8(b[t.y * pc.stride + t.x]).rgb * 255.0 - 128.0) / 255.0; }
+// Where the point seen at output position uv was in the residual's frame; false: that frame did not show it
+bool was_at(vec2 uv, out vec2 ruv) {
+    ruv = uv;
+    vec2 g = uv / pc.used;
+    if (any(greaterThan(g, vec2(1.0)))) return false;   // (outside what the game drew: not shown)
+    if (pc.warp == 0) { ruv = g * pc.rused; return true; }
+    ivec2 d = textureSize(depthTex, 0);
+    float z = texelFetch(depthTex, clamp(ivec2(uv * vec2(d)), ivec2(0), d - 1), 0).x;
+    vec4 p = vec4(2.0 * g.x - 1.0, pc.yup != 0 ? 1.0 - 2.0 * g.y : 2.0 * g.y - 1.0, z, 1.0) * pc.r;   // (row vector times the transpose: r times the column)
+    if (!(p.w > 1e-6)) return false;
+    vec2 n = p.xy / p.w; n = vec2(0.5 * n.x + 0.5, pc.yup != 0 ? 0.5 - 0.5 * n.y : 0.5 * n.y + 0.5);
+    ruv = n * pc.rused;
+    return all(greaterThanEqual(n, vec2(0.0))) && all(lessThanEqual(n, vec2(1.0)));
+}
+vec3 residual(vec2 pp) {   // bilinear, texel centres at integers
+    vec2 f = floor(pp), w = pp - f; ivec2 i = ivec2(f);
+    return mix(mix(res_at(i), res_at(i + ivec2(1, 0)), w.x), mix(res_at(i + ivec2(0, 1)), res_at(i + ivec2(1, 1)), w.x), w.y);
+}
+// PASS 2's sampling, as PyTorch's F.interpolate (align_corners false)
+vec3 tap(ivec2 p) { vec3 c = texelFetch(src, clamp(p, ivec2(0), pc.isz - 1), 0).rgb; if (pc.enc == 0) c = sqrt(max(c, vec3(0.0))); return clamp(c, 0.0, 1.0); }
+vec4 cubw(float t) {   // the weights of taps -1, 0, 1, 2 at fraction t (A = -0.75)
+    const float A = -0.75;
+    float x0 = t + 1.0, x1 = t, x2 = 1.0 - t, x3 = 2.0 - t;
+    return vec4(((A * x0 - 5.0 * A) * x0 + 8.0 * A) * x0 - 4.0 * A, ((A + 2.0) * x1 - (A + 3.0)) * x1 * x1 + 1.0,
+                ((A + 2.0) * x2 - (A + 3.0)) * x2 * x2 + 1.0, ((A * x3 - 5.0 * A) * x3 + 8.0 * A) * x3 - 4.0 * A);
+}
+vec3 bicubic(vec2 s, out vec3 lo, out vec3 hi) {   // lo, hi: the 4 nearest texels' range
+    vec2 f = floor(s); ivec2 i = ivec2(f); vec4 wx = cubw(s.x - f.x), wy = cubw(s.y - f.y);
+    vec3 c = vec3(0.0); lo = vec3(1.0); hi = vec3(0.0);
+    for (int y = 0; y < 4; y++) {
+        vec3 r = vec3(0.0);
+        for (int x = 0; x < 4; x++) {
+            vec3 t = tap(i + ivec2(x - 1, y - 1)); r += wx[x] * t;
+            if ((x == 1 || x == 2) && (y == 1 || y == 2)) lo = min(lo, t), hi = max(hi, t);
+        }
+        c += wy[y] * r;
+    }
+    return c;
+}
+vec3 res2_at(ivec2 t) {   // the residual at a texel of the 2x grid
+    t = clamp(t, ivec2(0), 2 * pc.rsz - 1);
+    int base = ((t.y >> 1) * pc.stride + (t.x >> 1)) * 4, sh = 8 * (((t.y & 1) << 1) | (t.x & 1));
+    return (vec3(float((b[base] >> sh) & 255u), float((b[base + 1] >> sh) & 255u), float((b[base + 2] >> sh) & 255u)) - 128.0) / 255.0;
+}
+vec3 residual2(vec2 s) {
+    s = max(s, vec2(0.0)); vec2 f = floor(s), w = s - f; ivec2 i = ivec2(f);
+    return mix(mix(res2_at(i), res2_at(i + ivec2(1, 0)), w.x), mix(res2_at(i + ivec2(0, 1)), res2_at(i + ivec2(1, 1)), w.x), w.y);
+}
+// (enc 2: at most 1, as the game's own 10-bit scene holds it)
+vec3 stored(vec3 c) { c = max(c, vec3(0.0)); return pc.enc == 2 ? min(c, vec3(1.0)) : c * c; }
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    g_last = pc.isz - 1;
+    if (PASS == 0) {
+        if (any(greaterThanEqual(q, pc.isz))) return;
+        vec3 c = texelFetch(src, q, 0).rgb;
+        if (pc.enc == 0) c = sqrt(max(c, vec3(0.0)));
+        a[q.y * pc.stride + q.x] = packUnorm4x8(vec4(clamp(c, 0.0, 1.0), 1.0));
+        return;
+    }
+    if (any(greaterThanEqual(q, pc.osz))) return;
+    if (PASS == 2) {
+        vec2 uv = (vec2(q) + 0.5) / vec2(pc.osz), ruv; float k = was_at(uv, ruv) ? pc.strength : 0.0;
+        vec3 lo, hi, c = bicubic(uv * vec2(pc.isz) - 0.5, lo, hi); c += k * residual2(ruv * vec2(2 * pc.rsz) - 0.5);
+        // (at most a tenth beyond the 4 nearest texels: the bicubic's undershoot beside a strong edge made black dots, POCO 2026-12-22. On the held-out pairs this
+        // leaves as many as the full-resolution picture has, 32 for 296, at the same PSNR and sharpness)
+        c = clamp(c, 0.9 * lo, 1.0 - 0.9 * (1.0 - hi));
+        imageStore(dst, q, vec4(stored(c), 1.0));
+        return;
+    }
+    vec2 pp = (vec2(q) + 0.5) * vec2(pc.isz) / vec2(pc.osz) - 0.5;
+    vec3 c = max(vec3(EasuLight(pp)), vec3(0.0));
+    if (pc.enc == 0) c = sqrt(c);
+    vec2 ruv; if (pc.strength > 0.0 && was_at((vec2(q) + 0.5) / vec2(pc.osz), ruv)) c += pc.strength * residual(ruv * vec2(pc.isz) - 0.5);
+    imageStore(dst, q, vec4(stored(c), 1.0));
+}
