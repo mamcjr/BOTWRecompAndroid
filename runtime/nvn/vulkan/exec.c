@@ -9916,8 +9916,8 @@ static void draw_(CmdRec *r, bool indexed) {
                 return;
             }
         }
-        {   // LARECOMP_SKIPVS=1 (diagnosis): build/skipvs.txt lists vertex shader code addresses ("3da039b00,3da258600";
-            // empty: none) whose draws are skipped - re-read twice a second, so a draw can be found by toggling it while
+        {   // LARECOMP_SKIPVS=1 (diagnosis): build/skipvs.txt lists vertex shader code addresses or fragment
+            // shader hashes ("3da039b00,477912f75d2e8819"; empty: none) whose draws are skipped - re-read twice a second, so a draw can be found by toggling it while
             // the game runs
             static uint64_t vskip[32], vskip_frame = ~0ull;
             static int nvskip, vskip_on = -1;
@@ -9938,7 +9938,7 @@ static void draw_(CmdRec *r, bool indexed) {
                 nvskip = n;
             }
             for (int i = 0; i < nvskip; i++)
-                if (st.program->stages[0].code_addr == vskip[i]) { stat_skipped++; return; }
+                if (st.program->stages[0].code_addr == vskip[i] || last_hash == vskip[i]) { stat_skipped++; return; }
         }
         {   // LARECOMP_LOG_FS_VB=<fs hash>:<stream> (diagnosis): that vertex stream's first 4 floats for the first draw of
             // that fragment shader each frame, as the draw reads them (beside LARECOMP_LOG_FS_CB: a per-instance
@@ -9978,7 +9978,7 @@ static void draw_(CmdRec *r, bool indexed) {
             // skipped - Bloom: its targets cleared instead, so the glow added over the scene is black; Ambient occlusion:
             // its last pass's target cleared to 1 (unoccluded), so the composite reads none. Less GPU work for a flatter
             // picture: for phones at their GPU's limit (Mali). LARECOMP_AB=<frames>:bloom / dof / ao / lights / shafts,
-            // or :fx for all five (measuring): the effect drawn on side B even while it is off. Each effect's first draw
+            // / grass, or :fx for all six (measuring): the effect drawn on side B even while it is off. Each effect's first draw
             // found is logged once ("[fx] ..."): its programs are in this game version.
             const uint64_t h = last_hash;
 #define FX_DRAWN(name) (AB(name) == 1 || AB("fx") == 1)
@@ -10018,6 +10018,11 @@ static void draw_(CmdRec *r, bool indexed) {
             }
             if (!g_settings.light_shafts && h == FX_LIGHT_SHAFTS && !FX_DRAWN("shafts")) {
                 FX_SEEN(16, "light shafts");
+                stat_skipped++;
+                return;
+            }
+            if (!g_settings.grass && fx_grass(h) && !FX_DRAWN("grass")) {
+                FX_SEEN(32, "grass");
                 stat_skipped++;
                 return;
             }
@@ -11672,7 +11677,9 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
     int mode = g_settings.upscaler;
     extern int vk_ab(const char *what);
     if (AB("sgsr") == 1) mode = UPSCALE_SGSR1;
-    if (!on || (mode != UPSCALE_FSR1 && mode != UPSCALE_SGSR1)) return;
+    const bool cubic = mode == UPSCALE_BICUBIC || mode == UPSCALE_BICUBIC_SHARP;
+    if (!on || (mode != UPSCALE_FSR1 && mode != UPSCALE_SGSR1 && !cubic)) return;
+    const char *name = mode == UPSCALE_SGSR1 ? "sgsr1" : mode == UPSCALE_BICUBIC ? "bicubic" : cubic ? "bicubic + rcas" : "fsr1";
     NvnTexture *rt = st.rt.ncolor ? st.rt.color[0] : NULL;
     if (!rt || r->x[2] > 6 || !pr->fi->ntex || vk_texture_scale_group(rt) != RS_OUT) return;
     const float *vp = st.viewport[0];
@@ -11698,14 +11705,18 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
         static const VkComponentMapping id = {0};
         VkImageView in[3] = {vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT)};
         TexBackend *o = post_image(6, ow, oh, b->format);
-        gp_mark(cb, "scene upscale %ux%u -> %ux%u: %s", b->width, b->height, ow, oh, mode == UPSCALE_SGSR1 ? "sgsr1" : "easu");
+        gp_mark(cb, "scene upscale %ux%u -> %ux%u: %s", b->width, b->height, ow, oh, name);
         if (mode == UPSCALE_SGSR1) {
             float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh};
             post_pass(cb, "sgsr1.frag", in, 1, o, ps, false);
+        } else if (mode == UPSCALE_BICUBIC) {
+            float ps[8] = {1.0f / ow, 1.0f / oh};
+            post_pass(cb, "scene_bicubic.frag", in, 1, o, ps, false);
         } else {
             TexBackend *e = post_image(5, ow, oh, b->format);
             float pe[8] = {iw / ow, ih / oh, 0.5f * iw / ow - 0.5f, 0.5f * ih / oh - 0.5f, iw, ih};
-            post_pass(cb, "easu.frag", in, 1, e, pe, false);
+            float pc[8] = {1.0f / ow, 1.0f / oh};
+            post_pass(cb, cubic ? "scene_bicubic.frag" : "easu.frag", in, 1, e, cubic ? pc : pe, false);
             gp_mark(cb, "scene upscale: rcas");
             float pr_[8] = {exp2f(-0.2f), 0, 0, 0, (float)ow, (float)oh};  // (sharpness 0.2 stops: AMD's default)
             VkImageView ri[3] = {post_view(e)};
@@ -11720,7 +11731,7 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
         static uint32_t lw, lh, low, loh;
         static int lmode = -1;
         if (b->width != lw || b->height != lh || ow != low || oh != loh || mode != lmode)
-            LOG("[post] scene %ux%u -> %s %ux%u (format %d)\n", b->width, b->height, mode == UPSCALE_SGSR1 ? "sgsr1" : "fsr1",
+            LOG("[post] scene %ux%u -> %s %ux%u (format %d)\n", b->width, b->height, name,
                 ow, oh, b->format);
         lw = b->width; lh = b->height; low = ow; loh = oh; lmode = mode;
         return;

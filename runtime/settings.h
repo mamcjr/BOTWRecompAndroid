@@ -3,15 +3,21 @@
 // the performance overlay's items (Settings.overlay_items, ui/perf_overlay.mm). OVERLAY_LOW1 (the 1% low) is off by
 // default: outside OVERLAY_ALL, so a saved overlay_items = 63 keeps it off too
 enum { OVERLAY_FPS = 1, OVERLAY_THROTTLE = 2, OVERLAY_GPU = 4, OVERLAY_CPU = 8, OVERLAY_BATTERY = 16, OVERLAY_MEMORY = 32,
-       OVERLAY_ALL = 63, OVERLAY_LOW1 = 64 };
+       OVERLAY_ALL = 63, OVERLAY_LOW1 = 64, OVERLAY_POWER = 128 /* the battery's watts: off by default too */ };
 #include <stdbool.h>
+
+// Settings.out_lines: the choices besides Auto and the screen's own
+static inline bool out_lines_ok(int n) {
+    return n == 1440 || n == 1080 || n == 900 || n == 810 || n == 720 || n == 630 || n == 540;
+}
 
 enum { ASPECT_UNLOCKED = 0, ASPECT_ORIGINAL = 1 };
 enum { RES_MATCH = 0, /* 1..8 = 1x..8x */ RES_DYNAMIC = 9, RES_Q75 = 10, RES_Q25 = 11, RES_Q50 = 12 };
 // (11 was 67% of the display: larecomp.ini "67%" now loads as RES_Q75)
 enum { OUT_AUTO = -1 };  // (Settings.out_lines)
 enum { UPSCALE_BILINEAR = 0, UPSCALE_METALFX = 1 /* macOS */, UPSCALE_FSR1 = 2 /* AMD FSR 1 */,
-       UPSCALE_SGSR1 = 3 /* Vulkan: Snapdragon Game Super Resolution 1 */ };
+       UPSCALE_SGSR1 = 3 /* Vulkan: Snapdragon Game Super Resolution 1 */, UPSCALE_BICUBIC = 4,
+       UPSCALE_BICUBIC_SHARP = 5 /* bicubic, then FSR 1's sharpening */ };
 #ifdef __APPLE__
 #define UPSCALE_SHARP UPSCALE_METALFX  // each OS's non-bilinear upscaler (the default)
 #else
@@ -34,10 +40,11 @@ typedef struct {
     int aspect;          // ASPECT_*: unlocked = fill the window (wider/taller views), original = 16:9 with bars
     bool center_world_map;  // use the original map proportions on narrow landscape screens in Unlocked mode
     bool fullscreen;
+    int dyn_min;         // Internal resolution Dynamic: never below this share of the display, % (50..100; nvn/output_scale.c)
     int res_mode;        // RES_MATCH, 1..4 (N x the Switch's docked 900p scene), RES_DYNAMIC, RES_Q75/50/25 (share of the display)
     int upscaler;        // UPSCALE_*: how a lower internal resolution reaches the window (MetalFX: macOS, FSR 1: Windows)
     int out_lines;       // Output resolution: the final image (scene + HUD) at most this many lines, scaled up to the
-                         // screen at the end (0: the screen's own; 1080 / 900 / 720 / 540; OUT_AUTO: 1080 on taller
+                         // screen at the end (0: the screen's own; 1440 ... 540, settings.c out_lines_ok; OUT_AUTO: 1080 on taller
                          // screens, Android's default) - nvn/output_scale.c
     bool out_display;    // Android: Output resolution's image scaled up to the screen by the display (the window images
                          // at its size, the compositor scaling them) instead of the GPU's last pass - nvn/vulkan/device.c
@@ -51,6 +58,7 @@ typedef struct {
     // 1.9.0's / 1.8.2's programs, SavageWind's): the bloom's glow, the distance blur, the ambient occlusion, the light
     // lamps / torches / fires cast around them, the light shafts. Off: less GPU work - for GPU-bound phones (Mali)
     bool bloom, depth_of_field, ambient_occlusion, local_lights, light_shafts;
+    bool grass;          // the field's grass drawn (off: its draws skipped, vulkan/exec.c)
     float volume;        // master volume, 1 = 100%
     int music_volume;    // percent of the game's music group volume at boot
     int effects_volume;  // percent of the game's effects group volume at boot
@@ -119,6 +127,11 @@ typedef struct {
     float touch_aim_sens;  // the icon layout's bow / throw drag: how fast it turns the aim (1: the default)
     bool touch_minimap_top;  // the minimap group up at the top while the touch controls are up (#254: off keeps it in place)
     bool touch_talk;       // the icon layout gives way to a talk: only the stick, A and B (false: all its controls stay)
+    // Asked for on Discord and in #721 (ui/touch_controls.mm hold_frame), all off by default: the shield / lock-on (ZL) and
+    // the sprint (B) kept held by a tap until the next one; the left stick pushed well past its edge sprints, and let go
+    // there, pushed up, Link keeps running; the d-pad always in the icon layout; no controls while a cutscene plays;
+    // A in the attack's place while riding
+    bool touch_lock_toggle, touch_run_toggle, touch_auto_run, touch_dpad, touch_hide_events, touch_ride;
     float touch_scale, touch_opacity;
     // FPS-style touch play (ui/touch_controls.mm): the camera by dragging a finger (its speed tilts the right stick)
     // instead of holding a stick, at touch_drag_sens; the sticks drawn only while a finger holds them; each stick's

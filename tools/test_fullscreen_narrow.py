@@ -33,7 +33,7 @@ enum { ASPECT_UNLOCKED = 0, ASPECT_ORIGINAL = 1 };
 enum { RES_MATCH = 0, RES_1X = 1, RES_Q75 = 9, RES_Q50 = 10, RES_Q25 = 11, RES_DYNAMIC = 12 };
 enum { OUT_AUTO = 0 };
 
-static struct { int aspect, res_mode, out_lines; bool center_world_map; } g_settings = {ASPECT_UNLOCKED, RES_MATCH, OUT_AUTO, false};
+static struct { int aspect, res_mode, out_lines; bool center_world_map; int dyn_min; } g_settings = {ASPECT_UNLOCKED, RES_MATCH, OUT_AUTO, false, 50};
 static int g_game_version = 190;
 static bool title, menu, touch, low_ram_flag;
 static uint64_t frame = 100, scene = 100;
@@ -48,6 +48,7 @@ uint64_t vk_scene_frame(void) { return scene; }
 uint64_t renderer_present_count(void) { return frame; }
 bool touch_hud_top(void) { return touch; }
 bool vk_low_ram(void) { return low_ram_flag; }
+bool rt_in_beast(void) { return false; }  // (runtime/coop.c)
 void rt_coop_persp(uint64_t proj) { (void)proj; }  // (runtime/coop_looks.inc: names over heads)
 
 static float from_bits(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }

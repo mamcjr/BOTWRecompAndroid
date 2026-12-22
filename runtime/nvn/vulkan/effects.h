@@ -27,3 +27,8 @@ static inline bool fx_bloom_target(uint64_t fs, uint32_t target, uint32_t format
 #define FX_AO_LAST UINT64_C(0x8222f280bba07b98)       // ... and its last pass: its target cleared to 1 (unoccluded)
 #define FX_LOCAL_LIGHTS UINT64_C(0x8223c936230681b4)  // the light lamps, torches and fires cast (half-size draws)
 #define FX_LIGHT_SHAFTS UINT64_C(0x30abd0464613a855)  // the beams of light through trees and openings (additive quads)
+// The field's grass, drawn into the G-buffer (settings.h grass; found in Hateno, 1.9.0): the short blades near the camera,
+// the tall grass and the thin one further off. Flowers and bushes are other programs: they stay.
+static inline bool fx_grass(uint64_t fs) {
+    return fs == UINT64_C(0x477912f75d2e8819) || fs == UINT64_C(0x5f1310553db386a0) || fs == UINT64_C(0x80c9a5f789f253e1);
+}

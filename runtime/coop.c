@@ -1442,6 +1442,41 @@ static bool scene_loading(uint64_t pinfo) {
     }
     return now - since < SCENE_SETTLE_NS;
 }
+// For the touch controls (ui/touch_controls.mm) and the HUD (hle/widescreen.c), with or without co-op, 1.9.0 only: what Link
+// rides now (0 nothing, 1 a horse or another animal, 2 the Master Cycle), by the AS he plays, and whether he is inside a
+// Divine Beast. Looked at every 8th game frame, only while an option that asks is on.
+static _Atomic int play_ride;
+static _Atomic bool play_beast;
+int rt_ride_state(void) { return atomic_load_explicit(&play_ride, memory_order_relaxed); }
+bool rt_in_beast(void) { return atomic_load_explicit(&play_beast, memory_order_relaxed); }
+static bool play_state_wanted(void) {
+#ifdef __ANDROID__
+    return g_settings.touch_controls && (g_settings.touch_ride || g_settings.touch_minimap_top);
+#else
+    return false;
+#endif
+}
+static void play_state_frame(Cpu *c, uint64_t pinfo) {  // (pinfo 0: not in the world)
+    static unsigned n;
+    static int last = -1;
+    if (pinfo && n++ % 8) return;
+    int ride = 0;
+    bool beast = false;
+    if (pinfo && play_state_wanted()) {
+        uint64_t t = LD64(G(A_MAP_TYPE) + 8), pa = LD64(pinfo + PINFO_PLAYER);
+        beast = in_window(t) && !strcmp((const char *)(uintptr_t)t, "MainFieldDungeon");
+        if (in_window(pa)) {
+            char as[64];
+            enemy_as_name(c, pa, as, sizeof as);
+            int k = horse_riding_as(as) ? MOUNT_HORSE : mount_riding_kind(as, true);
+            ride = k < 0 ? 0 : k == MOUNT_CYCLE ? 2 : 1;
+        }
+    }
+    atomic_store_explicit(&play_ride, ride, memory_order_relaxed);
+    atomic_store_explicit(&play_beast, beast, memory_order_relaxed);
+    if (ride * 2 + beast != last) last = ride * 2 + beast, LOG("[play] riding %d, in a Divine Beast %d\n", ride, beast);
+}
+
 void rt_coop_frame(Cpu *c) {
     static int init;
     static const char *spawn;
@@ -1454,11 +1489,12 @@ void rt_coop_frame(Cpu *c) {
     }
     if (c && !coop_net_on()) cheatvm_frame();  // (cheat files, runtime/cheatvm.c: any game version, solo only; nothing when none is on)
     bool on = spawn || coop_net_on(), cheats = !coop_net_on() && cheats_any();  // (cheats: coop_cheats.inc, solo only)
-    if (!c || (!on && !cheats && !rt_coop_wanted()) || !code_matches()) return;
+    if (!c || (!on && !cheats && !rt_coop_wanted() && !play_state_wanted()) || !code_matches()) return;
     float p[3];
     uint64_t pinfo = player_pos(p);
     bool world = pinfo && !scene_loading(pinfo);
     atomic_store_explicit(&save_loaded, world, memory_order_relaxed);
+    play_state_frame(c, world ? pinfo : 0);
     if (cheats && world) cheats_frame(c, pinfo);
     else cheats_not_in_world();
     if (!on) return;
@@ -1486,6 +1522,7 @@ void rt_coop_frame(Cpu *c) {
 }
 
 RT_ON_RESET(coop_reset) {
+    atomic_store(&play_ride, 0), atomic_store(&play_beast, false);
     ccol_reset(), tgt_reset(), marks_reset();
     atomic_store(&world_ns, 0), atomic_store(&save_loaded, false);
     memset(&p0, 0, sizeof p0);
