@@ -2,7 +2,8 @@
 """Host checks of the on-screen controls' layout (runtime/ui/touch_controls.mm, touch_layout.h) at generic window
 sizes, landscape and, with Video > Portrait, upright: every control of both layouts on screen and hit where it is
 drawn, the sticks apart, the editor's bar inside. Also the in-game menu's scale (runtime/ui/menu.mm menu_render, as
-written there): upright with Portrait, a 16:9 band as wide as the window; in landscape, the window's height.
+written there) and the start screen's (runtime/ui/launcher.mm launcher_run): upright with Portrait, a 16:9 band as
+wide as the window; in landscape, the window's height, Portrait on or off.
 No game files, phone, SDL or Vulkan required.
 Usage: python3 tools/test_touch_layout.py [--cxx clang++]
 """
@@ -39,6 +40,9 @@ ic_table = source[ic_start:source.index('\n};', ic_start) + 3]
 menu_source = (root / 'runtime/ui/menu.mm').read_text()
 menu_render = menu_source[menu_source.index('void menu_render('):]
 menu_scale = re.search(r'\n\s*float scale = ([^;]*);\n\s*if \(scale < 0\.45f\) scale = 0\.45f;', menu_render).group(1)
+# the start screen's layout scale, the expression launcher_run uses (ds: the window's size)
+launcher_source = (root / 'runtime/ui/launcher.mm').read_text()
+launcher_scale = re.search(r'\n\s*float s = ([^;]*);\n\s*ImGui::GetIO\(\)\.FontGlobalScale = s \* 0\.5f;', launcher_source).group(1)
 helpers = '\n'.join(function(marker) for marker in [
     'static void default_pos(', 'static void pos_of(', 'static float size_scale(', 'static float size_of(',
     'static float stick_radius(', 'static int edit_bar(', 'static int layout(', 'static bool in_ctl(',
@@ -63,6 +67,11 @@ static float menu_scale(uint32_t tw, uint32_t th) {
     float scale = ''' + menu_scale + ''';
     if (scale < 0.45f) scale = 0.45f;
     return scale;
+}
+struct ImVec2 { float x, y; };
+static float launcher_scale(float w, float h) {
+    ImVec2 ds = {w, h};
+    return ''' + launcher_scale + ''';
 }
 static int failures;
 static void expect_near(const char *what, float w, float h, bool portrait, float got, float want) {
@@ -108,9 +117,17 @@ int main(void) {
         g_settings.portrait=s[2]!=0;
         expect_near("menu scale", s[0], s[1], g_settings.portrait, menu_scale((uint32_t)s[0], (uint32_t)s[1]), s[3]);
     }
+    // the start screen: the same band (scale 1 at 720 px), so with Portrait on a landscape 4:3 tablet keeps its size
+    const float launcher_sizes[][4] = {{1080,2400,1,0.84375f}, {1440,3120,1,1.125f}, {2400,1080,1,1.5f},
+                                       {2048,1536,1,2.1333333f}, {2048,1536,0,2.1333333f}, {1280,720,1,1.0f},
+                                       {1920,1080,0,1.5f}};
+    for (auto &s : launcher_sizes) {
+        g_settings.portrait=s[2]!=0;
+        expect_near("start screen scale", s[0], s[1], g_settings.portrait, launcher_scale(s[0], s[1]), s[3]);
+    }
     return failures ? 1 : 0;
 }
 ''')
 subprocess.run([args.cxx, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I', str(root), str(out / 'touch.cpp'), '-o', str(out / 'touch')], check=True)
 subprocess.run([str(out / 'touch')], check=True)
-print('PASS: touch layout: classic and icon controls, hit areas, sticks and editor bar at 8 window sizes; menu scale at 9')
+print('PASS: touch layout: classic and icon controls, hit areas, sticks and editor bar at 8 window sizes; menu scale at 9, start screen scale at 7')
