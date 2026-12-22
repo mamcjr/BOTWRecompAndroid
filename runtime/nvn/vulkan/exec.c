@@ -11597,6 +11597,30 @@ static VkImageView smaa_lut(int i) {
     return post_view(d);
 }
 
+// The draw of a post pass, inside a rendering: srcs (bindings 0..n-1) into w x h at (x, y).
+static void post_draw(VkCommandBuffer cb, VkPipeline pipe, const VkImageView *srcs, int n, int32_t x, int32_t y, uint32_t w,
+                      uint32_t h, const float pc[8]) {
+    VkDescriptorSet ds = vk_alloc_set(post_set_layout);
+    VkDescriptorImageInfo ii[3];
+    VkWriteDescriptorSet wr[3];
+    for (int i = 0; i < n; i++) {
+        ii[i] = (VkDescriptorImageInfo){vk_default_sampler(true), srcs[i], VK_IMAGE_LAYOUT_GENERAL};
+        wr[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = (uint32_t)i,
+                                       .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                       .pImageInfo = &ii[i]};
+    }
+    vkUpdateDescriptorSets(g_vk.dev, (uint32_t)n, wr, 0, NULL);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, post_layout, 0, 1, &ds, 0, NULL);
+    VkViewport vp = {(float)x, (float)y, (float)w, (float)h, 0, 1};
+    VkRect2D sc = {{x, y}, {w, h}};
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    vkCmdSetScissor(cb, 0, 1, &sc);
+    vkCmdPushConstants(cb, post_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pc);
+    ss_forget();  // (static-VI pipeline and another layout: draws re-bind state)
+    vkCmdDraw(cb, 3, 1, 0, 0);
+}
+
 // One post pass (outside the window image's rendering): srcs (bindings 0..n-1) -> dst, fragment shader `fs`.
 // clear: start from zero (SMAA's edge pass only writes edge pixels; its weights / output read them).
 static void post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *srcs, int n, TexBackend *dst, const float pc[8],
@@ -11611,25 +11635,7 @@ static void post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *src
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {dst->width, dst->height}},
                           .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca};
     if (!vk_begin_rendering(cb, &ri, &dst->format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) return;
-    VkDescriptorSet ds = vk_alloc_set(post_set_layout);
-    VkDescriptorImageInfo ii[3];
-    VkWriteDescriptorSet w[3];
-    for (int i = 0; i < n; i++) {
-        ii[i] = (VkDescriptorImageInfo){vk_default_sampler(true), srcs[i], VK_IMAGE_LAYOUT_GENERAL};
-        w[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = (uint32_t)i,
-                                      .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                      .pImageInfo = &ii[i]};
-    }
-    vkUpdateDescriptorSets(g_vk.dev, (uint32_t)n, w, 0, NULL);
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, post_layout, 0, 1, &ds, 0, NULL);
-    VkViewport vp = {0, 0, (float)dst->width, (float)dst->height, 0, 1};
-    VkRect2D sc = {{0, 0}, {dst->width, dst->height}};
-    vkCmdSetViewport(cb, 0, 1, &vp);
-    vkCmdSetScissor(cb, 0, 1, &sc);
-    vkCmdPushConstants(cb, post_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pc);
-    ss_forget();  // (static-VI pipeline and another layout: draws re-bind state)
-    vkCmdDraw(cb, 3, 1, 0, 0);
+    post_draw(cb, pipe, srcs, n, 0, 0, dst->width, dst->height, pc);
     vk_end_rendering(cb);
 }
 
@@ -11668,9 +11674,6 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
     if (!smaa && !fxaa && !fsr && !color) return v;
     gp_mark(cb, "present: %s%s%s %ux%u -> %ux%u", smaa ? "smaa " : fxaa ? "fxaa " : "", !fsr ? "" : up == UPSCALE_SGSR1 ? "sgsr1" : "easu+rcas", color ? " color" : "",
             b->width, b->height, ow, oh);
-    extern void vk_frame_suspend(void);
-    extern void vk_frame_resume(void);
-    vk_frame_suspend();
     if (smaa) {  // SMAA 1x: luma edges -> blending weights -> neighbourhood blending
         float w = (float)b->width, h = (float)b->height;
         float m[8] = {1.0f / w, 1.0f / h, w, h};
@@ -11685,7 +11688,7 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
         v = post_view(out);
     } else if (fxaa) {  // FXAA (shaders.c fxaa.frag): one pass
         float w = (float)b->width, h = (float)b->height;
-        float m[8] = {1.0f / w, 1.0f / h, w, h};
+        float m[8] = {1.0f / w, 1.0f / h, w, h, 1, 1, 0, 0};
         TexBackend *out = post_image(2, b->width, b->height, VK_FORMAT_R8G8B8A8_UNORM);
         VkImageView in[3] = {v};
         post_pass(cb, "fxaa.frag", in, 1, out, m, false);
@@ -11720,7 +11723,6 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
         v = post_view(o);
     }
     vk_full_barrier(cb);
-    vk_frame_resume();
     gp_mark(cb, "present: the final image drawn to the window");  // ([gpuprof]: apart from the AA / upscale passes)
     {
         static uint32_t piw, pih, pow_, poh;
@@ -11824,9 +11826,41 @@ static int g_present_scaled = -1;  // (-1: no game image presented yet - the sta
 // menu.mm: the last present scaled the final image up, or nothing presented yet (the row stays usable before playing)
 bool vk_present_scaled(void) { return g_present_scaled != 0; }
 
-// Inside the window image's rendering (device.c vk_frame_begin): the game image into (vx, vy, vw, vh).
+// FXAA straight into the window image: its pass (post_process) and the draw of its result in one, when that draw would
+// only copy it - every texel of the game image to a pixel of its own at (vx, vy), and no other pass after it.
+static bool fxaa_to_window(VkCommandBuffer cb, TexBackend *b, float vx, float vy, float vw, float vh, const float pv[8], bool covered) {
+    extern void vk_frame_open(bool covered);
+    const bool color = g_settings.color_saturation != 1.0f || g_settings.color_contrast != 1.0f || g_settings.color_brightness != 1.0f;
+    const float w = (float)b->width, h = (float)b->height;
+    if (g_settings.antialias != AA_FXAA || color || vw != w || vh != h || vx < 0 || vy < 0 || vx != floorf(vx) || vy != floorf(vy) ||
+        pv[1] || pv[4] || pv[5] || pv[6] != 1 || pv[7] != 1) return false;
+    VkPipeline p = post_pipeline("fxaa.frag", g_vk.sc_format);
+    if (!p) return false;
+    gp_mark(cb, "present: fxaa %ux%u, into the window", b->width, b->height);
+    static uint32_t lw, lh;
+    if (b->width != lw || b->height != lh) LOG("[post] %ux%u fxaa, into the window\n", b->width, b->height);
+    lw = b->width, lh = b->height;
+    vk_full_barrier(cb);
+    vk_frame_open(covered);
+    if (!vk_rendering_active()) return true;
+    const bool flip = pv[0] > 0.5f;  // (window pixel -> texel: present.vert's lower-left origin)
+    const float m[8] = {1.0f / w, 1.0f / h, w, h, 1, flip ? -1.0f : 1.0f, -vx, flip ? h + vy : -vy};
+    VkImageView in[1] = {raw_view(b)};
+    post_draw(cb, p, in, 1, (int32_t)vx, (int32_t)vy, b->width, b->height, m);
+    VkViewport full = {0, 0, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height, 0, 1};
+    VkRect2D sc = {{0, 0}, g_vk.sc_extent};
+    vkCmdSetViewport(cb, 0, 1, &full);
+    vkCmdSetScissor(cb, 0, 1, &sc);
+    return true;
+}
+
+// The game image into (vx, vy, vw, vh) of the window image acquired, its post passes first. The rendering into the window
+// image is begun here (device.c vk_frame_open) and left open, for the menus.
 void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, float vw, float vh, const float pv[8]) {
-    if (!b || !b->image || (b->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT)) return;
+    extern void vk_frame_open(bool covered);
+    if (!b || !b->image || (b->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT)) { vk_frame_open(false); return; }
+    const bool covered = vx <= 0 && vy <= 0 && vx + vw >= (float)g_vk.sc_extent.width && vy + vh >= (float)g_vk.sc_extent.height;
+    if (fxaa_to_window(cb, b, vx, vy, vw, vh, pv, covered)) { g_present_scaled = false; return; }
     double ow = pv[6] > 0 ? vw / pv[6] : vw, oh = pv[7] > 0 ? vh / pv[7] : vh;  // (the whole image's size in the window)
     uint32_t iw, ih;
     VkImageView src = post_process(cb, b, ow, oh, &iw, &ih);
@@ -11846,6 +11880,7 @@ void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, floa
                 : filter == SCALE_FILTER_BICUBIC ? "bicubic" : iw != b->width ? "fsr1 done, bilinear 1:1" : "bilinear");
         last = now;
     }
+    vk_frame_open(p && covered);
     if (!p || !vk_rendering_active()) return;
     VkDescriptorSet ds = vk_alloc_set(present_set_layout);
     VkDescriptorImageInfo ii = {vk_default_sampler(filter != SCALE_FILTER_NEAREST), src, VK_IMAGE_LAYOUT_GENERAL};

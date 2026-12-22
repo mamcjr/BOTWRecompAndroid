@@ -390,7 +390,7 @@ static const char *builtin_src(const char *name, int *stage) {
     // the luma contrast around the pixel picks it; the edge's direction is the stronger of the row / column second
     // differences; the edge is walked both ways until its luma leaves the edge's mean, and the pixel is moved across it
     // by how near it is to the nearer end (or by the 3x3 neighbourhood's sub-pixel blend, whichever is more). a = (1 /
-    // size, size).
+    // size, size), b = the output pixel's scale and offset to the image's texels.
     // The default since 2026-11-16 is a lighter one: the colour math mediump (GLSL ES: RelaxedPrecision, fp16 where the
     // driver does it; texture coordinates highp), FXAA 3.11's default threshold for skipping a pixel (contrast under
     // 1/16 or under 1/8 of its brightest neighbour; it was the "ultra" 1/32, which sent every faint edge down the slow
@@ -411,7 +411,7 @@ static const char *builtin_src(const char *name, int *stage) {
                "float la(highp vec2 uv) { return lu(at(uv)); }\n"
                "const float steps[5] = float[](1.0, 1.5, 2.0, 4.0, 12.0);\n"
                "void main() {\n"
-               "  highp vec2 px = pc.a.xy, uv = gl_FragCoord.xy * px;\n"
+               "  highp vec2 px = pc.a.xy, uv = (gl_FragCoord.xy * pc.b.xy + pc.b.zw) * px;\n"
                "  vec3 cM = at(uv);\n"
                "  float lM = lu(cM), lN = la(uv + vec2(0.0, -px.y)), lS = la(uv + vec2(0.0, px.y));\n"
                "  float lE = la(uv + vec2(px.x, 0.0)), lW = la(uv + vec2(-px.x, 0.0));\n"
@@ -460,7 +460,7 @@ static const char *builtin_src(const char *name, int *stage) {
                "float la(vec2 uv) { return lu(at(uv)); }\n"
                "const float steps[10] = float[](1.0, 1.5, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0);\n"
                "void main() {\n"
-               "  vec2 px = pc.a.xy, uv = gl_FragCoord.xy * px;\n"
+               "  vec2 px = pc.a.xy, uv = (gl_FragCoord.xy * pc.b.xy + pc.b.zw) * px;\n"
                "  vec3 cM = at(uv);\n"
                "  float lM = lu(cM), lN = la(uv + vec2(0.0, -px.y)), lS = la(uv + vec2(0.0, px.y));\n"
                "  float lE = la(uv + vec2(px.x, 0.0)), lW = la(uv + vec2(-px.x, 0.0));\n"
