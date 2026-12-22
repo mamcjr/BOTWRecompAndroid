@@ -1,0 +1,269 @@
+#version 450
+precision highp float;
+precision highp int;
+// S2NFG (Swap2 Neural Frame Generation, s2nfg.c): the GPU's passes around the NPU for a generated frame between (interpolation) or after (extrapolation) the
+// game's frames. After ANVIL (arXiv 2603.26835): the GPU pre-aligns the two real frames to the generated frame's time, a small INT8 network on the NPU (optional: s2nfg.c) corrects what the
+// alignment gets wrong (a residual and a blend), and the GPU composes the frame at the full size. Our alignment is the game's own: each real frame's scene depth and
+// camera (scene_cam.h), the generated frame's camera made from the two real ones (s2nfg.c), so only what moves by itself is left to the
+// network. The HUD does not move with the camera: where the finished picture stayed the same between the two real frames while the scene under it moved, the
+// generated frame takes the newest real frame as it is.
+// Inputs: finN, finP: the newest real frame and the one before (the window texture's crop, its bytes as they are: sRGB-encoded where the window is; swz 1: B and R
+// swapped); depN, depP: their scene depth at the work size (R32F, the device depth as stored); r0, r1: the reprojection from finN's and finP's clip space to the
+// generated frame's (cam_reproj, the depth mode folded in; row-major on the CPU, so these column-major mat4 are its transpose, used as row vector times it).
+// PASS 0 (over the work size wsz, the NPU's): the two frames pre-aligned, packed as the network's input: 2 words a texel in buffer A (8 uint8 channels, 1/255):
+//   word 0: finN aligned (RGB), the HUD mask (kept from frame to frame: its value from the frame before is read here, see PASS 0); word 1: finP aligned (RGB), the guard's
+//   distrust of the alignment (guard_k, 0 to 1; the network learns where to show the newest real frame in place from it)
+// PASS 1 (over the full size fsz): the generated frame into outImg: finN and finP aligned again at the full size, blended by t = prior + 2 x the network's blend (t at
+// least 0: finN aligned to finP aligned; below 0: finN aligned to the newest real frame in place, -t of it), plus
+// strength x its residual (buffer B, 1 word a work texel: uint8 RGB and blend, real = (q - 128) / 255, bilinear), and the newest real frame where the HUD is.
+// the trainer trains the network on this: PASS 0's buffer A with the HUD mask kept over the dumped frames in order, and PASS 1's composition (the HUD's
+// fallback, the guard) at the work size.
+// dbg (LARECOMP_S2NFG_DEBUG): 1 the HUD mask in red, 2 the alignment's confidence, 3 finN aligned alone, 4 finN as it is (no generation), 5 the guard's weight in blue (on or off) and the filled holes in yellow, 6 where the network
+// shows the newest real frame in place, in magenta
+// guard (LARECOMP_S2NFG_GUARD): where something stays in place on the screen while the camera moves (guard_k), the newest real frame in place instead of the alignment (a
+// frame shown again there, no smoother, rather than the object twice)
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(constant_id = 0) const int PASS = 0;
+layout(set = 0, binding = 0) uniform sampler2D finN;
+layout(set = 0, binding = 1) uniform sampler2D finP;
+layout(set = 0, binding = 2) uniform sampler2D depN;
+layout(set = 0, binding = 3) uniform sampler2D depP;
+layout(set = 0, binding = 4, std430) buffer BufA { uint a[]; };
+layout(set = 0, binding = 5, std430) readonly buffer BufB { uint b[]; };
+layout(set = 0, binding = 6, rgba8) uniform writeonly image2D outImg;
+// hudmove: how far (full-size pixels) the scene must move between the two real frames for an unchanged pixel to be HUD; huddiff: the largest change (0..1) of a HUD pixel
+// between the two real frames (and the scene's explanation must be worse by 4 times that)
+// rnp: the reprojection from finN's clip space to finP's (the HUD test: where the scene point at a pixel of finN was in finP)
+// zinf: the stored depth at infinity; zo: the clip space's depth is 0 to 1 (else -1 to 1, stored halved)
+// (a uniform buffer, not push constants: 248 bytes, and many Mali drivers have 128)
+layout(set = 0, binding = 7, std140) uniform Pc { mat4 r0, r1, rnp; ivec2 wsz, fsz; int yup, swz, dbg, guard; float prior, strength, hudmove, huddiff; float zinf; int zo; int sep; } pc;
+// BOTW: sep 1: finN and finP are the scene without the HUD (taken between the scene's composite and the HUD's first draw), and full is the newest finished picture.
+// The HUD is then what differs between full and finN, known exactly: hud_at's mask, guessed from two pictures, tore the minimap while the camera turned (POCO,
+// 2026-12-21) and is not used, nor PASS 0 without the network.
+// The game composes both in linear light, and its last pass turns that into the finished picture: sRGB(gain * linear), gain 0.744 in Hateno (fitted to 60 000 pixels, at
+// most one level off). PASS 2 measures the gain every frame: the ratio most of 1024 points agree on (most of a picture is not HUD); none yet (gain 0): the whole
+// picture counts as HUD, a frame shown again
+layout(set = 0, binding = 8) uniform sampler2D full;
+layout(set = 0, binding = 9, std430) buffer Gain { float gain; } k_;
+vec3 to_srgb(vec3 c) { return mix(1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055, 12.92 * c, lessThan(c, vec3(0.0031308))); }
+float to_linear(float c) { return c < 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
+const int NB = 256;     // bins of the ratio, 0 to 2
+shared uint cnt[NB], tot[NB];
+void measure() {
+    uint me = gl_LocalInvocationIndex;
+    for (uint i = me; i < uint(NB); i += 64u) { cnt[i] = 0u; tot[i] = 0u; }
+    barrier();
+    for (uint i = 0u; i < 16u; i++) {   // 32 x 32 points
+        uint n = me * 16u + i; ivec2 p = ivec2((vec2(n % 32u, n / 32u) + 0.5) / 32.0 * vec2(pc.fsz));
+        vec3 s = texelFetch(finN, p, 0).rgb, f = texelFetch(full, p, 0).rgb;
+        for (int c = 0; c < 3; c++) if (s[c] > 0.03 && s[c] < 0.97) {
+            float r = to_linear(f[c]) / s[c];
+            if (r < 2.0) { int b = int(r * float(NB) / 2.0); atomicAdd(cnt[b], 1u); atomicAdd(tot[b], uint(r * 65536.0)); }
+        }
+    }
+    barrier();
+    if (me != 0u) return;
+    uint best = 0u, all = 0u; int at = 0;
+    for (int b = 0; b < NB; b++) {
+        uint n = 0u; for (int j = max(b - 2, 0); j <= min(b + 2, NB - 1); j++) n += cnt[j];
+        all += cnt[b]; if (n > best) { best = n; at = b; }
+    }
+    uint t = 0u; for (int j = max(at - 2, 0); j <= min(at + 2, NB - 1); j++) t += tot[j];
+    // (no agreement, as in a picture almost black: the last one stays; one no longer right only makes PASS 1 show full there)
+    if (best >= 96u && best * 3u >= all) k_.gain = float(t) / 65536.0 / float(best);
+}
+
+vec2 ndc(vec2 uv) { return vec2(2.0 * uv.x - 1.0, pc.yup != 0 ? 1.0 - 2.0 * uv.y : 2.0 * uv.y - 1.0); }
+vec2 uv_of(vec2 n) { return vec2(0.5 * n.x + 0.5, pc.yup != 0 ? 0.5 - 0.5 * n.y : 0.5 * n.y + 0.5); }
+// Where the point seen at uv s of a source frame (its device depth z) is in the generated frame; ok false: behind the generated camera
+vec2 moved(vec2 s, float z, mat4 r, out bool ok) {
+    vec4 p = vec4(ndc(s), z, 1.0) * r;
+    ok = p.w > 1e-6;
+    return ok ? uv_of(p.xy / p.w) : s;
+}
+// The source frame's point that lands at g (a backward warp: the fixed point s = g - (moved(s) - s), three steps from g); err: how far it still lands from g, in
+// full-size pixels (large at a disocclusion, where no source point lands)
+vec2 source(vec2 g, sampler2D dep, mat4 r, out float err) {
+    vec2 s = g; bool ok = true;
+    for (int i = 0; i < 3; i++) {
+        vec2 m = moved(s, textureLod(dep, s, 0.0).r, r, ok);
+        if (!ok) break;
+        s = clamp(s - (m - g), vec2(0.0), vec2(1.0));
+    }
+    vec2 m = moved(s, textureLod(dep, s, 0.0).r, r, ok);
+    err = ok ? length((m - g) * vec2(pc.fsz)) : 1e6;
+    return s;
+}
+vec3 col(sampler2D t, vec2 uv) { vec3 c = textureLod(t, uv, 0.0).rgb; if (pc.sep != 0) return to_srgb(min(k_.gain * c, vec3(1.0))); return pc.swz != 0 ? c.bgr : c; }
+float dif(vec3 a, vec3 b) { vec3 d = abs(a - b); return max(d.r, max(d.g, d.b)); }
+// How near a stored depth is: 1 / distance, up to a factor (zinf: the stored depth at infinity)
+float nearness(float z) { return abs(z - pc.zinf); }
+// Where the scene point at x of finN was in finP (q). False where finP cannot show it: outside its picture, or behind something clearly nearer there (HID times)
+const float HID = 1.15;
+bool was(vec2 x, out vec2 q, out bool ok) {
+    vec4 p = vec4(ndc(x), textureLod(depN, x, 0.0).r, 1.0) * pc.rnp;
+    ok = p.w > 1e-6; q = ok ? uv_of(p.xy / p.w) : x;
+    if (!ok) return false;
+    float z = p.z / p.w; if (pc.zo == 0) z = 0.5 * z + 0.5;
+    return all(greaterThanEqual(q, vec2(0.0))) && all(lessThanEqual(q, vec2(1.0))) && nearness(textureLod(depP, q, 0.0).r) <= HID * nearness(z);
+}
+// How much better "it stayed in place on the screen" explains finN at x than "it stands in the world and the camera moved": finN there against finP where the scene
+// point at x was, less finN against finP at x itself (largest channel; 0 to 1). Large on what moves with the camera, such as the player's character walking. 0 where
+// finP cannot tell (was)
+float stays(vec2 x) {
+    vec2 q; bool ok, seen = was(x, q, ok);
+    vec3 c = col(finN, x); float same = dif(c, col(finP, x));
+    return !ok ? 1.0 - same : seen ? max(dif(c, col(finP, q)) - same, 0.0) : 0.0;
+}
+vec4 word(uint w) { return unpackUnorm4x8(w); }
+vec4 b_at(ivec2 t) { t = clamp(t, ivec2(0), pc.wsz - 1); return (word(b[t.y * pc.wsz.x + t.x]) * 255.0 - 128.0) / 255.0; }
+vec4 b_bilinear(vec2 g) {   // texel centres at (i + 0.5) / wsz, as F.interpolate(align_corners=False) samples
+    vec2 p = max(g * vec2(pc.wsz) - 0.5, vec2(0.0)), f = floor(p), w = p - f; ivec2 i = ivec2(f);
+    return mix(mix(b_at(i), b_at(i + ivec2(1, 0)), w.x), mix(b_at(i + ivec2(0, 1)), b_at(i + ivec2(1, 1)), w.x), w.y);
+}
+float a_mask(ivec2 t, int k) { t = clamp(t, ivec2(0), pc.wsz - 1); return word(a[(t.y * pc.wsz.x + t.x) * 2 + k]).a; }
+// The HUD's weight at g: 1 where the work texel or one of its 8 neighbours is HUD (the mask at least one half; the edges of the HUD's soft shadows are under the
+// test's threshold: a texel further around)
+float hud_at(vec2 g) {
+    if (pc.sep != 0) return 0.0;
+    ivec2 t = ivec2(g * vec2(pc.wsz)); float m = 0.0;
+    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) m = max(m, a_mask(t + ivec2(x, y), 0));
+    return m >= 0.5 ? 1.0 : 0.0;
+}
+
+// The guard's weight: where the alignment cannot be trusted. Link, who walks with the camera following him, was shifted by the camera's motion as if he were scenery
+// and showed twice (the user, POCO, Hyrule Field, 2026-12-18, the stand-in network): where the texel taken from finN at s0 stays in place on the screen (the shifted
+// copy), and where finN has such a texel at g (where the object still is). PASS 0 gives it to the network; PASS 1 shows the newest real frame in place by it when
+// LARECOMP_S2NFG_GUARD is on (the default; off, the network decides from it alone). Until that evening it took every disagreement for motion, also the ground that Link,
+// standing while the camera turned, had hidden in finP: the newest real frame in place there showed his old edge beside him (the faint ghost the user saw only when
+// turning). In interpolation, whose blend takes half of finP, also where the two aligned real frames disagree
+float guard_k(vec3 c0, vec3 c1, vec2 s0, vec2 g) {
+    float k = smoothstep(0.08, 0.2, max(stays(s0), stays(g)));
+    return pc.prior > 0.0 ? max(k, smoothstep(0.06, 0.18, dif(c0, c1))) : k;
+}
+// A hole of the generated frame: no point of finN lands at g (e0 over HOLE full-size pixels), as something near moved off what it hid. The search of source() stops on the
+// near thing, which then showed twice. Instead what is behind. The hole opened because the far side moved off the near thing by the difference of their motions, so the
+// far side begins at most that far along it: the first point of finN's far side on that way. (Until 2026-12-18 only the rings below: near the horizon they mixed sky
+// and rock from 8 directions, texel by texel, into noise beside Link's face.) None there (a thing that moved by itself, a corner): the nearest ring around with any
+// far side, mirrored about the rim where that is the far side too, or finP's point if it is the far side. False: nothing farther around (a fold of one surface)
+const float HOLE = 4.0;
+// The fill's colour at r: the mean of r and 8 points around it that are the far side too (o: nearer is not). The rim is found to a depth texel, twice that once
+// mirrored, and differs from row to row: single samples made combs of it beside Link
+vec3 far_col(vec2 r, float o) {
+    vec3 sum = col(finN, r); float n = 1.0;
+    for (int i = 0; i < 8; i++) {
+        float a = 0.785398163 * float(i); vec2 p = r + vec2(cos(a), sin(a)) * ((i & 1) == 0 ? 2.5 : 1.25) / vec2(pc.wsz);
+        if (any(lessThan(p, vec2(0.0))) || any(greaterThan(p, vec2(1.0))) || nearness(textureLod(depN, p, 0.0).r) >= o || hud_at(p) > 0.0) continue;
+        sum += col(finN, p); n += 1.0;
+    }
+    return sum / n;
+}
+const float RIM = 2.0;  // depth texels from the rim on: the picture's outline of the near thing (smoothed, wider than its depth) is no background
+bool behind(vec2 g, vec2 s0, vec2 s1, float e1, inout vec3 c) {
+    float zn = textureLod(depN, s0, 0.0).r, zg = textureLod(depN, g, 0.0).r; if (nearness(zg) > nearness(zn)) zn = zg;
+    float o = nearness(zn) / HID, R = 3.0; bool ok;
+    vec2 u = (moved(g, mix(pc.zinf, zn, 1e-3), pc.r0, ok) - moved(g, zn, pc.r0, ok)) * vec2(pc.wsz); float L = length(u); u /= max(L, 1e-3);
+    // The far side's rim is then found between the last two steps, and what is as far beyond it is shown (the background mirrored about the rim; the rim itself where
+    // that is no background): the steps alone gave each texel its own distance, a comb of repeated strips beside Link when the camera turned (POCO, 2026-12-21)
+    float lo = 0.0;
+    for (int j = 1; j <= 8; j++) {
+        float hi = L * float(j) / 6.0 + 1.0, e; vec2 r = source(clamp(g + u * hi / vec2(pc.wsz), vec2(0.0), vec2(1.0)), depN, pc.r0, e);
+        if (e < HOLE && nearness(textureLod(depN, r, 0.0).r) < o && hud_at(r) == 0.0) {
+            for (int k = 0; k < 5; k++) {
+                float md = 0.5 * (lo + hi); vec2 q = source(clamp(g + u * md / vec2(pc.wsz), vec2(0.0), vec2(1.0)), depN, pc.r0, e);
+                if (e < HOLE && nearness(textureLod(depN, q, 0.0).r) < o && hud_at(q) == 0.0) { hi = md; r = q; } else lo = md;
+            }
+            for (int k = 0; k < 2; k++) {
+                vec2 q = source(clamp(g + u * ((k == 0 ? 2.0 : 1.0) * hi + RIM) / vec2(pc.wsz), vec2(0.0), vec2(1.0)), depN, pc.r0, e);
+                if (e < HOLE && nearness(textureLod(depN, q, 0.0).r) < o && hud_at(q) == 0.0) { r = q; break; }
+            }
+            c = far_col(r, o); return true;
+        }
+        lo = hi;
+    }
+    for (int k = 0; k < 6; k++, R *= 1.6) {
+        vec3 sum = vec3(0.0); float n = 0.0;
+        for (int i = 0; i < 8; i++) {
+            float a = 0.785398163 * float(i), e; vec2 d = vec2(cos(a), sin(a)) * R / vec2(pc.wsz);
+            vec2 r = source(clamp(g + d, vec2(0.0), vec2(1.0)), depN, pc.r0, e);
+            if (e >= HOLE || nearness(textureLod(depN, r, 0.0).r) >= o || hud_at(r) > 0.0) continue;
+            vec2 m = source(clamp(g + 2.0 * d, vec2(0.0), vec2(1.0)), depN, pc.r0, e);
+            if (e < HOLE && nearness(textureLod(depN, m, 0.0).r) < o && hud_at(m) == 0.0) r = m;
+            sum += col(finN, r); n += 1.0;
+        }
+        if (n > 0.0) { c = e1 < HOLE && nearness(textureLod(depP, s1, 0.0).r) < o && hud_at(s1) == 0.0 ? col(finP, s1) : sum / n; return true; }
+    }
+    return false;
+}
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (PASS == 2) { measure(); return; }
+    if (PASS == 0) {
+        if (any(greaterThanEqual(q, pc.wsz))) return;
+        vec2 g = (vec2(q) + 0.5) / vec2(pc.wsz);
+        float e0, e1;
+        vec2 s0 = source(g, depN, pc.r0, e0), s1 = source(g, depP, pc.r1, e1);
+        vec3 c0 = col(finN, s0), c1 = col(finP, s1);
+        // The HUD: at g, finN explained by finP at the same place (it did not move: es) clearly better than by finP where the scene point at g was (qm: it moved with the
+        // scene, em), while the scene there moved (qm at least hudmove full-size pixels from g). A flat area is explained as well either way and stays scene (the test
+        // "unchanged at g while the scene moved" alone took every plain floor and wall for HUD on the POCO, 2026-12-18). Where finP cannot show the scene point, em
+        // says nothing: the sky that Link, standing while the camera turned, had hidden in finP looked the same in place and unlike him at qm, so a strip beside him
+        // became HUD, and the generated frames took finP there, with his old outline in it (the user, POCO, low camera, the same day)
+        bool ok; vec2 qm; bool seen = was(g, qm, ok);
+        float mv = ok ? length((qm - g) * vec2(pc.fsz)) : 0.0;
+        vec3 cn = col(finN, g), ds = abs(cn - col(finP, g)), dm = abs(cn - col(finP, qm));
+        float es = max(ds.r, max(ds.g, ds.b)), em = max(dm.r, max(dm.g, dm.b));
+        // The test alone, frame by frame, flickered where it holds only now and then (a HUD edge over grass: it passes in one frame, fails in the next), so the HUD
+        // shook and left a trail in the generated frames (the user, POCO, Hyrule Field, 2026-12-18). The mask is kept in A from one frame to the next: each pass
+        // adds 48/255 (three passes close together make a HUD texel), a texel the scene explains (it changed in place, and the move explains it better) is cleared,
+        // and one the scene moved under without either loses 6/255 a frame. A frame without motion keeps it. (Adding a half a pass and losing 1/255 left single
+        // texels of grass marked for seconds: scattered frozen dots, seen with LARECOMP_S2NFG_DEBUG=1 the same day.)
+        bool moving = mv > pc.hudmove;
+        bool now = moving && seen && es < pc.huddiff && em > es + 4.0 * pc.huddiff;
+        bool scene = moving && es > 2.0 * pc.huddiff && em < es;
+        float hp = word(a[uint(q.y * pc.wsz.x + q.x) * 2u]).a;
+        float hud = now ? min(hp + 48.0 / 255.0, 1.0) : scene ? 0.0 : moving ? max(hp - 6.0 / 255.0, 0.0) : hp;
+        uint i = uint(q.y * pc.wsz.x + q.x) * 2u;
+        a[i] = packUnorm4x8(vec4(clamp(c0, 0.0, 1.0), hud));
+        a[i + 1u] = packUnorm4x8(vec4(clamp(c1, 0.0, 1.0), guard_k(c0, c1, s0, g)));
+        return;
+    }
+    if (any(greaterThanEqual(q, pc.fsz))) return;
+    vec2 g = (vec2(q) + 0.5) / vec2(pc.fsz);
+    if (pc.dbg == 4) { imageStore(outImg, q, vec4(pc.sep != 0 ? textureLod(full, g, 0.0).rgb : col(finN, g), 1.0)); return; }
+    float e0, e1;
+    vec2 s0 = source(g, depN, pc.r0, e0), s1 = source(g, depP, pc.r1, e1);
+    vec3 c0 = col(finN, s0), c1 = col(finP, s1);
+    float w = hud_at(g);
+    if (pc.dbg == 1 && pc.sep == 0) { imageStore(outImg, q, vec4(mix(c0, vec3(1.0, 0.0, 0.0), 0.6 * w), 1.0)); return; }
+    if (pc.dbg == 2) { float c = clamp(1.0 - max(e0, e1) / 4.0, 0.0, 1.0); imageStore(outImg, q, vec4(c0 * (0.4 + 0.6 * c) + vec3(0.0, 0.0, 0.6 * (1.0 - c)), 1.0)); return; }
+    if (pc.dbg == 3) { imageStore(outImg, q, vec4(mix(c0, col(finN, g), w), 1.0)); return; }
+    // A scene texel whose source in a real frame lies under the HUD would take the HUD's colour there (a copy of the HUD beside it, offset by the motion: the ghost
+    // the user saw): that frame's sample is replaced by the other frame's, or by the newest real frame in place where both are under the HUD or finP has
+    // something nearer there
+    float h0 = hud_at(s0), h1 = hud_at(s1);
+    if (h0 > 0.0 && nearness(textureLod(depP, s1, 0.0).r) > HID * nearness(textureLod(depN, s0, 0.0).r)) h1 = 1.0;
+    if (h0 > 0.0) c0 = h1 > 0.0 ? col(finN, g) : c1;
+    if (h1 > 0.0) c1 = c0;
+    float k = pc.guard != 0 || pc.dbg == 5 ? guard_k(c0, c1, s0, g) : 0.0;
+    // At the picture's edge the scene that comes in is in neither frame: the newest real one in place, not its last column drawn out
+    bool edge = any(lessThanEqual(s0, vec2(0.0))) || any(greaterThanEqual(s0, vec2(1.0)));
+    bool fill = e0 >= HOLE && w == 0.0 && !edge && pc.prior == 0.0 && behind(g, s0, s1, e1, c0);
+    if (fill) k = 0.0; else if (e0 >= HOLE && edge) k = 1.0;
+    if (pc.dbg == 5) { imageStore(outImg, q, vec4(fill ? mix(c0, vec3(1.0, 0.8, 0.0), 0.6) : mix(c0, vec3(0.0, 0.3, 1.0), 0.6 * k), 1.0)); return; }
+    vec4 r = b_bilinear(g);
+    float t = clamp(pc.prior + 2.0 * r.a, -1.0, 1.0);
+    if (pc.dbg == 6) { imageStore(outImg, q, vec4(mix(c0, vec3(1.0, 0.0, 1.0), 0.6 * max(-t, 0.0)), 1.0)); return; }
+    vec3 c = (t >= 0.0 ? mix(c0, c1, t) : mix(c0, col(finN, g), -t)) + pc.strength * r.rgb;
+    c = mix(clamp(c, 0.0, 1.0), col(finN, g), max(w, k));
+    if (pc.sep != 0) {  // the HUD over it: as it is in the newest picture; where it changes little (a faint shadow), its change alone
+        vec3 f = textureLod(full, g, 0.0).rgb, s = col(finN, g); float h = dif(f, s);
+        vec2 p = 1.5 / vec2(pc.fsz);
+        const vec2 at[4] = vec2[4](vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0));
+        for (int i = 0; i < 4; i++) h = max(h, dif(textureLod(full, g + at[i] * p, 0.0).rgb, col(finN, g + at[i] * p)));
+        h = k_.gain > 0.0 ? smoothstep(0.02, 0.08, h) : 1.0;
+        c = pc.dbg == 1 ? mix(c, vec3(1.0, 0.0, 0.0), 0.6 * h) : mix(clamp(c + f - s, 0.0, 1.0), f, h);
+    }
+    imageStore(outImg, q, vec4(c, 1.0));
+}

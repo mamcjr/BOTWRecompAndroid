@@ -14,6 +14,15 @@ To build an APK without it: CMake `-DBOTW_LSFG=OFF` (the app then reports frame 
 `Lossless.dll` (Lossless Scaling for Windows, proprietary) is never in this repository or in any APK: the player supplies
 their own copy, and the app reads its shaders at run time.
 
+**Qualcomm's QNN runtime in the release APKs.** S2NSR and S2NFG (Swap2 Neural Super Resolution / Frame Generation, from Swap2-Native, MIT, Copyright (c) 2026
+Swap2-Native contributors, moceure (Banana Native) and seedds: `android/s2nsr`,
+`runtime/nvn/vulkan/s2nsr*`, `s2nfg*`, `npu_client*`, `s2/`) can run a network on a Snapdragon's NPU through Qualcomm AI Engine Direct (QNN). An APK built with
+`-PbotwQnn` carries that runtime (`assets/qnn/`), unmodified and only as part of this app, under Qualcomm's own licence, which is next to it
+(`QNN-LICENSE.pdf`). It is proprietary: not under the MIT licence or the GPL, and not to be taken out and passed on by itself. The app does not link it:
+only `libs2nsr.so`, in a process of its own (`:npu`), opens it, when S2NSR or S2NFG asks for the NPU. It is never in this repository. To build an APK
+without it, leave `-PbotwQnn` out: everything else works, S2NSR isn't offered and S2NFG runs on the GPU alone. S2NSR's trained network (`assets/npu/`) isn't in
+the repository either.
+
 **Ideas and layouts from [totk-android](https://github.com/AurelioB/totk-android)** (AurelioB, MIT): the 3D reverb and the
 auxiliary buffer in `runtime/services/audio_reverb3d.inc` are adapted from its `games/totk/runtime/audio_reverb.c` and
 `audio_mixer.c` (Copyright (c) 2026 MacNativeGames contributors, MIT), whose reverb network is based on Ryujinx.Audio's

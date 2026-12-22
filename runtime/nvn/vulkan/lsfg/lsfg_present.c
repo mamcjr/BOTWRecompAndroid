@@ -12,6 +12,7 @@
 #include "lsfg_host.h"
 #include "lsfg.h"
 #include "../../../settings.h"
+#include "../s2nfg.h"  // (vk_nfg_on: the other generator)
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -196,7 +197,7 @@ static int rebuild(VkExtent2D e, int flow) {
 
 // The present's state, for the menu: 1 generating, 0 off, 2 on and not generating now, -1 unavailable (reason in *why)
 int vk_fg_status(const char **why) {
-    bool on = env_int("LARECOMP_LSFG", g_settings.lsfg) != 0;
+    bool on = env_int("LARECOMP_LSFG", g_settings.lsfg && g_settings.fg_engine == FG_LSFG) != 0 && !vk_nfg_on();
     if (why) *why = F.state < 0 ? F.reason : !on ? "off" : F.generating ? "generating" : F.no_room ? "no room"
                                                                                          : "on, waiting for a steady frame rate";
     return F.state < 0 ? -1 : !on ? 0 : F.generating ? 1 : F.no_room ? 3 : 2;
@@ -206,7 +207,7 @@ int vk_fg_status(const char **why) {
 // up to 3) and how long each is held (*hold_ns); 0 when none. Records into the frame's command buffer (vk_cmd).
 int vk_fg_frame(TexBackend *game, TexBackend **gen, uint64_t *hold_ns, uint64_t vsync_ns) {
     *hold_ns = 0;
-    bool on = env_int("LARECOMP_LSFG", g_settings.lsfg) != 0;
+    bool on = env_int("LARECOMP_LSFG", g_settings.lsfg && g_settings.fg_engine == FG_LSFG) != 0 && !vk_nfg_on();
     int mult = env_int("LARECOMP_LSFG_MULT", g_settings.lsfg_mult), flow = env_int("LARECOMP_LSFG_FLOW", g_settings.lsfg_flow);
     if (mult < 2) mult = 2;
     if (mult > 4) mult = 4;

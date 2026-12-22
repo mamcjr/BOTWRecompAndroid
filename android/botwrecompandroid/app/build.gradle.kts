@@ -11,6 +11,13 @@ val gen = layout.buildDirectory.dir("generated/botwrecompandroid")
 // The release key: outside the repository, in ~/.botwrecompandroid/keystore.properties (storeFile, storePassword, keyAlias,
 // keyPassword); without it, release builds are signed with the debug key
 val releaseKey: File = File(System.getProperty("user.home"), ".botwrecompandroid/keystore.properties")
+// S2NSR's network trained on this game (-PbotwS2nsr=<s2nsr.ndsw> or BOTW_S2NSR): into assets/npu/. Never in the repository: it is made
+// from the game's own frames. Without it S2NSR only sharpens, unless the player has a file of their own (S2nsr.java)
+val s2nsrNet: String = providers.gradleProperty("botwS2nsr").orElse(providers.environmentVariable("BOTW_S2NSR")).getOrElse("")
+// Qualcomm's QNN SDK (AI Engine Direct), for S2NSR / S2NFG on the NPU: -PbotwQnn=<SDK root> or the environment's
+// QNN_SDK_ROOT; off without it. With it the APK has the helper, libs2nsr.so (android/s2nsr), and the SDK's runtime in
+// assets/qnn/ (botwQnnAssets)
+val qnn: String = providers.gradleProperty("botwQnn").orElse(providers.environmentVariable("QNN_SDK_ROOT")).getOrElse("")
 
 android {
     namespace = "com.botwrecompandroid"
@@ -21,13 +28,15 @@ android {
         applicationId = "com.botwrecomp.android"
         minSdk = 30
         targetSdk = 36
-        versionCode = 68
-        versionName = "0.8.2-beta"
+        versionCode = 69
+        versionName = "0.9.0-beta"
         ndk {
             abiFilters += "arm64-v8a"
         }
+        buildConfigField("boolean", "BOTW_QNN", qnn.isNotEmpty().toString())
         externalNativeBuild {
             cmake {
+                arguments += "-DQNN_SDK_ROOT=${qnn.replace('\\', '/')}"
                 arguments += "-DBOTW_GEN_DIR=${gen.get().asFile.resolve("inc").absolutePath.replace('\\', '/')}"
             }
         }
@@ -58,6 +67,10 @@ android {
             path = file("src/main/cpp/CMakeLists.txt")
             version = "3.30.4"
         }
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     sourceSets {
@@ -220,6 +233,42 @@ val prepareBotwRecompAndroid by tasks.registering {
 tasks.named("preBuild") { dependsOn(prepareBotwRecompAndroid) }
 tasks.matching { it.name.startsWith("configureCMake") || it.name.startsWith("buildCMake") }.configureEach {
     dependsOn(prepareBotwRecompAndroid)
+}
+
+// QNN's runtime from the SDK named by botwQnn into assets/qnn/, with the SDK's licence: Hexagon v73 (8 Gen 2), v75
+// (8 Gen 3), v79 (8 Elite) and v81 (8 Elite Gen 5), the ones S2nsr.HEXAGON names. Nothing without botwQnn
+if (qnn.isNotEmpty()) {
+    val hexagon = listOf("73", "75", "79", "81")
+    val names = listOf("libQnnHtp.so", "libQnnHtpPrepare.so") +
+        hexagon.flatMap { listOf("libQnnHtpV${it}Stub.so", "libQnnHtpV${it}Skel.so") }
+    val out = layout.buildDirectory.dir("generated/botwqnn/assets")
+    val botwQnnAssets = tasks.register<Sync>("botwQnnAssets") {
+        from(File(qnn, "lib/aarch64-android")) {
+            include("libQnnHtp.so", "libQnnHtpPrepare.so")
+            hexagon.forEach { include("libQnnHtpV${it}Stub.so") }
+        }
+        hexagon.forEach { v -> from(File(qnn, "lib/hexagon-v$v/unsigned")) { include("libQnnHtpV${v}Skel.so") } }
+        from(File(qnn)) { include("LICENSE.pdf"); rename { "QNN-LICENSE.pdf" } }
+        rename { if (it.endsWith(".so")) "$it.qnn" else it }  // (AGP stores .so assets as they are: .so.qnn is deflated)
+        into(out.map { it.dir("qnn") })
+        doLast {
+            val missing = names.filter { !destinationDir.resolve("$it.qnn").exists() }
+            if (missing.isNotEmpty())
+                throw GradleException("botwQnn=$qnn lacks ${missing.joinToString()} (lib/aarch64-android, lib/hexagon-v*/unsigned)")
+        }
+    }
+    android.sourceSets.getByName("main").assets.srcDir(out.get().asFile)
+    tasks.named("preBuild") { dependsOn(botwQnnAssets) }
+    if (s2nsrNet.isNotEmpty()) {
+        if (!File(s2nsrNet).isFile) throw GradleException("botwS2nsr=$s2nsrNet is not a file")
+        val netOut = layout.buildDirectory.dir("generated/botws2nsr/assets")
+        val botwS2nsrAsset = tasks.register<Sync>("botwS2nsrAsset") {
+            from(File(s2nsrNet)) { rename { "s2nsr.ndsw" } }
+            into(netOut.map { it.dir("npu") })
+        }
+        android.sourceSets.getByName("main").assets.srcDir(netOut.get().asFile)
+        tasks.named("preBuild") { dependsOn(botwS2nsrAsset) }
+    }
 }
 
 dependencies {

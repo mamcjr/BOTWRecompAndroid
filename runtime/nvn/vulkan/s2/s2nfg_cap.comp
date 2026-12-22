@@ -1,0 +1,39 @@
+#version 450
+precision highp float;
+precision highp int;
+// S2NFG's capture (s2nfg.c s2_scene_capture, at the scene's composite): the frame's scene depth (the G-buffer's depth target; dsz: the part the game drew, its dynamic resolution's) into its record at the work size (R32F, the device depth as stored; the nearest texel)
+// What stands against the camera is left out: when the camera comes close to the player's character, the game stops showing him but still writes his depth (seen in another
+// game, 2026-12-18: his face and hair over up to 80 % of the depth, the room alone in the picture), and the alignment bent the room along an unseen body. A texel nearer
+// than cut (LARECOMP_S2NFG_NEAR metres) takes the mean of the farther ones around it, 12 directions by 8 growing rings, each weighted by 1 / radius^2; none: farD.
+// rev: the near plane is the larger depth. the trainer near_fill is this
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 0) uniform sampler2D depthTex;
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D rec;
+layout(push_constant) uniform Pc { ivec2 wsz, dsz; float cut, farD; int rev, pad; } pc;
+float at(ivec2 q) { return texelFetch(depthTex, clamp(ivec2((vec2(q) + 0.5) * vec2(pc.dsz) / vec2(pc.wsz)), ivec2(0), pc.dsz - 1), 0).r; }
+bool near(float d) { return pc.rev != 0 ? d > pc.cut : d < pc.cut; }
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(q, pc.wsz))) return;
+    float d = at(q);
+    if (near(d)) {
+        float num = 0.0, den = 0.0, R = 3.0;
+        for (int k = 0; k < 8; k++, R *= 1.9) for (int i = 0; i < 12; i++) {
+            float a = 6.28318531 * (float(i) + 0.5) / 12.0;
+            ivec2 p = q + ivec2(round(vec2(cos(a), sin(a)) * R));
+            if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, pc.wsz))) continue;
+            float s = at(p);
+            if (!near(s)) { num += s / (R * R); den += 1.0 / (R * R); }
+        }
+        d = den > 0.0 ? num / den : pc.farD;
+    } else for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+        // The nearest of the texel and its 8 neighbours: the finished picture is larger and smoothed, so the outline of a near thing lies over texels that still hold
+        // the depth behind it. It went with the background and drew a thin second outline beside Link when the camera turned (the user, POCO, 2026-12-18); now a
+        // texel of background goes with him instead. the trainer widen is this
+        ivec2 p = q + ivec2(x, y);
+        if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, pc.wsz))) continue;
+        float s = at(p);
+        if (!near(s)) d = pc.rev != 0 ? max(d, s) : min(d, s);
+    }
+    imageStore(rec, q, vec4(d));
+}

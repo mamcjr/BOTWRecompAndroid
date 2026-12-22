@@ -34,6 +34,8 @@
 #include "panvk_cs_hangs.h"
 #include "shader_meta_cache.h"
 #include "vk.h"
+#include "s2nfg.h"
+#include "s2nsr.h"
 #include "gp_attachments.h"
 #ifdef __ANDROID__
 #include "bc_astc_policy.h"
@@ -337,6 +339,27 @@ uint64_t vk_completed_seq(void) {
         if (v < c) v = c;
     }
     return v;
+}
+
+// A helper thread's wait for submission seq (s2nsr.c), at most 200 ms: false when it isn't done yet. Unlike vk_wait_seq it
+// resolves nothing and counts nothing, those being the render thread's. By the waiter thread where that one is on: the
+// timeline isn't signalled there (LARECOMP_SEQ_NO_TIMELINE), a wait on it would never end
+bool vk_seq_wait_helper(uint64_t seq) {
+    if (seq_thread_on()) {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_nsec += 200000000;
+        if (until.tv_nsec >= 1000000000) until.tv_nsec -= 1000000000, until.tv_sec++;
+        pthread_mutex_lock(&sw_m);
+        int r = 0;
+        while (atomic_load(&done_cached) < seq && !seq_thread_broken && r != ETIMEDOUT) r = pthread_cond_timedwait(&done_cv, &sw_m, &until);
+        bool ok = atomic_load(&done_cached) >= seq;
+        pthread_mutex_unlock(&sw_m);
+        return ok;
+    }
+    VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &g_vk.timeline,
+                              .pValues = &seq};
+    return vkWaitSemaphores(g_vk.dev, &wi, 200000000ull) == VK_SUCCESS;
 }
 
 // (LARECOMP_VK_PROF) waits on the GPU by cause: the caller names it in wait_why just before waiting
@@ -1227,7 +1250,10 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
 #ifdef __ANDROID__
         WdMark wd_mark = vk_wd_enter(WD_R_SUBMIT, submit_seq + 1);  // (freeze watchdog; seq_fence_for may wait inside it)
 #endif
-        VkResult sr = vkQueueSubmit2(g_vk.queue, 1, &si, seq_fence_for(submit_seq + 1));  // (the waiter thread's)
+        VkFence sf = seq_fence_for(submit_seq + 1);  // (the waiter thread's)
+        vk_queue_lock(true);
+        VkResult sr = vkQueueSubmit2(g_vk.queue, 1, &si, sf);
+        vk_queue_lock(false);
 #ifdef __ANDROID__
         vk_wd_leave(wd_mark);
         tl_add((int64_t)plat_now_ns(), wait || signal ? "render: submitted (present)" : "render: submitted", submit_seq + 1, 0);
@@ -1336,9 +1362,10 @@ VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {
                                             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32768},
                                             {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_SAMPLER, 1024},
                                             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768},
-                                            {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1024}};  // (LARECOMP_FEEDBACK_INPUT_ATT)
+                                            {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1024},  // (LARECOMP_FEEDBACK_INPUT_ATT)
+                                            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256}};  // (S2NFG, S2NSR: their passes)
             VkDescriptorPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 8192,
-                                             .poolSizeCount = 7, .pPoolSizes = sizes};
+                                             .poolSizeCount = 8, .pPoolSizes = sizes};
             VK_CHECK(vkCreateDescriptorPool(g_vk.dev, &ci, NULL, &s->pools[s->npools++]));
         }
         VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -3020,12 +3047,15 @@ static TexBackend *pass_dump_b;  // (debug frame) the color target the open pass
 static uint32_t pass_dump_layer = ~0u;  // (a depth-only pass: its depth target's layer, dumped as red)
 void vk_end_pass(void) { vk_end_pass_at(0); }
 #define vk_end_pass() vk_end_pass_at(__LINE__)
+static int nfg_composite;  // S2NFG: 1 the draw being recorded is the scene's composite, 2 it is in the open pass
+static TexBackend *nfg_final;  // (2) the image it draws into
 static void vk_end_pass_at(int line) {
     if (!in_pass) return;
     if (prof && line < 4096) prof_end_line[line]++;
     gp_current = NULL;
     vk_end_rendering(vk_cmd());
     in_pass = false;
+    if (nfg_composite == 2) nfg_composite = 0, vk_nfg_scene(nfg_final);
     {   extern TexBackend *g_dump_sampled;
         if (g_dump_sampled) { TexBackend *db = g_dump_sampled; g_dump_sampled = NULL; dump_layers_raw(db); }
     }
@@ -10145,6 +10175,11 @@ static void draw_(CmdRec *r, bool indexed) {
         extern void widescreen_scene_ubo(const float *u, uint64_t size);  // (the camera's view-projection)
         if (st.ubuf[0][5].addr) widescreen_scene_ubo((const float *)(uintptr_t)st.ubuf[0][5].addr, st.ubuf[0][5].size);
     }
+    // S2NFG, S2NSR: the scene's camera, from the first G-buffer draw of the frame that has it (s2nfg.c)
+    if (st.rt.depth && st.rt.ncolor >= 3 && st.rt.color[0] && s2_scene_wanted() && !s2_scene_done() &&
+        vk_texture_scale_group(st.rt.color[0]) == RS_SCENE)
+        for (int b = 0; b < 6 && !s2_scene_done(); b++)
+            s2_scene_draw((const void *)(uintptr_t)st.ubuf[0][b].addr, st.ubuf[0][b].size, b, st.rt.depth, st.viewport[0][2], st.viewport[0][3]);
     if (g_debug_frame) debug_draw(pr, r, indexed);
     {   // LARECOMP_LOG_RT=<w>x<h>[:<fmt hex>][+<w>x<h>[:<fmt>]...][,<max>[,<from frame>]]: draws into one color target of
         // those guest sizes (and formats), described as in a debug frame, with the frame number (the pause menu's
@@ -10242,6 +10277,7 @@ static void draw_(CmdRec *r, bool indexed) {
     const uint32_t draw_w = draw_writes(pr);
     fb_draw_count = (uint32_t)r->x[2];
     resolve_feedback(&pr, draw_w);  // (pr: possibly the input attachment variant)
+    if (nfg_composite) vk_end_pass(), nfg_composite = 0;  // (S2NFG copies the final image between the composite and what is drawn after it)
     scene_upscale(pr, r);
     snap_reason = "draw-depthwrite";
     if (st.rt.depth && st.ds[0] && st.ds[1]) {
@@ -10267,6 +10303,7 @@ static void draw_(CmdRec *r, bool indexed) {
         gres_premerge((pr->vi->uses_gmem_map ? 1u : 0u) | (pr->fi->uses_gmem_map ? 2u : 0u));  // (before the pass opens)
 #endif
     begin_pass();
+    if (nfg_composite == 1) nfg_composite = in_pass ? 2 : 0, nfg_final = in_pass ? vk_tex(st.rt.color[0], false) : NULL;
     if (fetch_base) {  // (input attachment variant: verify pass holds its target views)
         bool views = in_pass;
         for (int k = 0; k < pr->fetch_n; k++) views = views && pass_cview_vk[pr->fetch_att[k] & 7];
@@ -11691,8 +11728,9 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
     extern int vk_ab(const char *what);
     if (AB("sgsr") == 1) mode = UPSCALE_SGSR1;
     const bool cubic = mode == UPSCALE_BICUBIC || mode == UPSCALE_BICUBIC_SHARP;
-    if (!on || (mode != UPSCALE_FSR1 && mode != UPSCALE_SGSR1 && !cubic)) return;
-    const char *name = mode == UPSCALE_SGSR1 ? "sgsr1" : mode == UPSCALE_BICUBIC ? "bicubic" : cubic ? "bicubic + rcas" : "fsr1";
+    bool capture = vk_nfg_on();  // (S2NFG takes the scene's depth here: the scene is drawn, the HUD not yet)
+    bool up = on && (mode == UPSCALE_FSR1 || mode == UPSCALE_SGSR1 || mode == UPSCALE_S2NSR || cubic);
+    if (!up && !capture) return;
     NvnTexture *rt = st.rt.ncolor ? st.rt.color[0] : NULL;
     if (!rt || r->x[2] > 6 || !pr->fi->ntex || vk_texture_scale_group(rt) != RS_OUT) return;
     const float *vp = st.viewport[0];
@@ -11708,6 +11746,8 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
         if (!t || t->target != 1 || vk_texture_scale_group(t) != RS_SCENE || t->width * 2 < vp[2] || t->height * 2 < vp[3]) continue;
         TexBackend *b = vk_tex(t, false);
         if (!b->image || b->layers != 1 || b->samples != 1 || b->depth != 1 || (b->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT)) continue;
+        if (capture && vk_nfg_capture()) nfg_composite = 1;
+        if (!up) return;
         if (ow <= b->width + 1 && oh <= b->height + 1) return;  // (at its size in the final image already)
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(g_vk.phys, b->format, &fp);
@@ -11717,7 +11757,11 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
         float iw = (float)b->width, ih = (float)b->height;
         static const VkComponentMapping id = {0};
         VkImageView in[3] = {vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT)};
-        TexBackend *o = post_image(6, ow, oh, b->format);
+        TexBackend *o = NULL;
+        if (mode == UPSCALE_S2NSR && !(o = vk_nsr_upscale(b, ow, oh))) mode = UPSCALE_SGSR1;  // (being built, or no NPU: SGSR 1)
+        const char *name = mode == UPSCALE_S2NSR ? "s2nsr" : mode == UPSCALE_SGSR1 ? "sgsr1" : mode == UPSCALE_BICUBIC ? "bicubic" : cubic ? "bicubic + rcas" : "fsr1";
+        if (o) goto done;
+        o = post_image(6, ow, oh, b->format);
         gp_mark(cb, "scene upscale %ux%u -> %ux%u: %s", b->width, b->height, ow, oh, name);
         if (mode == UPSCALE_SGSR1) {
             float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh};
@@ -11736,6 +11780,7 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
             post_pass(cb, "rcas.frag", ri, 1, o, pr_, false);
         }
         vk_full_barrier(cb);
+    done:
         scene_up.t = t;
         scene_up.img = o;
         scene_up.view = post_view(o);

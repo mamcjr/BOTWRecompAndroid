@@ -14,7 +14,7 @@ It is built on the engine of **[LAS Recomp](https://github.com/peiikai/LASRecomp
 > [!WARNING]
 > **Beta.** Tested primarily on one phone (POCO F7 Ultra, Adreno 830, Mesa Turnip driver). Performance and compatibility
 > vary by device; expect bugs, especially on GPUs that have not been tested on physical hardware. See the
-> [0.8.2-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.8.2-beta) and the
+> [0.9.0-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.9.0-beta) and the
 > [development notes](docs/BOTW-PORT.md) (in Portuguese).
 
 ## Supported platform
@@ -41,6 +41,10 @@ Windows, Linux or macOS may still be used as development hosts with the Android 
   Scaling for Windows, not included; put it in `Download/`, `LSFG/` or `Documents/Emulation/bios/`), 2x-4x, in Video. The
   frame generation code is GPL-3.0-or-later, so **an APK built with it is GPL-3.0-or-later as a whole**: see
   [NOTICE.md](NOTICE.md).
+- **S2NFG and S2NSR, optional and experimental (0.9.0):** frame generation from the game's own depth and camera, which
+  needs no `Lossless.dll`, and an upscaler that runs a small network on the phone's NPU (Snapdragon 8 Gen 2, 8 Gen 3,
+  8 Elite and 8 Elite Gen 5 only). Both come from Swap2-Native and are off by default. The release APKs carry Qualcomm's
+  proprietary QNN runtime for the NPU: see [NOTICE.md](NOTICE.md).
 - **0.3.0:** crashes and freezes after 30+ minutes on Mali GPUs, the fast travel's dissolve, stray leaves on the
   ground, the stable's windows and the loading screens in unlocked aspect, a 40 / 45 fps frame rate, even 30 fps on
   60 Hz screens, touch buttons for the arrows and the album, and two Driver compatibility options: the driver's own
@@ -169,9 +173,17 @@ Windows, Linux or macOS may still be used as development hosts with the Android 
   Versioned `cache/panvk_cs_hangs.txt` by PanVK driver string so upgrading to newer PanVK (e.g. FristOneRR v4.0.1 /
   Mesa 27.0) automatically clears stale compute-shader blocks instead of skipping working dispatches. Updating from
   0.8.0-beta / 0.8.1-beta does not rebuild the game code.
+- **0.9.0:** S2NFG (Video > Frame generation > Generator) and S2NSR (Video > Upscaler), both new and experimental.
+  Rain and other particles move at full speed again on Turnip (#272, #740). New touch options, all off by
+  default: tap to keep the shield up or keep sprinting, run with the stick, D-pad always shown, a riding layout,
+  controls hidden in cutscenes (#721). Video: grass off, output at 1440p / 810p / 630p, bicubic upscalers, a lowest
+  dynamic resolution, power draw on the overlay. Turnip's extra image copies of 0.8.1 are off by default, about 1.5 ms
+  of GPU a frame less on an Adreno 830 (#805). Mali: safer memory write-backs (#731), fewer lighting windows left out
+  (#607), and a hung driver compile no longer freezes the game. Co-op with a PC on Savage Wind Co-op 0.6.9.1, with chest
+  rupees and small keys shared. Cheat names in Chinese, Japanese, Korean and Russian (#791). Updating from 0.8.x does
+  not rebuild the game code.
 - **Known issues:** short grass appears only up close; water reflections can move with the camera; the pause menu
-  background can be black on Qualcomm's stock driver; Link may flicker on the first hit in Native Mode; rain falls
-  slower than on the console.
+  background can be black on Qualcomm's stock driver; Link may flicker on the first hit in Native Mode.
 
 > [!IMPORTANT]
 > Like LAS Recomp, this project is made almost entirely with AI (Claude, by Anthropic, through Claude Code), directed,
@@ -229,7 +241,7 @@ icons read from your game files. The game's menus keep the classic buttons.
 
 If you update from a version before 0.6.0-beta, the start screen asks you to build the game code again once.
 Updating to 0.8.0-beta in Recompiled mode asks to build the game code again once (new game-logic fixes); updating from
-0.8.0-beta / 0.8.1-beta to 0.8.2-beta does not rebuild it. Native mode doesn't need it. Coming from 0.6.5-beta, shaders compile again once (the cache is now one per driver), so the first minutes may stutter. To report a problem, open an [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) with
+0.8.x to 0.9.0-beta does not rebuild it. Native mode doesn't need it. Coming from 0.6.5-beta, shaders compile again once (the cache is now one per driver), so the first minutes may stutter. To report a problem, open an [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) with
 your phone, GPU, driver, game version and a log from **Settings > Files > Save a log file**.
 
 ## Co-op (experimental)
@@ -319,6 +331,9 @@ The app has two flavors: `standard` (`com.botwrecomp.android`) and `antutu` (`co
 `~/.botwrecompandroid/keystore.properties`: `app/build/outputs/apk/standard/release/app-standard-release.apk` as
 `BOTWRecompAndroid-<version>.apk` and `app/build/outputs/apk/antutu/release/app-antutu-release.apk` as
 `BOTWRecompAndroid-<version>-antutu.apk`. The notes say the `-antutu` one can't be installed next to the real AnTuTu.
+S2NSR needs two things that are never in this repository: `-PbotwQnn=<Qualcomm AI Engine Direct SDK folder>` puts Qualcomm's
+runtime and the NPU helper in the APK, and `-PbotwS2nsr=<s2nsr.ndsw>` the network trained on the game. Without them the app
+builds and runs the same, without S2NSR.
 
 ## Support the project
 
