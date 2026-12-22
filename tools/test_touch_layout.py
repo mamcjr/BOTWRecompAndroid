@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Host checks of the on-screen controls' layout (runtime/ui/touch_controls.mm, touch_layout.h) at generic window
 sizes, landscape and, with Video > Portrait, upright: every control of both layouts on screen and hit where it is
-drawn, the sticks apart, the editor's bar inside. No game files, phone, SDL or Vulkan required.
+drawn, the sticks apart, the editor's bar inside. Also the in-game menu's scale (runtime/ui/menu.mm menu_render, as
+written there): upright with Portrait, a 16:9 band as wide as the window; in landscape, the window's height.
+No game files, phone, SDL or Vulkan required.
 Usage: python3 tools/test_touch_layout.py [--cxx clang++]
 """
 import argparse
@@ -33,12 +35,18 @@ controls = re.search(r'typedef struct \{ float x, y, r;.*?\} Ctl;', source).grou
 icons = re.search(r'enum \{ I_MOVE,.*?I_N \};', source, re.S).group()
 ic_start = source.index('static const struct { int bit; float x, y, r; } IC')
 ic_table = source[ic_start:source.index('\n};', ic_start) + 3]
+# the in-game menu's scale, the expression menu_render uses (tw, th: the output's size)
+menu_source = (root / 'runtime/ui/menu.mm').read_text()
+menu_render = menu_source[menu_source.index('void menu_render('):]
+menu_scale = re.search(r'\n\s*float scale = ([^;]*);\n\s*if \(scale < 0\.45f\) scale = 0\.45f;', menu_render).group(1)
 helpers = '\n'.join(function(marker) for marker in [
     'static void default_pos(', 'static void pos_of(', 'static float size_scale(', 'static float size_of(',
     'static float stick_radius(', 'static int edit_bar(', 'static int layout(', 'static bool in_ctl(',
 ])
 (out / 'touch.cpp').write_text('''#include <cassert>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #define __ANDROID__ 1
 #include "runtime/settings.h"
@@ -51,6 +59,18 @@ static float disp_w, disp_h, edit_pos[K_N][2], edit_size[K_N];
 static bool editing;
 static int edit_sel = -1;
 ''' + helpers + '''
+static float menu_scale(uint32_t tw, uint32_t th) {
+    float scale = ''' + menu_scale + ''';
+    if (scale < 0.45f) scale = 0.45f;
+    return scale;
+}
+static int failures;
+static void expect_near(const char *what, float w, float h, bool portrait, float got, float want) {
+    if (fabsf(got - want) > 1e-4f * want) {
+        printf("FAIL: %s at %gx%g, Portrait %s: %g, expected %g\\n", what, w, h, portrait ? "on" : "off", got, want);
+        failures++;
+    }
+}
 int main(void) {
     // landscape (either setting: the window's height is the unit), then upright with Video > Portrait
     const float sizes[][3] = {{1920,1080,0}, {2560,1080,0}, {2400,1080,1}, {1920,1200,0},
@@ -79,9 +99,18 @@ int main(void) {
         for (int i=0;i<n;i++) assert(c[i].x-c[i].w/2>=0 && c[i].x+c[i].w/2<=disp_w);
         editing=false;
     }
-    return 0;
+    // the in-game menu: upright with Portrait, a 16:9 band as wide as the window (1080x2400: 1080x607.5, scale 0.5625);
+    // in landscape the window's height, Portrait on or off (a 4:3 tablet does not shrink); never below 0.45
+    const float menu_sizes[][4] = {{1080,2400,1,0.5625f}, {1440,3120,1,0.75f}, {1600,2560,1,0.8333333f},
+                                   {360,780,1,0.45f}, {2400,1080,1,1.0f}, {2048,1536,1,1.4222222f},
+                                   {2048,1536,0,1.4222222f}, {1920,1080,0,1.0f}, {1080,2400,0,2.2222222f}};
+    for (auto &s : menu_sizes) {
+        g_settings.portrait=s[2]!=0;
+        expect_near("menu scale", s[0], s[1], g_settings.portrait, menu_scale((uint32_t)s[0], (uint32_t)s[1]), s[3]);
+    }
+    return failures ? 1 : 0;
 }
 ''')
 subprocess.run([args.cxx, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I', str(root), str(out / 'touch.cpp'), '-o', str(out / 'touch')], check=True)
 subprocess.run([str(out / 'touch')], check=True)
-print('PASS: touch layout: classic and icon controls, hit areas, sticks and editor bar at 8 window sizes')
+print('PASS: touch layout: classic and icon controls, hit areas, sticks and editor bar at 8 window sizes; menu scale at 9')

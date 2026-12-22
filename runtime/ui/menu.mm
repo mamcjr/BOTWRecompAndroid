@@ -15,6 +15,7 @@
 #include "i18n.h"
 #include "imgui.h"
 #include "option_rows.h"
+#include "ui_span.h"
 #include "ui_theme.h"
 #include "imgui_internal.h"  // (NavCursorVisible)
 #include "osk.h"
@@ -1833,9 +1834,9 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     io.DeltaTime = last > 0 && now > last ? (float)(now - last) : 1.0f / 60;
     last = now;
     drain_events(io);
-    // fonts are built at 34/56 px for a ~1080 px tall output; scale to the window (upright with Video > Portrait: its
-    // width limits the menu, not its height)
-    float scale = (float)((g_settings.portrait ? fmin(tw, th) : th) / 1080.0);
+    // fonts are built at 34/56 px for a ~1080 px tall output; scale to the window (upright with Video > Portrait: to a
+    // 16:9 band as wide as the window, ui_span.h)
+    float scale = ui_span((float)tw, (float)th, g_settings.portrait) / 1080.0f;
     if (scale < 0.45f) scale = 0.45f;
     io.FontGlobalScale = scale;
 
