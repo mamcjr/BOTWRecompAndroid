@@ -236,6 +236,9 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         return new String[] {"SDL3", "shaderc_shared", "main"};
     }
 
+    /** From native code (npu_client.c), on the first use of the NPU */
+    public void startNpuHelper() { S2nsr.start(this); }
+
     @Override
     protected void onCreate(Bundle state) {
         try {
@@ -254,6 +257,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             if (getIntent() != null && SYSTEM_DRIVER.equals(getIntent().getAction())) dropCustomDriver();
             File driver = customDriver();
             setenv("LARECOMP_VK_DRIVER", driver != null ? driver.getAbsolutePath() : "");
+            S2nsr.setup(this);  // the NPU helper's environment, when this APK and phone have one (before the "env" extra: a test can override)
             // testing: the runtime's LARECOMP_* switches from the launch intent, separated by commas (adb shell drops
             // the quotes around spaces), e.g. LARECOMP_VK_DRIVER= is the system driver:
             // adb shell am start -n com.botwrecomp.android/com.botwrecompandroid.BOTWRecompAndroidActivity --es env LARECOMP_NO_LAUNCHER=1,LARECOMP_VK_DRIVER=

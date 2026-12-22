@@ -277,6 +277,7 @@ void settings_reset_defaults(void) {
     g_settings.lsfg = d->lsfg;
     g_settings.lsfg_mult = d->lsfg_mult;
     g_settings.lsfg_flow = d->lsfg_flow;
+    g_settings.fg_engine = d->fg_engine;
 #ifdef __ANDROID__
     g_settings.touch_controls = d->touch_controls;
     g_settings.overlay_style = d->overlay_style;
@@ -340,6 +341,7 @@ void settings_load(void) {
         else if (!strcmp(key, "pad_gyro_axes")) g_settings.pad_gyro_axes = atoi(val) >= 0 && atoi(val) <= 3 ? atoi(val) : 0;
         else if (!strcmp(key, "pad_gyro_axes_rev")) g_settings.pad_gyro_axes_rev = atoi(val), pad_gyro_axes_rev_key = true;
         else if (!strcmp(key, "frame_generation")) g_settings.lsfg = atoi(val) != 0;
+        else if (!strcmp(key, "frame_generation_engine")) g_settings.fg_engine = !strcmp(val, "s2nfg") ? FG_S2NFG : FG_LSFG;
         else if (!strcmp(key, "frame_generation_mult")) g_settings.lsfg_mult = atoi(val);
         else if (!strcmp(key, "frame_generation_flow")) g_settings.lsfg_flow = atoi(val);
 #ifdef __ANDROID__
@@ -436,6 +438,9 @@ void settings_load(void) {
                                 : !strcmp(val, "sgsr1") ? UPSCALE_SGSR1
                                 : !strcmp(val, "bicubic") ? UPSCALE_BICUBIC
                                 : !strcmp(val, "bicubic_sharp") ? UPSCALE_BICUBIC_SHARP
+#ifdef __ANDROID__
+                                : !strcmp(val, "s2nsr") ? UPSCALE_S2NSR
+#endif
 #endif
                                 : UPSCALE_SHARP;
         else if (!strcmp(key, "output")) {  // ("auto", "screen", or the final image's lines: 1080 / 900 / 720 / 540)
@@ -519,6 +524,7 @@ static void settings_save_locked(void) {
                 g_settings.pad_gyro_axes_rev >= PAD_GYRO_AXES_REV ? g_settings.pad_gyro_axes_rev : PAD_GYRO_AXES_REV);
     fprintf(f, "frame_generation = %d\nframe_generation_mult = %d\nframe_generation_flow = %d\n", g_settings.lsfg,
             g_settings.lsfg_mult, g_settings.lsfg_flow);
+    fprintf(f, "frame_generation_engine = %s\n", g_settings.fg_engine == FG_S2NFG ? "s2nfg" : "lsfg");
 #ifdef __ANDROID__
     fprintf(f, "overlay = %s\n", g_settings.overlay_style == 1 ? "compact" : g_settings.overlay_style == 2 ? "fps" : "full");
     fprintf(f, "overlay_bg = %d\noverlay_fps_color = %d\n", g_settings.overlay_bg, g_settings.overlay_fps_color ? 1 : 0);
@@ -576,7 +582,8 @@ static void settings_save_locked(void) {
 #endif
     fprintf(f, "upscaler = %s\n", g_settings.upscaler == UPSCALE_METALFX ? "metalfx" : g_settings.upscaler == UPSCALE_FSR1 ? "fsr1" :
                                    g_settings.upscaler == UPSCALE_SGSR1 ? "sgsr1" : g_settings.upscaler == UPSCALE_BICUBIC ? "bicubic" :
-                                   g_settings.upscaler == UPSCALE_BICUBIC_SHARP ? "bicubic_sharp" : "bilinear");
+                                   g_settings.upscaler == UPSCALE_BICUBIC_SHARP ? "bicubic_sharp" :
+                                   g_settings.upscaler == UPSCALE_S2NSR ? "s2nsr" : "bilinear");
     if (g_settings.out_lines > 0) fprintf(f, "output = %d\n", g_settings.out_lines);
     else fprintf(f, "output = %s\n", g_settings.out_lines == OUT_AUTO ? "auto" : "screen");
 #ifdef __ANDROID__

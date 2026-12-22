@@ -37,7 +37,7 @@ const char *vk_gpu_desc(void);  // vulkan/device.c: "<device> - <driver>"
 const char *vk_driver_badge(const char **full);  // vulkan/device.c: "TURNIP"... ("" the system's driver)
 double vk_frame_gpu_ms(void);   // vulkan/exec.c
 uint64_t renderer_present_count(void);  // vulkan/device.c: the game's frames
-int vk_fg_status(const char **why);     // vulkan/lsfg/lsfg_present.c: 1 generating, 2 on and waiting, 0 off, -1 unavailable
+int vk_framegen_status(const char **why);  // vulkan/s2nfg.c, LSFG or S2NFG: 1 generating, 2 on and waiting, 0 off, -1 unavailable
 bool framepace_on(void);                // hle/framepace.c: the frame pacer runs the game (else its own 30)
 int framepace_target(void);             // hle/framepace.c: the frame rate aimed at now (0: no limit)
 uint64_t vk_frame_counter(void);        // vulkan/device.c: the window's presents of game frames
@@ -192,7 +192,7 @@ static float low1_update(uint64_t now, bool menu_open) {
     if (vk_present_generated()) return value;  // (a generated frame: the game's frame comes after it, and counts)
     uint64_t frame = vk_frame_counter();
     unsigned bg = vk_background_count(), reboots = rt_reboot_count();
-    int gen = vk_fg_status(NULL) >= 1;
+    int gen = vk_framegen_status(NULL) >= 1;
     bool follows = !menu_open && frame == last_frame + 1 && bg == last_bg && reboots == last_reboots && gen == last_gen;
     if (!follows) {
         if (log_on && low1.count)
@@ -240,7 +240,7 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
         gpu_ms = gm > 0 ? (float)gm : NAN;
         plat_device_stats(&ds);
         read_caps();
-        fg = vk_fg_status(NULL);
+        fg = vk_framegen_status(NULL);
         bool gen = fg == 1 || fg == 2;
         float fps = gen ? game_fps : shown;
         if (last_sample && now - last_sample > 2000000000ull) hcount = hnext = 0;  // (hidden a while: a new history)

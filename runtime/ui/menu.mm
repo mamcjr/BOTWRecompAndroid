@@ -42,7 +42,9 @@ void controls_bindings_draw(float scale);  // controls_ui.mm
 #include "../paths.h"
 #include "../cheats.h"
 #include "../cheatvm.h"
-int vk_fg_status(const char **why);  // (vulkan/lsfg/lsfg_present.c: frame generation)
+int vk_framegen_status(const char **why);  // (vulkan/s2nfg.c: frame generation, LSFG or S2NFG)
+bool vk_nsr_offered(const char **why);     // (vulkan/s2nsr.c: the NPU upscaler)
+int vk_nsr_status(const char **why);
 bool framepace_thermal_capped(void);  // hle/framepace.c: the thermal cap holds 60 / 45 fps at 30 now
 const char *vk_fg_dll_path(void);
 }
@@ -795,23 +797,40 @@ static void tab_display(void) {
         }
         opt_indent(-1);
     }
-    {   // Frame generation (vulkan/lsfg/lsfg_present.c): Lossless Scaling's LSFG with the player's own Lossless.dll
+    {   // Frame generation: LSFG with the player's own Lossless.dll (vulkan/lsfg/lsfg_present.c), or S2NFG (vulkan/s2nfg.c)
         const char *why = "";
-        int st = vk_fg_status(&why);
+        int st = vk_framegen_status(&why);
+        bool s2nfg = g_settings.fg_engine == FG_S2NFG;
         const char *dll = vk_fg_dll_path();
-        char d[900];
-        snprintf(d, sizeof d, "%s\n\n%s: %s\n%s: %s", tr("Frames made between the game's own with Lossless Scaling's frame "
-                 "generation (LSFG), for a smoother picture: 2x shows one made frame for each of the game's, 3x two, 4x "
-                 "three - as many as the screen's refresh leaves room for. The picture is one game frame behind, and the "
-                 "GPU works more. Needs your own Lossless.dll from Lossless Scaling for Windows (not included): put it "
-                 "in Download/, LSFG/, Documents/Emulation/bios/ or the app's files."),
-                 tr("Lossless.dll"), dll ? dll : tr("not found"), tr("State"),
-                 st == 1 ? tr("generating") : st == 0 ? tr("off") : st == 2 ? tr("on, waiting for a steady frame rate")
-                 : st == 3 ? tr("on, but none fit: the screen refreshes too few times between the game's frames - a higher "
-                                "refresh rate in the phone's display (or game) settings, or a lower Frame rate here, makes room")
-                 : why);
-        opt_toggle("Frame generation (LSFG)", &g_settings.lsfg, false, d);
+        const char *state = st == 1 ? tr("generating") : st == 0 ? tr("off")
+            : st == 2 ? tr(s2nfg ? "on, waiting for the game's 3D world" : "on, waiting for a steady frame rate")
+            : st == 3 ? tr("on, but none fit: the screen refreshes too few times between the game's frames - a higher "
+                           "refresh rate in the phone's display (or game) settings, or a lower Frame rate here, makes room")
+            : why;
+        char d[2048];
+        if (s2nfg)
+            snprintf(d, sizeof d, "%s\n\n%s: %s", tr("Frames made between the game's own by Swap2 Neural Frame Generation "
+                     "(S2NFG), one for each of the game's, for a smoother picture as the camera moves. The GPU works a "
+                     "little more. New and experimental."), tr("State"), state);
+        else
+            snprintf(d, sizeof d, "%s\n\n%s: %s\n%s: %s", tr("Frames made between the game's own with Lossless Scaling's frame "
+                     "generation (LSFG), for a smoother picture: 2x shows one made frame for each of the game's, 3x two, 4x "
+                     "three - as many as the screen's refresh leaves room for. The picture is one game frame behind, and the "
+                     "GPU works more. Needs your own Lossless.dll from Lossless Scaling for Windows (not included): put it "
+                     "in Download/, LSFG/, Documents/Emulation/bios/ or the app's files."),
+                     tr("Lossless.dll"), dll ? dll : tr("not found"), tr("State"), state);
+        opt_toggle("Frame generation", &g_settings.lsfg, false, d);
         if (g_settings.lsfg) {
+            opt_indent(1);
+            static const char *engines[] = {"LSFG", "S2NFG"};
+            opt_choice("Generator", &g_settings.fg_engine, engines, 2, FG_LSFG,
+                       "What makes the frames between the game's own. S2NFG: made from the game's own depth and "
+                       "camera, needs no file and doesn't hold the game's frame back; what moves by itself "
+                       "(characters, animals) stays at the game's frame rate. LSFG: Lossless Scaling's, from the "
+                       "picture alone; needs your own Lossless.dll.", false);
+            opt_indent(-1);
+        }
+        if (g_settings.lsfg && !s2nfg) {
             opt_indent(1);
             static const char *mults[] = {"2x", "3x", "4x"};
             int mi = g_settings.lsfg_mult - 2;
@@ -887,21 +906,51 @@ static void tab_display(void) {
         const char *ud = "How the image is scaled up to the window when it renders at a lower resolution. MetalFX: Apple's "
                          "upscaler, sharper. Bilinear: plain and soft.";
 #else
+#ifdef __ANDROID__
+        static const char *ups[] = {"Bilinear", "AMD FSR 1", "Snapdragon GSR 1", "Bicubic", "Bicubic, sharpened", "S2NSR"};
+        static const int up_mode[] = {UPSCALE_BILINEAR, UPSCALE_FSR1, UPSCALE_SGSR1, UPSCALE_BICUBIC, UPSCALE_BICUBIC_SHARP, UPSCALE_S2NSR};
+#else
         static const char *ups[] = {"Bilinear", "AMD FSR 1", "Snapdragon GSR 1", "Bicubic", "Bicubic, sharpened"};
         static const int up_mode[] = {UPSCALE_BILINEAR, UPSCALE_FSR1, UPSCALE_SGSR1, UPSCALE_BICUBIC, UPSCALE_BICUBIC_SHARP};
+#endif
         const char *ud = "How the 3D image is scaled up to the screen when it renders at a lower resolution. AMD FSR 1: "
                          "edge-aware upscaling and sharpening, the sharpest, two passes. Snapdragon GSR 1: one light pass, "
                          "softer and more natural, the faster (made for phones, works on any GPU). Bicubic: one pass, smooth, a "
                          "little sharper than bilinear. Bicubic, sharpened: the same with FSR 1's sharpening after it. "
                          "Bilinear: plain and soft.";
 #endif
-        enum { NUP = sizeof up_mode / sizeof up_mode[0] };
+        int NUP = sizeof up_mode / sizeof up_mode[0];
         int ui = 1;
+        char udm[2048];
+#ifdef __ANDROID__
+        {   // (S2NSR last: only with the NPU's helper in this APK and an NPU it knows; chosen without them, SGSR 1 is used)
+            const char *no = "";
+            if (!vk_nsr_offered(NULL)) {
+                NUP--;
+                if (g_settings.upscaler == UPSCALE_S2NSR) ui = 2;
+            } else {
+                int n = snprintf(udm, sizeof udm, "%s\n\n%s", tr(ud),
+                                 // (S2nsr.java names the network's file: the APK's own, or the player's)
+                                 getenv("LARECOMP_S2NSR_WEIGHTS") ?
+                                 tr("S2NSR: Swap2 Neural Super Resolution, a small network trained on this game, on the "
+                                    "Snapdragon's NPU. Smoother outlines than FSR 1, but a softer picture. New and "
+                                    "experimental.") :
+                                 tr("S2NSR: Swap2 Neural Super Resolution, FSR 1's upscale corrected by a small "
+                                    "network on the Snapdragon's NPU. There is no network trained on this game "
+                                    "yet, so for now it only sharpens. New and experimental."));
+                if (g_settings.upscaler == UPSCALE_S2NSR && vk_nsr_status(&no) < 0 && n > 0 && n < (int)sizeof udm - 2) {
+                    n += snprintf(udm + n, sizeof udm - n, "\n\n");
+                    snprintf(udm + n, sizeof udm - n, tr("S2NSR isn't working (Snapdragon GSR 1 is used instead): %s"), no);
+                }
+                ud = udm;
+            }
+        }
+#endif
         for (int i = 0; i < NUP; i++) if (up_mode[i] == g_settings.upscaler) ui = i;
-        char udm[768];
+        char udm2[2560];
         if (g_settings.res_mode == RES_MATCH) {  // (renders at the window's size: nothing to scale up)
-            snprintf(udm, sizeof udm, tr("%s\n\nNot used at Match display: the game already renders at your display's resolution."), tr(ud));
-            ud = udm;
+            snprintf(udm2, sizeof udm2, tr("%s\n\nNot used at Match display: the game already renders at your display's resolution."), tr(ud));
+            ud = udm2;
             opt_disable_next();
         }
 #ifdef __ANDROID__

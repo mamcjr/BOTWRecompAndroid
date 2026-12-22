@@ -107,6 +107,8 @@ void vk_rp_collect(uint64_t done_seq);
 VkCommandBuffer vk_cmd(void);         // current command buffer (outside any rendering unless exec.c began one)
 VkCommandBuffer vk_upload_cmd(void);  // upload command buffer of the pending submission
 uint64_t vk_pending_seq(void);        // number the pending submission will get
+bool vk_seq_wait_helper(uint64_t seq); // from any thread, 0.2 s at most: whether the GPU has finished that submission
+void vk_queue_lock(bool lock);        // around each use of g_vk.queue: S2NFG's present thread uses it too (device.c)
 uint64_t vk_completed_seq(void);
 void vk_wait_seq(uint64_t seq);
 void vk_full_barrier(VkCommandBuffer cb);
