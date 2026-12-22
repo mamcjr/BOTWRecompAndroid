@@ -1,7 +1,7 @@
 // The host side of the NPU helper (s2nsr_proto.h; android/s2nsr/s2nsr_helper.c, in the app's :npu process), shared by S2NSR (the upscaler) and S2NFG (frame
 // generation): the connections and their requests, and the buffers the GPU and the NPU share. Android only (npu_client.c).
 // The environment, set by the app (S2nsr.java) when the phone's NPU and QNN are there: LARECOMP_NPU_SOCK (the helper's abstract socket), LARECOMP_NPU_DIR (the
-// folder of QNN's libraries), LARECOMP_NPU_POWER (burst, turbo, nom, svs, default; default burst), LARECOMP_S2NSR_SHARP (0.5), LARECOMP_S2NSR_WEIGHTS and
+// folder of QNN's libraries), LARECOMP_NPU_POWER (burst, turbo, nom, svs, default; nom without it), LARECOMP_S2NSR_SHARP (0.5), LARECOMP_S2NSR_WEIGHTS and
 // LARECOMP_S2NSR_NET (s, m, l: the stand-in bodies). LARECOMP_S2NFG_WEIGHTS goes with S2NFG's FG_GRAPH, so its own code reads it.
 #pragma once
 #include <stddef.h>

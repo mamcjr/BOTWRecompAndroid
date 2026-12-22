@@ -117,7 +117,9 @@ bool npu_hello(int fd, s2_reply *r, char *why, size_t n) {
     const char *weights = env("LARECOMP_S2NSR_WEIGHTS"), *net = env("LARECOMP_S2NSR_NET");
     if (!dir) { memset(r, 0, sizeof *r); snprintf(why, n, "LARECOMP_NPU_DIR (QNN's libraries) is not set"); return false; }
     snprintf(m.libdir, sizeof m.libdir, "%s", dir);
-    snprintf(m.power, sizeof m.power, "%s", power ? power : "burst");
+    // nom: on an Adreno 830 with S2NSR and S2NFG, 56.7 fps against burst's 54.5 and less GPU time in all four places measured; the NPU
+    // takes 2.3 ms a run instead of 1.6, which the frame has room for (the phone shares one power budget)
+    snprintf(m.power, sizeof m.power, "%s", power ? power : "nom");
     if (weights) snprintf(m.weights, sizeof m.weights, "%s", weights);  // (none: the sharpening alone)
     m.net = net && (net[0] == 's' || net[0] == 'm' || net[0] == 'l') && strcmp(net, "sharpen") ? net[0] : 0;
     m.sharp = sharp ? (float)atof(sharp) : 0.5f;
