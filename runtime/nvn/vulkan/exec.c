@@ -3917,7 +3917,7 @@ static bool meta_cache_on(void) {
 static pthread_once_t trans_env_once = PTHREAD_ONCE_INIT;
 static uint32_t trans_env_tf;
 #ifdef __ANDROID__
-static bool trans_qcom_local;
+static bool trans_qcom_local, trans_cb_reach;
 static unsigned trans_gmiss_stages = ~0u;
 #endif
 static void init_trans_env(void) {
@@ -3935,6 +3935,8 @@ static void init_trans_env(void) {
     if (!getenv("LARECOMP_DYN_STACKS")) tf |= MW_TF_STATIC_STACKS;
     if (!getenv("LARECOMP_NO_STRUCT_SKIPS")) tf |= MW_TF_STRUCT_SKIPS;
     trans_qcom_local = getenv("LARECOMP_QCOM_LOCAL") != NULL;
+    const char *reach = getenv("LARECOMP_CB_REACH");
+    trans_cb_reach = reach && !strcmp(reach, "1");
     if (!getenv("LARECOMP_BITWISE_HALF")) tf |= MW_TF_NATIVE_HALF;
     if (!getenv("LARECOMP_SAFE_MATH")) tf |= MW_TF_FAST_MINMAX;
     if (getenv("LARECOMP_VK_OPT") != NULL) tf |= MW_TF_VK_OPT;
@@ -3985,6 +3987,7 @@ static uint32_t current_trans_flags(int stage) {
     if (!g_vk.shader_int64 || __atomic_load_n(&g_settings.shader_int32, __ATOMIC_RELAXED)) tf |= MW_TF_NO_INT64;
     if (gcopy_mode || gwin_mode) tf |= MW_TF_GMEM_MAP_ALL;
     if (gmem_miss_log_on()) tf |= MW_TF_GMEM_MISS_LOG;
+    if (stage == STAGE_VERTEX && trans_cb_reach) tf |= MW_TF_CB_REACH;
     if (structure_on()) tf |= MW_TF_STRUCTURED;
     if (qcom_no_switch()) {
         tf |= MW_TF_NO_SWITCH;
@@ -4158,6 +4161,7 @@ static void translate_program(void *arg) {
     maxwell_native_half = !getenv("LARECOMP_BITWISE_HALF");
     maxwell_fast_minmax = !getenv("LARECOMP_SAFE_MATH");
     maxwell_cb_window = cbwin_wanted();
+    maxwell_cb_reach = (vs_tf & MW_TF_CB_REACH) != 0;
 #endif
     maxwell_cb1_opaque = cb1_opaque_on();
     maxwell_finite_position = finite_position_on();

@@ -51,6 +51,7 @@ enum {
     MW_TF_NO_UNORM_ROUND   = 1u << 22,
     MW_TF_CB1_OPAQUE       = 1u << 23,  // (maxwell_cb1_opaque: Mali r42-r47 Arm erratum 3787671)
     MW_TF_FINITE_POS       = 1u << 24,  // (maxwell_finite_position: LARECOMP_FINITE_POSITION)
+    MW_TF_CB_REACH         = 1u << 25,  // (maxwell_cb_reach, vertex only: LARECOMP_CB_REACH)
 };
 
 enum {
