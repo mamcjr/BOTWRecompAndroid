@@ -873,6 +873,11 @@ static void create_device(void) {
         h13.maintenance4, have.features.shaderInt64, h12.shaderInt8, h12.storageBuffer8BitAccess,
         h12.uniformAndStorageBuffer8BitAccess, have.features.textureCompressionBC, have.features.textureCompressionASTC_LDR,
         g_vk.props.limits.timestampComputeAndGraphics);
+    {   // (test) LARECOMP_VK_STORAGE_RANGE_MB=128: act as a driver whose storage buffers reach no further (Turnip on Adreno 7xx)
+        const char *e = getenv("LARECOMP_VK_STORAGE_RANGE_MB");
+        uint64_t mb = e ? strtoull(e, NULL, 10) : 0;
+        if (mb >= 128 && mb << 20 < g_vk.props.limits.maxStorageBufferRange) g_vk.props.limits.maxStorageBufferRange = (uint32_t)(mb << 20);
+    }
     {   // (for driver compatibility reports: how far a storage buffer reaches and the memory types, vulkan/exec.c)
         VkPhysicalDeviceMemoryProperties mp;
         vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &mp);

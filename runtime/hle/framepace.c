@@ -287,7 +287,7 @@ int rt_actor_link_valid(uint64_t actor) {
 // the frame's length in console frames, so holds last as long as on the console.
 #define CONTROLLER_STEP GV(0x7001c4ba40ull, 0x7001dad0e0ull)
 static float g_step = 1;   // the last frame's length between presents, in console frames
-static float g_present_step = 1;  // ... in real time, averaged over about 4 (g_step follows the grid)
+static float g_present_step = 1;  // ... in real time, averaged over about 4 (g_step follows the grid): the GUI's speed
 static int g_grid_streak;  // presents in a row that kept the pace
 
 void framepace_presented(uint64_t t, bool on_grid) {
@@ -310,8 +310,14 @@ void framepace_presented(uint64_t t, bool on_grid) {
     prev_real = now;
     if (r > 0.25) r = 0.25;
     real_smooth = real_smooth > 0 ? real_smooth + (r - real_smooth) * 0.25 : r;
+    // Held between the chosen rate's own step (exact while the pace is kept, within a tenth) and 1, the game's own at
+    // 30 fps. A GUI animation that loops takes its length off once per frame, so in one a frame long (the map's) a
+    // speed that goes above 1 and back takes the frame back over a whole number, and the game starts that animation's
+    // effect again: the flash of the map's opening came back at random (#788). Up to 1 it stays inside the loop.
+    int fps = framepace_target();
+    float own = 30.0f / (float)(fps > 0 ? fps : FPS_CEILING), most = own > 1 ? own : 1;
     float real_step = (float)(real_smooth * 30);
-    g_present_step = real_step < 0.1f ? 0.1f : real_step > 1.5f ? 1.5f : real_step;
+    g_present_step = real_step < own * 1.1f ? own : real_step > most ? most : real_step;
     static int fixed = -1;
     if (fixed < 0) fixed = env_int("LARECOMP_NO_CONTROLLER_STEP", 0);
     if (!fixed && KNOWN_GLOBALS) *(float *)(uintptr_t)CONTROLLER_STEP = g_step;
@@ -474,7 +480,8 @@ float rt_snd_frame_floor(void) { return fixes_on() && framepace_on() ? 0.5f * g_
 // The GUI's speed: every frame the game stores its integer interval x 0.5 (1 at 30 fps, 0.5 at 60 and never lower) as
 // the GUI speed, so the HUD's and menus' animations ran twice as fast at 120 fps (and slow at 40 / 45). It becomes the
 // frame's length in console frames, as Cemu's FPS++ does: the real time between presents (not the pacer's grid, which
-// stays at a quarter at 120 fps while late frames catch up). LARECOMP_NO_GUI_SPEED=1: the game's own.
+// stays at a quarter at 120 fps while late frames catch up), never more than 1 (framepace_presented above).
+// LARECOMP_NO_GUI_SPEED=1: the game's own.
 float rt_gui_speed(float game) {
     static int off = -1;
     if (off < 0) off = env_int("LARECOMP_NO_GUI_SPEED", 0);

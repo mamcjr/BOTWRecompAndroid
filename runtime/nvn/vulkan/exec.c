@@ -7064,8 +7064,8 @@ static void copy_buffer_(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, uint32_
     vkCmdCopyBuffer(cb, src, dst, n, regions);
 }
 
-static VkBufferCopy gfast_cp[GMAP_MAX];       // its copies heap -> gfast_buf (reversed after a storing dispatch)
-static int gfast_n;
+static GfastCopy gfast_back[GMAP_MAX];  // its storage buffers' copies: gfast_buf -> heap after a storing dispatch
+static int gfast_n, gfast_nback;        // (gfast_n: ranges copied in, uniform buffers too)
 
 #ifdef __ANDROID__
 static VkDescriptorBufferInfo gfast_win;  // (gfast_prepare, heap placed: a window of the heap instead of a copy)
@@ -7099,15 +7099,6 @@ static void gwin_collect_bank(const Range *src, int count, uint64_t margin, Gfas
         dst[k] = (GfastWinRange){lo, hi};
     }
 }
-
-static int gwin_merge_ranges(GfastWinRange *r, int n) {
-    int m = 0;
-    for (int i = 0; i < n; i++) {
-        if (m && r[i].lo <= r[m - 1].hi + 4096) { if (r[i].hi > r[m - 1].hi) r[m - 1].hi = r[i].hi; }
-        else r[m++] = r[i];
-    }
-    return m;
-}
 #endif
 
 static void gfast_prepare(VkCommandBuffer cb) {
@@ -7122,6 +7113,8 @@ static void gfast_prepare(VkCommandBuffer cb) {
     gmem_info();  // (the heap import, made on first use)
     gfast_info();
     if (!on || !gmem_buf) return;
+    GfastWinRange all[16 + 18];  // what is copied: uniform buffers (below) and the storage buffers
+    int na = 0;
 #ifdef __ANDROID__
     // The heap placed in GPU memory (vk_heap_place) is already where the GPU works best (one memory, no bus): a
     // copy of the ranges and back, with full barriers around each dispatch, only cost time (~3 ms a frame of the
@@ -7138,7 +7131,7 @@ static void gfast_prepare(VkCommandBuffer cb) {
         int wn = 0;
         gwin_collect_bank(st.sbuf[5], 16, 0, wr, &wn);
         if (add_ubuf) gwin_collect_bank(st.ubuf[5], 18, 0, wr, &wn);
-        int wm = gwin_merge_ranges(wr, wn);
+        int wm = gfast_merge(wr, wn);
         if (!wm) {
             gmap_tab[GMAP_MAX * 4] = 0;
             return;
@@ -7150,11 +7143,24 @@ static void gfast_prepare(VkCommandBuffer cb) {
             gfast_win = (VkDescriptorBufferInfo){gmem_buf, base, reach};
             return;
         }
-        // If no placed-heap window covers even one range (tiny maxStorageBufferRange), fall through
-        // to the st.sbuf[5] copy-back path below without copying read-only st.ubuf[5] ranges.
+        // No window reaches them all (a 128 MB maxStorageBufferRange, Turnip on Adreno 7xx, #824): copied below. The
+        // uniform buffers past gmem_'s reach go along, read only: without them their loads read zero there, and the
+        // rain and the bombs' flash ran in slow motion.
+        uint64_t reach0 = g_vk.props.limits.maxStorageBufferRange & ~3ull;
+        for (int i = 0; add_ubuf && i < 18; i++) {
+            Range u = st.ubuf[5][i];
+            if (u.size > 1u << 20) u.size = 1u << 20;  // (a constant buffer is 64 KB at most: more is a pool's rest)
+            if (u.addr && u.addr >= HEAP_BASE && u.addr - HEAP_BASE + u.size > reach0) gwin_collect_bank(&u, 1, 0, all, &na);
+        }
+        static bool told;
+        if (na && !told) {
+            told = true;
+            LOG("[vk] compute: buffers further apart than a storage buffer reaches (%llu MB): copied, uniform buffers too\n",
+                (unsigned long long)(reach0 >> 20));
+        }
     }
 #endif
-    struct { uint64_t lo, hi; } r[16];
+    GfastWinRange r[16];
     int n = 0;
     for (int i = 0; i < 16; i++) {  // heap offsets of the bound storage buffers, 256-aligned
         uint64_t a = st.sbuf[5][i].addr, sz = st.sbuf[5][i].size;
@@ -7165,37 +7171,31 @@ static void gfast_prepare(VkCommandBuffer cb) {
         while (k > 0 && r[k - 1].lo > lo) { r[k] = r[k - 1]; k--; }  // (insertion sort by start)
         r[k].lo = lo; r[k].hi = hi;
     }
-    int m = 0;
-    for (int i = 0; i < n; i++) {  // merge overlapping / nearby ranges (a small gap costs less than another table entry)
-        if (m && r[i].lo <= r[m - 1].hi + 4096) { if (r[i].hi > r[m - 1].hi) r[m - 1].hi = r[i].hi; }
-        else r[m++] = r[i];
+    for (int i = 0; i < n; i++) {
+        int k = na++;
+        while (k > 0 && all[k - 1].lo > r[i].lo) { all[k] = all[k - 1]; k--; }
+        all[k] = r[i];
     }
-    VkBufferCopy cp[16];
-    uint64_t off = 0;
-    for (int i = 0; i < m; i++) {
-        uint64_t len = r[i].hi - r[i].lo;
-        if (m > GMAP_MAX || off + len > GFAST_SIZE) return;  // (too much: the heap as before)
-        cp[i] = (VkBufferCopy){r[i].lo, off, len};
-        gmap_tab[i * 4 + 0] = (uint32_t)r[i].lo;
-        gmap_tab[i * 4 + 1] = (uint32_t)len;
-        gmap_tab[i * 4 + 2] = (uint32_t)(off >> 2);
-        off += (len + 255) & ~255ull;
-    }
-    if (!m) return;
+    int nw = gfast_merge(r, n);
+    na = gfast_merge(all, na);
+    GfastCopy in[GMAP_MAX];
+    int nback, m = gfast_copy_build(all, na, r, nw, GFAST_SIZE, GMAP_MAX, gmap_tab, in, gfast_back, &nback);
+    if (!m) return;  // (nothing, or too much: the heap as before)
+    VkBufferCopy cp[GMAP_MAX];
+    for (int i = 0; i < m; i++) cp[i] = (VkBufferCopy){in[i].heap, in[i].buf, in[i].size};
     if (getenv("LARECOMP_LOG_GFAST")) {  // (debug) =<shader code address hex>: that shader's first tables
         static int nlog;
         if (st.program->stages[5].code_addr == strtoull(getenv("LARECOMP_LOG_GFAST"), NULL, 16) && nlog++ < 40) {
-            LOG("[gfast] cs %llx: %d ranges, %llu KB:", (unsigned long long)st.program->stages[5].code_addr, m, (unsigned long long)(off >> 10));
-            for (int i = 0; i < m; i++) LOG(" %llx+%llx", (unsigned long long)(r[i].lo + HEAP_BASE), (unsigned long long)(r[i].hi - r[i].lo));
+            LOG("[gfast] cs %llx: %d ranges, %d copied back:", (unsigned long long)st.program->stages[5].code_addr, m, nback);
+            for (int i = 0; i < m; i++) LOG(" %llx+%llx", (unsigned long long)(in[i].heap + HEAP_BASE), (unsigned long long)in[i].size);
             LOG("\n");
         }
     }
     if (dchain_after) { vk_full_barrier(cb); dchain_after = false; }
     copy_buffer(cb, gmem_buf, gfast_buf, (uint32_t)m, cp);
     vk_full_barrier(cb);
-    gmap_tab[GMAP_MAX * 4] = (uint32_t)m;
-    memcpy(gfast_cp, cp, (size_t)m * sizeof cp[0]);
     gfast_n = m;
+    gfast_nback = nback;
 }
 
 // Dispatches one after another with no barrier of the game's between them: NVN orders them only on
@@ -7227,9 +7227,9 @@ static void gfast_finish(VkCommandBuffer cb) {
 #endif
     if (!gfast_n) return;
     VkBufferCopy back[GMAP_MAX];
-    for (int i = 0; i < gfast_n; i++) back[i] = (VkBufferCopy){gfast_cp[i].dstOffset, gfast_cp[i].srcOffset, gfast_cp[i].size};
+    for (int i = 0; i < gfast_nback; i++) back[i] = (VkBufferCopy){gfast_back[i].buf, gfast_back[i].heap, gfast_back[i].size};
     vk_full_barrier(cb);
-    copy_buffer(cb, gfast_buf, gmem_buf, (uint32_t)gfast_n, back);
+    if (gfast_nback) copy_buffer(cb, gfast_buf, gmem_buf, (uint32_t)gfast_nback, back);
     vk_full_barrier(cb);
     dchain_after = false;
     gfast_n = 0;
@@ -7647,6 +7647,7 @@ static uint64_t ga_res_alloc(uint64_t len) {
 }
 
 // The live resident entry covering heap [lo, hi); create: else a new one for it (and any it overlaps)
+static bool gres_in_draw;  // (draw_ past begin_pass: a merge would end the draw's own pass - refused, the plain copies instead)
 static GaRes *gres_get(uint64_t lo, uint64_t hi, bool create) {
     for (int i = 0; i < ga_nres; i++)
         if (ga_res[i].live && ga_res[i].lo <= lo && hi <= ga_res[i].hi) return &ga_res[i];
@@ -7663,6 +7664,12 @@ static GaRes *gres_get(uint64_t lo, uint64_t hi, bool create) {
             if (e->lo < ulo) { ulo = e->lo; grew = true; }
             if (e->hi > uhi) { uhi = e->hi; grew = true; }
         }
+    }
+    if (no && in_pass && gres_in_draw) {
+        static int told;
+        if (!told++) LOG("[vk] global memory arena: a merge inside a draw's pass refused (%llx+%llx)\n", (unsigned long long)ulo,
+                         (unsigned long long)(uhi - ulo));
+        return NULL;
     }
     if (no && in_pass) vk_end_pass();  // (merging copies slot to slot: outside any render pass)
     uint64_t len = uhi - ulo;
@@ -7889,6 +7896,40 @@ static int gres_need(uint64_t lo, uint64_t hi) {
     return n;
 }
 
+// The accesses outside the tables lately (the shaders' notes at the arena's end): learned, and logged with LARECOMP_GMISS.
+// Called before a draw's render pass opens and before a dispatch: a window joined with the learned ones near it (gl_join)
+// is a merge, copied slot to slot outside any pass. From inside draw_ (0.9.0, 0.9.1) it ended the pass and the draw was
+// recorded outside any: a null read in Turnip's vkCmdDraw on an Adreno 650, opening the inventory (#831).
+static void gres_learn_misses(void) {
+    if (!maxwell_gmem_miss_log || !gres_init()) return;
+    static uint64_t calls, last_frame;
+    if (++calls % 256 == 0 && renderer_present_count() - last_frame >= 30) {
+        last_frame = renderer_present_count();
+        static int logit = -1;
+        if (logit < 0) logit = getenv("LARECOMP_GMISS") != NULL;
+        uint32_t *w = (uint32_t *)(ga_ptr + (uint64_t)GMISS_WORD * 4);
+        ga_invalidate(w, 4096);
+        uint32_t cnt = __atomic_load_n(&w[0], __ATOMIC_RELAXED);
+        if (cnt) {
+            char b[1024];
+            int o = 0, ns = 0;
+            uint32_t seen[64];
+            for (uint32_t i = 0; i < cnt && i < 64; i++) {
+                uint32_t a = w[1 + i] & ~255u;
+                bool dup = false;
+                for (int k = 0; k < ns; k++) dup |= seen[k] == a;
+                if (dup) continue;
+                seen[ns++] = a;
+                if (o < 980) o += snprintf(b + o, sizeof b - o, " %x", w[1 + i]);
+                gres_learn(w[1 + i]);
+            }
+            if (logit) LOG("[gmiss] frame %llu: %u accesses outside the tables, at:%s\n", (unsigned long long)last_frame, cnt, b);
+            w[0] = 0;
+            ga_wrote((uint64_t)GMISS_WORD * 4, 4);
+        }
+    }
+}
+
 static bool gres_prepare(const GcRange *r, int m, bool store) {
     if (!gres_init()) return false;
     {   // LARECOMP_GMISS: the arena's state every ~5 s
@@ -7904,34 +7945,6 @@ static bool gres_prepare(const GcRange *r, int m, bool store) {
                 (unsigned long long)stat_gres_fail[2], (unsigned long long)stat_gres_fail[3], (unsigned long long)stat_gres_fail[4]);
             stat_gres_sync = 0;
             memset(stat_gres_fail, 0, sizeof stat_gres_fail);
-        }
-    }
-    if (maxwell_gmem_miss_log) {  // the accesses outside the tables lately: learned (and logged with LARECOMP_GMISS)
-        static uint64_t calls, last_frame;
-        if (++calls % 256 == 0 && renderer_present_count() - last_frame >= 30) {
-            last_frame = renderer_present_count();
-            static int logit = -1;
-            if (logit < 0) logit = getenv("LARECOMP_GMISS") != NULL;
-            uint32_t *w = (uint32_t *)(ga_ptr + (uint64_t)GMISS_WORD * 4);
-            ga_invalidate(w, 4096);
-            uint32_t cnt = __atomic_load_n(&w[0], __ATOMIC_RELAXED);
-            if (cnt) {
-                char b[1024];
-                int o = 0, ns = 0;
-                uint32_t seen[64];
-                for (uint32_t i = 0; i < cnt && i < 64; i++) {
-                    uint32_t a = w[1 + i] & ~255u;
-                    bool dup = false;
-                    for (int k = 0; k < ns; k++) dup |= seen[k] == a;
-                    if (dup) continue;
-                    seen[ns++] = a;
-                    if (o < 980) o += snprintf(b + o, sizeof b - o, " %x", w[1 + i]);
-                    gres_learn(w[1 + i]);
-                }
-                if (logit) LOG("[gmiss] frame %llu: %u accesses outside the tables, at:%s\n", (unsigned long long)last_frame, cnt, b);
-                w[0] = 0;
-                ga_wrote((uint64_t)GMISS_WORD * 4, 4);
-            }
         }
     }
     // The stored ranges' slots first: a later range's merge would leave an earlier one's table entry (and write-back)
@@ -8081,7 +8094,7 @@ static void gwin_prepare(unsigned stage_mask) {
         if (!(stage_mask & (1u << s))) continue;
         gwin_collect_bank(st.sbuf[s], 16, 4096, r, &n);
     }
-    int m = gwin_merge_ranges(r, n);
+    int m = gfast_merge(r, n);
     if (!m) return;
     uint64_t base = 0, win_reach = 0;
     int k = gfast_win_build(r, m, gmem_size, g_vk.props.limits.maxStorageBufferRange,
@@ -9675,7 +9688,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     bool cs_snapped = false, gcopied = false;
 #ifdef __ANDROID__
     if (atomic_load_explicit(&gcopy_mode, memory_order_relaxed) && cp->si->uses_gmem_map)
-        gcopy_prepare(1u << 5, cp->si->uses_gmem_store), gcopied = true;
+        gres_learn_misses(), gcopy_prepare(1u << 5, cp->si->uses_gmem_store), gcopied = true;
     else if (cp->si->uses_gmem_map && cs_snap_wanted()) {
         if (dchain_after) { vk_full_barrier(cb); dchain_after = false; }  // (the snapshot's copy-back follows earlier stores)
         cs_snapped = cs_snap_prepare();
@@ -10333,8 +10346,11 @@ static void draw_(CmdRec *r, bool indexed) {
         }
     }
 #ifdef __ANDROID__
-    if (atomic_load_explicit(&gcopy_mode, memory_order_relaxed) && (pr->vi->uses_gmem_store || pr->fi->uses_gmem_store) && (pr->vi->uses_gmem_map || pr->fi->uses_gmem_map))
-        gres_premerge((pr->vi->uses_gmem_map ? 1u : 0u) | (pr->fi->uses_gmem_map ? 2u : 0u));  // (before the pass opens)
+    if (atomic_load_explicit(&gcopy_mode, memory_order_relaxed) && (pr->vi->uses_gmem_map || pr->fi->uses_gmem_map)) {  // (before the pass opens)
+        gres_learn_misses();
+        if (pr->vi->uses_gmem_store || pr->fi->uses_gmem_store)
+            gres_premerge((pr->vi->uses_gmem_map ? 1u : 0u) | (pr->fi->uses_gmem_map ? 2u : 0u));
+    }
 #endif
     begin_pass();
     if (nfg_composite == 1) nfg_composite = in_pass ? 2 : 0, nfg_final = in_pass ? vk_tex(st.rt.color[0], false) : NULL;
@@ -10680,10 +10696,12 @@ static void draw_(CmdRec *r, bool indexed) {
     if (prof) prof_dyn += SDL_GetTicksNS() - prof_td_;
     PROF_T0();
 #ifdef __ANDROID__
-    if (atomic_load_explicit(&gcopy_mode, memory_order_relaxed) && (pr->vi->uses_gmem_map || pr->fi->uses_gmem_map))  // (the table both stages' sets use)
+    if (atomic_load_explicit(&gcopy_mode, memory_order_relaxed) && (pr->vi->uses_gmem_map || pr->fi->uses_gmem_map)) {  // (the table both stages' sets use)
+        gres_in_draw = true;
         gcopy_prepare((pr->vi->uses_gmem_map ? 1u : 0u) | (pr->fi->uses_gmem_map ? 2u : 0u),
                       pr->vi->uses_gmem_store || pr->fi->uses_gmem_store);
-    else if (gwin_mode && (pr->vi->uses_gmem_map || pr->fi->uses_gmem_map)) {
+        gres_in_draw = false;
+    } else if (gwin_mode && (pr->vi->uses_gmem_map || pr->fi->uses_gmem_map)) {
         static int snap = -1;  // (LARECOMP_NO_GSNAP=1: through the window as before)
         if (snap < 0) snap = getenv("LARECOMP_NO_GSNAP") == NULL;
         if (!(snap && pr->vi->uses_gmem_map && !pr->fi->uses_gmem_map && !pr->vi->uses_gmem_store && gsnap_prepare()))
