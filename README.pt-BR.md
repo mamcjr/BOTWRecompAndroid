@@ -14,7 +14,7 @@ O projeto parte do motor do **[LAS Recomp](https://github.com/peiikai/LASRecomp)
 > [!WARNING]
 > **Beta.** Testado principalmente em um celular (POCO F7 Ultra, Adreno 830, driver Mesa Turnip). O desempenho e a
 > compatibilidade variam entre aparelhos; espere bugs, sobretudo em GPUs ainda não testadas fisicamente. Veja as
-> [notas da 0.9.1-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.9.1-beta) e as
+> [notas da 0.9.2-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.9.2-beta) e as
 > [notas de desenvolvimento](docs/BOTW-PORT.md).
 
 ## Plataforma suportada
@@ -195,6 +195,8 @@ Windows, Linux e macOS podem continuar sendo usados como ambientes de desenvolvi
   O clarão da abertura do mapa não volta mais em momentos aleatórios (#788). Toque: com o direcional sempre visível, um
   dedo na metade direita da tela gira a roda de runas. Atualizar da 0.8.x ou da 0.9.0-beta não precisa recompilar o
   código do jogo.
+- **0.9.2:** corrige um fechamento que veio com a 0.9.0-beta em alguns celulares, principalmente ao abrir o inventário
+  ou a troca de flechas (#831). Atualizar da 0.8.x ou da 0.9.x não precisa recompilar o código do jogo.
 - **Problemas conhecidos:** a grama baixa só aparece de perto; reflexos da água podem acompanhar a câmera; o fundo
   do menu de pausa pode ficar preto no driver padrão da Qualcomm; Link pode piscar no primeiro golpe no modo nativo.
 
@@ -255,7 +257,7 @@ Desde a **0.2.12-beta**, enquanto você joga no mundo, os controles de toque mos
 
 Ao atualizar de uma versão anterior à 0.6.0-beta, a tela inicial pede para compilar o código do jogo de novo uma vez.
 Ao atualizar para a 0.8.0-beta no modo Recompilado, o app pede para compilar o código do jogo de novo uma vez (novas correções
-da lógica do jogo); atualizar da 0.8.x ou da 0.9.0-beta para a 0.9.1-beta não precisa recompilar. O modo Nativo não precisa. Vindo da 0.6.5-beta, os shaders são
+da lógica do jogo); atualizar da 0.8.x ou da 0.9.x para a 0.9.2-beta não precisa recompilar. O modo Nativo não precisa. Vindo da 0.6.5-beta, os shaders são
 compilados novamente uma vez (o cache agora é um por driver), então os primeiros minutos podem ter travadinhas. Para relatar um problema, abra uma
 [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) com celular, GPU, driver, versão do jogo e um log de
 **Configurações > Arquivos > Salvar um arquivo de log**.
