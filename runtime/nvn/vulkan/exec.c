@@ -7613,6 +7613,7 @@ static uint64_t ga_res_alloc(uint64_t len) {
 }
 
 // The live resident entry covering heap [lo, hi); create: else a new one for it (and any it overlaps)
+static bool gres_in_draw;  // (draw_ past begin_pass: a merge would end the draw's own pass - refused, the plain copies instead)
 static GaRes *gres_get(uint64_t lo, uint64_t hi, bool create) {
     for (int i = 0; i < ga_nres; i++)
         if (ga_res[i].live && ga_res[i].lo <= lo && hi <= ga_res[i].hi) return &ga_res[i];
@@ -7629,6 +7630,12 @@ static GaRes *gres_get(uint64_t lo, uint64_t hi, bool create) {
             if (e->lo < ulo) { ulo = e->lo; grew = true; }
             if (e->hi > uhi) { uhi = e->hi; grew = true; }
         }
+    }
+    if (no && in_pass && gres_in_draw) {
+        static int told;
+        if (!told++) LOG("[vk] global memory arena: a merge inside a draw's pass refused (%llx+%llx)\n", (unsigned long long)ulo,
+                         (unsigned long long)(uhi - ulo));
+        return NULL;
     }
     if (no && in_pass) vk_end_pass();  // (merging copies slot to slot: outside any render pass)
     uint64_t len = uhi - ulo;
@@ -7855,6 +7862,40 @@ static int gres_need(uint64_t lo, uint64_t hi) {
     return n;
 }
 
+// The accesses outside the tables lately (the shaders' notes at the arena's end): learned, and logged with LARECOMP_GMISS.
+// Called before a draw's render pass opens and before a dispatch: a window joined with the learned ones near it (gl_join)
+// is a merge, copied slot to slot outside any pass. From inside draw_ (0.9.0, 0.9.1) it ended the pass and the draw was
+// recorded outside any: a null read in Turnip's vkCmdDraw on an Adreno 650, opening the inventory (#831).
+static void gres_learn_misses(void) {
+    if (!maxwell_gmem_miss_log || !gres_init()) return;
+    static uint64_t calls, last_frame;
+    if (++calls % 256 == 0 && renderer_present_count() - last_frame >= 30) {
+        last_frame = renderer_present_count();
+        static int logit = -1;
+        if (logit < 0) logit = getenv("LARECOMP_GMISS") != NULL;
+        uint32_t *w = (uint32_t *)(ga_ptr + (uint64_t)GMISS_WORD * 4);
+        ga_invalidate(w, 4096);
+        uint32_t cnt = __atomic_load_n(&w[0], __ATOMIC_RELAXED);
+        if (cnt) {
+            char b[1024];
+            int o = 0, ns = 0;
+            uint32_t seen[64];
+            for (uint32_t i = 0; i < cnt && i < 64; i++) {
+                uint32_t a = w[1 + i] & ~255u;
+                bool dup = false;
+                for (int k = 0; k < ns; k++) dup |= seen[k] == a;
+                if (dup) continue;
+                seen[ns++] = a;
+                if (o < 980) o += snprintf(b + o, sizeof b - o, " %x", w[1 + i]);
+                gres_learn(w[1 + i]);
+            }
+            if (logit) LOG("[gmiss] frame %llu: %u accesses outside the tables, at:%s\n", (unsigned long long)last_frame, cnt, b);
+            w[0] = 0;
+            ga_wrote((uint64_t)GMISS_WORD * 4, 4);
+        }
+    }
+}
+
 static bool gres_prepare(const GcRange *r, int m, bool store) {
     if (!gres_init()) return false;
     {   // LARECOMP_GMISS: the arena's state every ~5 s
@@ -7870,34 +7911,6 @@ static bool gres_prepare(const GcRange *r, int m, bool store) {
                 (unsigned long long)stat_gres_fail[2], (unsigned long long)stat_gres_fail[3], (unsigned long long)stat_gres_fail[4]);
             stat_gres_sync = 0;
             memset(stat_gres_fail, 0, sizeof stat_gres_fail);
-        }
-    }
-    if (maxwell_gmem_miss_log) {  // the accesses outside the tables lately: learned (and logged with LARECOMP_GMISS)
-        static uint64_t calls, last_frame;
-        if (++calls % 256 == 0 && renderer_present_count() - last_frame >= 30) {
-            last_frame = renderer_present_count();
-            static int logit = -1;
-            if (logit < 0) logit = getenv("LARECOMP_GMISS") != NULL;
-            uint32_t *w = (uint32_t *)(ga_ptr + (uint64_t)GMISS_WORD * 4);
-            ga_invalidate(w, 4096);
-            uint32_t cnt = __atomic_load_n(&w[0], __ATOMIC_RELAXED);
-            if (cnt) {
-                char b[1024];
-                int o = 0, ns = 0;
-                uint32_t seen[64];
-                for (uint32_t i = 0; i < cnt && i < 64; i++) {
-                    uint32_t a = w[1 + i] & ~255u;
-                    bool dup = false;
-                    for (int k = 0; k < ns; k++) dup |= seen[k] == a;
-                    if (dup) continue;
-                    seen[ns++] = a;
-                    if (o < 980) o += snprintf(b + o, sizeof b - o, " %x", w[1 + i]);
-                    gres_learn(w[1 + i]);
-                }
-                if (logit) LOG("[gmiss] frame %llu: %u accesses outside the tables, at:%s\n", (unsigned long long)last_frame, cnt, b);
-                w[0] = 0;
-                ga_wrote((uint64_t)GMISS_WORD * 4, 4);
-            }
         }
     }
     // The stored ranges' slots first: a later range's merge would leave an earlier one's table entry (and write-back)
@@ -9641,7 +9654,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     bool cs_snapped = false, gcopied = false;
 #ifdef __ANDROID__
     if (atomic_load_explicit(&gcopy_mode, memory_order_relaxed) && cp->si->uses_gmem_map)
-        gcopy_prepare(1u << 5, cp->si->uses_gmem_store), gcopied = true;
+        gres_learn_misses(), gcopy_prepare(1u << 5, cp->si->uses_gmem_store), gcopied = true;
     else if (cp->si->uses_gmem_map && cs_snap_wanted()) {
         if (dchain_after) { vk_full_barrier(cb); dchain_after = false; }  // (the snapshot's copy-back follows earlier stores)
         cs_snapped = cs_snap_prepare();
@@ -10299,8 +10312,11 @@ static void draw_(CmdRec *r, bool indexed) {
         }
     }
 #ifdef __ANDROID__
-    if (atomic_load_explicit(&gcopy_mode, memory_order_relaxed) && (pr->vi->uses_gmem_store || pr->fi->uses_gmem_store) && (pr->vi->uses_gmem_map || pr->fi->uses_gmem_map))
-        gres_premerge((pr->vi->uses_gmem_map ? 1u : 0u) | (pr->fi->uses_gmem_map ? 2u : 0u));  // (before the pass opens)
+    if (atomic_load_explicit(&gcopy_mode, memory_order_relaxed) && (pr->vi->uses_gmem_map || pr->fi->uses_gmem_map)) {  // (before the pass opens)
+        gres_learn_misses();
+        if (pr->vi->uses_gmem_store || pr->fi->uses_gmem_store)
+            gres_premerge((pr->vi->uses_gmem_map ? 1u : 0u) | (pr->fi->uses_gmem_map ? 2u : 0u));
+    }
 #endif
     begin_pass();
     if (nfg_composite == 1) nfg_composite = in_pass ? 2 : 0, nfg_final = in_pass ? vk_tex(st.rt.color[0], false) : NULL;
@@ -10646,10 +10662,12 @@ static void draw_(CmdRec *r, bool indexed) {
     if (prof) prof_dyn += SDL_GetTicksNS() - prof_td_;
     PROF_T0();
 #ifdef __ANDROID__
-    if (atomic_load_explicit(&gcopy_mode, memory_order_relaxed) && (pr->vi->uses_gmem_map || pr->fi->uses_gmem_map))  // (the table both stages' sets use)
+    if (atomic_load_explicit(&gcopy_mode, memory_order_relaxed) && (pr->vi->uses_gmem_map || pr->fi->uses_gmem_map)) {  // (the table both stages' sets use)
+        gres_in_draw = true;
         gcopy_prepare((pr->vi->uses_gmem_map ? 1u : 0u) | (pr->fi->uses_gmem_map ? 2u : 0u),
                       pr->vi->uses_gmem_store || pr->fi->uses_gmem_store);
-    else if (gwin_mode && (pr->vi->uses_gmem_map || pr->fi->uses_gmem_map)) {
+        gres_in_draw = false;
+    } else if (gwin_mode && (pr->vi->uses_gmem_map || pr->fi->uses_gmem_map)) {
         static int snap = -1;  // (LARECOMP_NO_GSNAP=1: through the window as before)
         if (snap < 0) snap = getenv("LARECOMP_NO_GSNAP") == NULL;
         if (!(snap && pr->vi->uses_gmem_map && !pr->fi->uses_gmem_map && !pr->vi->uses_gmem_store && gsnap_prepare()))
