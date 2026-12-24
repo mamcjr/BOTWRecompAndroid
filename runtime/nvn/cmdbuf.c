@@ -12,6 +12,7 @@
 // the shadow of that piece is reused too. A list never crosses a shadow page in one piece: a jump continues it.
 // A command handle is the (host) address of a list's first record.
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -723,14 +724,55 @@ void nvn_check_list(uint64_t h, int depth) {
     }
 }
 
-// CopyCommands copies the lists' commands into this one: the game may reuse their memory right away (BOTW does).
-// (CallCommands above only refers to them.) The lists' leading barrier (nvnCommandBufferBeginRecording) is left out.
+// Large command snapshots on Android can cost hundreds of page faults per frame
+// as realloc copies the prefix into successively larger allocations. Give one
+// caller exclusive use of a bounded buffer. A nested call from rec(), or a
+// different thread, must still be able to copy independently without waiting.
+#define COPY_SCRATCH_MIN (64u << 10)
+#define COPY_SCRATCH_MAX (4u << 20)
+static uint8_t *copy_scratch;
+static atomic_flag copy_busy = ATOMIC_FLAG_INIT;
+static pthread_once_t copy_once = PTHREAD_ONCE_INIT;
+static bool copy_enabled;
+
+static void copy_configure(void) {
+    const char *flag = getenv("LARECOMP_COPY_SCRATCH");
+    copy_enabled = flag && !strcmp(flag, "1");
+}
+
+static void copy_release(void) {
+    atomic_flag_clear_explicit(&copy_busy, memory_order_release);
+}
+
+static uint8_t *copy_acquire(void) {
+    pthread_once(&copy_once, copy_configure);
+    if (!copy_enabled || atomic_flag_test_and_set_explicit(&copy_busy, memory_order_acquire)) return NULL;
+    if (!copy_scratch) {
+        copy_scratch = malloc(COPY_SCRATCH_MAX);
+        if (!copy_scratch) {
+            copy_release();
+            return NULL;  // fall back to the original, smaller allocation
+        }
+    }
+    return copy_scratch;
+}
+
+RT_ON_RESET(copy_scratch_reset) {
+    // All guest threads have stopped, including any unwound inside rec().
+    free(copy_scratch);
+    copy_scratch = NULL;
+    copy_release();
+}
+
+// Keep a snapshot of every source list for both CopyCommands and CallCommands.
+// The lists' leading barrier (nvnCommandBufferBeginRecording) is left out.
 static void copy_lists(Cpu *c, NvnCmdBuf *cb, int n, const uint64_t *handles) {
     // rec() may invoke guest allocation callbacks. Snapshot ALL input lists before
     // the first callback can recycle their control memory, including later handles.
     uint64_t local[128];
     uint8_t *snapshot = (uint8_t *)local;
     size_t used = 0, capacity = sizeof local;
+    bool scratch = false;
     for (int list = 0; list < n; list++) {
         uint64_t p = handles[list];
         struct { uint64_t at; uint32_t op, size; } previous[8] = {0};
@@ -764,10 +806,22 @@ static void copy_lists(Cpu *c, NvnCmdBuf *cb, int n, const uint64_t *handles) {
                 if (needed > capacity) {
                     size_t next = capacity <= SIZE_MAX / 2 ? capacity * 2 : needed;
                     if (next < needed) next = needed;
-                    uint8_t *mem = snapshot == (uint8_t *)local ? malloc(next) : realloc(snapshot, next);
+                    // Try once, on the first growth past 64 KiB. An unusually
+                    // large snapshot can outgrow the borrowed buffer as well.
+                    uint8_t *mem = NULL;
+                    if (capacity <= COPY_SCRATCH_MIN && next > COPY_SCRATCH_MIN && needed <= COPY_SCRATCH_MAX)
+                        mem = copy_acquire();
+                    bool borrowed = mem != NULL;
+                    bool owned = snapshot != (uint8_t *)local && !scratch;
+                    if (borrowed) next = COPY_SCRATCH_MAX;
+                    else mem = owned ? realloc(snapshot, next) : malloc(next);
                     if (!mem) FATAL("nvn: no memory for copied commands (%zu bytes)\n", next);
-                    if (snapshot == (uint8_t *)local) memcpy(mem, local, used);
-                    snapshot = mem; capacity = next;
+                    if (!owned || borrowed) {
+                        memcpy(mem, snapshot, used);
+                        if (owned) free(snapshot);
+                        if (scratch) copy_release();
+                    }
+                    snapshot = mem; capacity = next; scratch = borrowed;
                 }
                 memcpy(snapshot + used, r, size);
                 used = needed;
@@ -784,7 +838,8 @@ static void copy_lists(Cpu *c, NvnCmdBuf *cb, int n, const uint64_t *handles) {
         memcpy(d, r, size);
         offset += size;
     }
-    if (snapshot != (uint8_t *)local) free(snapshot);
+    if (scratch) copy_release();
+    else if (snapshot != (uint8_t *)local) free(snapshot);
 }
 // CallCommands too: the lists it calls live in control memory, which NVN reads as this is recorded; BOTW records
 // over them before this list is submitted. (LARECOMP_CALL_REFS=1: refer to them, as before)
