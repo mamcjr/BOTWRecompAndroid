@@ -1763,5 +1763,5 @@
  "terhubung"},
 {"off",
  "mati"},
-{"Open it in game with F1 or Esc, or on a controller with the %%s (or %%s together).",
- "Buka di dalam game dengan F1 atau Esc, atau di controller dengan %%s (atau %%s bersamaan)."},
+{"Open it in game with F1 or Esc, or on a controller with the %s (or %s together).",
+ "Buka di dalam game dengan F1 atau Esc, atau di controller dengan %s (atau %s bersamaan)."},
