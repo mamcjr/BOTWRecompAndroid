@@ -152,10 +152,11 @@ const char *settings_menu_language(void) {
             }
             SDL_free(loc);
         }
-        static const char *const own[] = {"pt", "es", "fr", "de", "it", "nl", "ru", "ja", "ko"};
+        static const char *const own[] = {"pt", "es", "fr", "de", "it", "nl", "ru", "ja", "ko", "id"};
         lang = "en";
         for (size_t i = 0; i < sizeof own / sizeof *own; i++)
             if (!strcmp(l, own[i])) lang = own[i];
+        if (!strcmp(l, "in")) lang = "id";  // (older Android reports Indonesian as "in")
         if (!strcmp(l, "zh"))  // (Taiwan, Hong Kong, Macau: traditional characters)
             lang = !strcmp(country, "TW") || !strcmp(country, "HK") || !strcmp(country, "MO") || !strcmp(country, "Hant")
                        ? "zh-Hant" : "zh-Hans";

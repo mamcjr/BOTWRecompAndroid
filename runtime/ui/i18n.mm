@@ -57,13 +57,16 @@ static const char *const kZhHans[][2] = {
 static const char *const kZhHant[][2] = {
 #include "i18n_zh_hant.inc"
 };
+static const char *const kId[][2] = {
+#include "i18n_id.inc"
+};
 
 // The menu language's table (settings_menu_language), NULL for English
 struct Table { const char *code; Pair *rows; size_t n; };
 #define TABLE(code, t) {code, t, sizeof t / sizeof *t}
 static const Table kTables[] = {TABLE("pt", kPt), TABLE("es", kEs), TABLE("fr", kFr), TABLE("de", kDe), TABLE("it", kIt),
                                 TABLE("nl", kNl), TABLE("ru", kRu), TABLE("ja", kJa), TABLE("ko", kKo),
-                                TABLE("zh-Hans", kZhHans), TABLE("zh-Hant", kZhHant)};
+                                TABLE("zh-Hans", kZhHans), TABLE("zh-Hant", kZhHant), TABLE("id", kId)};
 static const Table *menu_table(void) {
     static const Table *t = [] {
         const char *code = settings_menu_language();
