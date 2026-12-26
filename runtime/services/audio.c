@@ -4,12 +4,25 @@
 #include <stdio.h>
 #include <math.h>
 #include <time.h>
+#include <stdatomic.h>
 
 #include <SDL3/SDL.h>
 
 #include "../hle.h"
 #include "../settings.h"
 #include "../ipc.h"
+#ifdef __ANDROID__
+#include <sys/prctl.h>
+static inline void audio_set_thread_name(const char *n) { prctl(PR_SET_NAME, n, 0, 0, 0); }
+#else
+static inline void audio_set_thread_name(const char *n) { (void)n; }
+#endif
+#include "audio_51.h"
+#include "audio_recovery.h"
+#ifdef __ANDROID__
+#include <dlfcn.h>
+#include <aaudio/AAudio.h>
+#endif
 
 // ------------------------------------------------------------------ audren: a CPU mixer modelled on
 // Ryujinx's AudioRenderer (VoiceState / DataSourceHelper / StateUpdater, copies in notes/ryujinx_audio).
@@ -105,6 +118,7 @@ typedef struct {
     uint32_t wav_bytes;
     uint32_t clip_frames, clipped;  // (the output's samples past full scale: render_frame)
     float peak;
+    void *aa51;  // optional Android AAudio 5.1 output state (runtime/services/audio_51.h)
     pthread_t thread;
     volatile bool quit;  // reboot (audio_reset)
 } Renderer;
@@ -113,11 +127,7 @@ static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ?
 // The output's last stage: unchanged up to 0.9 of full scale, then a knee that reaches 1 only in the limit. The game's
 // limiter holds each of its 6 channels at 0.708, but the downmix to stereo adds up to 1.89 of that (TOTK: peaks of
 // 1.1 a few times a minute, 2026-10-26), which the clamp cut hard.
-static float soft_clip(float x) {
-    float a = fabsf(x);
-    if (!(a > 0.9f)) return a == a ? x : 0;  // (NaN: silence)
-    return copysignf(0.9f + 0.1f * tanhf((a - 0.9f) * 10), x);
-}
+static float soft_clip(float x) { return audio_51_soft_clip(x); }
 
 // One sample of DSP ADPCM at absolute sample index s (frames of 8 bytes: header + 14 nibbles).
 static int16_t adpcm_next(const uint8_t *data, uint64_t size, uint32_t s, const int16_t *coefs, ChanState *cs) {
@@ -779,7 +789,7 @@ static void apply_effects(Renderer *r, int32_t mix_id, Mix *m) {
 static int hf_log = -1;
 static double hf[1024];
 
-static void render_frame(Renderer *r, float *stereo) {
+static void render_frame(Renderer *r, float *stereo, float *out6, const uint8_t *map6) {
     if (hf_log < 0) hf_log = getenv("LARECOMP_AUDIO_HF") ? 1 : 0;
     uint32_t N = r->sample_count;
     for (uint32_t m = 0; m < r->nmix; m++)
@@ -915,24 +925,34 @@ static void render_frame(Renderer *r, float *stereo) {
                 }
         }
     }
-    // final mix -> device sink (FL FR FC LFE BL BR) -> stereo
+    // final mix -> device sink (FL FR FC LFE BL BR) -> discrete 5.1 (out6) and/or downmixed stereo
     Mix *f = find_mix(r, 0);
     if (f) apply_effects(r, 0, f);
+    uint8_t default_map[6];
+    if (out6 && !map6) { audio_51_default_map(default_map); map6 = default_map; }
     for (uint32_t i = 0; i < N; i++) {
         float ch[6] = {0};
         if (f && r->sink_used)
             for (int c = 0; c < r->sink_inputs && c < 6; c++)
                 if (r->sink_input[c] < f->bufs) ch[c] = f->buf[r->sink_input[c] * N + i] * f->volume;
-        float L = ch[0], R = ch[1];
-        if (r->sink_inputs >= 6) {
-            L += 0.707f * ch[2] + 0.251f * ch[3] + 0.707f * ch[4];
-            R += 0.707f * ch[2] + 0.251f * ch[3] + 0.707f * ch[5];
+        if (out6) audio_51_mix_sample(ch, map6, out6 + (size_t)i * AUDIO_51_CHANNELS);
+        if (stereo) {
+            float L = ch[0], R = ch[1];
+            if (r->sink_inputs >= 6) {
+                L += 0.707f * ch[2] + 0.251f * ch[3] + 0.707f * ch[4];
+                R += 0.707f * ch[2] + 0.251f * ch[3] + 0.707f * ch[5];
+            }
+            stereo[i * 2] = soft_clip(L / 32768.f);
+            stereo[i * 2 + 1] = soft_clip(R / 32768.f);
+            float a = fabsf(L) > fabsf(R) ? fabsf(L) : fabsf(R);
+            if (a > 32768.f) r->clipped++;
+            if (a > r->peak) r->peak = a;
+        } else {
+            float a = 0.0f;
+            for (int c = 0; c < 6; c++) { float ac = fabsf(ch[c]); if (ac > a) a = ac; }
+            if (a > 32768.f) r->clipped++;
+            if (a > r->peak) r->peak = a;
         }
-        stereo[i * 2] = soft_clip(L / 32768.f);
-        stereo[i * 2 + 1] = soft_clip(R / 32768.f);
-        float a = fabsf(L) > fabsf(R) ? fabsf(L) : fabsf(R);
-        if (a > 32768.f) r->clipped++;
-        if (a > r->peak) r->peak = a;
     }
     // (the samples past full scale, clipped above: a line for each second that had some, the first 30)
     if (++r->clip_frames * N >= r->sample_rate) {
@@ -992,11 +1012,399 @@ static void drain_wait(Drain *d, SDL_AudioStream *st, int target, uint64_t perio
 }
 
 // Output gain: menu volume times LARECOMP_AUDIO_GAIN (applied live).
-static void apply_gain(SDL_AudioStream *st) {
+static bool audio_disabled(void) {
+    const char *e = getenv("LARECOMP_NO_AUDIO");
+    return e && strcmp(e, "0") != 0;
+}
+
+static float audio_effective_gain(void) {
     static double env = -1;
     if (env < 0) env = getenv("LARECOMP_AUDIO_GAIN") ? atof(getenv("LARECOMP_AUDIO_GAIN")) : 1.0;
     float g = (float)(env * g_settings.volume);
+    return g < 0.0f ? 0.0f : g;
+}
+
+static void apply_gain(SDL_AudioStream *st) {
+    float g = audio_effective_gain();
     if (st && SDL_GetAudioStreamGain(st) != g) SDL_SetAudioStreamGain(st, g);
+}
+
+#ifdef __ANDROID__
+static AudioRecoverySignals g_audio_sig;
+static pthread_mutex_t g_audio_sdl_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int g_audio_rec_off = -1;
+
+static bool audio_recovery_off(void) {
+    int v = atomic_load_explicit(&g_audio_rec_off, memory_order_relaxed);
+    if (v < 0) {
+        v = audio_recovery_env_disabled(getenv("LARECOMP_NO_AUDIO"), getenv("LARECOMP_AUDIO_RECOVERY")) ? 1 : 0;
+        atomic_store_explicit(&g_audio_rec_off, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+void audio_on_background(bool on) {
+    audio_recovery_signal_background(&g_audio_sig, on);
+}
+
+void audio_on_resume(void) {
+    audio_recovery_signal_background(&g_audio_sig, false);
+}
+
+void audio_on_device_removed(void) {
+    audio_recovery_signal_device_removed(&g_audio_sig);
+}
+
+static int audio_stream_target_bytes(SDL_AudioStream *st, int chans, uint32_t rate, uint32_t sample_count,
+                                     bool is_audren, int frame_bytes) {
+    if (!st) return is_audren ? 4 * frame_bytes : 0;
+    SDL_AudioSpec dev;
+    int dev_frames = 0;
+    if (!SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(st), &dev, &dev_frames) || dev_frames <= 0) {
+        if (!is_audren) dev_frames = 1024;
+        else return 4 * frame_bytes;
+    }
+    if (is_audren) {
+        int t = (2 * dev_frames * (int)rate / (dev.freq ? dev.freq : 48000) + (int)sample_count) * 2 * (int)sizeof(float);
+        return t > 4 * frame_bytes ? t : 4 * frame_bytes;
+    }
+    return 2 * dev_frames * 2 * chans;
+}
+
+static bool audio_reopen_stream(SDL_AudioStream **pst, SDL_AudioFormat fmt, int chans, uint32_t rate,
+                                uint32_t sample_count, bool is_audren, int *target_out, int frame_bytes,
+                                const char *who, const char *reason) {
+    if (audio_recovery_off()) return false;
+    pthread_mutex_lock(&g_audio_sdl_lock);
+    if (*pst) {
+        SDL_DestroyAudioStream(*pst);
+        *pst = NULL;
+    }
+    if (!SDL_WasInit(SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+        pthread_mutex_unlock(&g_audio_sdl_lock);
+        LOG("[%s] audio reopen failed on SDL init (%s): %s\n", who, reason, SDL_GetError());
+        return false;
+    }
+    uint32_t r = rate ? rate : 48000;
+    SDL_AudioSpec spec = {fmt, chans, (int)r};
+    SDL_AudioStream *st = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+    if (!st) {
+        pthread_mutex_unlock(&g_audio_sdl_lock);
+        LOG("[%s] audio reopen failed (%s): %s\n", who, reason, SDL_GetError());
+        return false;
+    }
+    apply_gain(st);
+    SDL_ResumeAudioStreamDevice(st);
+    *pst = st;
+    int tb = audio_stream_target_bytes(st, chans, r, sample_count, is_audren, frame_bytes);
+    pthread_mutex_unlock(&g_audio_sdl_lock);
+    if (target_out) *target_out = tb;
+    LOG("[%s] reopened audio stream (%s)\n", who, reason);
+    return true;
+}
+
+static void audio_recovery_step(AudioRecovery *ar, Drain *d, SDL_AudioStream **pst, SDL_AudioFormat fmt, int chans,
+                                uint32_t rate, uint32_t sample_count, bool is_audren, int *target_out,
+                                int frame_bytes, const char *who) {
+    if (!ar->want_stream || audio_recovery_off()) return;
+    AudioRecoveryInput in;
+    in.has_stream = *pst != NULL;
+    in.stalled = d->stalled;
+    in.disabled = false;
+    audio_recovery_load_signals(&g_audio_sig, &in.in_bg, &in.resume_gen, &in.removed_gen);
+    in.now_ns = mono_ns();
+    AudioRecoveryDecision dec = audio_recovery_eval(ar, &in);
+    if (dec.kick_on_resume && *pst) {
+        pthread_mutex_lock(&g_audio_sdl_lock);
+        SDL_ResumeAudioStreamDevice(*pst);
+        pthread_mutex_unlock(&g_audio_sdl_lock);
+    }
+    if (dec.action == AUDIO_RECOVERY_RESUME_KICK && *pst) {
+        pthread_mutex_lock(&g_audio_sdl_lock);
+        SDL_ResumeAudioStreamDevice(*pst);
+        pthread_mutex_unlock(&g_audio_sdl_lock);
+    } else if (dec.action == AUDIO_RECOVERY_REOPEN) {
+        ar->reopen_pending = !audio_reopen_stream(pst, fmt, chans, rate, sample_count, is_audren, target_out,
+                                                  frame_bytes, who, dec.reason);
+    }
+    if (dec.reset_drain) {
+        d->stalled = false;
+        d->next = 0;
+        d->last = 0;
+    }
+}
+#endif
+
+static void renderer_open_sdl_stereo(Renderer *r) {
+    if (audio_disabled()) return;
+#ifdef __ANDROID__
+    pthread_mutex_lock(&g_audio_sdl_lock);
+#endif
+    if (!SDL_WasInit(SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+#ifdef __ANDROID__
+        pthread_mutex_unlock(&g_audio_sdl_lock);
+#endif
+        LOG("[audren] SDL audio init failed: %s\n", SDL_GetError());
+        return;
+    }
+    SDL_AudioSpec spec = {SDL_AUDIO_F32, 2, (int)r->sample_rate};
+    r->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+    if (!r->stream) {
+#ifdef __ANDROID__
+        pthread_mutex_unlock(&g_audio_sdl_lock);
+#endif
+        LOG("[audren] SDL audio open failed: %s\n", SDL_GetError());
+        return;
+    }
+    apply_gain(r->stream);
+    SDL_ResumeAudioStreamDevice(r->stream);
+#ifdef __ANDROID__
+    pthread_mutex_unlock(&g_audio_sdl_lock);
+#endif
+}
+
+#ifdef __ANDROID__
+typedef struct {
+    void *lib;
+    bool ready;
+    aaudio_result_t (*createStreamBuilder)(AAudioStreamBuilder **);
+    void (*setDirection)(AAudioStreamBuilder *, aaudio_direction_t);
+    void (*setSharingMode)(AAudioStreamBuilder *, aaudio_sharing_mode_t);
+    void (*setPerformanceMode)(AAudioStreamBuilder *, aaudio_performance_mode_t);
+    void (*setFormat)(AAudioStreamBuilder *, aaudio_format_t);
+    void (*setChannelCount)(AAudioStreamBuilder *, int32_t);
+    void (*setChannelMask)(AAudioStreamBuilder *, aaudio_channel_mask_t);
+    void (*setSampleRate)(AAudioStreamBuilder *, int32_t);
+    void (*setUsage)(AAudioStreamBuilder *, aaudio_usage_t);
+    void (*setDataCallback)(AAudioStreamBuilder *, AAudioStream_dataCallback, void *);
+    void (*setErrorCallback)(AAudioStreamBuilder *, AAudioStream_errorCallback, void *);
+    aaudio_result_t (*openStream)(AAudioStreamBuilder *, AAudioStream **);
+    aaudio_result_t (*deleteBuilder)(AAudioStreamBuilder *);
+    aaudio_result_t (*requestStart)(AAudioStream *);
+    aaudio_result_t (*requestStop)(AAudioStream *);
+    aaudio_result_t (*close)(AAudioStream *);
+    int32_t (*getFramesPerBurst)(AAudioStream *);
+    aaudio_result_t (*setBufferSizeInFrames)(AAudioStream *, int32_t);
+    int32_t (*getChannelCount)(AAudioStream *);
+    aaudio_channel_mask_t (*getChannelMask)(AAudioStream *);
+    aaudio_performance_mode_t (*getPerformanceMode)(AAudioStream *);
+    int32_t (*getXRunCount)(AAudioStream *);
+} AA51Api;
+
+static AA51Api g_aa51_api;
+static pthread_once_t g_aa51_once = PTHREAD_ONCE_INIT;
+static _Atomic bool g_aa51_fallback_2ch;
+
+static void aa51_load_once(void) {
+    void *lib = dlopen("libaaudio.so", RTLD_NOW);
+    if (!lib) {
+        LOG("[audren-51] dlopen(libaaudio.so) failed: %s\n", dlerror());
+        return;
+    }
+    g_aa51_api.lib = lib;
+    g_aa51_api.createStreamBuilder = dlsym(lib, "AAudio_createStreamBuilder");
+    g_aa51_api.setDirection = dlsym(lib, "AAudioStreamBuilder_setDirection");
+    g_aa51_api.setSharingMode = dlsym(lib, "AAudioStreamBuilder_setSharingMode");
+    g_aa51_api.setPerformanceMode = dlsym(lib, "AAudioStreamBuilder_setPerformanceMode");
+    g_aa51_api.setFormat = dlsym(lib, "AAudioStreamBuilder_setFormat");
+    g_aa51_api.setChannelCount = dlsym(lib, "AAudioStreamBuilder_setChannelCount");
+    g_aa51_api.setChannelMask = dlsym(lib, "AAudioStreamBuilder_setChannelMask");
+    g_aa51_api.setSampleRate = dlsym(lib, "AAudioStreamBuilder_setSampleRate");
+    g_aa51_api.setUsage = dlsym(lib, "AAudioStreamBuilder_setUsage");
+    g_aa51_api.setDataCallback = dlsym(lib, "AAudioStreamBuilder_setDataCallback");
+    g_aa51_api.setErrorCallback = dlsym(lib, "AAudioStreamBuilder_setErrorCallback");
+    g_aa51_api.openStream = dlsym(lib, "AAudioStreamBuilder_openStream");
+    g_aa51_api.deleteBuilder = dlsym(lib, "AAudioStreamBuilder_delete");
+    g_aa51_api.requestStart = dlsym(lib, "AAudioStream_requestStart");
+    g_aa51_api.requestStop = dlsym(lib, "AAudioStream_requestStop");
+    g_aa51_api.close = dlsym(lib, "AAudioStream_close");
+    g_aa51_api.getFramesPerBurst = dlsym(lib, "AAudioStream_getFramesPerBurst");
+    g_aa51_api.setBufferSizeInFrames = dlsym(lib, "AAudioStream_setBufferSizeInFrames");
+    g_aa51_api.getChannelCount = dlsym(lib, "AAudioStream_getChannelCount");
+    g_aa51_api.getChannelMask = dlsym(lib, "AAudioStream_getChannelMask");
+    g_aa51_api.getPerformanceMode = dlsym(lib, "AAudioStream_getPerformanceMode");
+    g_aa51_api.getXRunCount = dlsym(lib, "AAudioStream_getXRunCount");
+    g_aa51_api.ready = g_aa51_api.createStreamBuilder && g_aa51_api.setDirection && g_aa51_api.setSharingMode &&
+                       g_aa51_api.setPerformanceMode && g_aa51_api.setFormat && g_aa51_api.setChannelCount &&
+                       g_aa51_api.setSampleRate && g_aa51_api.setDataCallback && g_aa51_api.setErrorCallback &&
+                       g_aa51_api.openStream && g_aa51_api.deleteBuilder && g_aa51_api.requestStart &&
+                       g_aa51_api.requestStop && g_aa51_api.close && g_aa51_api.getFramesPerBurst &&
+                       g_aa51_api.setBufferSizeInFrames && g_aa51_api.getChannelCount;
+}
+
+typedef struct {
+    Audio51Ring ring;
+    Audio51Diag diag;
+    uint8_t map[AUDIO_51_CHANNELS];
+    AAudioStream *stream;
+    _Atomic float gain;
+    _Atomic int err_flag;
+    _Atomic int err_code;
+    uint32_t burst;
+    uint32_t target_frames;
+    uint32_t seen_resume_gen;
+    uint32_t seen_removed_gen;
+    int32_t last_xrun;
+    bool active;
+    bool paused_bg;
+    bool fallback_locked;
+    bool stalled;
+    uint64_t stall_since_ns;
+    uint64_t next_clock_ns;
+    uint64_t last_diag_ns;
+} AA51State;
+
+static aaudio_data_callback_result_t aa51_data_cb(AAudioStream *s, void *ud, void *audio_data, int32_t num_frames) {
+    (void)s;
+    AA51State *aa = (AA51State *)ud;
+    float gain = atomic_load_explicit(&aa->gain, memory_order_relaxed);
+    audio_51_ring_read_scaled(&aa->ring, (float *)audio_data, num_frames > 0 ? (uint32_t)num_frames : 0u, gain);
+    return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
+
+static void aa51_error_cb(AAudioStream *s, void *ud, aaudio_result_t err) {
+    (void)s;
+    AA51State *aa = (AA51State *)ud;
+    atomic_store_explicit(&aa->err_code, (int)err, memory_order_relaxed);
+    atomic_store_explicit(&aa->err_flag, 1, memory_order_release);
+}
+
+static void aa51_close_stream(AA51State *aa) {
+    if (!aa || !aa->stream) { if (aa) aa->active = false; return; }
+    g_aa51_api.requestStop(aa->stream);
+    g_aa51_api.close(aa->stream);
+    aa->stream = NULL;
+    aa->active = false;
+    aa->paused_bg = false;
+    aa->stalled = false;
+    aa->stall_since_ns = 0;
+}
+
+static aaudio_performance_mode_t aa51_want_perf_mode(void) {
+    const char *e = getenv("LARECOMP_AUDIO_51_PERF");
+    if (e && !strcmp(e, "none")) return AAUDIO_PERFORMANCE_MODE_NONE;
+    if (e && !strcmp(e, "power")) return AAUDIO_PERFORMANCE_MODE_POWER_SAVING;
+    return AAUDIO_PERFORMANCE_MODE_LOW_LATENCY;
+}
+
+static bool aa51_open_stream(Renderer *r, AA51State *aa) {
+    pthread_once(&g_aa51_once, aa51_load_once);
+    if (!g_aa51_api.ready || audio_disabled()) return false;
+    aa51_close_stream(aa);
+    audio_51_ring_init(&aa->ring);
+    atomic_store_explicit(&aa->err_flag, 0, memory_order_relaxed);
+    atomic_store_explicit(&aa->err_code, 0, memory_order_relaxed);
+    atomic_store_explicit(&aa->gain, audio_effective_gain(), memory_order_relaxed);
+
+    AAudioStreamBuilder *b = NULL;
+    if (g_aa51_api.createStreamBuilder(&b) != AAUDIO_OK || !b) return false;
+    g_aa51_api.setDirection(b, AAUDIO_DIRECTION_OUTPUT);
+    g_aa51_api.setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
+    g_aa51_api.setPerformanceMode(b, aa51_want_perf_mode());
+    g_aa51_api.setFormat(b, AAUDIO_FORMAT_PCM_FLOAT);
+    g_aa51_api.setSampleRate(b, (int32_t)(r->sample_rate ? r->sample_rate : 48000));
+    if (g_aa51_api.setUsage) g_aa51_api.setUsage(b, AAUDIO_USAGE_GAME);
+    if (g_aa51_api.setChannelMask) g_aa51_api.setChannelMask(b, AAUDIO_CHANNEL_5POINT1);
+    else g_aa51_api.setChannelCount(b, AUDIO_51_CHANNELS);
+    g_aa51_api.setDataCallback(b, aa51_data_cb, aa);
+    g_aa51_api.setErrorCallback(b, aa51_error_cb, aa);
+
+    AAudioStream *s = NULL;
+    aaudio_result_t rc = g_aa51_api.openStream(b, &s);
+    g_aa51_api.deleteBuilder(b);
+    if (rc != AAUDIO_OK || !s) {
+        LOG("[audren-51] AAudio 5.1 open failed (%d); using 2ch SDL3 fallback\n", (int)rc);
+        return false;
+    }
+    int32_t ch = g_aa51_api.getChannelCount(s);
+    if (ch != AUDIO_51_CHANNELS) {
+        LOG("[audren-51] AAudio returned %d channels (need 6); closing and falling back to 2ch\n", ch);
+        g_aa51_api.close(s);
+        return false;
+    }
+    int32_t burst = g_aa51_api.getFramesPerBurst(s);
+    if (burst <= 0) burst = 192;
+    int32_t want_buf = burst * 4;
+    if (want_buf < 1920) want_buf = 1920;
+    g_aa51_api.setBufferSizeInFrames(s, want_buf);
+    rc = g_aa51_api.requestStart(s);
+    if (rc != AAUDIO_OK) {
+        LOG("[audren-51] AAudio requestStart failed (%d); falling back to 2ch\n", (int)rc);
+        g_aa51_api.close(s);
+        return false;
+    }
+    uint32_t N = r->sample_count > 4096 ? 4096 : (r->sample_count ? r->sample_count : 240);
+    uint32_t t = (uint32_t)burst * 2u;
+    if (t < N * 4u) t = N * 4u;
+    if (t > AUDIO_51_RING_FRAMES - N) t = AUDIO_51_RING_FRAMES - N;
+    aa->stream = s;
+    aa->burst = (uint32_t)burst;
+    aa->target_frames = t;
+    aa->last_xrun = g_aa51_api.getXRunCount ? g_aa51_api.getXRunCount(s) : 0;
+    aa->active = true;
+    aa->paused_bg = false;
+    aa->stalled = false;
+    aa->stall_since_ns = 0;
+    aa->last_diag_ns = mono_ns();
+    audio_51_diag_reset(&aa->diag);
+    atomic_store_explicit(&g_aa51_fallback_2ch, false, memory_order_release);
+    aaudio_channel_mask_t got_mask = g_aa51_api.getChannelMask ? g_aa51_api.getChannelMask(s) : AAUDIO_CHANNEL_5POINT1;
+    aaudio_performance_mode_t got_perf = g_aa51_api.getPerformanceMode ? g_aa51_api.getPerformanceMode(s) : AAUDIO_PERFORMANCE_MODE_NONE;
+    LOG("[audren-51] AAudio 5.1 opened: rate=%u ch=%d mask=%#x perf=%d burst=%u target=%u map=%u,%u,%u,%u,%u,%u\n",
+        r->sample_rate, ch, (unsigned)got_mask, (int)got_perf, aa->burst, aa->target_frames,
+        aa->map[0], aa->map[1], aa->map[2], aa->map[3], aa->map[4], aa->map[5]);
+    return true;
+}
+
+static bool aa51_wait_space(AA51State *aa, uint32_t need_frames, uint32_t target_frames, uint64_t period_ns,
+                            const volatile bool *quit, bool in_bg) {
+    uint32_t avail = audio_51_ring_avail(&aa->ring);
+    if (aa->stalled) {
+        if (!in_bg && avail + need_frames <= target_frames) {
+            aa->stalled = false;
+            aa->stall_since_ns = 0;
+            LOG("[audren-51] AAudio 5.1 consumer resumed\n");
+        } else {
+            /* Never mutate ring rpos/data while the AAudio callback stream is still live (SPSC contract). */
+            uint64_t now = mono_ns();
+            if (!aa->next_clock_ns || aa->next_clock_ns + 100000000ull < now) aa->next_clock_ns = now;
+            if (aa->next_clock_ns > now) {
+                struct timespec ts = {0, (long)(aa->next_clock_ns - now)};
+                nanosleep(&ts, NULL);
+            }
+            aa->next_clock_ns += period_ns;
+            return true;
+        }
+    }
+    uint32_t ms = 0;
+    while (!*quit && (audio_51_ring_avail(&aa->ring) + need_frames > target_frames ||
+                      audio_51_ring_space(&aa->ring) < need_frames)) {
+        bool in_bg_now = false;
+        audio_recovery_load_signals(&g_audio_sig, &in_bg_now, NULL, NULL);
+        if (atomic_load_explicit(&aa->err_flag, memory_order_acquire) || in_bg_now)
+            return false;
+        struct timespec ts = {0, 1000000};
+        nanosleep(&ts, NULL);
+        if (++ms >= 250) {
+            aa->stalled = true;
+            aa->stall_since_ns = mono_ns();
+            aa->next_clock_ns = 0;
+            LOG("[audren-51] AAudio queue stalled 250 ms: pacing by clock\n");
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
+static uint32_t audio_51_reported_channels(void) {
+#ifdef __ANDROID__
+    pthread_once(&g_aa51_once, aa51_load_once);
+    if (settings_eff_audio_51() && g_aa51_api.ready &&
+        !atomic_load_explicit(&g_aa51_fallback_2ch, memory_order_acquire))
+        return AUDIO_51_CHANNELS;
+#endif
+    return 2u;
 }
 
 static void wav_header(FILE *f, uint32_t bytes) {
@@ -1008,11 +1416,13 @@ static void wav_header(FILE *f, uint32_t bytes) {
 }
 
 static void *renderer_tick(void *arg) {
+    audio_set_thread_name("audren");
 #ifdef __ANDROID__
     plat_thread_unpin();  // (not the presenting thread's fast cores: platform.h)
 #endif
     Renderer *r = arg;
     float out[2 * 4096];
+    float out6[AUDIO_51_CHANNELS * 4096];
     uint32_t N = r->sample_count > 4096 ? 4096 : r->sample_count;
     int frame_bytes = (int)(N * 2 * sizeof(float));
     uint64_t next = 0;
@@ -1029,7 +1439,133 @@ static void *renderer_tick(void *arg) {
         }
     }
     Drain drain = {0};
+#ifdef __ANDROID__
+    AudioRecovery rec;
+    audio_recovery_state_init(&rec, &g_audio_sig, r->stream != NULL && !audio_recovery_off());
+    static int diag_on = -1;
+    if (diag_on < 0) {
+        const char *de = getenv("LARECOMP_AUDIO_51_DIAG");
+        diag_on = de && atoi(de) != 0;
+    }
+    bool last_ch_51 = settings_eff_audio_51();
+#endif
     while (!r->quit) {
+#ifdef __ANDROID__
+        AA51State *aa = (AA51State *)r->aa51;
+        bool ch_51 = settings_eff_audio_51();
+        if (ch_51 != last_ch_51) {
+            last_ch_51 = ch_51;
+            if (aa) aa->fallback_locked = false;
+            atomic_store_explicit(&g_aa51_fallback_2ch, false, memory_order_release);
+        }
+        bool want_51 = !audio_disabled() && ch_51 && g_aa51_api.ready;
+        bool in_bg = false;
+        uint32_t rgen = 0, dgen = 0;
+        audio_recovery_load_signals(&g_audio_sig, &in_bg, &rgen, &dgen);
+        if (aa) {
+            atomic_store_explicit(&aa->gain, audio_effective_gain(), memory_order_relaxed);
+            if (!want_51 && aa->active) {
+                aa51_close_stream(aa);
+                LOG("[audren-51] switched to 2ch stereo by setting\n");
+                if (!r->stream) {
+                    renderer_open_sdl_stereo(r);
+                    target = audio_stream_target_bytes(r->stream, 2, r->sample_rate, N, true, frame_bytes);
+                    audio_recovery_state_init(&rec, &g_audio_sig, r->stream != NULL && !audio_recovery_off());
+                }
+            }
+            if (want_51 && aa->active) {
+                if (in_bg && !aa->paused_bg) {
+                    g_aa51_api.requestStop(aa->stream);
+                    aa->paused_bg = true;
+                } else if (!in_bg && aa->paused_bg) {
+                    g_aa51_api.requestStart(aa->stream);
+                    aa->paused_bg = false;
+                }
+                int had_err = atomic_exchange_explicit(&aa->err_flag, 0, memory_order_acq_rel);
+                bool stall_reopen = aa->stalled && !in_bg && (mono_ns() - aa->stall_since_ns >= 750000000ull);
+                if (had_err || dgen != aa->seen_removed_gen || stall_reopen) {
+                    aa->seen_removed_gen = dgen;
+                    aa->seen_resume_gen = rgen;
+                    int ec = atomic_load_explicit(&aa->err_code, memory_order_relaxed);
+                    LOG("[audren-51] AAudio stream %s (err=%d); rebuilding\n",
+                        had_err ? "disconnected/error" : stall_reopen ? "stalled" : "route changed", ec);
+                    aa51_close_stream(aa);
+                    if (in_bg || !aa51_open_stream(r, aa)) {
+                        aa->fallback_locked = !in_bg;
+                        if (aa->fallback_locked)
+                            atomic_store_explicit(&g_aa51_fallback_2ch, true, memory_order_release);
+                        renderer_open_sdl_stereo(r);
+                        target = audio_stream_target_bytes(r->stream, 2, r->sample_rate, N, true, frame_bytes);
+                        audio_recovery_state_init(&rec, &g_audio_sig, !audio_recovery_off());
+                    }
+                }
+                aa->seen_resume_gen = rgen;
+            } else if (want_51 && !aa->active && !aa->fallback_locked && !in_bg) {
+                if (aa51_open_stream(r, aa)) {
+                    pthread_mutex_lock(&g_audio_sdl_lock);
+                    if (r->stream) {
+                        SDL_DestroyAudioStream(r->stream);
+                        r->stream = NULL;
+                    }
+                    pthread_mutex_unlock(&g_audio_sdl_lock);
+                    drain = (Drain){0};
+                } else {
+                    aa->fallback_locked = true;
+                    atomic_store_explicit(&g_aa51_fallback_2ch, true, memory_order_release);
+                    if (!r->stream) {
+                        renderer_open_sdl_stereo(r);
+                        target = audio_stream_target_bytes(r->stream, 2, r->sample_rate, N, true, frame_bytes);
+                        audio_recovery_state_init(&rec, &g_audio_sig, r->stream != NULL && !audio_recovery_off());
+                    }
+                }
+            } else if (!aa->active && dgen != aa->seen_removed_gen) {
+                aa->seen_removed_gen = dgen;
+                if (want_51) aa->fallback_locked = false;
+            }
+        }
+        if (aa && aa->active) {
+            aa51_wait_space(aa, N, aa->target_frames, (uint64_t)N * 1000000000ull / r->sample_rate, &r->quit, in_bg);
+            pthread_mutex_lock(&r->lock);
+            if (r->state == 0) {
+                render_frame(r, r->wav ? out : NULL, out6, aa->map);
+                r->elapsed_frames++;
+            } else {
+                memset(out6, 0, sizeof(float) * AUDIO_51_CHANNELS * N);
+                if (r->wav) memset(out, 0, frame_bytes);
+            }
+            pthread_mutex_unlock(&r->lock);
+            if (!aa->stalled && !in_bg)
+                audio_51_ring_write(&aa->ring, out6, N);
+            if (diag_on) {
+                if (r->state == 0) audio_51_diag_accum(&aa->diag, out6, N);
+                uint64_t now_ns = mono_ns();
+                if (now_ns - aa->last_diag_ns >= 2000000000ull) {
+                    int32_t xr = (aa->stream && g_aa51_api.getXRunCount) ? g_aa51_api.getXRunCount(aa->stream) : 0;
+                    uint64_t uf = atomic_load_explicit(&aa->ring.underflow_frames, memory_order_relaxed);
+                    uint64_t of = atomic_load_explicit(&aa->ring.overflow_frames, memory_order_relaxed);
+                    LOG("[audren-51] rms dBFS FL=%.1f FR=%.1f FC=%.1f LFE=%.1f BL=%.1f BR=%.1f | xruns=%d (+%d) uflow=%llu oflow=%llu\n",
+                        audio_51_diag_dbfs(&aa->diag, 0), audio_51_diag_dbfs(&aa->diag, 1),
+                        audio_51_diag_dbfs(&aa->diag, 2), audio_51_diag_dbfs(&aa->diag, 3),
+                        audio_51_diag_dbfs(&aa->diag, 4), audio_51_diag_dbfs(&aa->diag, 5),
+                        xr, xr - aa->last_xrun, (unsigned long long)uf, (unsigned long long)of);
+                    aa->last_xrun = xr;
+                    aa->last_diag_ns = now_ns;
+                    audio_51_diag_reset(&aa->diag);
+                }
+            }
+            if (r->wav && r->state == 0) {
+                fwrite(out, 1, frame_bytes, r->wav);
+                r->wav_bytes += frame_bytes;
+                if ((r->elapsed_frames & 255) == 0) { wav_header(r->wav, r->wav_bytes); fflush(r->wav); }
+            }
+            pthread_mutex_lock(&g_klock);
+            kernel_signal(r->event);
+            pthread_mutex_unlock(&g_klock);
+            continue;
+        }
+        audio_recovery_step(&rec, &drain, &r->stream, SDL_AUDIO_F32, 2, r->sample_rate, N, true, &target,
+                            frame_bytes, "audren");
+#endif
         if (r->stream) {
             drain_wait(&drain, r->stream, target, (uint64_t)N * 1000000000ull / r->sample_rate, frame_bytes, &r->quit, "audren");
         } else {
@@ -1041,7 +1577,7 @@ static void *renderer_tick(void *arg) {
         }
         pthread_mutex_lock(&r->lock);
         if (r->state == 0) {
-            render_frame(r, out);
+            render_frame(r, out, NULL, NULL);
             r->elapsed_frames++;
         } else {
             memset(out, 0, frame_bytes);
@@ -1370,13 +1906,21 @@ static void renderer_open_output(Renderer *r) {
         r->wav = fopen(getenv("LARECOMP_AUDIO_WAV"), "wb");
         if (r->wav) wav_header(r->wav, 0);
     }
-    if (getenv("LARECOMP_NO_AUDIO") && strcmp(getenv("LARECOMP_NO_AUDIO"), "0")) return;
-    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) { LOG("[audren] SDL audio init failed: %s\n", SDL_GetError()); return; }
-    SDL_AudioSpec spec = {SDL_AUDIO_F32, 2, (int)r->sample_rate};
-    r->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
-    if (!r->stream) { LOG("[audren] SDL audio open failed: %s\n", SDL_GetError()); return; }
-    if (getenv("LARECOMP_AUDIO_GAIN")) SDL_SetAudioStreamGain(r->stream, (float)atof(getenv("LARECOMP_AUDIO_GAIN")));
-    SDL_ResumeAudioStreamDevice(r->stream);
+    if (audio_disabled()) return;
+#ifdef __ANDROID__
+    AA51State *aa = calloc(1, sizeof *aa);
+    audio_51_parse_map(getenv("LARECOMP_AUDIO_51_MAP"), aa->map);
+    audio_recovery_load_signals(&g_audio_sig, NULL, &aa->seen_resume_gen, &aa->seen_removed_gen);
+    r->aa51 = aa;
+    bool want_51 = settings_eff_audio_51();
+    if (want_51 && aa51_open_stream(r, aa))
+        return;
+    if (want_51) {
+        aa->fallback_locked = true;
+        atomic_store_explicit(&g_aa51_fallback_2ch, true, memory_order_release);
+    }
+#endif
+    renderer_open_sdl_stereo(r);
 }
 
 static void audio_renderer(Service *s, IpcReq *req, IpcResp *resp) {
@@ -1418,7 +1962,7 @@ static void audio_device(Service *s, IpcReq *req, IpcResp *resp) {
         break;
     }
     case 4: case 11: case 12: resp->copy_handles[resp->ncopy++] = new_event_handle(); break;
-    case 5: OUT(uint32_t, 0) = 2; resp_size(resp, 4); break;  // GetActiveChannelCount
+    case 5: OUT(uint32_t, 0) = audio_51_reported_channels(); resp_size(resp, 4); break;  // GetActiveChannelCount
     case 8: OUT(float, 0) = 1.0f; resp_size(resp, 4); break;
     default: break;
     }
@@ -1550,6 +2094,13 @@ void audio_stop(void) {
         if (r) {
             r->quit = true;
             pthread_join(r->thread, NULL);
+#ifdef __ANDROID__
+            if (r->aa51) {
+                aa51_close_stream((AA51State *)r->aa51);
+                free(r->aa51);
+                r->aa51 = NULL;
+            }
+#endif
             if (r->stream) SDL_DestroyAudioStream(r->stream);
             if (r->wav) { wav_header(r->wav, r->wav_bytes); fclose(r->wav); }
             for (uint32_t m = 0; m < r->nmix; m++) free(r->mix[m].buf);
@@ -1563,6 +2114,9 @@ void audio_stop(void) {
         }
         if (g_outs[i]) { audout_free(g_outs[i]); g_outs[i] = NULL; n++; }
     }
+#ifdef __ANDROID__
+    audio_recovery_signals_reset(&g_audio_sig);
+#endif
     if (n) LOG("[audio] reboot: %d outputs closed\n", n);
 }
 RT_ON_RESET(audio_reset) { audio_stop(); }
@@ -1570,6 +2124,7 @@ RT_ON_RESET(audio_reset) { audio_stop(); }
 // Buffers are copied into an SDL stream and released once the stream has drained below its target, so the
 // stream plays the role of the hardware queue. Without a device, buffers are released in real time.
 static void *audout_thread(void *arg) {
+    audio_set_thread_name("aud-out");
 #ifdef __ANDROID__
     plat_thread_unpin();  // (not the presenting thread's fast cores: platform.h)
 #endif
@@ -1584,7 +2139,15 @@ static void *audout_thread(void *arg) {
         target = 2 * dev_frames * 2 * (int)ch;  // bytes of s16 at the source rate (close enough at 48 kHz)
     }
     Drain drain = {0};
+#ifdef __ANDROID__
+    AudioRecovery rec;
+    audio_recovery_state_init(&rec, &g_audio_sig, a->stream != NULL && !audio_recovery_off());
+#endif
     while (!a->quit) {
+#ifdef __ANDROID__
+        audio_recovery_step(&rec, &drain, &a->stream, SDL_AUDIO_S16, (int)ch, a->rate ? a->rate : 48000, 0, false,
+                            &target, 0, "audout");
+#endif
         pthread_mutex_lock(&a->lock);
         uint64_t size = 0, tag = 0, data = 0;
         if (a->state == 0 && a->queued) { size = a->sizes[0]; tag = a->tags[0]; data = a->datas[0]; }
@@ -1697,13 +2260,21 @@ SERVICE("audout:u", audout_u) {
         pthread_mutex_init(&a->lock, NULL);
         a->event = kernel_create_event_pair(&a->ev_w, &a->ev_r);
         if (getenv("LARECOMP_AUDOUT_WAV")) a->wav = fopen(getenv("LARECOMP_AUDOUT_WAV"), "wb");
-        if (!(getenv("LARECOMP_NO_AUDIO") && strcmp(getenv("LARECOMP_NO_AUDIO"), "0")) && SDL_InitSubSystem(SDL_INIT_AUDIO)) {
-            SDL_AudioSpec spec = {SDL_AUDIO_S16, (int)a->channels, (int)a->rate};
-            a->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
-            if (a->stream) {
-                if (getenv("LARECOMP_AUDIO_GAIN")) SDL_SetAudioStreamGain(a->stream, (float)atof(getenv("LARECOMP_AUDIO_GAIN")));
-                SDL_ResumeAudioStreamDevice(a->stream);
+        if (!(getenv("LARECOMP_NO_AUDIO") && strcmp(getenv("LARECOMP_NO_AUDIO"), "0"))) {
+#ifdef __ANDROID__
+            pthread_mutex_lock(&g_audio_sdl_lock);
+#endif
+            if (SDL_WasInit(SDL_INIT_AUDIO) || SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+                SDL_AudioSpec spec = {SDL_AUDIO_S16, (int)a->channels, (int)a->rate};
+                a->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+                if (a->stream) {
+                    if (getenv("LARECOMP_AUDIO_GAIN")) SDL_SetAudioStreamGain(a->stream, (float)atof(getenv("LARECOMP_AUDIO_GAIN")));
+                    SDL_ResumeAudioStreamDevice(a->stream);
+                }
             }
+#ifdef __ANDROID__
+            pthread_mutex_unlock(&g_audio_sdl_lock);
+#endif
         }
         pthread_create(&a->thread, NULL, audout_thread, a);
         audio_track(NULL, a);

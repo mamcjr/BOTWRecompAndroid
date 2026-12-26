@@ -69,6 +69,9 @@ typedef VkSpan CbwinSpan;
 #include "device_compat.h"
 #endif
 #include "../renderer.h"
+#include "hdr_tonemap.h"
+#include "edge_aa.h"
+#include "sampler_cache.h"
 #include "../../settings.h"
 #include "../../paths.h"
 
@@ -5419,7 +5422,8 @@ static VkImageView scene_up_view(const NvnTexEntry *e) {
                              (VkComponentSwizzle)(c[3] + 1)};
     return vk_image_view(scene_up.img, VK_IMAGE_VIEW_TYPE_2D, scene_up.img->format, 0, 1, 0, 1, sw, VK_IMAGE_ASPECT_COLOR_BIT);
 }
-static void scene_upscale(Prog *pr, CmdRec *r);
+static bool hdr_tonemap_intercept(Prog *pr, CmdRec *r);
+static bool scene_upscale(Prog *pr, CmdRec *r);
 
 static NvnTexture *shader_texture_object(int stage, ShaderTexture *st_) {
     NvnTexEntry *e = shader_texture_entry(stage, st_);
@@ -6125,6 +6129,27 @@ static void panefix_log(const char *why, const float *f) {
     extern bool widescreen_in_menu(void);
     LOG("[panefix] frame %llu fs %016llx %s x %.1f r33 %.0f %.0f r11 %.0f %.0f menu %d/%d\n", (unsigned long long)renderer_present_count(),
         (unsigned long long)g_cur_fs_hash, why, f[19], f[132], f[133], f[44], f[45], framepace_in_menu(), widescreen_in_menu());
+}
+
+static struct { uint32_t tw, th, aw, ah; } ssao_blur_fix;
+static bool ssao_blur_patch(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) {
+    static float buf[0x10000 / 4];
+    if (!ssao_blur_fix.tw || !ssao_blur_fix.th || size < 24 || size > sizeof buf) return false;
+    const float *g = (const float *)(uintptr_t)addr;
+    float tx = 1.0f / (float)ssao_blur_fix.tw, ty = 1.0f / (float)ssao_blur_fix.th;
+    if (fabsf(g[4] - tx) > tx * 1e-4f || fabsf(g[5] - ty) > ty * 1e-4f) return false;
+    static int nlog;
+    uint64_t nw = size / 4;
+    memcpy(buf, g, nw * 4);
+    buf[4] = 1.0f / (float)ssao_blur_fix.aw;
+    buf[5] = 1.0f / (float)ssao_blur_fix.ah;
+    if (nlog < 8) {
+        nlog++;
+        LOG("[ssao-blur] %ux%u -> %ux%u: vertex step %g %g -> %g %g\n", ssao_blur_fix.tw, ssao_blur_fix.th,
+            ssao_blur_fix.aw, ssao_blur_fix.ah, tx, ty, buf[4], buf[5]);
+    }
+    *out = ubo_span(vk_transient_copy(buf, nw * 4, 256), nw * 4);
+    return true;
 }
 
 static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32_t gx, uint32_t gy, uint32_t gz) {
@@ -10291,7 +10316,8 @@ static void draw_(CmdRec *r, bool indexed) {
     fb_draw_count = (uint32_t)r->x[2];
     resolve_feedback(&pr, draw_w);  // (pr: possibly the input attachment variant)
     if (nfg_composite) vk_end_pass(), nfg_composite = 0;  // (S2NFG copies the final image between the composite and what is drawn after it)
-    scene_upscale(pr, r);
+    if (hdr_tonemap_intercept(pr, r)) return;
+    if (scene_upscale(pr, r)) return;
     snap_reason = "draw-depthwrite";
     if (st.rt.depth && st.ds[0] && st.ds[1]) {
         bool fb = false;
@@ -11419,7 +11445,7 @@ static VkPipeline present_pipeline_fs(VkFormat fmt, const char *fs) {
         VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
         VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b};
         VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &li, NULL, &present_set_layout));
-        VkPushConstantRange r = {VK_SHADER_STAGE_VERTEX_BIT, 0, 32};
+        VkPushConstantRange r = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 64};
         VkPipelineLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
                                          .pSetLayouts = &present_set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &r};
         VK_CHECK(vkCreatePipelineLayout(g_vk.dev, &ci, NULL, &present_layout));
@@ -11483,16 +11509,21 @@ static VkImageView raw_view(TexBackend *b) {
 static VkPipelineLayout post_layout;
 static VkDescriptorSetLayout post_set_layout;
 
-static VkPipeline post_pipeline(const char *fs, VkFormat fmt) {
-    static struct { const char *fs; VkFormat f; VkPipeline p; } cache[16];
-    for (int i = 0; i < 16; i++) if (cache[i].p && cache[i].fs == fs && cache[i].f == fmt) return cache[i].p;
+static bool vk_format_is_srgb(VkFormat f) {
+    return f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_B8G8R8A8_SRGB || f == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
+}
+
+static VkPipeline post_pipeline(const char *fs, VkFormat fmt, uint32_t write_mask) {
+    static struct { const char *fs; VkFormat f; uint32_t wm; VkPipeline p; } cache[32];
+    uint32_t wm = write_mask & 0xFu;
+    for (int i = 0; i < 32; i++) if (cache[i].p && cache[i].fs == fs && cache[i].f == fmt && cache[i].wm == wm) return cache[i].p;
     if (!post_layout) {
         VkDescriptorSetLayoutBinding b[3];
         for (uint32_t i = 0; i < 3; i++)
             b[i] = (VkDescriptorSetLayoutBinding){i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
         VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 3, .pBindings = b};
         VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &li, NULL, &post_set_layout));
-        VkPushConstantRange r = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32};
+        VkPushConstantRange r = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 64};
         VkPipelineLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
                                          .pSetLayouts = &post_set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &r};
         VK_CHECK(vkCreatePipelineLayout(g_vk.dev, &ci, NULL, &post_layout));
@@ -11510,7 +11541,7 @@ static VkPipeline post_pipeline(const char *fs, VkFormat fmt) {
                                                  .polygonMode = VK_POLYGON_MODE_FILL, .lineWidth = 1};
     VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
                                                .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
-    VkPipelineColorBlendAttachmentState cba = {.colorWriteMask = 0xF};
+    VkPipelineColorBlendAttachmentState cba = {.colorWriteMask = wm};
     VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1,
                                               .pAttachments = &cba};
     VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
@@ -11532,13 +11563,13 @@ static VkPipeline post_pipeline(const char *fs, VkFormat fmt) {
         LOG("[vk] post pipeline failed\n");
         return VK_NULL_HANDLE;
     }
-    for (int i = 0; i < 16; i++) if (!cache[i].p) { cache[i].fs = fs; cache[i].f = fmt; cache[i].p = p; break; }
+    for (int i = 0; i < 32; i++) if (!cache[i].p) { cache[i].fs = fs; cache[i].f = fmt; cache[i].wm = wm; cache[i].p = p; break; }
     return p;
 }
 
 // Post image `i` at w x h in format f (kept until the size or format changes). 0, 1: SMAA edges / weights, 2: SMAA
 // output, 3, 4: FSR EASU / RCAS (or SGSR) of the presented image; 5, 6: the same of the 3D scene (scene_upscale).
-enum { POST_IMAGES = 8 };  // (7: the Color pass)
+enum { POST_IMAGES = 9 };  // (7: the Color pass; 8: pre-upscale AFBC Silhouette Edge AA)
 static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) {
     static TexBackend img[POST_IMAGES];
     TexBackend *d = &img[i];
@@ -11553,11 +11584,14 @@ static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) {
         // of zeros - black dashes in the grass, about one a frame on the Adreno 830; uncompressed with a mutable
         // format, as SGSR's single pass and an RGBA8 intermediate showed none either)
         bool plain = i == 5 && f == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        // Slot 8 (Edge AA intermediate): omit STORAGE, MUTABLE_FORMAT, and TRANSFER_SRC so Mali preserves full AFBC.
+        VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                  (i == 8 ? 0 : VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
                                 .flags = plain ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0,
                                 .format = f, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1,
                                 .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
-                                .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+                                .usage = usage};
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
         VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL));
         d->format = f; d->width = w; d->height = h; d->depth = 1; d->layers = 1; d->levels = 1;
@@ -11599,23 +11633,31 @@ static VkImageView smaa_lut(int i) {
 
 // One post pass (outside the window image's rendering): srcs (bindings 0..n-1) -> dst, fragment shader `fs`.
 // clear: start from zero (SMAA's edge pass only writes edge pixels; its weights / output read them).
-static void post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *srcs, int n, TexBackend *dst, const float pc[8],
-                      bool clear) {
-    VkPipeline pipe = post_pipeline(fs, dst->format);  // (before the rendering begins: created inside it, the NVIDIA driver crashed)
+static void post_pass_ex_smp_bar(VkCommandBuffer cb, const char *fs, const VkImageView *srcs, const VkSampler *samplers, int n,
+                                 TexBackend *dst, VkFormat dst_fmt, const void *pc, uint32_t pc_bytes, bool clear,
+                                 bool load_dst, uint32_t write_mask, bool narrow_barrier) {
+    VkFormat fmt = dst_fmt != VK_FORMAT_UNDEFINED ? dst_fmt : dst->format;
+    VkPipeline pipe = post_pipeline(fs, fmt, write_mask);  // (before the rendering begins: created inside it, the NVIDIA driver crashed)
     if (!pipe) return;
-    vk_full_barrier(cb);
-    VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = post_view(dst),
+    if (narrow_barrier) vk_full_barrier(cb);
+    else vk_full_barrier(cb);
+    static const VkComponentMapping id = {0};
+    VkImageView dst_v = fmt == dst->format ? post_view(dst)
+                                           : vk_image_view(dst, VK_IMAGE_VIEW_TYPE_2D, fmt, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dst_v,
                                     .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-                                    .loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                                    .loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                                                    : (load_dst ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE),
                                     .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {dst->width, dst->height}},
                           .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca};
-    if (!vk_begin_rendering(cb, &ri, &dst->format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) return;
+    if (!vk_begin_rendering(cb, &ri, &fmt, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) return;
     VkDescriptorSet ds = vk_alloc_set(post_set_layout);
     VkDescriptorImageInfo ii[3];
     VkWriteDescriptorSet w[3];
     for (int i = 0; i < n; i++) {
-        ii[i] = (VkDescriptorImageInfo){vk_default_sampler(true), srcs[i], VK_IMAGE_LAYOUT_GENERAL};
+        VkSampler smp = (samplers && samplers[i]) ? samplers[i] : vk_default_sampler(true);
+        ii[i] = (VkDescriptorImageInfo){smp, srcs[i], VK_IMAGE_LAYOUT_GENERAL};
         w[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = (uint32_t)i,
                                       .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                       .pImageInfo = &ii[i]};
@@ -11627,10 +11669,52 @@ static void post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *src
     VkRect2D sc = {{0, 0}, {dst->width, dst->height}};
     vkCmdSetViewport(cb, 0, 1, &vp);
     vkCmdSetScissor(cb, 0, 1, &sc);
-    vkCmdPushConstants(cb, post_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pc);
+    vkCmdPushConstants(cb, post_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, pc_bytes, pc);
     ss_forget();  // (static-VI pipeline and another layout: draws re-bind state)
     vkCmdDraw(cb, 3, 1, 0, 0);
     vk_end_rendering(cb);
+}
+static void post_pass_ex_smp(VkCommandBuffer cb, const char *fs, const VkImageView *srcs, const VkSampler *samplers, int n,
+                             TexBackend *dst, VkFormat dst_fmt, const void *pc, uint32_t pc_bytes, bool clear,
+                             bool load_dst, uint32_t write_mask) {
+    post_pass_ex_smp_bar(cb, fs, srcs, samplers, n, dst, dst_fmt, pc, pc_bytes, clear, load_dst, write_mask, false);
+}
+static void post_pass_ex(VkCommandBuffer cb, const char *fs, const VkImageView *srcs, int n, TexBackend *dst,
+                         VkFormat dst_fmt, const void *pc, uint32_t pc_bytes, bool clear, bool load_dst, uint32_t write_mask) {
+    post_pass_ex_smp(cb, fs, srcs, NULL, n, dst, dst_fmt, pc, pc_bytes, clear, load_dst, write_mask);
+}
+static void post_pass_masked_fmt(VkCommandBuffer cb, const char *fs, const VkImageView *srcs, int n, TexBackend *dst,
+                                 VkFormat dst_fmt, const float pc[8], bool clear, bool load_dst, uint32_t write_mask) {
+    post_pass_ex(cb, fs, srcs, n, dst, dst_fmt, pc, 32, clear, load_dst, write_mask);
+}
+static void post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *srcs, int n, TexBackend *dst, const float pc[8],
+                      bool clear) {
+    post_pass_ex(cb, fs, srcs, n, dst, dst->format, pc, 32, clear, false, 0xFu);
+}
+
+static uint64_t scene_aa_done_frame = ~0ULL;
+
+static VkImageView run_aa_pass(VkCommandBuffer cb, int aa_mode, VkImageView src_v, uint32_t w, uint32_t h,
+                               TexBackend *dst, VkFormat dst_fmt, uint32_t dst_wmask, bool load_dst) {
+    VkFormat fmt = dst_fmt != VK_FORMAT_UNDEFINED ? dst_fmt : dst->format;
+    float fw = (float)w, fh = (float)h;
+    float m[8] = {1.0f / fw, 1.0f / fh, fw, fh};
+    if (aa_mode == AA_SMAA) {
+        TexBackend *edges = post_image(0, w, h, VK_FORMAT_R8G8B8A8_UNORM);
+        TexBackend *weights = post_image(1, w, h, VK_FORMAT_R8G8B8A8_UNORM);
+        VkImageView in[3] = {src_v};
+        post_pass(cb, "smaa_edge.frag", in, 1, edges, m, true);
+        VkImageView wi[3] = {post_view(edges), smaa_lut(0), smaa_lut(1)};
+        post_pass(cb, "smaa_weight.frag", wi, 3, weights, m, true);
+        VkImageView bi[3] = {src_v, post_view(weights)};
+        post_pass_masked_fmt(cb, "smaa_blend.frag", bi, 2, dst, fmt, m, false, load_dst, dst_wmask);
+    } else {
+        VkImageView in[3] = {src_v};
+        post_pass_masked_fmt(cb, "fxaa.frag", in, 1, dst, fmt, m, false, load_dst, dst_wmask);
+    }
+    static const VkComponentMapping id = {0};
+    return fmt == dst->format ? post_view(dst)
+                              : vk_image_view(dst, VK_IMAGE_VIEW_TYPE_2D, fmt, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
 }
 
 // The Scaling filter this frame: the setting's (Settings > Video), or bilinear in turns with LARECOMP_AB=<frames>:sfilter
@@ -11642,7 +11726,8 @@ static int scale_filter_now(void) { return AB("sfilter") == 1 ? SCALE_FILTER_BIL
 static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, double oh_d, uint32_t *iw_out, uint32_t *ih_out) {
     VkImageView v = raw_view(b);
     *iw_out = b->width, *ih_out = b->height;
-    bool smaa = g_settings.antialias == AA_SMAA, fxaa = g_settings.antialias == AA_FXAA;
+    bool aa_done = scene_aa_done_frame == renderer_present_count();
+    bool smaa = !aa_done && g_settings.antialias == AA_SMAA, fxaa = !aa_done && g_settings.antialias == AA_FXAA;
     uint32_t ow = (uint32_t)lround(ow_d), oh = (uint32_t)lround(oh_d);
     if (ow > 16384) ow = 16384;
     if (oh > 16384) oh = 16384;
@@ -11671,37 +11756,25 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
     extern void vk_frame_suspend(void);
     extern void vk_frame_resume(void);
     vk_frame_suspend();
-    if (smaa) {  // SMAA 1x: luma edges -> blending weights -> neighbourhood blending
-        float w = (float)b->width, h = (float)b->height;
-        float m[8] = {1.0f / w, 1.0f / h, w, h};
-        TexBackend *edges = post_image(0, b->width, b->height, VK_FORMAT_R8G8B8A8_UNORM), *weights = post_image(1, b->width, b->height, VK_FORMAT_R8G8B8A8_UNORM);
-        TexBackend *out = post_image(2, b->width, b->height, VK_FORMAT_R8G8B8A8_UNORM);
-        VkImageView in[3] = {v};
-        post_pass(cb, "smaa_edge.frag", in, 1, edges, m, true);
-        VkImageView wi[3] = {post_view(edges), smaa_lut(0), smaa_lut(1)};
-        post_pass(cb, "smaa_weight.frag", wi, 3, weights, m, true);
-        VkImageView bi[3] = {v, post_view(weights)};
-        post_pass(cb, "smaa_blend.frag", bi, 2, out, m, false);
-        v = post_view(out);
-    } else if (fxaa) {  // FXAA (shaders.c fxaa.frag): one pass
-        float w = (float)b->width, h = (float)b->height;
-        float m[8] = {1.0f / w, 1.0f / h, w, h};
-        TexBackend *out = post_image(2, b->width, b->height, VK_FORMAT_R8G8B8A8_UNORM);
-        VkImageView in[3] = {v};
-        post_pass(cb, "fxaa.frag", in, 1, out, m, false);
-        v = post_view(out);
+    VkFormat post_fmt = (b->hdr_fp16_rt && g_vk.hdr_active) ? b->format : VK_FORMAT_R8G8B8A8_UNORM;
+    if (smaa || fxaa) {
+        TexBackend *out = post_image(2, b->width, b->height, post_fmt);
+        v = run_aa_pass(cb, smaa ? AA_SMAA : AA_FXAA, v, b->width, b->height, out, out->format, 0xFu, false);
     }
     if (fsr) gp_mark(cb, "present: upscale");  // ([gpuprof]: the AA pass's own row above, the upscale's here)
     if (fsr && up == UPSCALE_SGSR1) {
         float iw = (float)b->width, ih = (float)b->height;
-        TexBackend *o = post_image(3, ow, oh, VK_FORMAT_R8G8B8A8_UNORM);
-        float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh};
+        TexBackend *o = post_image(3, ow, oh, post_fmt);
+        float sharp = settings_eff_sgsr_sharpness();
+        float pq_scale = (b->hdr_fp16_rt && g_vk.hdr_active)
+                       ? (fmaxf(g_vk.hdr_applied_paper_white, 1.0f) / 10000.0f) : 0.0f;
+        float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh, sharp, pq_scale};
         VkImageView si[3] = {v};
         post_pass(cb, "sgsr1.frag", si, 1, o, ps, false);
         v = post_view(o);
     } else if (fsr) {
         float iw = (float)b->width, ih = (float)b->height;
-        TexBackend *e = post_image(3, ow, oh, VK_FORMAT_R8G8B8A8_UNORM), *r = post_image(4, ow, oh, VK_FORMAT_R8G8B8A8_UNORM);
+        TexBackend *e = post_image(3, ow, oh, post_fmt), *r = post_image(4, ow, oh, post_fmt);
         float pe[8] = {iw / ow, ih / oh, 0.5f * iw / ow - 0.5f, 0.5f * ih / oh - 0.5f, iw, ih};
         VkImageView ei[3] = {v};
         post_pass(cb, "easu.frag", ei, 1, e, pe, false);
@@ -11712,8 +11785,9 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
     }
     if (color) {  // Video > Color: the last pass, at the size of the image it gets (b's, or the upscaled ow x oh)
         uint32_t cw = fsr ? ow : b->width, ch = fsr ? oh : b->height;
-        TexBackend *o = post_image(7, cw, ch, VK_FORMAT_R8G8B8A8_UNORM);
-        float pc[8] = {g_settings.color_saturation, g_settings.color_contrast, 1.0f / g_settings.color_brightness};
+        TexBackend *o = post_image(7, cw, ch, post_fmt);
+        float pc[8] = {g_settings.color_saturation, g_settings.color_contrast, 1.0f / g_settings.color_brightness,
+                       g_vk.hdr_active ? 1.0f : 0.0f};
         VkImageView ci_[3] = {v};
         gp_mark(cb, "present: color");
         post_pass(cb, "color.frag", ci_, 1, o, pc, false);
@@ -11733,12 +11807,125 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
     return v;
 }
 
+static void prepare_direct_rt_write(NvnTexture *rt, const char *why) {
+    renderer_mark_gpu_owned(rt);
+    renderer_texture_first_write(rt);
+    renderer_texture_level_fresh(rt);
+    renderer_texture_frame_fresh(rt);
+    alias_before_write(rt, 0, why);
+}
+
+static VkSampler hdr_tonemap_sampler(int stage, const ShaderTexture *st_, NvnTexture *t, const NvnTexEntry *e) {
+    uint64_t h = shader_texture_handle(stage, st_);
+    uint32_t tsc = (uint32_t)(h >> 20) & 0xFFF;
+    if (h && st.spool && tsc < (uint32_t)st.spool->count) {
+        VkFormat tfmt = t && t->backend ? vk_sampled_format(t, &e->view, e->has_view) : VK_FORMAT_UNDEFINED;
+        bool need_nearest = (tfmt != VK_FORMAT_UNDEFINED && !vk_format_filters_linear(tfmt));
+        NvnSamplerDesc *sd = &((NvnSamplerDesc *)st.spool->entries)[tsc];
+        VkSampler smp = need_nearest ? vk_sampler_nearest(sd, st_->shadow)
+                                     : (st_->shadow ? vk_sampler(sd) : vk_sampler_plain(sd));
+        if (smp) return smp;
+    }
+    return vk_default_sampler(true);
+}
+
+static VkImageView tex_swizzled_entry_view(const NvnTexEntry *e, TexBackend *b, VkFormat fmt, VkImageView fallback) {
+    if (!e || !e->tex || !b) return fallback;
+    const uint8_t *s = e->has_view && (e->view.setmask & 8) ? e->view.swizzle : e->tex->swizzle;
+    uint8_t c[4];
+    for (int i = 0; i < 4; i++) c[i] = s[i] <= 5 ? s[i] : (uint8_t)(2 + i);
+    if (!(c[0] || c[1] || c[2] || c[3])) c[0] = 2, c[1] = 3, c[2] = 4, c[3] = 5;  // (never set: identity)
+    if (vk_format_alpha_one(e->tex->format))
+        for (int i = 0; i < 4; i++) if (c[i] == 5) c[i] = 1;
+    if (c[0] == 2 && c[1] == 3 && c[2] == 4 && c[3] == 5 && fmt == b->format && fallback != VK_NULL_HANDLE)
+        return fallback;
+    // NVN swizzle 0 zero, 1 one, 2..5 r,g,b,a == VkComponentSwizzle - 1
+    VkComponentMapping sw = {(VkComponentSwizzle)(c[0] + 1), (VkComponentSwizzle)(c[1] + 1), (VkComponentSwizzle)(c[2] + 1),
+                             (VkComponentSwizzle)(c[3] + 1)};
+    return vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, fmt, 0, 1, 0, 1, sw, VK_IMAGE_ASPECT_COLOR_BIT);
+}
+
+static bool hdr_tonemap_intercept(Prog *pr, CmdRec *r) {
+    static int tm_on = -1;
+    if (tm_on < 0) {
+        const char *e = getenv("LARECOMP_HDR_TONEMAP");
+        tm_on = e ? atoi(e) != 0 : 1;
+    }
+    if (!tm_on || !g_vk.hdr_active || g_cur_fs_hash != BOTW_TONEMAP_FS_HASH) return false;
+    if (!pr || !pr->fi || pr->fi->ntex < 2 || !st.program) return false;
+    if (st.rt.ncolor != 1 || !st.rt.color[0] || (st.color_state[0] & 1) || st.ds[0] || st.ds[3]) return false;
+    uint32_t rt_wmask = st.channel_mask & 0xFu;
+    if ((rt_wmask & 0x7u) != 0x7u) return false;
+    NvnTexture *rt = st.rt.color[0];
+    const float *vp = st.viewport[0];
+    if (vp[0] != 0.0f || vp[1] != 0.0f || fabsf(vp[2] - (float)rt->width) > 1.0f ||
+        fabsf(vp[3] - (float)rt->height) > 1.0f || st.scissor[0][0] > 0 || st.scissor[0][1] > 0 ||
+        st.scissor[0][2] <= 0 || st.scissor[0][3] <= 0 ||
+        (int64_t)st.scissor[0][0] + (int64_t)st.scissor[0][2] < (int64_t)rt->width ||
+        (int64_t)st.scissor[0][1] + (int64_t)st.scissor[0][3] < (int64_t)rt->height)
+        return false;
+    TexBackend *rt_b = vk_tex(rt, true);
+    if (!rt_b || !rt_b->image || !rt_b->hdr_fp16_rt || rt_b->layers != 1 || rt_b->depth != 1 || rt_b->samples != 1)
+        return false;
+    NvnTexEntry *e0 = shader_texture_entry(1, &pr->fi->tex[0]);
+    NvnTexEntry *e1 = shader_texture_entry(1, &pr->fi->tex[1]);
+    NvnTexture *t0 = e0 && e0->tex ? (naliases ? alias_read(e0->tex) : e0->tex) : NULL;
+    NvnTexture *t1 = e1 && e1->tex ? (naliases ? alias_read(e1->tex) : e1->tex) : NULL;
+    if (!t0 || !t1) return false;
+    NvnShaderStage *ss = &st.program->stages[1];
+    Range cb3_r = st.ubuf[1][0];
+    if (!ss->code_addr || !ss->const_offset || ss->const_size < 12 || !cb3_r.addr || cb3_r.size < 8) return false;
+    const float *cb1 = (const float *)(uintptr_t)(ss->code_addr + ss->const_offset);
+    const float *cb3 = (const float *)(uintptr_t)cb3_r.addr;
+    TexBackend *b0 = vk_tex(t0, false), *b1 = vk_tex(t1, false);
+    if (!b0 || !b0->image || !b1 || !b1->image) return false;
+#ifdef __ANDROID__
+
+    
+#endif
+    (void)r;
+    vk_end_pass();
+    VkImageView v0 = vk_view(t0, &e0->view, e0->has_view, false, pr->fi->tex[0].type);
+    VkImageView v1 = vk_view(t1, &e1->view, e1->has_view, false, pr->fi->tex[1].type);
+    if (!v0 || !v1) return false;
+    VkSampler samplers[2] = {
+        hdr_tonemap_sampler(1, &pr->fi->tex[0], t0, e0),
+        hdr_tonemap_sampler(1, &pr->fi->tex[1], t1, e1),
+    };
+    prepare_direct_rt_write(rt, "hdr-tonemap");
+    VkCommandBuffer cb = vk_cmd();
+    VkImageView views[2] = {v0, v1};
+    float pw = fmaxf(g_vk.hdr_applied_paper_white, 1.0f);
+    float peak = fmaxf(g_vk.hdr_applied_peak / pw, 1.0f);
+    float pc[16] = {
+        1.0f / (float)rt_b->width, 1.0f / (float)rt_b->height, cb1[0], cb1[1],
+        cb1[2], cb3[0], cb3[1], peak,
+        0.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 0.0f,
+    };
+    gp_mark(cb, "hdr tonemap %ux%u (peak=%.2fx)", rt_b->width, rt_b->height, peak);
+    post_pass_ex_smp(cb, "hdr_tonemap.frag", views, samplers, 2, rt_b, rt_b->format, pc, 64, false, false, rt_wmask);
+    vk_full_barrier(cb);
+    snapshots_invalidate_for(rt, "hdr-tonemap");
+    snapshots_invalidate(rt);
+    rt_b->rt_frame = renderer_present_count() + 1;
+    ninplace = 0;
+    static bool logged_once = false;
+    if (!logged_once) {
+        logged_once = true;
+        LOG("[vk-hdr] tonemap intercept active: t0=%ux%u(lv=%u) t1=%ux%u(lv=%u) -> %ux%u peak=%.2fx pw=%.0f cb1=(%.4f,%.4f,%.4f) cb3=(%.4f,%.4f)\n",
+            b0->width, b0->height, b0->levels, b1->width, b1->height, b1->levels,
+            rt_b->width, rt_b->height, peak, pw, cb1[0], cb1[1], cb1[2], cb3[0], cb3[1]);
+    }
+    return true;
+}
+
 // ---- the upscaler at the scene -> final image composite (Video > Upscaler: AMD FSR 1, Snapdragon GSR 1; SavageWind-
 // Recomp's). The 3D scene's targets are at the internal resolution (textures.c RS_SCENE), the final image at the
 // screen's (RS_OUT), and the game's composite draw would scale the scene up bilinearly. Before that draw, EASU + RCAS
-// (or SGSR 1) bring the scene to its size in the final image, in the scene's own format (10-bit: no banding); the draw
-// then samples that at 1:1 (texture_info). LARECOMP_SCENE_UPSCALE=0: the game's own bilinear composite (A/B).
-static void scene_upscale(Prog *pr, CmdRec *r) {
+// (or SGSR 1) bring the scene to its size in the final image, in the scene's own format (10-bit / FP16: no banding);
+// when bypassing game FXAA (0x058188a1db3e22e9), SGSR1 writes directly into RS_OUT in a single pass.
+static bool scene_upscale(Prog *pr, CmdRec *r) {
     scene_up.t = NULL;
     static int on = -1;
     if (on < 0) on = getenv("LARECOMP_SCENE_UPSCALE") ? atoi(getenv("LARECOMP_SCENE_UPSCALE")) : 1;
@@ -11747,71 +11934,229 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
     if (AB("sgsr") == 1) mode = UPSCALE_SGSR1;
     const bool cubic = mode == UPSCALE_BICUBIC || mode == UPSCALE_BICUBIC_SHARP;
     bool capture = vk_nfg_on();  // (S2NFG takes the scene's depth here: the scene is drawn, the HUD not yet)
-    bool up = on && (mode == UPSCALE_FSR1 || mode == UPSCALE_SGSR1 || mode == UPSCALE_S2NSR || cubic);
-    if (!up && !capture) return;
+    bool upscaling = on && (mode == UPSCALE_FSR1 || mode == UPSCALE_SGSR1 || mode == UPSCALE_S2NSR || cubic);
+    int aa = g_settings.antialias;
+    bool do_aa = (aa == AA_SMAA || aa == AA_FXAA);
+    uint32_t rt_wmask = st.channel_mask & 0xFu;
+    bool replace_fxaa = settings_eff_no_game_fxaa() && g_cur_fs_hash == BOTW_GAME_FXAA_FS_HASH &&
+                        st.rt.ncolor == 1 && !(st.color_state[0] & 1) && !st.ds[0] && !st.ds[3] && rt_wmask != 0;
+    if (!upscaling && !do_aa && !replace_fxaa && !capture) return false;
     NvnTexture *rt = st.rt.ncolor ? st.rt.color[0] : NULL;
-    if (!rt || r->x[2] > 6 || !pr->fi->ntex || vk_texture_scale_group(rt) != RS_OUT) return;
+    if (!rt || r->x[2] > 6 || !pr->fi->ntex || vk_texture_scale_group(rt) != RS_OUT) return false;
     const float *vp = st.viewport[0];
-    if (vp[2] < rt->width * 0.5f || vp[3] < rt->height * 0.5f) return;  // (a composite fills most of the image)
+    if (vp[2] < rt->width * 0.5f || vp[3] < rt->height * 0.5f) return false;  // (a composite fills most of the image)
+    if (replace_fxaa &&
+        (vp[0] != 0.0f || vp[1] != 0.0f || fabsf(vp[2] - (float)rt->width) > 1.0f ||
+         fabsf(vp[3] - (float)rt->height) > 1.0f || st.scissor[0][0] > 0 || st.scissor[0][1] > 0 ||
+         st.scissor[0][2] <= 0 || st.scissor[0][3] <= 0 ||
+         (int64_t)st.scissor[0][0] + (int64_t)st.scissor[0][2] < (int64_t)rt->width ||
+         (int64_t)st.scissor[0][1] + (int64_t)st.scissor[0][3] < (int64_t)rt->height))
+        replace_fxaa = false;
+    if (!upscaling && !do_aa && !replace_fxaa && !capture) return false;
     float osx, osy;
     renderer_texture_scale(rt, &osx, &osy);
     uint32_t ow = (uint32_t)lroundf(vp[2] * osx), oh = (uint32_t)lroundf(vp[3] * osy);
     if (ow > 16384) ow = 16384;
     if (oh > 16384) oh = 16384;
     for (int i = 0; i < pr->fi->ntex && i < 64; i++) {
-        NvnTexture *t = shader_texture_object(1, &pr->fi->tex[i]);
+        NvnTexEntry *e = shader_texture_entry(1, &pr->fi->tex[i]);
+        NvnTexture *t = e ? e->tex : NULL;
         // the scene: a full-size scene target (not one of its reduced steps: bloom, blur)
         if (!t || t->target != 1 || vk_texture_scale_group(t) != RS_SCENE || t->width * 2 < vp[2] || t->height * 2 < vp[3]) continue;
         TexBackend *b = vk_tex(t, false);
         if (!b->image || b->layers != 1 || b->samples != 1 || b->depth != 1 || (b->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT)) continue;
         if (capture && vk_nfg_capture()) nfg_composite = 1;
-        if (!up) return;
-        if (ow <= b->width + 1 && oh <= b->height + 1) return;  // (at its size in the final image already)
+        bool need_upscale = upscaling && (ow > b->width + 1 || oh > b->height + 1);
+        if (!need_upscale && !do_aa && !replace_fxaa) return false;
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(g_vk.phys, b->format, &fp);
-        if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) continue;
+        if ((need_upscale || do_aa) && !(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) continue;
+        TexBackend *rt_b = replace_fxaa ? vk_tex(rt, true) : NULL;
+        if (replace_fxaa && (!rt_b || !rt_b->image || rt_b->layers != 1 || rt_b->depth != 1 || rt_b->samples != 1 ||
+                             (rt_b->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT) || rt_b->width != ow || rt_b->height != oh))
+            replace_fxaa = false;
+        bool src_has_v = e->has_view && (e->view.setmask & 4);
+        VkFormat src_vfmt = b->format;
+        if (src_has_v && vk_format(t->format) == b->format) {
+            VkFormat cand = vk_format(e->view.format);
+            if (!b->fixed_fmt || cand == b->format || cand == b->view_alt) src_vfmt = cand;
+        }
+        bool src_linear = b->promoted_linear_rt ? b->linear_srgb : vk_format_is_srgb(src_vfmt);
+        bool dst_req_srgb = rt_b && !rt_b->promoted_linear_rt &&
+                            (vk_format_is_srgb(rt_b->format) ||
+                             (st.rt.has_cview[0] && (st.rt.cview[0].setmask & 4) &&
+                              vk_format_is_srgb(vk_format(st.rt.cview[0].format))));
+        VkFormat dst_vfmt = rt_b ? rt_b->format : VK_FORMAT_UNDEFINED;
+        bool dst_has_srgb_att = rt_b && !rt_b->promoted_linear_rt && vk_format_is_srgb(rt_b->format);
+        if (replace_fxaa && !rt_b->promoted_linear_rt && !dst_has_srgb_att && dst_req_srgb &&
+            vk_format(rt->format) == rt_b->format) {
+            VkFormat cand = vk_format(st.rt.cview[0].format);
+            if (cand != VK_FORMAT_UNDEFINED && (!rt_b->fixed_fmt || cand == rt_b->format || cand == rt_b->view_alt)) {
+                VkFormatProperties dfp;
+                vkGetPhysicalDeviceFormatProperties(g_vk.phys, cand, &dfp);
+                if (dfp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) {
+                    dst_vfmt = cand;
+                    dst_has_srgb_att = true;
+                }
+            }
+        }
+        if (replace_fxaa && rt_b->promoted_linear_rt && (rt_wmask & 7u) != 7u && rt_b->linear_srgb != src_linear)
+            replace_fxaa = false;
+        if (replace_fxaa && !rt_b->promoted_linear_rt &&
+            ((!src_linear && dst_req_srgb) || (src_linear && !dst_has_srgb_att)))
+            replace_fxaa = false;
+        if (!need_upscale && !do_aa && !replace_fxaa) return false;
+#ifdef __ANDROID__
+        
+        if (replace_fxaa && rt_b) 
+#endif
         vk_end_pass();
         VkCommandBuffer cb = vk_cmd();
-        float iw = (float)b->width, ih = (float)b->height;
         static const VkComponentMapping id = {0};
-        VkImageView in[3] = {vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT)};
-        TexBackend *o = NULL;
-        if (mode == UPSCALE_S2NSR && !(o = vk_nsr_upscale(b, ow, oh))) mode = UPSCALE_SGSR1;  // (being built, or no NPU: SGSR 1)
-        const char *name = mode == UPSCALE_S2NSR ? "s2nsr" : mode == UPSCALE_SGSR1 ? "sgsr1" : mode == UPSCALE_BICUBIC ? "bicubic" : cubic ? "bicubic + rcas" : "fsr1";
-        if (o) goto done;
-        o = post_image(6, ow, oh, b->format);
-        gp_mark(cb, "scene upscale %ux%u -> %ux%u: %s", b->width, b->height, ow, oh, name);
-        if (mode == UPSCALE_SGSR1) {
-            float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh};
-            post_pass(cb, "sgsr1.frag", in, 1, o, ps, false);
-        } else if (mode == UPSCALE_BICUBIC) {
-            float ps[8] = {1.0f / ow, 1.0f / oh};
-            post_pass(cb, "scene_bicubic.frag", in, 1, o, ps, false);
-        } else {
-            TexBackend *e = post_image(5, ow, oh, b->format);
-            float pe[8] = {iw / ow, ih / oh, 0.5f * iw / ow - 0.5f, 0.5f * ih / oh - 0.5f, iw, ih};
-            float pc[8] = {1.0f / ow, 1.0f / oh};
-            post_pass(cb, cubic ? "scene_bicubic.frag" : "easu.frag", in, 1, e, cubic ? pc : pe, false);
-            gp_mark(cb, "scene upscale: rcas");
-            float pr_[8] = {exp2f(-0.2f), 0, 0, 0, (float)ow, (float)oh};  // (sharpness 0.2 stops: AMD's default)
-            VkImageView ri[3] = {post_view(e)};
-            post_pass(cb, "rcas.frag", ri, 1, o, pr_, false);
+        TexBackend *cur = b;
+        VkFormat cur_vfmt = replace_fxaa ? src_vfmt : b->format;
+        VkImageView cur_view = vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, cur_vfmt, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
+        if (replace_fxaa) cur_view = tex_swizzled_entry_view(e, b, cur_vfmt, cur_view);
+        bool dst_written = false;
+        bool do_edge_aa = settings_eff_sgsr_edge_aa() && !do_aa && (replace_fxaa || need_upscale);
+        if (do_edge_aa) {
+            float iw = (float)b->width, ih = (float)b->height;
+            float pq_scale = (b->hdr_fp16_rt && g_vk.hdr_active)
+                           ? (fmaxf(g_vk.hdr_applied_paper_white, 1.0f) / 10000.0f) : 0.0f;
+            float pea[8] = {1.0f / iw, 1.0f / ih, iw, ih, pq_scale, 0.0f, 0.0f, 0.0f};
+            bool direct_edge = !need_upscale && replace_fxaa && rt_b->width == b->width && rt_b->height == b->height &&
+                               (rt_b->format == b->format || rt_b->hdr_fp16_rt);
+            if (direct_edge) {
+                prepare_direct_rt_write(rt, "scene edge_aa direct");
+                cb = vk_cmd();
+                gp_mark(cb, "scene edge_aa %ux%u direct", b->width, b->height);
+                post_pass_ex_smp_bar(cb, "edge_aa.frag", &cur_view, NULL, 1, rt_b, dst_vfmt, pea, 32,
+                                     false, rt_wmask != 0xFu, rt_wmask, !true);
+                dst_written = true;
+                cur = rt_b;
+            } else {
+                TexBackend *ea = post_image(8, b->width, b->height, b->format);
+                gp_mark(cb, "scene edge_aa %ux%u", b->width, b->height);
+                post_pass_ex_smp_bar(cb, "edge_aa.frag", &cur_view, NULL, 1, ea, ea->format, pea, 32,
+                                     false, false, 0xFu, !true);
+                cur = ea;
+                cur_view = post_view(ea);
+            }
+        }
+        const char *up_name = "1:1";
+        if (need_upscale) {
+            float iw = (float)b->width, ih = (float)b->height;
+            TexBackend *o = NULL;
+            if (mode == UPSCALE_S2NSR && !(o = vk_nsr_upscale(cur, ow, oh))) mode = UPSCALE_SGSR1;  // (being built, or no NPU: SGSR 1)
+            up_name = mode == UPSCALE_S2NSR ? "s2nsr" : mode == UPSCALE_SGSR1 ? "sgsr1"
+                    : mode == UPSCALE_BICUBIC ? "bicubic" : cubic ? "bicubic + rcas" : "fsr1";
+            if (o) {
+                cur = o;
+                cur_view = post_view(o);
+            } else {
+                VkImageView in[3] = {cur_view};
+                bool direct_sgsr = replace_fxaa && mode == UPSCALE_SGSR1 && !do_aa &&
+                                   rt_b->width == ow && rt_b->height == oh &&
+                                   (rt_b->format == b->format || rt_b->hdr_fp16_rt);
+                o = direct_sgsr ? rt_b : post_image(6, ow, oh, b->format);
+                if (direct_sgsr) {
+                    prepare_direct_rt_write(rt, "scene sgsr direct");
+                    cb = vk_cmd();
+                }
+                gp_mark(cb, "scene upscale %ux%u -> %ux%u: %s%s", b->width, b->height, ow, oh,
+                        up_name, direct_sgsr ? " direct" : "");
+                if (mode == UPSCALE_SGSR1) {
+                    float sharp = settings_eff_sgsr_sharpness();
+                    float pq_scale = (b->hdr_fp16_rt && g_vk.hdr_active)
+                                   ? (fmaxf(g_vk.hdr_applied_paper_white, 1.0f) / 10000.0f) : 0.0f;
+                    float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh, sharp, pq_scale};
+                    bool narrow_sgsr = false;
+                    if (direct_sgsr) {
+                        post_pass_ex_smp_bar(cb, "sgsr1.frag", in, NULL, 1, o, dst_vfmt, ps, 32,
+                                             false, rt_wmask != 0xFu, rt_wmask, narrow_sgsr);
+                        dst_written = true;
+                    } else {
+                        post_pass_ex_smp_bar(cb, "sgsr1.frag", in, NULL, 1, o, o->format, ps, 32,
+                                             false, false, 0xFu, narrow_sgsr);
+                    }
+                } else if (mode == UPSCALE_BICUBIC) {
+                    float ps[8] = {1.0f / (float)ow, 1.0f / (float)oh};
+                    post_pass(cb, "scene_bicubic.frag", in, 1, o, ps, false);
+                } else {
+                    TexBackend *e_ = post_image(5, ow, oh, b->format);
+                    float pe[8] = {iw / ow, ih / oh, 0.5f * iw / ow - 0.5f, 0.5f * ih / oh - 0.5f, iw, ih};
+                    float pc[8] = {1.0f / (float)ow, 1.0f / (float)oh};
+                    post_pass(cb, cubic ? "scene_bicubic.frag" : "easu.frag", in, 1, e_, cubic ? pc : pe, false);
+                    gp_mark(cb, "scene upscale: rcas");
+                    float pr_[8] = {exp2f(-0.2f), 0, 0, 0, (float)ow, (float)oh};  // (sharpness 0.2 stops: AMD's default)
+                    VkImageView ri[3] = {post_view(e_)};
+                    post_pass(cb, "rcas.frag", ri, 1, o, pr_, false);
+                }
+                cur = o;
+                cur_view = direct_sgsr ? cur_view : post_view(o);
+            }
+        }
+        if (do_aa) {
+            bool direct_rt = replace_fxaa && cur->width == rt_b->width && cur->height == rt_b->height &&
+                             (rt_b->promoted_linear_rt || !src_linear || dst_has_srgb_att);
+            TexBackend *aa_dst = direct_rt ? rt_b : post_image(need_upscale ? 2 : 6, cur->width, cur->height, b->format);
+            VkFormat aa_fmt = direct_rt ? dst_vfmt : aa_dst->format;
+            uint32_t aa_wmask = direct_rt ? rt_wmask : 0xFu;
+            bool aa_load = direct_rt && rt_wmask != 0xFu;
+            if (direct_rt) {
+                prepare_direct_rt_write(rt, "scene replace aa");
+                cb = vk_cmd();
+                dst_written = true;
+            }
+            gp_mark(cb, "scene pre-hud %s %ux%u", aa == AA_SMAA ? "smaa" : "fxaa", cur->width, cur->height);
+            cur_view = run_aa_pass(cb, aa, cur_view, cur->width, cur->height, aa_dst, aa_fmt, aa_wmask, aa_load);
+            cur = aa_dst;
+            scene_aa_done_frame = renderer_present_count();
+        }
+        if (replace_fxaa) {
+            if (!dst_written) {
+                prepare_direct_rt_write(rt, "scene replace copy");
+                cb = vk_cmd();
+                float cp[8] = {1.0f / (float)rt_b->width, 1.0f / (float)rt_b->height, (float)rt_b->width, (float)rt_b->height};
+                gp_mark(cb, "scene replace game fxaa %ux%u", rt_b->width, rt_b->height);
+                post_pass_masked_fmt(cb, "scene_copy.frag", &cur_view, 1, rt_b, dst_vfmt, cp, false, rt_wmask != 0xFu, rt_wmask);
+            }
+            if (rt_b->promoted_linear_rt && (rt_wmask & 7u) == 7u)
+                rt_b->linear_srgb = src_linear;
+            vk_full_barrier(cb);
+            if (nfg_composite == 1) nfg_composite = 0, vk_nfg_scene(rt_b);
+            snapshots_invalidate_for(rt, "scene-replace");
+            snapshots_invalidate(rt);
+            rt_b->rt_frame = renderer_present_count() + 1;
+            ninplace = 0;
+            static uint32_t rw, rh, row, roh;
+            static int raa = -1, rmode = -1, redge = -1;
+            if (b->width != rw || b->height != rh || ow != row || oh != roh || aa != raa || mode != rmode ||
+                (int)do_edge_aa != redge) {
+                LOG("[post] scene %ux%u -> %ux%u (%s, skip game FXAA, edge_aa=%s, pre-HUD AA=%s)\n", b->width, b->height,
+                    ow, oh, up_name,
+                    do_edge_aa ? "on" : "off", aa == AA_SMAA ? "smaa" : aa == AA_FXAA ? "fxaa" : "off");
+                rw = b->width; rh = b->height; row = ow; roh = oh; raa = aa; rmode = mode; redge = (int)do_edge_aa;
+            }
+            return true;
         }
         vk_full_barrier(cb);
-    done:
         scene_up.t = t;
-        scene_up.img = o;
-        scene_up.view = post_view(o);
-        scene_up.sx = (float)ow / (float)t->width;
-        scene_up.sy = (float)oh / (float)t->height;
+        scene_up.img = cur;
+        scene_up.view = cur_view;
+        scene_up.sx = (float)cur->width / (float)t->width;
+        scene_up.sy = (float)cur->height / (float)t->height;
         static uint32_t lw, lh, low, loh;
-        static int lmode = -1;
-        if (b->width != lw || b->height != lh || ow != low || oh != loh || mode != lmode)
-            LOG("[post] scene %ux%u -> %s %ux%u (format %d)\n", b->width, b->height, name,
-                ow, oh, b->format);
-        lw = b->width; lh = b->height; low = ow; loh = oh; lmode = mode;
-        return;
+        static int lmode = -1, laa = -1;
+        if (b->width != lw || b->height != lh || cur->width != low || cur->height != loh || mode != lmode || aa != laa)
+            LOG("[post] scene %ux%u -> %s%s %ux%u (format %d)\n", b->width, b->height,
+                up_name,
+                do_aa ? (aa == AA_SMAA ? "+pre_smaa" : "+pre_fxaa") : "",
+                cur->width, cur->height, b->format);
+        lw = b->width; lh = b->height; low = cur->width; loh = cur->height; lmode = mode; laa = aa;
+        return false;
     }
+    return false;
 }
 
 // Settings > Video > "Scaling filter" (g_settings.scale_filter) acts here, the one place the final image (3D scene and
@@ -11856,7 +12201,17 @@ void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, floa
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, present_layout, 0, 1, &ds, 0, NULL);
     VkViewport vp = {vx, vy, vw, vh, 0, 1};
     vkCmdSetViewport(cb, 0, 1, &vp);
-    vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32, pv);
+    float pw = g_vk.hdr_applied_paper_white > 1.0f ? g_vk.hdr_applied_paper_white : settings_eff_hdr_paper_white();
+    float peak = g_vk.hdr_applied_peak > pw ? g_vk.hdr_applied_peak : settings_eff_hdr_peak_nits();
+    bool src_lin = b->promoted_linear_rt && b->linear_srgb;
+#ifdef __ANDROID__
+    float scrgb_scale = 1.0f;
+#else
+    float scrgb_scale = pw / 80.0f;
+#endif
+    float pc[16];
+    vk_present_fill_pc(pc, pv, g_vk.hdr_swapchain_kind, src_lin, pw, peak, scrgb_scale);
+    vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, VK_PRESENT_PC_BYTES, pc);
     ss_forget();  // (static-VI pipeline and another layout: draws re-bind state)
     vkCmdDraw(cb, 3, 1, 0, 0);
     VkViewport full = {0, 0, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height, 0, 1};
@@ -11875,8 +12230,9 @@ void vk_present_rotate(VkCommandBuffer cb, VkImageView src, int mode) {
     vkUpdateDescriptorSets(g_vk.dev, 1, &w, 0, NULL);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, present_layout, 0, 1, &ds, 0, NULL);
-    float pv[8] = {0, (float)mode, 0, 0, 0, 0, 1, 1};
-    vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32, pv);
+    float pc[16];
+    vk_present_rotate_fill_pc(pc, mode);
+    vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, VK_PRESENT_PC_BYTES, pc);
     ss_forget();
     vkCmdDraw(cb, 3, 1, 0, 0);
 }

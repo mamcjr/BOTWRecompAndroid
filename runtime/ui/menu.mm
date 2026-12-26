@@ -771,6 +771,26 @@ static void tab_display(void) {
                "The game's shadows: of the sun, of Link and of everything around. Off: none are drawn - the picture is "
                "flatter and evenly lit, for a little less GPU work each frame; only worth it on a phone at its limit. "
                "Applies at once.");
+    if (g_settings.shadows) {
+        static const char *shres[] = {"1x", "2x"};
+        int sri = settings_eff_shadow_scale() == 2 ? 1 : 0;
+        opt_indent(1);
+        if (opt_choice("Shadow resolution", &sri, shres, 2, 0,
+                       "Sun shadow cascade resolution multiplier. 2x sharpens dynamic shadows at higher GPU cost.",
+                       false))
+            g_settings.shadow_scale = sri ? 2 : 1;
+        opt_indent(-1);
+    }
+    {
+        static const char *saores[] = {"Default", "1.5x", "1:1"};
+        int sao = g_settings.ssao_res < 0 || g_settings.ssao_res > 2 ? 0 : g_settings.ssao_res;
+        if (opt_choice("SSAO resolution", &sao, saores, 3, 0,
+                       "Resolution multiplier for BOTW ambient occlusion and half-resolution lighting (800x450 / 400x225). "
+                       "1.5x sharpens contact shadows with modest GPU cost; 1:1 matches output resolution up to 1080p at "
+                       "higher GPU cost.",
+                       false))
+            g_settings.ssao_res = sao;
+    }
     {   // Effects (settings.h; vulkan/effects.h): the game's post effects, each one drawn or left out. Folded by default
         static bool fx_open;
         opt_indent(1);
@@ -865,15 +885,15 @@ static void tab_display(void) {
     opt_section("Rendering");
     // display order -> RES_* (the ini / enum order predates the menu order)
     // (up to 4x: 7680 x 4320, 8K - more only ran out of GPU memory, and sat next to 75% in the list)
-    // (Match display in the middle: left from it 75% / 50% / 25%, right Dynamic then 1x-4x; user 2026-10-11)
+    // (Match display in the middle: lower shares to its left, Dynamic then 1x-4x to its right; user 2026-10-11)
 #ifdef __ANDROID__  // (3x / 4x: 4K / 8K, beyond a phone)
-    static const char *res[] = {"25%", "50%", "75%", "Match display", "Dynamic", "1x", "2x"};
-    static const int res_mode[] = {RES_Q25, RES_Q50, RES_Q75, RES_MATCH, RES_DYNAMIC, 1, 2};
+    static const char *res[] = {"25%", "50%", "65%", "68%", "70%", "75%", "85%", "Match display", "Dynamic", "1x", "2x"};
+    static const int res_mode[] = {RES_Q25, RES_Q50, RES_Q65, RES_Q68, RES_Q70, RES_Q75, RES_Q85, RES_MATCH, RES_DYNAMIC, 1, 2};
 #else
-    static const char *res[] = {"25%", "50%", "75%", "Match display", "Dynamic", "1x", "2x", "3x", "4x"};
-    static const int res_mode[] = {RES_Q25, RES_Q50, RES_Q75, RES_MATCH, RES_DYNAMIC, 1, 2, 3, 4};
+    static const char *res[] = {"25%", "50%", "65%", "68%", "70%", "75%", "85%", "Match display", "Dynamic", "1x", "2x", "3x", "4x"};
+    static const int res_mode[] = {RES_Q25, RES_Q50, RES_Q65, RES_Q68, RES_Q70, RES_Q75, RES_Q85, RES_MATCH, RES_DYNAMIC, 1, 2, 3, 4};
 #endif
-    enum { RES_MATCH_AT = 3 };
+    enum { RES_MATCH_AT = 7 };
     enum { NRES = sizeof res_mode / sizeof res_mode[0] };
     {
         int ri = RES_MATCH_AT;
@@ -884,7 +904,7 @@ static void tab_display(void) {
         int n = snprintf(d, sizeof d, tr("How sharp the 3D image is (the HUD is drawn at the Output resolution). Match "
                                          "display: the final image's resolution (your screen's, unless Output resolution is "
                                          "lower). Dynamic: as sharp as your GPU keeps at "
-                                         "full speed. 1x-2x: the Switch's 900p times that. 75%% / 50%% / 25%%: a share of the "
+                                         "full speed. 1x-2x: the Switch's 900p times that. 85%% / 75%% / 70%% / 68%% / 65%% / 50%% / 25%%: a share of the "
                                          "display, for slower devices.\n\nRendering the 3D image at %.0f x %.0f."),
                          1600.0 * sx, 900.0 * sy);
         if (g_settings.res_mode == RES_DYNAMIC && n > 0 && n < (int)sizeof d)
@@ -959,6 +979,12 @@ static void tab_display(void) {
         enum { UP_DEFAULT = 1 };
 #endif
         if (opt_choice("Upscaler", &ui, ups, NUP, UP_DEFAULT, ud)) g_settings.upscaler = up_mode[ui];
+        if (g_settings.upscaler == UPSCALE_SGSR1) {
+            opt_indent(1);
+            opt_int("Upscaler sharpness", &g_settings.sgsr_sharpness, 50, 300, 5, 115, "%d%%",
+                    "Edge sharpening strength for Snapdragon GSR 1. Higher values accentuate fine detail; lower values look softer.");
+            opt_indent(-1);
+        }
     }
     {   // the final image's lines (nvn/output_scale.c): the screen's, or fewer, scaled up to it when presented
         static const char *outs[] = {"Auto", "Screen", "1440p", "1080p", "900p", "810p", "720p", "630p", "540p"};
@@ -1039,6 +1065,42 @@ static void tab_display(void) {
                "Smooths jagged edges of the game image before it is scaled to the window. SMAA: finds the edges and "
                "blends only along them, so textures stay sharp. FXAA: a single, cheaper pass that also softens the image "
                "a little. Most useful at a lower internal resolution.");
+    opt_toggle("Skip game FXAA", &g_settings.no_game_fxaa, false,
+               "Bypasses the game's built-in blurrier FXAA pass and feeds the sharp upscaler directly into the final image, saving GPU work.");
+    if (g_settings.no_game_fxaa || g_settings.upscaler != UPSCALE_BILINEAR) {
+        opt_indent(1);
+        opt_toggle("Silhouette edge AA", &g_settings.sgsr_edge_aa, false,
+                   "Smooths stair-stepped geometric silhouettes before upscaling without softening interior textures or fine effects.");
+        opt_indent(-1);
+    }
+    {
+        static const char *aniso_names[] = {"Off", "4x", "8x", "16x"};
+        static const int aniso_vals[] = {ANISO_DEFAULT, ANISO_4X, ANISO_8X, ANISO_16X};
+        int ai = 0;
+        for (int i = 0; i < 4; i++) if (aniso_vals[i] == g_settings.aniso_override) ai = i;
+        if (opt_choice("Anisotropic filtering", &ai, aniso_names, 4, 0,
+                       "Sharpens terrain and paths viewed at shallow angles. Off uses the game's default; higher values improve clarity on tilted surfaces at extra GPU texture cost."))
+            g_settings.aniso_override = aniso_vals[ai];
+    }
+    opt_toggle("Sharp texture LODs", &g_settings.lod_bias_ultra, false,
+               "Applies a negative mipmap bias (-0.585) on 3D textures for crisper foliage and terrain detail at distance.");
+    {
+        static const char *hdr_modes[] = {"Off", "Auto", "HDR10 (PQ)", "scRGB"};
+        enum { HDR_DEF = HDR_OFF };
+        opt_choice("HDR output", &g_settings.hdr_mode, hdr_modes, 4, HDR_DEF,
+                   "High dynamic range output on supported displays. HDR10 (PQ): native 10-bit ST.2084 output with hardware DPU scanout. Auto: follows Android HDR headroom. scRGB: 16-bit extended range for comparison. Falls back to SDR if unsupported.");
+        if (g_settings.hdr_mode != HDR_OFF) {
+            opt_indent(1);
+            opt_toggle("Auto HDR paper white", &g_settings.hdr_paper_white_auto, false,
+                       "Adapts HDR paper white smoothly (140-225 nits) to screen brightness across dark rooms and bright rooms.");
+            if (!g_settings.hdr_paper_white_auto)
+                opt_int("HDR paper white", &g_settings.hdr_paper_white, 80, 300, 5, 140, "%d nits",
+                        "Brightness of UI menus and diffuse white in HDR mode. Higher makes the HUD brighter against highlights.");
+            opt_int("HDR peak brightness", &g_settings.hdr_peak_nits, 600, 1600, 50, 1000, "%d nits",
+                    "Maximum display luminance for bright highlights like fire, lightning, and sunlight. Applies at once.");
+            opt_indent(-1);
+        }
+    }
     opt_section("Color");
     {   // (rounded to the step: a slider's float must come back to exactly 1 for the pass to be skipped)
         float sat = g_settings.color_saturation, con = g_settings.color_contrast, bri = g_settings.color_brightness;
@@ -1060,6 +1122,9 @@ static void tab_display(void) {
                "The game starts its next frame while the GPU still finishes the last one: a few more fps. What the game reads "
                "back from the GPU then comes a frame late, and Link's legs can sink into the ground while he stands "
                "still. Turn it off if that bothers you. Applies at once.");
+    opt_toggle("Late input latching", &g_settings.late_input_latch, false,
+               "In 40 fps mode on 120 Hz screens, waits adaptively inside idle frame headroom before polling input and "
+               "starting the next frame, reducing stick and gyro latency with safety clamps against drops. Applies at once.");
     opt_toggle("Native game code (experimental)", &g_settings.native_code, false,
                "Runs the game's own code directly on the phone's CPU instead of the game code built at setup: no build "
                "needed. An experiment - report what goes wrong. Applies the next time the game starts.");
@@ -1120,6 +1185,12 @@ static void tab_audio(void) {
     if (opt_slider("Sound effects", &effects, 0, 100, 5, 100, "%g%%",
                    "Interface, footsteps, combat and ambient sounds. Applies when the game restarts."))
         g_settings.effects_volume = (int)effects;
+    {
+        static const char *aud_ch[] = {"Stereo", "5.1 Surround"};
+        enum { AUD_CH_DEF = AUDIO_CH_STEREO };
+        opt_choice("Channel layout", &g_settings.audio_channels, aud_ch, 2, AUD_CH_DEF,
+                   "5.1 Surround: discrete 6-channel spatial output on quad-speaker tablets and surround receivers, with automatic stereo fallback. Stereo: classic 2-channel mix.");
+    }
     opt_toggle("Reverb", &g_settings.reverb, true,
                "The game's reverb effect (echo in caves and big rooms).");
     opt_toggle("Movie audio", &g_settings.movie_audio, true,
@@ -1857,6 +1928,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
 #ifdef __APPLE__
     ImGui_ImplMetal_NewFrame(rp);
 #else
+    vk_imgui_backend_init();
     ImGui_ImplVulkan_NewFrame();
 #endif
     ImGui::NewFrame();

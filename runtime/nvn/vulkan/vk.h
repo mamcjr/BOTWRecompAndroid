@@ -78,6 +78,11 @@ typedef struct {
     uint32_t sc_count;
     VkImage sc_images[VK_MAX_SWAP_IMAGES];
     VkImageView sc_views[VK_MAX_SWAP_IMAGES];
+    bool aniso, hdr_active;
+    uint8_t hdr_swapchain_kind;
+    float max_aniso, hdr_applied_paper_white, hdr_applied_peak;
+    bool ext_hdr_metadata, ext_swapchain_colorspace;
+    VkColorSpaceKHR sc_colorspace;
 } VkG;
 extern VkG g_vk;
 void vk_shader_build_report(const char *where);
@@ -124,7 +129,7 @@ void vk_readback_ready(uint64_t size);  // after the copy's submission is done, 
 VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout);
 
 // ---- textures (textures.c)
-enum { RS_NONE = 0, RS_SCENE = 1, RS_OUT = 2 };  // render-target scale groups (textures.c)
+enum { RS_NONE = 0, RS_SCENE = 1, RS_OUT = 2, RS_SHADOW = 3, RS_HALF = 4, RS_QUARTER_SSAO = 5 };  // render-target scale groups (textures.c)
 typedef struct TexBackend {
     VkImage image;
     VmaAllocation mem;
@@ -154,6 +159,7 @@ typedef struct TexBackend {
     struct BcShadow *bc_shadow;  // (bc_vf) drawn into through a view of the block's size: the blocks (textures.c)
     VkFormat view_alt;  // (a render target made without MUTABLE_FORMAT: textures.c rt_formats) the one other format its
     bool fixed_fmt;     // views may have - its sRGB / UNORM twin, or none
+    bool hdr_fp16_rt, promoted_linear_rt, linear_srgb;
     int tp;              // runtime/nvn/texpatch.c: 0 not checked yet, -1 none, else known UI texture + 1
     uint32_t tp_gen;     // texpatch_generation() it was last uploaded with
     int reg;  // slot in textures.c's live list + 1 (a reboot destroys them all)
@@ -193,6 +199,14 @@ VkSampler vk_sampler(NvnSamplerDesc *d);
 VkSampler vk_sampler_plain(NvnSamplerDesc *d);  // (the same without depth comparison: for non-shadow lookups)
 VkSampler vk_sampler_nearest(NvnSamplerDesc *d, bool compare);
 VkSampler vk_default_sampler(bool linear);
+VkSampler vk_sampler_for_tex(NvnSamplerDesc *d, bool compare, bool force_nearest, bool world3d_ok);
+void vk_present_rotate(VkCommandBuffer cb, VkImageView src, int mode);
+void audio_on_background(bool on);
+void audio_on_resume(void);
+void audio_on_device_removed(void);
+void vk_imgui_backend_refresh(void);
+void renderer_set_shadow_scale(float s);
+void renderer_set_ssao_scale(float half_sx, float half_sy, float q_sx, float q_sy);
 void vk_image_init_layout(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect);
 // Destruction once every submission that may use the object has completed.
 void vk_defer_image(VkImage img, VmaAllocation mem);

@@ -3,6 +3,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -37,6 +38,15 @@ Settings g_settings = {
     .volume = 1.0f,
     .music_volume = 100,
     .effects_volume = 100,
+    .hdr_paper_white = 140,
+    .hdr_paper_white_auto = false,
+    .hdr_peak_nits = 1000,
+    .no_game_fxaa = false,
+    .sgsr_edge_aa = false,
+    .sgsr_sharpness = 115,
+    .aniso_override = ANISO_DEFAULT,
+    .hdr_mode = HDR_OFF,
+    .audio_channels = AUDIO_CH_STEREO,
     .reverb = true,
     .movie_audio = true,
     .motion = true,
@@ -49,6 +59,9 @@ Settings g_settings = {
     .light_shafts = true,
     .grass = true,
     .dyn_min = 50,
+    .shadow_scale = 1,
+    .ssao_res = 0,
+    .lod_bias_ultra = false,
     .coop_port = 47000,
     .coop_enemyhp = 50,
 #ifdef __ANDROID__
@@ -100,6 +113,7 @@ Settings g_settings = {
     .pipe_prewarm = false,      // (an experiment: vulkan/pipeline_prewarm.inc)
     .core_turns = false,        // (an experiment for #401: kernel.c core0_init)
     .sync_lag = true,           // (a few more fps; the CPU's reads of GPU results a frame old: nvn/objects.c nvnSyncWait)
+    .late_input_latch = false,  // (adaptive pre-poll wait inside idle 40 FPS headroom; opt-in)
     .out_lines = OUT_AUTO,      // (POCO F7 Ultra, 3200x1440, 1.8.2's Great Plateau: GPU 22.8 ms a frame at the screen's,
                                 // 18.6 at 1080 lines with a larger scene - the final image's passes over 2.2x the pixels)
     .scale_filter = SCALE_FILTER_BILINEAR,  // (the present's bilinear sampling, as it always was)
@@ -232,6 +246,23 @@ const char *settings_language_name(void) {
     return "English";
 }
 
+static int d_hdr_default(void) {
+    return HDR_OFF;
+}
+
+static int d_audio_channels_default(void) {
+#ifdef __ANDROID__
+    char chars[PROP_VALUE_MAX] = {0}, model[PROP_VALUE_MAX] = {0};
+    __system_property_get("ro.build.characteristics", chars);
+    __system_property_get("ro.product.model", model);
+    if (strstr(chars, "tablet") || !strncmp(model, "SM-X", 4) || !strncmp(model, "SM-T", 4))
+        return AUDIO_CH_51;
+    return AUDIO_CH_STEREO;
+#else
+    return AUDIO_CH_STEREO;
+#endif
+}
+
 static pthread_mutex_t g_settings_lock = PTHREAD_MUTEX_INITIALIZER;
 static Settings g_defaults;  // (the defaults above, kept before the file overrides them: settings_reset_defaults)
 static bool g_have_defaults;
@@ -255,6 +286,17 @@ void settings_reset_defaults(void) {
     g_settings.color_saturation = d->color_saturation;
     g_settings.color_contrast = d->color_contrast;
     g_settings.color_brightness = d->color_brightness;
+    g_settings.hdr_mode = d->hdr_mode;
+    g_settings.hdr_paper_white = d->hdr_paper_white;
+    g_settings.hdr_paper_white_auto = d->hdr_paper_white_auto;
+    g_settings.hdr_peak_nits = d->hdr_peak_nits;
+    g_settings.no_game_fxaa = d->no_game_fxaa;
+    g_settings.sgsr_edge_aa = d->sgsr_edge_aa;
+    g_settings.sgsr_sharpness = d->sgsr_sharpness;
+    g_settings.aniso_override = d->aniso_override;
+    g_settings.shadow_scale = d->shadow_scale;
+    g_settings.ssao_res = d->ssao_res;
+    g_settings.lod_bias_ultra = d->lod_bias_ultra;
     g_settings.shadows = d->shadows;
     g_settings.bloom = d->bloom;
     g_settings.depth_of_field = d->depth_of_field;
@@ -266,6 +308,7 @@ void settings_reset_defaults(void) {
     g_settings.volume = d->volume;
     g_settings.music_volume = d->music_volume;
     g_settings.effects_volume = d->effects_volume;
+    g_settings.audio_channels = d->audio_channels;
     g_settings.reverb = d->reverb;
     g_settings.movie_audio = d->movie_audio;
     g_settings.show_fps = d->show_fps;
@@ -292,6 +335,7 @@ void settings_reset_defaults(void) {
     g_settings.gpu_floor = d->gpu_floor;
     g_settings.shader_int32 = d->shader_int32;
     g_settings.sync_lag = d->sync_lag;
+    g_settings.late_input_latch = d->late_input_latch;
     g_settings.low_ram = d->low_ram;
     g_settings.native_code = d->native_code;
     g_settings.pipe_prewarm = d->pipe_prewarm;
@@ -303,7 +347,10 @@ void settings_reset_defaults(void) {
 
 void settings_load(void) {
     static bool loaded;
-    if (!g_have_defaults) g_defaults = g_settings, g_have_defaults = true;
+    if (!g_have_defaults) {
+        g_settings.audio_channels = d_audio_channels_default();
+        g_defaults = g_settings, g_have_defaults = true;
+    }
     if (loaded) return;
     loaded = true;
     FILE *f = fopen(SETTINGS_FILE, "r");
@@ -358,9 +405,10 @@ void settings_load(void) {
         else if (!strcmp(key, "cutscenes_60")) g_settings.event_fps_unlock = atoi(val) != 0;
         else if (!strcmp(key, "gpu_floor")) g_settings.gpu_floor = atoi(val) < 0 ? 0 : atoi(val) > 2 ? 2 : atoi(val);
         else if (!strcmp(key, "thermal_cap")) g_settings.thermal_cap = atoi(val) != 0;
-        else if (!strcmp(key, "frame_rate")) g_settings.fps_mode = !strcmp(val, "30") ? 1 : !strcmp(val, "60") ? 2 : !strcmp(val, "20") ? 3 : !strcmp(val, "45") ? 4 : !strcmp(val, "120") ? 5 : 0;
+        else if (!strcmp(key, "frame_rate")) g_settings.fps_mode = !strcmp(val, "30") ? 1 : !strcmp(val, "60") ? 2 : !strcmp(val, "20") ? 3 : (!strcmp(val, "40") || !strcmp(val, "45")) ? 4 : !strcmp(val, "120") ? 5 : 0;
         else if (!strcmp(key, "shader_int32")) g_settings.shader_int32 = atoi(val) != 0;
         else if (!strcmp(key, "sync_lag")) g_settings.sync_lag = atoi(val) != 0;
+        else if (!strcmp(key, "late_input_latch")) g_settings.late_input_latch = atoi(val) != 0;
         else if (!strcmp(key, "native_code")) g_settings.native_code = atoi(val) != 0;
         else if (!strcmp(key, "pipe_prewarm")) g_settings.pipe_prewarm = atoi(val) != 0;
         else if (!strcmp(key, "core_turns")) g_settings.core_turns = atoi(val) != 0;
@@ -428,7 +476,9 @@ void settings_load(void) {
 #endif
         else if (!strcmp(key, "resolution")) {
             int n = atoi(val);
-            g_settings.res_mode = !strcmp(val, "dynamic") ? RES_DYNAMIC : (!strcmp(val, "75%") || !strcmp(val, "67%")) ? RES_Q75 :
+            g_settings.res_mode = !strcmp(val, "dynamic") ? RES_DYNAMIC : !strcmp(val, "85%") ? RES_Q85 :
+                                  (!strcmp(val, "75%") || !strcmp(val, "67%")) ? RES_Q75 :
+                                  !strcmp(val, "70%") ? RES_Q70 : !strcmp(val, "68%") ? RES_Q68 : !strcmp(val, "65%") ? RES_Q65 :
                                   !strcmp(val, "50%") ? RES_Q50 : !strcmp(val, "25%") ? RES_Q25 :
                                   (n >= 1 && n <= 4) ? n : n > 4 ? 4 : RES_MATCH;  // (5x-8x were removed)
         }
@@ -457,6 +507,25 @@ void settings_load(void) {
             g_settings.out_lines = n == 1080 || n == 900 || n == 720 || n == 540 ? n : g_defaults.out_lines;
         }
         else if (!strcmp(key, "antialias")) g_settings.antialias = !strcmp(val, "off") ? AA_OFF : !strcmp(val, "fxaa") ? AA_FXAA : AA_SMAA;
+        else if (!strcmp(key, "hdr_mode"))
+            g_settings.hdr_mode = !strcmp(val, "off") ? HDR_OFF : !strcmp(val, "auto") ? HDR_AUTO
+                                : !strcmp(val, "scrgb") ? HDR_SCRGB : !strcmp(val, "hdr10") ? HDR_PQ10 : d_hdr_default();
+        else if (!strcmp(key, "hdr_paper_white")) g_settings.hdr_paper_white = atoi(val);
+        else if (!strcmp(key, "hdr_paper_white_auto")) g_settings.hdr_paper_white_auto = atoi(val) != 0;
+        else if (!strcmp(key, "hdr_peak_nits")) g_settings.hdr_peak_nits = atoi(val);
+        else if (!strcmp(key, "no_game_fxaa")) g_settings.no_game_fxaa = atoi(val) != 0;
+        else if (!strcmp(key, "sgsr_edge_aa")) g_settings.sgsr_edge_aa = atoi(val) != 0;
+        else if (!strcmp(key, "sgsr_sharpness")) g_settings.sgsr_sharpness = atoi(val);
+        else if (!strcmp(key, "aniso_override")) {
+            int n = atoi(val);
+            g_settings.aniso_override = (n == ANISO_4X || n == ANISO_8X || n == ANISO_16X) ? n : ANISO_DEFAULT;
+        }
+        else if (!strcmp(key, "shadow_scale")) g_settings.shadow_scale = atoi(val) == 2 ? 2 : 1;
+        else if (!strcmp(key, "ssao_res")) { int v = atoi(val); g_settings.ssao_res = v < 0 ? 0 : v > 2 ? 2 : v; }
+        else if (!strcmp(key, "full_res_ssao")) g_settings.ssao_res = atoi(val) ? 1 : 0;
+        else if (!strcmp(key, "lod_bias_ultra")) g_settings.lod_bias_ultra = atoi(val) != 0;
+        else if (!strcmp(key, "audio_channels"))
+            g_settings.audio_channels = !strcmp(val, "5.1") ? AUDIO_CH_51 : AUDIO_CH_STEREO;
         else if (!strcmp(key, "shadows")) g_settings.shadows = atoi(val) != 0;
         else if (!strcmp(key, "bloom")) g_settings.bloom = atoi(val) != 0;
         else if (!strcmp(key, "depth_of_field")) g_settings.depth_of_field = atoi(val) != 0;
@@ -500,6 +569,16 @@ void settings_load(void) {
     if (g_settings.volume > 2) g_settings.volume = 2;
     g_settings.music_volume = g_settings.music_volume < 0 ? 0 : g_settings.music_volume > 100 ? 100 : g_settings.music_volume;
     g_settings.effects_volume = g_settings.effects_volume < 0 ? 0 : g_settings.effects_volume > 100 ? 100 : g_settings.effects_volume;
+    if (g_settings.hdr_mode < HDR_OFF || g_settings.hdr_mode > HDR_SCRGB) g_settings.hdr_mode = d_hdr_default();
+    if (g_settings.hdr_paper_white < 80) g_settings.hdr_paper_white = 80;
+    if (g_settings.hdr_paper_white > 300) g_settings.hdr_paper_white = 300;
+    if (g_settings.hdr_peak_nits < 600) g_settings.hdr_peak_nits = 600;
+    if (g_settings.hdr_peak_nits > 1600) g_settings.hdr_peak_nits = 1600;
+    if (g_settings.sgsr_sharpness < 50) g_settings.sgsr_sharpness = 50;
+    if (g_settings.sgsr_sharpness > 300) g_settings.sgsr_sharpness = 300;
+    if (g_settings.aniso_override != ANISO_4X && g_settings.aniso_override != ANISO_8X &&
+        g_settings.aniso_override != ANISO_16X) g_settings.aniso_override = ANISO_DEFAULT;
+    if (g_settings.audio_channels != AUDIO_CH_51) g_settings.audio_channels = AUDIO_CH_STEREO;
     LOG("[settings] center_world_map %d after loading (aspect %d)\n", g_settings.center_world_map, g_settings.aspect);
     LOG("[settings] loaded %s\n", SETTINGS_FILE);
 }
@@ -513,6 +592,7 @@ static void settings_save_locked(void) {
     fprintf(f, "fullscreen = %d\n", g_settings.fullscreen);
     fprintf(f, "volume = %.2f\n", g_settings.volume);
     fprintf(f, "music_volume = %d\neffects_volume = %d\n", g_settings.music_volume, g_settings.effects_volume);
+    fprintf(f, "audio_channels = %s\n", g_settings.audio_channels == AUDIO_CH_51 ? "5.1" : "stereo");
     fprintf(f, "reverb = %d\n", g_settings.reverb);
     fprintf(f, "movie_audio = %d\n", g_settings.movie_audio);
     fprintf(f, "show_fps = %d\n", g_settings.show_fps);
@@ -539,8 +619,9 @@ static void settings_save_locked(void) {
     fprintf(f, "thermal_cap = %d\n", g_settings.thermal_cap ? 1 : 0);
     fprintf(f, "gpu_floor = %d\n", g_settings.gpu_floor);
     fprintf(f, "cutscenes_60 = %d\n", g_settings.event_fps_unlock);
-    fprintf(f, "shader_int32 = %d\nsync_lag = %d\nnative_code = %d\nfiles_in_place = %d\n", g_settings.shader_int32,
-            g_settings.sync_lag, g_settings.native_code, g_settings.files_in_place);
+    fprintf(f, "shader_int32 = %d\nsync_lag = %d\nlate_input_latch = %d\nnative_code = %d\nfiles_in_place = %d\n",
+            g_settings.shader_int32,
+            g_settings.sync_lag, g_settings.late_input_latch ? 1 : 0, g_settings.native_code, g_settings.files_in_place);
     fprintf(f, "pipe_prewarm = %d\n", g_settings.pipe_prewarm ? 1 : 0);
     fprintf(f, "core_turns = %d\n", g_settings.core_turns ? 1 : 0);
     static const char *const tri[] = {"auto", "0", "1"};  // (-1 / 0 / 1)
@@ -594,13 +675,30 @@ static void settings_save_locked(void) {
 #endif
     fprintf(f, "color_saturation = %.2f\ncolor_contrast = %.2f\ncolor_brightness = %.2f\n", g_settings.color_saturation, g_settings.color_contrast, g_settings.color_brightness);
     fprintf(f, "antialias = %s\n", g_settings.antialias == AA_SMAA ? "smaa" : g_settings.antialias == AA_FXAA ? "fxaa" : "off");
+    fprintf(f, "hdr_mode = %s\n", g_settings.hdr_mode == HDR_AUTO ? "auto" : g_settings.hdr_mode == HDR_PQ10 ? "hdr10"
+                                 : g_settings.hdr_mode == HDR_SCRGB ? "scrgb" : "off");
+    fprintf(f, "hdr_paper_white = %d\n", g_settings.hdr_paper_white);
+    fprintf(f, "hdr_paper_white_auto = %d\n", g_settings.hdr_paper_white_auto ? 1 : 0);
+    fprintf(f, "hdr_peak_nits = %d\n", g_settings.hdr_peak_nits);
+    fprintf(f, "no_game_fxaa = %d\n", g_settings.no_game_fxaa ? 1 : 0);
+    fprintf(f, "sgsr_edge_aa = %d\n", g_settings.sgsr_edge_aa ? 1 : 0);
+    fprintf(f, "sgsr_sharpness = %d\n", g_settings.sgsr_sharpness);
+    fprintf(f, "aniso_override = %d\n", g_settings.aniso_override);
+    fprintf(f, "shadow_scale = %d\nssao_res = %d\nlod_bias_ultra = %d\n",
+            g_settings.shadow_scale == 2 ? 2 : 1,
+            (g_settings.ssao_res < 0 || g_settings.ssao_res > 2) ? 0 : g_settings.ssao_res,
+            g_settings.lod_bias_ultra ? 1 : 0);
     fprintf(f, "shadows = %d\n", g_settings.shadows ? 1 : 0);
     fprintf(f, "bloom = %d\ndepth_of_field = %d\nambient_occlusion = %d\nlocal_lights = %d\nlight_shafts = %d\n",
             g_settings.bloom, g_settings.depth_of_field, g_settings.ambient_occlusion, g_settings.local_lights,
             g_settings.light_shafts);
     fprintf(f, "grass = %d\ndynamic_min = %d\n", g_settings.grass ? 1 : 0, g_settings.dyn_min);
     if (g_settings.res_mode == RES_DYNAMIC) fprintf(f, "resolution = dynamic\n");
+    else if (g_settings.res_mode == RES_Q85) fprintf(f, "resolution = 85%%\n");
     else if (g_settings.res_mode == RES_Q75) fprintf(f, "resolution = 75%%\n");
+    else if (g_settings.res_mode == RES_Q70) fprintf(f, "resolution = 70%%\n");
+    else if (g_settings.res_mode == RES_Q68) fprintf(f, "resolution = 68%%\n");
+    else if (g_settings.res_mode == RES_Q65) fprintf(f, "resolution = 65%%\n");
     else if (g_settings.res_mode == RES_Q25) fprintf(f, "resolution = 25%%\n");
     else if (g_settings.res_mode == RES_Q50) fprintf(f, "resolution = 50%%\n");
     else if (g_settings.res_mode >= 1 && g_settings.res_mode <= 8) fprintf(f, "resolution = %dx\n", g_settings.res_mode);
@@ -649,7 +747,289 @@ void settings_set_pad_gyro_axes(int val) {
     pthread_mutex_unlock(&g_settings_lock);
 }
 
+static int eff_env_flag(const char *name) {
+    const char *v = getenv(name);
+    return v && *v ? (atoi(v) != 0 ? 1 : 0) : -1;
+}
+
 #ifdef __ANDROID__
 // Settings > "Switch-style core turns" (kernel.c core0_init reads it when the game's threads first take turns)
 bool settings_core_turns(void) { return g_settings.core_turns; }
+
+bool settings_eff_late_input_latch(void) {
+    static _Atomic int e = -2;
+    int cached = atomic_load_explicit(&e, memory_order_relaxed);
+    if (cached == -2) {
+        cached = eff_env_flag("LARECOMP_LATE_LATCH");
+        atomic_store_explicit(&e, cached, memory_order_relaxed);
+    }
+    return cached >= 0 ? cached != 0 : __atomic_load_n(&g_settings.late_input_latch, __ATOMIC_RELAXED);
+}
+#endif
+
+static int parse_hdr_env(const char *v) {
+    if (!v || !*v) return -1;
+    if (!strcmp(v, "0") || !strcasecmp(v, "off")) return HDR_OFF;
+    if (!strcasecmp(v, "auto")) return HDR_AUTO;
+    if (!strcmp(v, "1") || !strcasecmp(v, "pq") || !strcasecmp(v, "hdr10")) return HDR_PQ10;
+    if (!strcmp(v, "2") || !strcasecmp(v, "scrgb")) return HDR_SCRGB;
+    return -1;
+}
+
+static int normalize_aniso(int n) {
+    if (n <= 0) return ANISO_DEFAULT;
+    if (n <= 4) return ANISO_4X;
+    if (n <= 8) return ANISO_8X;
+    return ANISO_16X;
+}
+
+int settings_eff_hdr_mode(void) {
+    int env = -1;
+#ifdef __ANDROID__
+    static _Atomic int c = -2;
+    env = atomic_load_explicit(&c, memory_order_relaxed);
+    if (env == -2) {
+        env = parse_hdr_env(getenv("LARECOMP_HDR"));
+        atomic_store_explicit(&c, env, memory_order_relaxed);
+    }
+#else
+    env = parse_hdr_env(getenv("LARECOMP_HDR"));
+#endif
+    int v = env >= 0 ? env : __atomic_load_n(&g_settings.hdr_mode, __ATOMIC_RELAXED);
+    return (v >= HDR_OFF && v <= HDR_SCRGB) ? v : d_hdr_default();
+}
+
+float settings_eff_hdr_paper_white(void) {
+    float env = -1.0f;
+#ifdef __ANDROID__
+    static _Atomic int c_x10 = -2;
+    int c = atomic_load_explicit(&c_x10, memory_order_relaxed);
+    if (c == -2) {
+        const char *s = getenv("LARECOMP_HDR_PAPER_WHITE");
+        c = (s && *s && atof(s) > 0.0) ? (int)(atof(s) * 10.0 + 0.5) : -1;
+        atomic_store_explicit(&c_x10, c, memory_order_relaxed);
+    }
+    if (c > 0) env = c / 10.0f;
+#else
+    const char *s = getenv("LARECOMP_HDR_PAPER_WHITE");
+    if (s && *s && atof(s) > 0.0) env = (float)atof(s);
+#endif
+    float v = env > 0.0f ? env : (float)__atomic_load_n(&g_settings.hdr_paper_white, __ATOMIC_RELAXED);
+    if (v < 80.0f) v = 80.0f;
+    if (v > 300.0f) v = 300.0f;
+    return v;
+}
+
+bool settings_eff_hdr_paper_white_auto(void) {
+#ifdef __ANDROID__
+    static int bench = -1;
+    int b = __atomic_load_n(&bench, __ATOMIC_RELAXED);
+    if (b < 0) {
+        const char *bm = getenv("LARECOMP_BENCHMARK");
+        b = (bm && *bm) ? 1 : 0;
+        __atomic_store_n(&bench, b, __ATOMIC_RELAXED);
+    }
+    if (b > 0) return false;
+#endif
+    int env = -1;
+#ifdef __ANDROID__
+    static _Atomic int c = -2;
+    env = atomic_load_explicit(&c, memory_order_relaxed);
+    if (env == -2) {
+        env = eff_env_flag("LARECOMP_HDR_PAPER_WHITE_AUTO");
+        atomic_store_explicit(&c, env, memory_order_relaxed);
+    }
+#else
+    env = eff_env_flag("LARECOMP_HDR_PAPER_WHITE_AUTO");
+#endif
+    return env >= 0 ? env != 0 : __atomic_load_n(&g_settings.hdr_paper_white_auto, __ATOMIC_RELAXED);
+}
+
+float settings_eff_hdr_peak_nits(void) {
+    float env = -1.0f;
+#ifdef __ANDROID__
+    static _Atomic int c_x10 = -2;
+    int c = atomic_load_explicit(&c_x10, memory_order_relaxed);
+    if (c == -2) {
+        const char *s = getenv("LARECOMP_HDR_PEAK");
+        c = (s && *s && atof(s) > 0.0) ? (int)(atof(s) * 10.0 + 0.5) : -1;
+        atomic_store_explicit(&c_x10, c, memory_order_relaxed);
+    }
+    if (c > 0) env = c / 10.0f;
+#else
+    const char *s = getenv("LARECOMP_HDR_PEAK");
+    if (s && *s && atof(s) > 0.0) env = (float)atof(s);
+#endif
+    float v = env > 0.0f ? env : (float)__atomic_load_n(&g_settings.hdr_peak_nits, __ATOMIC_RELAXED);
+    if (v < 600.0f) v = 600.0f;
+    if (v > 1600.0f) v = 1600.0f;
+    return v;
+}
+
+bool settings_eff_no_game_fxaa(void) {
+    int env = -1;
+#ifdef __ANDROID__
+    static _Atomic int c = -2;
+    env = atomic_load_explicit(&c, memory_order_relaxed);
+    if (env == -2) {
+        env = eff_env_flag("LARECOMP_NO_GAME_FXAA");
+        atomic_store_explicit(&c, env, memory_order_relaxed);
+    }
+#else
+    env = eff_env_flag("LARECOMP_NO_GAME_FXAA");
+#endif
+    return env >= 0 ? env != 0 : __atomic_load_n(&g_settings.no_game_fxaa, __ATOMIC_RELAXED);
+}
+
+bool settings_eff_sgsr_edge_aa(void) {
+    int env = -1;
+#ifdef __ANDROID__
+    static _Atomic int c = -2;
+    env = atomic_load_explicit(&c, memory_order_relaxed);
+    if (env == -2) {
+        env = eff_env_flag("LARECOMP_SGSR_EDGE_AA");
+        atomic_store_explicit(&c, env, memory_order_relaxed);
+    }
+#else
+    env = eff_env_flag("LARECOMP_SGSR_EDGE_AA");
+#endif
+    return env >= 0 ? env != 0 : __atomic_load_n(&g_settings.sgsr_edge_aa, __ATOMIC_RELAXED);
+}
+
+float settings_eff_sgsr_sharpness(void) {
+    float env = -1.0f;
+#ifdef __ANDROID__
+    static _Atomic int c_x100 = -2;
+    int c = atomic_load_explicit(&c_x100, memory_order_relaxed);
+    if (c == -2) {
+        const char *s = getenv("LARECOMP_SGSR_SHARPNESS");
+        double raw = (s && *s) ? atof(s) : 0.0;
+        if (raw > 10.0) raw /= 100.0;
+        c = raw > 0.0 ? (int)(raw * 100.0 + 0.5) : -1;
+        atomic_store_explicit(&c_x100, c, memory_order_relaxed);
+    }
+    if (c > 0) env = c / 100.0f;
+#else
+    const char *s = getenv("LARECOMP_SGSR_SHARPNESS");
+    if (s && *s && atof(s) > 0.0) {
+        double raw = atof(s);
+        if (raw > 10.0) raw /= 100.0;
+        env = (float)raw;
+    }
+#endif
+    float v = env > 0.0f ? env : ((float)__atomic_load_n(&g_settings.sgsr_sharpness, __ATOMIC_RELAXED) / 100.0f);
+    if (v < 0.5f) v = 0.5f;
+    if (v > 3.0f) v = 3.0f;
+    return v;
+}
+
+int settings_eff_aniso_override(void) {
+    int env = -1;
+#ifdef __ANDROID__
+    static _Atomic int c = -2;
+    env = atomic_load_explicit(&c, memory_order_relaxed);
+    if (env == -2) {
+        const char *s = getenv("LARECOMP_ANISO");
+        env = (s && *s) ? normalize_aniso(atoi(s)) : -1;
+        atomic_store_explicit(&c, env, memory_order_relaxed);
+    }
+#else
+    const char *s = getenv("LARECOMP_ANISO");
+    if (s && *s) env = normalize_aniso(atoi(s));
+#endif
+    if (env >= 0) return env;
+    return normalize_aniso(__atomic_load_n(&g_settings.aniso_override, __ATOMIC_RELAXED));
+}
+
+bool settings_eff_audio_51(void) {
+    int env = -1;
+#ifdef __ANDROID__
+    static _Atomic int c = -2;
+    env = atomic_load_explicit(&c, memory_order_relaxed);
+    if (env == -2) {
+        env = eff_env_flag("LARECOMP_AUDIO_51");
+        atomic_store_explicit(&c, env, memory_order_relaxed);
+    }
+#else
+    env = eff_env_flag("LARECOMP_AUDIO_51");
+#endif
+    return env >= 0 ? env != 0 : __atomic_load_n(&g_settings.audio_channels, __ATOMIC_RELAXED) == AUDIO_CH_51;
+}
+
+int settings_eff_shadow_scale(void) {
+    int env = -1;
+#ifdef __ANDROID__
+    static _Atomic int c = -2;
+    env = atomic_load_explicit(&c, memory_order_relaxed);
+    if (env == -2) {
+        const char *v = getenv("LARECOMP_SHADOW_SCALE");
+        env = (v && *v) ? (atoi(v) == 2 ? 2 : 1) : -1;
+        atomic_store_explicit(&c, env, memory_order_relaxed);
+    }
+#else
+    const char *v = getenv("LARECOMP_SHADOW_SCALE");
+    if (v && *v) env = atoi(v) == 2 ? 2 : 1;
+#endif
+    if (env >= 0) return env;
+    return __atomic_load_n(&g_settings.shadow_scale, __ATOMIC_RELAXED) == 2 ? 2 : 1;
+}
+
+float settings_eff_ssao_scale(void) {
+#ifdef __ANDROID__
+    static _Atomic uint32_t env_s_bits;
+    static _Atomic int env_on = -2;
+    int on_cached = atomic_load_explicit(&env_on, memory_order_acquire);
+    float s_cached;
+    if (on_cached == -2) {
+        const char *fv = getenv("LARECOMP_FULL_RES_SSAO");
+        int on_val = (fv && *fv) ? atoi(fv) : -1;
+        const char *sv = getenv("LARECOMP_SSAO_SCALE");
+        float s_val = 0.0f;
+        if (sv && *sv) {
+            float v = (float)atof(sv);
+            s_val = (v >= 1.0f && v <= 2.0f) ? v : 1.0f;
+        }
+        uint32_t s_bits = 0;
+        memcpy(&s_bits, &s_val, sizeof s_bits);
+        atomic_store_explicit(&env_s_bits, s_bits, memory_order_relaxed);
+        atomic_store_explicit(&env_on, on_val, memory_order_release);
+        on_cached = on_val;
+        s_cached = s_val;
+    } else {
+        uint32_t s_bits = atomic_load_explicit(&env_s_bits, memory_order_relaxed);
+        memcpy(&s_cached, &s_bits, sizeof s_cached);
+    }
+    if (s_cached >= 1.0f) return s_cached;
+    if (on_cached >= 0) return on_cached >= 2 ? 2.0f : on_cached == 1 ? 1.5f : 1.0f;
+    int r = __atomic_load_n(&g_settings.ssao_res, __ATOMIC_RELAXED);
+    return r == 2 ? 2.0f : r == 1 ? 1.5f : 1.0f;
+#else
+    const char *sv = getenv("LARECOMP_SSAO_SCALE");
+    if (sv && *sv) {
+        float v = (float)atof(sv);
+        return (v >= 1.0f && v <= 2.0f) ? v : 1.0f;
+    }
+    const char *fv = getenv("LARECOMP_FULL_RES_SSAO");
+    if (fv && *fv) { int n = atoi(fv); return n >= 2 ? 2.0f : n == 1 ? 1.5f : 1.0f; }
+    int r = g_settings.ssao_res;
+    return r == 2 ? 2.0f : r == 1 ? 1.5f : 1.0f;
+#endif
+}
+
+bool settings_eff_lod_bias_ultra(void) {
+    int env = -1;
+#ifdef __ANDROID__
+    static _Atomic int c = -2;
+    env = atomic_load_explicit(&c, memory_order_relaxed);
+    if (env == -2) {
+        env = eff_env_flag("LARECOMP_LOD_BIAS_ULTRA");
+        atomic_store_explicit(&c, env, memory_order_relaxed);
+    }
+#else
+    env = eff_env_flag("LARECOMP_LOD_BIAS_ULTRA");
+#endif
+    return env >= 0 ? env != 0 : __atomic_load_n(&g_settings.lod_bias_ultra, __ATOMIC_RELAXED);
+}
+
+#ifdef __ANDROID__
 #endif

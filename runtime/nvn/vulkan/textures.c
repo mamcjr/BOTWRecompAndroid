@@ -15,6 +15,8 @@
 #include "../../benchmark_perf.h"
 #include "../../settings.h"
 #include "vk.h"
+#include "hdr_tonemap.h"
+#include "sampler_cache.h"
 #include "../astc.h"
 #include "../renderer.h"
 #include "../texpatch.h"
@@ -550,14 +552,33 @@ static void bc_decode(VkFormat bc, const uint8_t *blocks, uint32_t wb, uint32_t 
 //             HUD and menus are drawn sharp
 //   RS_SCENE  the 3D scene's targets (1600x900 docked, the game's dynamic sizes down to 1280x720, their fractions):
 //             the internal resolution (Video > Internal resolution)
-static float g_rs[3][2] = {{1, 1}, {1, 1}, {1, 1}};
+static float g_rs[6][2] = {{1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}};
 void renderer_get_scale(float *sx, float *sy) { *sx = g_rs[RS_OUT][0]; *sy = g_rs[RS_OUT][1]; }
 void renderer_set_scale(float sx, float sy) { g_rs[RS_OUT][0] = sx; g_rs[RS_OUT][1] = sy; }
 void renderer_get_scene_scale(float *sx, float *sy) { *sx = g_rs[RS_SCENE][0]; *sy = g_rs[RS_SCENE][1]; }
 void renderer_set_scene_scale(float sx, float sy) { g_rs[RS_SCENE][0] = sx; g_rs[RS_SCENE][1] = sy; }
+void renderer_set_shadow_scale(float s) { g_rs[RS_SHADOW][0] = s; g_rs[RS_SHADOW][1] = s; }
+void renderer_set_ssao_scale(float half_sx, float half_sy, float q_sx, float q_sy) {
+    g_rs[RS_HALF][0] = half_sx; g_rs[RS_HALF][1] = half_sy;
+    g_rs[RS_QUARTER_SSAO][0] = q_sx; g_rs[RS_QUARTER_SSAO][1] = q_sy;
+}
 uint64_t renderer_present_count(void);
-static bool rs_stale(const TexBackend *b) {
-    return b->rs_group && (b->sx != g_rs[b->rs_group][0] || b->sy != g_rs[b->rs_group][1]);
+static bool format_supports(VkFormat f, VkFormatFeatureFlags want);
+static bool tex_want_hdr_fp16(const NvnTexture *t, uint8_t rs_group, bool *is_display_0x25_out) {
+    if (!t) return false;
+    bool depthfmt = renderer_format_is_depth(t->format);
+    uint32_t layers = (t->target == 4 || t->target == 6 || t->target == 8 || t->target == 9) ? (t->depth ? t->depth : 1) : 1;
+    uint32_t depth = t->target == 2 ? (t->depth ? t->depth : 1) : 1;
+    uint32_t samples = t->samples > 1 ? t->samples : 1;
+    bool fp16_ok = format_supports(VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
+                   format_supports(VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
+    return vk_hdr_promote_rt_target(g_vk.hdr_active, fp16_ok, depthfmt, (uint8_t)t->target, depth, layers, samples,
+                                    t->flags, t->format, rs_group, is_display_0x25_out);
+}
+static bool rs_stale(const NvnTexture *t, const TexBackend *b) {
+    if (b->rs_group && (b->sx != g_rs[b->rs_group][0] || b->sy != g_rs[b->rs_group][1]))
+        return true;
+    return b->hdr_fp16_rt != tex_want_hdr_fp16(t, b->rs_group, NULL);
 }
 
 // Which scale a texture takes (RS_*): the game's screen-sized targets are 16:9 2D images or 2D arrays (BOTW renders
@@ -568,7 +589,13 @@ static uint8_t tex_scale_group(const NvnTexture *t) {
     static int on = -1;
     if (on < 0) on = getenv("LARECOMP_NO_SCALE") == NULL;
     if (!on) return RS_NONE;
-    if ((t->target != 1 && t->target != 4) || t->samples > 1 || !(t->flags & 9) || t->width < 32 || t->height < 16) return RS_NONE;
+    if ((t->target != 1 && t->target != 4) || t->samples > 1 || t->width < 32 || t->height < 16) return RS_NONE;
+    if ((settings_eff_ssao_scale() > 1.01f || g_rs[RS_QUARTER_SSAO][0] > 1.001f) &&
+        vk_is_botw_ssao_quarter_target(t->target, t->width, t->height, t->samples, t->format))
+        return RS_QUARTER_SSAO;
+    if (!(t->flags & 9)) return RS_NONE;
+    if (vk_is_botw_shadow_target(t->target, t->width, t->height, t->depth ? t->depth : 1u, t->samples, t->format))
+        return RS_SHADOW;
     float a = (float)t->width / (float)t->height;
     if (a < 1.74f || a > 1.81f) return RS_NONE;
     if (t->flags & 1) return RS_OUT;  // NVN_TEXTURE_FLAGS_DISPLAY: the images the game presents
@@ -576,8 +603,11 @@ static uint8_t tex_scale_group(const NvnTexture *t) {
         if ((t->width == 1920u >> k || t->width == (1920u + (1u << k) - 1) >> k) &&
             (t->height == 1080u >> k || t->height == (1080u + (1u << k) - 1) >> k))
             return RS_OUT;
+    if (vk_is_botw_half_scene_target(t->target, t->width, t->height, t->samples, t->flags))
+        return RS_HALF;
     return RS_SCENE;
 }
+
 
 bool renderer_texture_first_write(NvnTexture *t) {
     TexBackend *b = t ? (TexBackend *)t->backend : NULL;
@@ -615,7 +645,7 @@ bool renderer_texture_level_fresh(NvnTexture *t) {
     static int keep = -1;
     if (keep < 0) keep = getenv("LARECOMP_KEEP_TARGETS") != NULL;
     if (!b || keep || b->level_gen == g_level_gen) return false;
-    if (!b->scalable) { b->level_gen = g_level_gen; return false; }
+    if (!b->scalable || b->rs_group == RS_SHADOW) { b->level_gen = g_level_gen; return false; }
     bool fresh = b->level_gen != 0;
     b->level_gen = g_level_gen;
     return fresh;
@@ -807,6 +837,11 @@ static void create_image(NvnTexture *t, TexBackend *b) {
 #else
     (void)bc_am;
 #endif
+    bool is_disp_0x25 = false;
+    b->hdr_fp16_rt = tex_want_hdr_fp16(t, b->rs_group, &is_disp_0x25);
+    b->promoted_linear_rt = is_disp_0x25;
+    b->linear_srgb = false;
+    if (b->hdr_fp16_rt) vf = VK_FORMAT_R16G16B16A16_SFLOAT;
     if (astc_used) {
         const FormatInfo *fi = t->layout.fmt;
         b->astc_bw = fi->bw;
@@ -1125,7 +1160,7 @@ static void live_remove(TexBackend *b) {
 static TexBackend *tex_backend(NvnTexture *t) {
     TexBackend *b = t->backend;
     if (b) {
-        if (rs_stale(b)) {  // output resolution changed: reallocate
+        if (rs_stale(t, b)) {  // output resolution changed: reallocate
             destroy_image(b);
             create_image(t, b);
         }
@@ -1162,8 +1197,10 @@ void backend_texture_destroyed(NvnTexture *t) {
 }
 
 // Reboot (device.c backend_reset; GPU idle): every game texture and its views go.
+static void vk_samplers_reset(void);
 void vk_textures_reset(void) {
     int n = g_nlive;
+    vk_samplers_reset();
     extern void vk_alias_reset(void);
     vk_alias_reset();
     while (g_nlive > 0) backend_texture_destroyed(g_live[g_nlive - 1]);
@@ -2416,27 +2453,46 @@ static VkCompareOp compare_op(uint32_t f) {
     }
 }
 
-static VkSampler make_sampler(const NvnSamplerDesc *d, bool compare);
+static SamplerCache g_sampler_cache;
+static VkSampler make_sampler(const NvnSamplerDesc *d, bool compare, bool force_nearest, uint8_t aniso_override,
+                              uint8_t lod_bias_mode);
+
+static uint64_t sampler_cache_make_cb(const NvnSamplerDesc *d, bool compare, bool force_nearest,
+                                      uint8_t aniso_override, uint8_t lod_bias_mode, void *ctx) {
+    (void)ctx;
+    return (uint64_t)(uintptr_t)make_sampler(d, compare, force_nearest, aniso_override, lod_bias_mode);
+}
+
+static void sampler_cache_destroy_cb(uint64_t handle, void *ctx) {
+    (void)ctx;
+    if (g_vk.dev && handle) vkDestroySampler(g_vk.dev, (VkSampler)(uintptr_t)handle, NULL);
+}
+
+static void vk_samplers_reset(void) {
+    size_t n = g_sampler_cache.count;
+    sampler_cache_reset(&g_sampler_cache, sampler_cache_destroy_cb, NULL);
+    if (n) LOG("[vk] reboot: %zu samplers released\n", n);
+}
 
 VkSampler vk_sampler(NvnSamplerDesc *d) {
-    if (!d->backend) d->backend = (void *)make_sampler(d, true);
-    return (VkSampler)d->backend;
+    return (VkSampler)(uintptr_t)sampler_cache_get_or_create_ex2(
+        &g_sampler_cache, d, true, false, 0u, 0u, sampler_cache_make_cb, NULL);
 }
 
 // The sampler for a lookup without depth comparison (a plain texture() in the shader): a comparison sampler there is
 // undefined in Vulkan. Turnip ignores the comparison; Qualcomm's driver applies it - BOTW's linear-depth pass samples
-// its depth buffer through a comparison sampler and got 0 everywhere: no lighting, Link a black silhouette. Kept per
-// comparison sampler (the slot's VkSampler), so the descriptor struct the game sees stays as it is.
+// its depth buffer through a comparison sampler and got 0 everywhere: no lighting, Link a black silhouette. Interned
+// by canonical value (ignoring comparison when compare_mode==0 and ignoring desc pool pointer identity).
 VkSampler vk_sampler_plain(NvnSamplerDesc *d) {
-    VkSampler s = vk_sampler(d);
-    if (!d->compare_mode) return s;
-    static struct { VkSampler cmp, plain; } tab[256];
-    static int n, next;
-    for (int i = 0; i < n; i++) if (tab[i].cmp == s) return tab[i].plain;
-    VkSampler p = make_sampler(d, false);
-    int i = n < 256 ? n++ : next++ % 256;  // (full: the oldest pair goes; its sampler stays alive, as the slots' do)
-    tab[i].cmp = s; tab[i].plain = p;
-    return p;
+    return (VkSampler)(uintptr_t)sampler_cache_get_or_create_ex2(
+        &g_sampler_cache, d, false, false, 0u, 0u, sampler_cache_make_cb, NULL);
+}
+
+VkSampler vk_sampler_for_tex(NvnSamplerDesc *d, bool compare, bool force_nearest, bool world3d_ok) {
+    uint8_t ov = (!force_nearest && world3d_ok && g_vk.aniso) ? (uint8_t)settings_eff_aniso_override() : 0u;
+    uint8_t lb = (!force_nearest && world3d_ok && settings_eff_lod_bias_ultra()) ? 1u : 0u;
+    return (VkSampler)(uintptr_t)sampler_cache_get_or_create_ex2(
+        &g_sampler_cache, d, compare, force_nearest, ov, lb, sampler_cache_make_cb, NULL);
 }
 
 bool vk_format_is_int(VkFormat f) {
@@ -2498,30 +2554,18 @@ bool vk_format_filters_linear(VkFormat f) {
 
 static VkSampler make_sampler_nearest(const NvnSamplerDesc *d, bool compare);
 VkSampler vk_sampler_nearest(NvnSamplerDesc *d, bool compare) {
-    static struct { const NvnSamplerDesc *d; bool compare; VkSampler s; } tab[256];
-    static int n, next;
-    for (int i = 0; i < n; i++) if (tab[i].d == d && tab[i].compare == compare) return tab[i].s;
-    VkSampler s = make_sampler_nearest(d, compare);
-    int i = n < 256 ? n++ : next++ % 256;  // (full: the oldest goes; its sampler stays alive)
-    tab[i].d = d, tab[i].compare = compare, tab[i].s = s;
-    return s;
+    return (VkSampler)(uintptr_t)sampler_cache_get_or_create_ex2(
+        &g_sampler_cache, d, compare, true, 0u, 0u, sampler_cache_make_cb, NULL);
 }
 
-static bool g_force_nearest;  // (make_sampler_nearest)
-static VkSampler make_sampler_nearest(const NvnSamplerDesc *d, bool compare) {
-    g_force_nearest = true;
-    VkSampler s = make_sampler(d, compare);
-    g_force_nearest = false;
-    return s;
-}
-
-static VkSampler make_sampler(const NvnSamplerDesc *d, bool compare) {
+static VkSampler make_sampler(const NvnSamplerDesc *d, bool compare, bool force_nearest, uint8_t aniso_override,
+                              uint8_t lod_bias_mode) {
     VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     si.magFilter = d->mag_filter == 1 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     uint32_t mf = d->min_filter;
     si.minFilter = (mf == 1 || mf == 3 || mf == 5) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     si.mipmapMode = mf == 4 || mf == 5 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    if (g_force_nearest) si.magFilter = si.minFilter = VK_FILTER_NEAREST, si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    if (force_nearest) si.magFilter = si.minFilter = VK_FILTER_NEAREST, si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
     VkSamplerAddressMode modes[3];
     bool border = false;
     for (int i = 0; i < 3; i++) {
@@ -2543,15 +2587,34 @@ static VkSampler make_sampler(const NvnSamplerDesc *d, bool compare) {
     si.maxLod = d->lod_max > 1000 ? VK_LOD_CLAMP_NONE : d->lod_max;
     if (mf <= 1) si.maxLod = si.minLod + 0.25f;  // not mipmapped: stay on the base level
     if (si.maxLod < si.minLod) si.maxLod = si.minLod;
-    si.mipLodBias = d->lod_bias;
-    if (d->max_aniso > 1) { si.anisotropyEnable = VK_TRUE; si.maxAnisotropy = fminf(d->max_aniso, 16); }
+    si.mipLodBias = vk_sampler_apply_lod_bias(d->lod_bias, lod_bias_mode, g_vk.props.limits.maxSamplerLodBias);
+    if (d->max_aniso > 1 && g_vk.aniso) {
+        float cap = g_vk.max_aniso > 1.0f ? fminf(g_vk.max_aniso, 16.0f) : 16.0f;
+        si.anisotropyEnable = VK_TRUE;
+        si.maxAnisotropy = fminf(d->max_aniso, cap);
+    }
+    if (aniso_override > 1 && g_vk.aniso && vk_sampler_aniso_override_ok(d, compare, force_nearest)) {
+        float cap = g_vk.max_aniso > 1.0f ? fminf(g_vk.max_aniso, 16.0f) : 16.0f;
+        si.anisotropyEnable = VK_TRUE;
+        si.maxAnisotropy = fminf(fmaxf(d->max_aniso, (float)aniso_override), cap);
+    }
+    if ((aniso_override > 1 && g_vk.aniso) || lod_bias_mode) {
+        static int logged_ea = -1, logged_el = -1;
+        int ea = (aniso_override > 1 && g_vk.aniso) ? (int)aniso_override : 0;
+        int el = (int)lod_bias_mode;
+        if (logged_ea != ea || logged_el != el) {
+            logged_ea = ea; logged_el = el;
+            LOG("[vk] world-3d sampler enhance: aniso=%dx (hw max %.1f) lod_bias_mode=%d (mipLodBias=%.3f)\n",
+                ea, g_vk.props.limits.maxSamplerAnisotropy, el, si.mipLodBias);
+        }
+    }
     static float lodmin = -1;
     if (lodmin < 0) lodmin = getenv("LARECOMP_LOD_MIN") ? (float)atof(getenv("LARECOMP_LOD_MIN")) : 0;
     if (lodmin > 0 && mf > 1) si.minLod = fmaxf(si.minLod, lodmin);
     static int stest = -1;
     if (stest < 0) stest = getenv("LARECOMP_SAMPLER_TEST") != NULL;
     if (stest && mf > 1) { si.minLod = 0; si.maxLod = VK_LOD_CLAMP_NONE; si.anisotropyEnable = VK_TRUE; si.maxAnisotropy = 16; }
-    if (g_force_nearest) { si.anisotropyEnable = VK_FALSE; si.maxAnisotropy = 1.0f; }
+    if (force_nearest) { si.anisotropyEnable = VK_FALSE; si.maxAnisotropy = 1.0f; }
     if (d->compare_mode && compare) {
         si.compareEnable = VK_TRUE;
         si.compareOp = getenv("LARECOMP_NO_SHADOW") ? VK_COMPARE_OP_ALWAYS : compare_op(d->compare_func);

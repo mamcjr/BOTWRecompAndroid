@@ -240,6 +240,7 @@ struct ImGui_ImplVulkan_Data
     VkDescriptorSetLayout       DescriptorSetLayout;
     VkPipelineLayout            PipelineLayout;
     VkPipeline                  Pipeline;
+    VkFormat                    PipelineColorFormat;
     VkShaderModule              ShaderModuleVert;
     VkShaderModule              ShaderModuleFrag;
     VkDescriptorPool            DescriptorPool;
@@ -863,12 +864,19 @@ static void ImGui_ImplVulkan_CreateShaderModules(VkDevice device, const VkAlloca
     }
     if (bd->ShaderModuleFrag == VK_NULL_HANDLE)
     {
-        VkShaderModuleCreateInfo frag_info = {};
-        frag_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-        frag_info.codeSize = sizeof(__glsl_shader_frag_spv);
-        frag_info.pCode = (uint32_t*)__glsl_shader_frag_spv;
-        VkResult err = vkCreateShaderModule(device, &frag_info, allocator, &bd->ShaderModuleFrag);
-        check_vk_result(err);
+        if (bd->VulkanInitInfo.CustomShaderModuleFrag != VK_NULL_HANDLE)
+        {
+            bd->ShaderModuleFrag = bd->VulkanInitInfo.CustomShaderModuleFrag;
+        }
+        else
+        {
+            VkShaderModuleCreateInfo frag_info = {};
+            frag_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            frag_info.codeSize = sizeof(__glsl_shader_frag_spv);
+            frag_info.pCode = (uint32_t*)__glsl_shader_frag_spv;
+            VkResult err = vkCreateShaderModule(device, &frag_info, allocator, &bd->ShaderModuleFrag);
+            check_vk_result(err);
+        }
     }
 }
 
@@ -877,6 +885,9 @@ static void ImGui_ImplVulkan_CreatePipeline(VkDevice device, const VkAllocationC
     ImGui_ImplVulkan_Data* bd = ImGui_ImplVulkan_GetBackendData();
     ImGui_ImplVulkan_CreateShaderModules(device, allocator);
 
+    float hdr_paper_white = bd->VulkanInitInfo.HdrPaperWhiteNits > 0.0f ? bd->VulkanInitInfo.HdrPaperWhiteNits : 203.0f;
+    VkSpecializationMapEntry hdr_spec_map = { 0, 0, sizeof(float) };
+    VkSpecializationInfo hdr_spec_info = { 1, &hdr_spec_map, sizeof(float), &hdr_paper_white };
     VkPipelineShaderStageCreateInfo stage[2] = {};
     stage[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stage[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -886,6 +897,8 @@ static void ImGui_ImplVulkan_CreatePipeline(VkDevice device, const VkAllocationC
     stage[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stage[1].module = bd->ShaderModuleFrag;
     stage[1].pName = "main";
+    if (bd->VulkanInitInfo.CustomShaderModuleFrag != VK_NULL_HANDLE)
+        stage[1].pSpecializationInfo = &hdr_spec_info;
 
     VkVertexInputBindingDescription binding_desc[1] = {};
     binding_desc[0].stride = sizeof(ImDrawVert);
@@ -1074,7 +1087,7 @@ void    ImGui_ImplVulkan_DestroyDeviceObjects()
     if (bd->TexCommandPool)       { vkDestroyCommandPool(v->Device, bd->TexCommandPool, v->Allocator); bd->TexCommandPool = VK_NULL_HANDLE; }
     if (bd->TexSampler)           { vkDestroySampler(v->Device, bd->TexSampler, v->Allocator); bd->TexSampler = VK_NULL_HANDLE; }
     if (bd->ShaderModuleVert)     { vkDestroyShaderModule(v->Device, bd->ShaderModuleVert, v->Allocator); bd->ShaderModuleVert = VK_NULL_HANDLE; }
-    if (bd->ShaderModuleFrag)     { vkDestroyShaderModule(v->Device, bd->ShaderModuleFrag, v->Allocator); bd->ShaderModuleFrag = VK_NULL_HANDLE; }
+    if (bd->ShaderModuleFrag)     { if (bd->ShaderModuleFrag != v->CustomShaderModuleFrag) vkDestroyShaderModule(v->Device, bd->ShaderModuleFrag, v->Allocator); bd->ShaderModuleFrag = VK_NULL_HANDLE; }
     if (bd->DescriptorSetLayout)  { vkDestroyDescriptorSetLayout(v->Device, bd->DescriptorSetLayout, v->Allocator); bd->DescriptorSetLayout = VK_NULL_HANDLE; }
     if (bd->PipelineLayout)       { vkDestroyPipelineLayout(v->Device, bd->PipelineLayout, v->Allocator); bd->PipelineLayout = VK_NULL_HANDLE; }
     if (bd->Pipeline)             { vkDestroyPipeline(v->Device, bd->Pipeline, v->Allocator); bd->Pipeline = VK_NULL_HANDLE; }
@@ -1174,6 +1187,15 @@ bool    ImGui_ImplVulkan_Init(ImGui_ImplVulkan_InitInfo* info)
         IM_ASSERT(info->RenderPass != VK_NULL_HANDLE);
 
     bd->VulkanInitInfo = *info;
+#ifdef IMGUI_IMPL_VULKAN_HAS_DYNAMIC_RENDERING
+    if (bd->VulkanInitInfo.UseDynamicRendering &&
+        bd->VulkanInitInfo.PipelineRenderingCreateInfo.colorAttachmentCount >= 1 &&
+        bd->VulkanInitInfo.PipelineRenderingCreateInfo.pColorAttachmentFormats != nullptr)
+    {
+        bd->PipelineColorFormat = bd->VulkanInitInfo.PipelineRenderingCreateInfo.pColorAttachmentFormats[0];
+        bd->VulkanInitInfo.PipelineRenderingCreateInfo.pColorAttachmentFormats = &bd->PipelineColorFormat;
+    }
+#endif
 
     ImGui_ImplVulkan_CreateDeviceObjects();
 
@@ -1214,6 +1236,44 @@ void ImGui_ImplVulkan_SetMinImageCount(uint32_t min_image_count)
     check_vk_result(err);
     ImGui_ImplVulkan_DestroyWindowRenderBuffers(v->Device, &bd->MainWindowRenderBuffers, v->Allocator);
     bd->VulkanInitInfo.MinImageCount = min_image_count;
+}
+
+void ImGui_ImplVulkan_RebuildPipeline(VkRenderPass render_pass, VkFormat color_format, VkShaderModule custom_frag_module, float hdr_paper_white_nits)
+{
+    ImGui_ImplVulkan_Data* bd = ImGui_ImplVulkan_GetBackendData();
+    IM_ASSERT(bd != nullptr && "Context or backend not initialized! Did you call ImGui_ImplVulkan_Init()?");
+    ImGui_ImplVulkan_InitInfo* v = &bd->VulkanInitInfo;
+    VkResult err = vkDeviceWaitIdle(v->Device);
+    check_vk_result(err);
+
+    if (bd->Pipeline)
+    {
+        vkDestroyPipeline(v->Device, bd->Pipeline, v->Allocator);
+        bd->Pipeline = VK_NULL_HANDLE;
+    }
+    if (bd->ShaderModuleFrag)
+    {
+        if (bd->ShaderModuleFrag != v->CustomShaderModuleFrag)
+            vkDestroyShaderModule(v->Device, bd->ShaderModuleFrag, v->Allocator);
+        bd->ShaderModuleFrag = VK_NULL_HANDLE;
+    }
+
+    v->CustomShaderModuleFrag = custom_frag_module;
+    v->HdrPaperWhiteNits = hdr_paper_white_nits;
+    if (!v->UseDynamicRendering && render_pass != VK_NULL_HANDLE)
+        v->RenderPass = render_pass;
+#ifdef IMGUI_IMPL_VULKAN_HAS_DYNAMIC_RENDERING
+    if (v->UseDynamicRendering && color_format != VK_FORMAT_UNDEFINED)
+    {
+        bd->PipelineColorFormat = color_format;
+        v->PipelineRenderingCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
+        v->PipelineRenderingCreateInfo.pNext = nullptr;
+        v->PipelineRenderingCreateInfo.colorAttachmentCount = 1;
+        v->PipelineRenderingCreateInfo.pColorAttachmentFormats = &bd->PipelineColorFormat;
+    }
+#endif
+
+    ImGui_ImplVulkan_CreatePipeline(v->Device, v->Allocator, v->PipelineCache, v->RenderPass, v->MSAASamples, &bd->Pipeline, v->Subpass);
 }
 
 // Register a texture by creating a descriptor

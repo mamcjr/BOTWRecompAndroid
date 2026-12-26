@@ -101,6 +101,10 @@ struct ImGui_ImplVulkan_InitInfo
     VkPipelineRenderingCreateInfoKHR PipelineRenderingCreateInfo;
 #endif
 
+    // (Optional) Custom fragment shader module (not owned by ImGui backend) & HDR paper-white nits specialization constant
+    VkShaderModule                  CustomShaderModuleFrag;
+    float                           HdrPaperWhiteNits;
+
     // (Optional) Allocation, Debugging
     const VkAllocationCallbacks*    Allocator;
     void                            (*CheckVkResultFn)(VkResult err);
@@ -115,6 +119,7 @@ IMGUI_IMPL_API void             ImGui_ImplVulkan_RenderDrawData(ImDrawData* draw
 IMGUI_IMPL_API bool             ImGui_ImplVulkan_CreateFontsTexture();
 IMGUI_IMPL_API void             ImGui_ImplVulkan_DestroyFontsTexture();
 IMGUI_IMPL_API void             ImGui_ImplVulkan_SetMinImageCount(uint32_t min_image_count); // To override MinImageCount after initialization (e.g. if swap chain is recreated)
+IMGUI_IMPL_API void             ImGui_ImplVulkan_RebuildPipeline(VkRenderPass render_pass, VkFormat color_format, VkShaderModule custom_frag_module, float hdr_paper_white_nits); // Rebuild pipeline & fragment shader without invalidating descriptor sets or fonts
 
 // Register a texture (VkDescriptorSet == ImTextureID)
 // FIXME: This is experimental in the sense that we are unsure how to best design/tackle this problem

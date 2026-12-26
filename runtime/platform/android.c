@@ -16,6 +16,7 @@
 #include <stdatomic.h>
 #include <stdarg.h>
 #include <malloc.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -149,6 +150,89 @@ void plat_wifi_lock(bool on) {
 
 // The fastest refresh rate the screen offers at its current resolution (BOTWRecompAndroidActivity.maxRefreshRate;
 // SDL registers only the current mode): 0 unknown.
+static _Atomic bool g_hdr_probed;
+static _Atomic bool g_hdr10_cap;
+static _Atomic bool g_hlg_cap;
+static _Atomic int g_hdr_max_nits_x10;
+static _Atomic int g_hdr_sdr_ratio_x1000 = 1000;
+static _Atomic int g_disp_bright_x10000 = -1;
+static _Atomic uint32_t g_disp_bright_snap_gen;
+
+JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeHdrDisplayInfo(
+        JNIEnv *env, jclass cls, jboolean hdr10, jboolean hlg, jfloat max_nits, jfloat sdr_ratio) {
+    (void)env; (void)cls;
+    extern bool g_benchmark;
+    if (g_benchmark && atomic_load_explicit(&g_hdr_probed, memory_order_acquire)) return;
+    atomic_store_explicit(&g_hdr10_cap, hdr10 != 0, memory_order_release);
+    atomic_store_explicit(&g_hlg_cap, hlg != 0, memory_order_release);
+    atomic_store_explicit(&g_hdr_max_nits_x10, max_nits > 0.0f ? (int)(max_nits * 10.0f + 0.5f) : 0, memory_order_release);
+    atomic_store_explicit(&g_hdr_sdr_ratio_x1000, sdr_ratio >= 1.0f ? (int)(sdr_ratio * 1000.0f + 0.5f) : 1000, memory_order_release);
+    atomic_store_explicit(&g_hdr_probed, true, memory_order_release);
+}
+
+JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeDisplayBrightness(
+        JNIEnv *env, jclass cls, jfloat norm, jboolean snap) {
+    (void)env; (void)cls;
+    extern bool g_benchmark;
+    if (g_benchmark && atomic_load_explicit(&g_disp_bright_x10000, memory_order_acquire) >= 0) return;
+    int v = -1;
+    if (norm >= 0.0f) {
+        float c = norm > 1.0f ? 1.0f : norm;
+        v = (int)(c * 10000.0f + 0.5f);
+    }
+    atomic_store_explicit(&g_disp_bright_x10000, v, memory_order_release);
+    if (snap) atomic_fetch_add_explicit(&g_disp_bright_snap_gen, 1u, memory_order_release);
+}
+
+void plat_hdr_probe_now(void) {
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject act = (jobject)SDL_GetAndroidActivity();
+    if (!env || !act) return;
+    jclass c = (*env)->GetObjectClass(env, act);
+    jmethodID m = (*env)->GetStaticMethodID(env, c, "refreshHdrCapabilities", "()V");
+    if (m) (*env)->CallStaticVoidMethod(env, c, m);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->DeleteLocalRef(env, c);
+    (*env)->DeleteLocalRef(env, act);
+}
+
+bool plat_hdr_supported(void) {
+    if (!atomic_load_explicit(&g_hdr_probed, memory_order_acquire)) plat_hdr_probe_now();
+    return atomic_load_explicit(&g_hdr10_cap, memory_order_acquire);
+}
+
+float plat_hdr_max_nits(void) {
+    if (!atomic_load_explicit(&g_hdr_probed, memory_order_acquire)) plat_hdr_probe_now();
+    return atomic_load_explicit(&g_hdr_max_nits_x10, memory_order_acquire) / 10.0f;
+}
+
+float plat_hdr_sdr_ratio(void) {
+    return atomic_load_explicit(&g_hdr_sdr_ratio_x1000, memory_order_acquire) / 1000.0f;
+}
+
+bool plat_set_window_hdr(bool enable, float desired_headroom) {
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject act = (jobject)SDL_GetAndroidActivity();
+    if (!env || !act) return false;
+    bool ok = false;
+    jclass c = (*env)->GetObjectClass(env, act);
+    jmethodID m = (*env)->GetStaticMethodID(env, c, "setWindowHdrMode", "(ZF)Z");
+    if (m) ok = (*env)->CallStaticBooleanMethod(env, c, m, (jboolean)enable, (jfloat)desired_headroom);
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); ok = false; }
+    (*env)->DeleteLocalRef(env, c);
+    (*env)->DeleteLocalRef(env, act);
+    return ok;
+}
+
+float plat_display_brightness_norm(void) {
+    int v = atomic_load_explicit(&g_disp_bright_x10000, memory_order_acquire);
+    return v >= 0 ? (float)v / 10000.0f : -1.0f;
+}
+
+uint32_t plat_display_brightness_snap_gen(void) {
+    return atomic_load_explicit(&g_disp_bright_snap_gen, memory_order_acquire);
+}
+
 float plat_max_refresh_hz(void) {
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
     jobject act = (jobject)SDL_GetAndroidActivity();

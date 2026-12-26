@@ -21,6 +21,7 @@
 #include "../../settings.h"
 #include "../../ui/menu.h"
 #include "vk.h"
+#include "hdr_tonemap.h"
 #include "s2nsr.h"
 #include "s2nfg.h"
 #include "dyn_vi.h"
@@ -95,6 +96,22 @@ static void create_instance(void) {
     const char *layers[] = {"VK_LAYER_KHRONOS_validation"};
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "LARecomp",
                              .pEngineName = "LARecomp", .apiVersion = VK_API_VERSION_1_3};
+    uint32_t iec = 0;
+    if (vkEnumerateInstanceExtensionProperties(NULL, &iec, NULL) == VK_SUCCESS && iec) {
+        VkExtensionProperties *iep = calloc(iec, sizeof *iep);
+        if (iep && vkEnumerateInstanceExtensionProperties(NULL, &iec, iep) == VK_SUCCESS) {
+            for (uint32_t j = 0; j < iec; j++) {
+                if (!strcmp(iep[j].extensionName, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)) {
+                    bool dup = false;
+                    for (uint32_t k = 0; k < n_ext; k++) if (!strcmp(ext[k], VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)) dup = true;
+                    if (!dup && n_ext < (uint32_t)(sizeof ext / sizeof ext[0])) ext[n_ext++] = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
+                    g_vk.ext_swapchain_colorspace = true;
+                    break;
+                }
+            }
+        }
+        free(iep);
+    }
     VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
                                .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext,
                                .enabledLayerCount = validate ? 1 : 0, .ppEnabledLayerNames = layers};
@@ -1104,6 +1121,8 @@ static void create_device(void) {
         f13.pipelineCreationCacheControl = pcc_enable_v13;
     LOG("[vk-cap] pipeline cache control: %s (%s)\n", g_vk.pipe_cache_ctrl ? "on" : "off", pcc_why);
 #endif
+    bool have_hdr_metadata = has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);
+    if (have_hdr_metadata && n_ext < sizeof ext / sizeof ext[0]) ext[n_ext++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.qfam,
                                   .queueCount = 1, .pQueuePriorities = &prio};
@@ -1130,6 +1149,7 @@ static void create_device(void) {
     }
     LOG("[vk] Vulkan %u.%u device, %u extensions\n", VK_API_VERSION_MAJOR(g_vk.api), VK_API_VERSION_MINOR(g_vk.api), n_ext);
 #endif
+    g_vk.ext_hdr_metadata = have_hdr_metadata && vkSetHdrMetadataEXT != NULL;
     vkGetDeviceQueue(g_vk.dev, g_vk.qfam, 0, &g_vk.queue);
 
     VmaAllocatorCreateInfo ai = {.physicalDevice = g_vk.phys, .device = g_vk.dev, .instance = g_vk.inst,
@@ -1343,6 +1363,106 @@ static void swapchain_surface_lost(VkSwapchainKHR old) {
 }
 #endif
 
+static int s_sc_built_want_mode = -1;
+
+static float vk_hdr_desired_headroom(float pw) {
+    float want_peak = settings_eff_hdr_peak_nits();
+    return pw > 1.0f ? (want_peak / pw) : 1.0f;
+}
+
+static float vk_hdr_effective_peak(float pw, int want_mode) {
+    float peak = settings_eff_hdr_peak_nits();
+#ifdef __ANDROID__
+    float ratio = plat_hdr_sdr_ratio();
+    float panel_max = plat_hdr_max_nits();
+    const char *ign = getenv("LARECOMP_HDR_IGNORE_RATIO");
+    bool ignore_ratio = ign && atoi(ign) != 0;
+    if (panel_max > 0.0f && peak > panel_max) peak = panel_max;
+    if (!ignore_ratio && (want_mode == HDR_AUTO || want_mode == HDR_PQ10) && ratio > 1.05f) {
+        float ratio_peak = pw * ratio;
+        if (ratio_peak < peak) peak = ratio_peak;
+        float floor_nits = fmaxf(pw * 2.0f, 300.0f);
+        if (peak < floor_nits) peak = floor_nits;
+    }
+    (void)want_mode;
+    if (peak < 280.0f) peak = 280.0f;
+#else
+    (void)pw; (void)want_mode;
+    if (peak < 600.0f) peak = 600.0f;
+#endif
+    if (peak > 1600.0f) peak = 1600.0f;
+    return peak;
+}
+
+static VkHdrAutoPwState g_hdr_auto_pw;
+static _Atomic uint32_t s_resume_fr_gen;
+
+static float vk_hdr_resolve_paper_white(bool force_snap) {
+    if (!settings_eff_hdr_paper_white_auto()) {
+        g_hdr_auto_pw.initialized = false;
+        return settings_eff_hdr_paper_white();
+    }
+#ifdef __ANDROID__
+    float norm = plat_display_brightness_norm();
+    if (norm < 0.0f) return settings_eff_hdr_paper_white();
+    static uint32_t last_res_gen, last_snap_gen;
+    uint32_t res_gen = atomic_load_explicit(&s_resume_fr_gen, memory_order_acquire);
+    uint32_t snap_gen = plat_display_brightness_snap_gen();
+    bool snap = force_snap || !g_hdr_auto_pw.initialized || (res_gen != last_res_gen) || (snap_gen != last_snap_gen);
+    last_res_gen = res_gen;
+    last_snap_gen = snap_gen;
+    static int pw_profile = -1;
+    if (pw_profile < 0) {
+        const char *env = getenv("LARECOMP_HDR_PW_PROFILE");
+        if (env && !strcmp(env, "proxdr")) pw_profile = VK_HDR_PW_PROFILE_PROXDR;
+        else if (env && !strcmp(env, "default")) pw_profile = VK_HDR_PW_PROFILE_DEFAULT;
+        else {
+            char mfg[PROP_VALUE_MAX] = {0};
+            __system_property_get("ro.product.manufacturer", mfg);
+            if (!strcasecmp(mfg, "OPPO") || !strcasecmp(mfg, "OnePlus") || !strcasecmp(mfg, "realme"))
+                pw_profile = VK_HDR_PW_PROFILE_PROXDR;
+            else
+                pw_profile = VK_HDR_PW_PROFILE_DEFAULT;
+        }
+        LOG("[hdr] auto paper white profile: %s\n",
+            pw_profile == VK_HDR_PW_PROFILE_PROXDR ? "proxdr (135-230 nits)" : "default (140-225 nits)");
+    }
+    float pw = vk_hdr_auto_pw_update_profile(&g_hdr_auto_pw, norm, plat_now_ns(), snap, pw_profile);
+    static float last_logged_pw = -1.0f;
+    if (snap || fabsf(pw - last_logged_pw) >= 4.9f) {
+        LOG("[hdr] auto paper white -> %.0f nits (brightness=%.0f%%, snap=%d)\n",
+            pw, norm * 100.0f, snap ? 1 : 0);
+        last_logged_pw = pw;
+    }
+    return pw;
+#else
+    (void)force_snap;
+    return settings_eff_hdr_paper_white();
+#endif
+}
+
+static void vk_apply_hdr_metadata(float pw, float peak) {
+    g_vk.hdr_applied_paper_white = pw;
+    g_vk.hdr_applied_peak = peak;
+#ifdef __ANDROID__
+    float headroom = vk_hdr_desired_headroom(pw);
+    plat_set_window_hdr(g_vk.hdr_active, g_vk.hdr_active ? headroom : 0.0f);
+#endif
+    if (!g_vk.swapchain || !g_vk.hdr_active || !g_vk.ext_hdr_metadata || !vkSetHdrMetadataEXT) return;
+    VkHdrMetadataEXT md = {
+        .sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT,
+        .displayPrimaryRed = {0.708f, 0.292f},
+        .displayPrimaryGreen = {0.170f, 0.797f},
+        .displayPrimaryBlue = {0.131f, 0.046f},
+        .whitePoint = {0.3127f, 0.3290f},
+        .maxLuminance = peak,
+        .minLuminance = 0.0001f,
+        .maxContentLightLevel = peak,
+        .maxFrameAverageLightLevel = pw,
+    };
+    vkSetHdrMetadataEXT(g_vk.dev, 1, &g_vk.swapchain, &md);
+}
+
 static void create_swapchain(void) {
     VkSurfaceCapabilitiesKHR caps;
 #ifdef __ANDROID__
@@ -1386,24 +1506,25 @@ static void create_swapchain(void) {
 #ifdef __ANDROID__
     VK_CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &nf, NULL));
     if (!nf) FATAL("Vulkan driver reports no display surface formats. Check the selected driver.\n");
-    VkSurfaceFormatKHR fmts[64];
-    if (nf > 64) nf = 64;
+    VkSurfaceFormatKHR fmts[128];
+    if (nf > 128) nf = 128;
     VkResult format_result = vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &nf, fmts);
     if ((format_result != VK_SUCCESS && format_result != VK_INCOMPLETE) || !nf)
         FATAL("Vulkan surface format query failed: %d.\n", format_result);
+    bool panel_hdr = plat_hdr_supported();
+    float sdr_ratio = plat_hdr_sdr_ratio();
 #else
     vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &nf, NULL);
-    VkSurfaceFormatKHR fmts[64];
-    if (nf > 64) nf = 64;
+    VkSurfaceFormatKHR fmts[128];
+    if (nf > 128) nf = 128;
     vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &nf, fmts);
+    bool panel_hdr = true;
+    float sdr_ratio = 1.0f;
 #endif
-    // scanout shows the bytes the game wrote (see the raw views in the present pass): a UNORM swapchain like Metal's
-    VkSurfaceFormatKHR sf = fmts[0];
-#ifdef __ANDROID__
-    if (nf == 1 && sf.format == VK_FORMAT_UNDEFINED) sf.format = VK_FORMAT_B8G8R8A8_UNORM;
-#endif
-    for (uint32_t i = 0; i < nf; i++)
-        if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; break; }
+    int want_hdr_mode = settings_eff_hdr_mode();
+    VkSurfaceFormatKHR sf = {0};
+    uint8_t hdr_kind = vk_select_hdr_surface_format(fmts, nf, want_hdr_mode, g_vk.ext_swapchain_colorspace, panel_hdr, &sf);
+    s_sc_built_want_mode = want_hdr_mode;
     uint32_t count = caps.minImageCount + 1;
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > 8) count = 8;  // (asked for: the driver may make more, up to VK_MAX_SWAP_IMAGES)
@@ -1448,7 +1569,17 @@ static void create_swapchain(void) {
 #endif
     if (old) vkDestroySwapchainKHR(g_vk.dev, old, NULL);
     g_vk.sc_format = sf.format;
+    g_vk.sc_colorspace = sf.colorSpace;
+    g_vk.hdr_swapchain_kind = hdr_kind;
+    g_vk.hdr_active = hdr_kind != VK_HDR_SC_NONE;
     g_vk.sc_extent = ext;
+    float pw = vk_hdr_resolve_paper_white(true);
+    float peak = vk_hdr_effective_peak(pw, want_hdr_mode);
+    vk_apply_hdr_metadata(pw, peak);
+    vk_imgui_backend_refresh();
+    LOG("[vk-hdr] mode=%d active=%d kind=%u fmt=%d cs=%d paper_white=%.0f peak=%.0f sdr_ratio=%.2f metadata=%d ext_cs=%d fmts=%u\n",
+        want_hdr_mode, g_vk.hdr_active ? 1 : 0, (unsigned)hdr_kind, (int)sf.format, (int)sf.colorSpace,
+        pw, peak, sdr_ratio, g_vk.ext_hdr_metadata ? 1 : 0, g_vk.ext_swapchain_colorspace ? 1 : 0, nf);
 #ifdef __ANDROID__
     VK_CHECK(vkGetSwapchainImagesKHR(g_vk.dev, g_vk.swapchain, &g_vk.sc_count, NULL));
     if (g_vk.sc_count > VK_MAX_SWAP_IMAGES)
@@ -1483,7 +1614,11 @@ static void create_swapchain(void) {
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         VK_CHECK(vkCreateImageView(g_vk.dev, &vi, NULL, &g_vk.sc_views[i]));
     }
+#ifdef __ANDROID__
+    LOG("[vk] swapchain ready: mode %d, asked %u, got %u images\n", ci.presentMode, count, g_vk.sc_count);
+#endif
 }
+
 
 static void recreate_swapchain(void) {
 #ifdef __ANDROID__
@@ -2293,6 +2428,21 @@ void backend_present(NvnTexture *t) {
         widescreen_set_factor((float)shape);
         renderer_set_scale((float)sx, (float)sy);
         renderer_set_scene_scale((float)os.scene_sx, (float)os.scene_sy);
+        renderer_set_shadow_scale((float)settings_eff_shadow_scale());
+        {
+            float ssao_s = settings_eff_ssao_scale();
+            if (ssao_s > 1.01f) {
+                float max_hsx = (float)os.sx * 1920.0f / 800.0f;
+                float max_hsy = (float)os.sy * 1080.0f / 450.0f;
+                float hsx = fminf((float)os.scene_sx * ssao_s, max_hsx);
+                float hsy = fminf((float)os.scene_sy * ssao_s, max_hsy);
+                if (hsx > 16384.0f / 800.0f) hsx = 16384.0f / 800.0f;
+                if (hsy > 16384.0f / 450.0f) hsy = 16384.0f / 450.0f;
+                renderer_set_ssao_scale(hsx, hsy, hsx * 2.0f, hsy * 2.0f);
+            } else {
+                renderer_set_ssao_scale((float)os.scene_sx, (float)os.scene_sy, 1.0f, 1.0f);
+            }
+        }
         VkCommandBuffer cb = vk_cmd();
         float pv[8] = {renderer_origin_lower_left() ? 1.0f : 0.0f, 0, 0, 0, crop[0], crop[1], crop[2], crop[3]};
         memcpy(g_shot_crop, crop, sizeof crop);
@@ -2729,8 +2879,9 @@ static _Atomic unsigned g_background_count;
 unsigned vk_background_count(void) { return g_background_count; }
 static bool SDLCALL background_watch(void *user, SDL_Event *e) {
     (void)user;
-    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) g_background_count++, nvn_background(true);
-    else if (e->type == SDL_EVENT_WILL_ENTER_FOREGROUND) g_background_count++, nvn_background(false);
+    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) { g_background_count++; nvn_background(true); audio_on_background(true); }
+    else if (e->type == SDL_EVENT_WILL_ENTER_FOREGROUND) { g_background_count++; nvn_background(false); audio_on_background(false); }
+    else if (e->type == SDL_EVENT_AUDIO_DEVICE_REMOVED) audio_on_device_removed();
     return true;
 }
 #endif

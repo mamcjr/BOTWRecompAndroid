@@ -1,17 +1,75 @@
 // Dear ImGui's Vulkan backend on our device (start screen and in-game menu; both draw inside the window image's
 // dynamic rendering begun by vk_frame_begin).
+#include <math.h>
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"
 #include <vector>
 
 extern "C" {
 #include "vk.h"
+#include "shaders.h"
+#include "hdr_tonemap.h"
+#include "../../settings.h"
+}
+
+static uint64_t g_imgui_vk_gen;
+static struct { ImGuiContext *ctx; uint64_t gen; VkFormat fmt; uint8_t hdr_kind; float paper_white; } g_ctx_state[4];
+
+static int find_ctx_slot(ImGuiContext *ctx) {
+    int empty = -1;
+    for (int i = 0; i < 4; i++) {
+        if (g_ctx_state[i].ctx == ctx) return i;
+        if (!g_ctx_state[i].ctx && empty < 0) empty = i;
+    }
+    return empty;
+}
+
+extern "C" void vk_imgui_backend_refresh(void) {
+    g_imgui_vk_gen++;
+}
+
+static VkShaderModule select_imgui_frag_shader(void) {
+    if (g_vk.hdr_swapchain_kind == VK_HDR_SC_HDR10_PQ)
+        return vk_builtin_shader("imgui_hdr10.frag");
+    if (g_vk.hdr_swapchain_kind == VK_HDR_SC_SCRGB)
+        return vk_builtin_shader("imgui_scrgb.frag");
+    return VK_NULL_HANDLE;
 }
 
 // Per ImGui context (the start screen and the in-game menu each have one, and the start screen comes back after an
 // in-place reboot while the menu's context lives on): the backend keeps its data in the current context.
 extern "C" bool vk_imgui_backend_init(void) {
-    if (ImGui::GetIO().BackendRendererUserData) return true;
+    ImGuiContext *ctx = ImGui::GetCurrentContext();
+    float pw = g_vk.hdr_applied_paper_white > 0.0f ? g_vk.hdr_applied_paper_white : settings_eff_hdr_paper_white();
+#ifdef __ANDROID__
+    if (g_vk.hdr_swapchain_kind == VK_HDR_SC_SCRGB) pw = 80.0f;  // Android scRGB uses 1.0 = SDR white (80 / 80)
+#endif
+    VkRenderPass rp = VK_NULL_HANDLE;
+    if (!g_vk.dyn_render) {  // (no dynamic rendering: the window image's render pass, rpcompat.c)
+        rp = vk_rp_compat(1, &g_vk.sc_format, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT);
+        if (!rp) {
+            LOG("[vk] ImGui Vulkan backend init failed: no compatible render pass\n");
+            return false;
+        }
+    }
+    VkShaderModule frag_mod = select_imgui_frag_shader();
+    if (ImGui::GetIO().BackendRendererUserData) {
+        int slot = find_ctx_slot(ctx);
+        if (slot >= 0 && g_ctx_state[slot].gen == g_imgui_vk_gen && g_ctx_state[slot].fmt == g_vk.sc_format &&
+            g_ctx_state[slot].hdr_kind == g_vk.hdr_swapchain_kind &&
+            fabsf(g_ctx_state[slot].paper_white - pw) < 0.1f) {
+            return true;
+        }
+        ImGui_ImplVulkan_RebuildPipeline(rp, g_vk.sc_format, frag_mod, pw);
+        if (slot >= 0) {
+            g_ctx_state[slot].ctx = ctx;
+            g_ctx_state[slot].gen = g_imgui_vk_gen;
+            g_ctx_state[slot].fmt = g_vk.sc_format;
+            g_ctx_state[slot].hdr_kind = g_vk.hdr_swapchain_kind;
+            g_ctx_state[slot].paper_white = pw;
+        }
+        return true;
+    }
     ImGui_ImplVulkan_InitInfo ii = {};
 #ifdef __ANDROID__
     ii.ApiVersion = g_vk.api;  // (below 1.3 it loads vkCmdBeginRenderingKHR: device.c COMPAT_EXT)
@@ -33,20 +91,33 @@ extern "C" bool vk_imgui_backend_init(void) {
     ii.PipelineRenderingCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
     ii.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
     ii.PipelineRenderingCreateInfo.pColorAttachmentFormats = &g_vk.sc_format;
-    if (!g_vk.dyn_render) {  // (no dynamic rendering: the window image's render pass, rpcompat.c)
-        ii.RenderPass = vk_rp_compat(1, &g_vk.sc_format, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT);
-        if (!ii.RenderPass) {
-            LOG("[vk] ImGui Vulkan backend init failed: no compatible render pass\n");
-            return false;
-        }
+    if (!g_vk.dyn_render)
+        ii.RenderPass = rp;
+    if (frag_mod != VK_NULL_HANDLE) {
+        ii.CustomShaderModuleFrag = frag_mod;
+        ii.HdrPaperWhiteNits = pw;
     }
     bool ok = ImGui_ImplVulkan_Init(&ii);
     if (!ok) LOG("[vk] ImGui Vulkan backend init failed\n");
+    else {
+        int slot = find_ctx_slot(ctx);
+        if (slot >= 0) {
+            g_ctx_state[slot].ctx = ctx;
+            g_ctx_state[slot].gen = g_imgui_vk_gen;
+            g_ctx_state[slot].fmt = g_vk.sc_format;
+            g_ctx_state[slot].hdr_kind = g_vk.hdr_swapchain_kind;
+            g_ctx_state[slot].paper_white = pw;
+        }
+    }
     return ok;
 }
 
 extern "C" void vk_imgui_backend_shutdown(void) {
     if (!ImGui::GetIO().BackendRendererUserData) return;
+    ImGuiContext *ctx = ImGui::GetCurrentContext();
+    for (int i = 0; i < 4; i++) {
+        if (g_ctx_state[i].ctx == ctx) g_ctx_state[i] = {};
+    }
     vkDeviceWaitIdle(g_vk.dev);
     ImGui_ImplVulkan_Shutdown();
 }

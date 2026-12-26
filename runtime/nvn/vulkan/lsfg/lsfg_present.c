@@ -197,6 +197,10 @@ static int rebuild(VkExtent2D e, int flow) {
 
 // The present's state, for the menu: 1 generating, 0 off, 2 on and not generating now, -1 unavailable (reason in *why)
 int vk_fg_status(const char **why) {
+    if (g_vk.hdr_active) {
+        if (why) *why = "disabled while HDR output is active";
+        return -1;
+    }
     bool on = env_int("LARECOMP_LSFG", g_settings.lsfg && g_settings.fg_engine == FG_LSFG) != 0 && !vk_nfg_on();
     if (why) *why = F.state < 0 ? F.reason : !on ? "off" : F.generating ? "generating" : F.no_room ? "no room"
                                                                                          : "on, waiting for a steady frame rate";
@@ -213,7 +217,7 @@ int vk_fg_frame(TexBackend *game, TexBackend **gen, uint64_t *hold_ns, uint64_t 
     if (mult > 4) mult = 4;
     if (flow && flow < 25) flow = 25;
     if (flow > 100) flow = 100;
-    if (!on) {
+    if (!on || g_vk.hdr_active) {
         if (F.chain) { teardown(); LOG("[lsfg] frame generation off\n"); }
         F.generating = 0;
         return 0;

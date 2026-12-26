@@ -32,7 +32,15 @@ import android.content.res.AssetManager;
 import android.os.BatteryManager;
 import android.os.Bundle;
 import android.os.Handler;
+import android.content.pm.ActivityInfo;
+import android.database.ContentObserver;
+import android.os.Build;
 import android.os.Looper;
+import android.provider.Settings;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.os.PowerManager;
 import android.system.ErrnoException;
 import android.system.Os;
@@ -68,6 +76,13 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     private static native void nativePadDetach(int deviceId);
     private static native boolean nativePadKey(int deviceId, int keyCode, boolean down);
     private static native void nativePadAxes(int deviceId, float lx, float ly, float rx, float ry, float lt, float rt, float hx, float hy);
+    private static native void nativeHdrDisplayInfo(boolean hdr10, boolean hlg, float maxNits, float sdrRatio);
+    private static native void nativeDisplayBrightness(float norm, boolean snap);
+    private boolean hdrRatioListenerRegistered;
+    private java.util.function.Consumer<android.view.Display> hdrRatioListener;
+    private ContentObserver brightnessObserver;
+    private int cachedBrightnessMax = 0;
+    private boolean loggedBrightnessSnap = false;
 
     private static final class RawPad {
         boolean candidate;   // looks like a controller (fixed for the device)
@@ -294,6 +309,10 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         // SDL's own immersive full screen (no status / navigation bar, the camera cutout used): SDL's onCreate asks
         // for the windowed style, and keeps the bars hidden once its full screen mode is on
         setWindowStyle(true);
+        applyStrictImmersive();
+        probeHdrCapabilities();
+        registerBrightnessObserver();
+        pushDisplayBrightness(true);
         watchMap = new WatchMapServer(this);
         coopVoiceTest = new CoopVoiceTest(this);
         coopVoiceRoom = new CoopVoiceRoom(this);
@@ -310,6 +329,9 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         if (watchMap != null) watchMap.resume();
         if (coopVoiceRoom != null) coopVoiceRoom.foreground(true);
         if (gameOn) GameKeepAlive.ensure(this);  // (refused from the background earlier: asked again while the screen shows)
+        applyStrictImmersive();
+        probeHdrCapabilities();
+        pushDisplayBrightness(true);
     }
 
     @Override
@@ -338,6 +360,18 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         if (im != null) im.unregisterInputDeviceListener(rawPadListener);
         if (coopVoiceRoom != null) coopVoiceRoom.close();
         if (coopVoiceTest != null) coopVoiceTest.close();
+        if (brightnessObserver != null) {
+            try { getContentResolver().unregisterContentObserver(brightnessObserver); } catch (Throwable ignored) {}
+            brightnessObserver = null;
+        }
+        if (hdrRatioListenerRegistered && hdrRatioListener != null && Build.VERSION.SDK_INT >= 34) {
+            try {
+                android.view.Display d = getDisplay();
+                if (d != null) d.unregisterHdrSdrRatioChangedListener(hdrRatioListener);
+            } catch (Throwable ignored) {}
+            hdrRatioListenerRegistered = false;
+            hdrRatioListener = null;
+        }
         super.onDestroy();
     }
 
@@ -350,6 +384,10 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            applyStrictImmersive();
+            pushDisplayBrightness(true);
+        }
         if (!hasFocus && coopVoiceTest != null) coopVoiceTest.interrupt();
         if (coopVoiceRoom != null) coopVoiceRoom.windowFocus(hasFocus);
     }
@@ -1191,6 +1229,201 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     // files); the other (01007EF00011F002) holds System/AocVersion.txt alone, the Ballad's unlock. The picked folder's
     // pack - System/AocVersion.txt with Pack/ beside it, the picked folder or a few levels below - becomes dlc/aoc.bin
     // as the game's own romfs.bin is made (nativeBuildDlc), the movies loose beside it.
+    private void applyStrictImmersive() {
+        try {
+            Window w = getWindow();
+            if (w == null) return;
+            if (Build.VERSION.SDK_INT >= 30) {
+                WindowManager.LayoutParams lp = w.getAttributes();
+                int wantCutout = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+                if (lp.layoutInDisplayCutoutMode != wantCutout) {
+                    lp.layoutInDisplayCutoutMode = wantCutout;
+                    w.setAttributes(lp);
+                }
+                w.setDecorFitsSystemWindows(false);
+                WindowInsetsController c = w.getInsetsController();
+                if (c != null) {
+                    c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                    c.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static long readBacklightMaxSysfs(String path) {
+        try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader(path))) {
+            String line = br.readLine();
+            return line != null ? Long.parseLong(line.trim()) : -1L;
+        } catch (Throwable ignored) {
+            return -1L;
+        }
+    }
+
+    // Portable normalization for 8-bit (0..255) and 12-bit+ OEM (e.g. 2..4095) brightness scales.
+    private int resolveSystemBrightnessMax(int rawBrightness) {
+        if (cachedBrightnessMax <= 0) {
+            int maxB = 255;
+            try {
+                int id = android.content.res.Resources.getSystem().getIdentifier(
+                        "config_screenBrightnessSettingMaximum", "integer", "android");
+                if (id != 0) {
+                    int resMax = android.content.res.Resources.getSystem().getInteger(id);
+                    if (resMax > maxB) maxB = resMax;
+                }
+            } catch (Throwable ignored) {
+            }
+            if (maxB <= 255) {
+                long blMax = readBacklightMaxSysfs("/sys/class/leds/lcd-backlight/max_brightness");
+                if (blMax > maxB && blMax <= 65535L) maxB = (int) blMax;
+            }
+            cachedBrightnessMax = maxB;
+        }
+        if (rawBrightness > cachedBrightnessMax) {
+            if (rawBrightness <= 4095) cachedBrightnessMax = 4095;
+            else if (rawBrightness <= 8191) cachedBrightnessMax = 8191;
+            else if (rawBrightness <= 16383) cachedBrightnessMax = 16383;
+            else cachedBrightnessMax = rawBrightness;
+        }
+        return cachedBrightnessMax;
+    }
+
+    private void pushDisplayBrightness(boolean snap) {
+        try {
+            int b = Settings.System.getInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, -1);
+            int maxB = 255;
+            float norm = -1.0f;
+            if (b >= 0) {
+                maxB = resolveSystemBrightnessMax(b);
+                norm = Math.max(0.0f, Math.min(1.0f, b / (float) maxB));
+            } else {
+                float bf = Settings.System.getFloat(getContentResolver(), "screen_brightness_float", -1.0f);
+                if (Float.isFinite(bf) && bf >= 0.0f) {
+                    norm = Math.max(0.0f, Math.min(1.0f, bf));
+                }
+            }
+            if (snap || !loggedBrightnessSnap) {
+                loggedBrightnessSnap = true;
+                Log.i(TAG, String.format(java.util.Locale.US,
+                        "[display] brightness raw=%d max=%d norm=%.3f (snap=%d)",
+                        b, maxB, norm, snap ? 1 : 0));
+            }
+            nativeDisplayBrightness(norm, snap);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void registerBrightnessObserver() {
+        if (brightnessObserver != null) return;
+        try {
+            brightnessObserver = new ContentObserver(new Handler(Looper.getMainLooper())) {
+                @Override
+                public void onChange(boolean selfChange) {
+                    pushDisplayBrightness(false);
+                }
+            };
+            getContentResolver().registerContentObserver(
+                    Settings.System.getUriFor(Settings.System.SCREEN_BRIGHTNESS), false, brightnessObserver);
+        } catch (Throwable t) {
+            Log.w(TAG, "registerBrightnessObserver: " + t);
+            brightnessObserver = null;
+        }
+    }
+
+    private void pushHdrDisplayInfo(android.view.Display d) {
+        if (d == null) return;
+        boolean hdr10 = false, hlg = false;
+        float maxNits = 0.0f, sdrRatio = 1.0f;
+        try {
+            android.view.Display.HdrCapabilities hc = d.getHdrCapabilities();
+            if (hc != null) {
+                int[] types = hc.getSupportedHdrTypes();
+                if (types != null) {
+                    for (int t : types) {
+                        if (t == android.view.Display.HdrCapabilities.HDR_TYPE_HDR10 ||
+                            t == android.view.Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS) hdr10 = true;
+                        else if (t == android.view.Display.HdrCapabilities.HDR_TYPE_HLG) hlg = true;
+                    }
+                }
+                float dl = hc.getDesiredMaxLuminance();
+                if (dl > 0.0f) maxNits = dl;
+            }
+            if (Build.VERSION.SDK_INT >= 34 && d.isHdrSdrRatioAvailable()) {
+                float r = d.getHdrSdrRatio();
+                if (r >= 1.0f && !Float.isNaN(r) && !Float.isInfinite(r)) sdrRatio = r;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "pushHdrDisplayInfo: " + t);
+        }
+        try {
+            nativeHdrDisplayInfo(hdr10, hlg, maxNits, sdrRatio);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private void probeHdrCapabilities() {
+        try {
+            android.view.Display d = getDisplay();
+            if (d == null) return;
+            pushHdrDisplayInfo(d);
+            if (!hdrRatioListenerRegistered && Build.VERSION.SDK_INT >= 34 && d.isHdrSdrRatioAvailable()) {
+                hdrRatioListener = this::pushHdrDisplayInfo;
+                hdrRatioListenerRegistered = true;
+                d.registerHdrSdrRatioChangedListener(getMainExecutor(), hdrRatioListener);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "probeHdrCapabilities: " + t);
+        }
+    }
+
+    public static void refreshHdrCapabilities() {
+        BOTWRecompAndroidActivity a = self;
+        if (a == null) return;
+        a.probeHdrCapabilities();
+    }
+
+    public static boolean setWindowHdrMode(final boolean enable, final float desiredHeadroom) {
+        BOTWRecompAndroidActivity a = self;
+        if (a == null) return false;
+        a.runOnUiThread(() -> {
+            if (a.isDestroyed() || a.isFinishing()) return;
+            try {
+                Window w = a.getWindow();
+                if (w == null) return;
+                if (Build.VERSION.SDK_INT >= 26) {
+                    int want = enable ? android.content.pm.ActivityInfo.COLOR_MODE_HDR
+                                      : android.content.pm.ActivityInfo.COLOR_MODE_DEFAULT;
+                    if (w.getColorMode() != want) w.setColorMode(want);
+                }
+                if (Build.VERSION.SDK_INT >= 35) {
+                    WindowManager.LayoutParams lp = w.getAttributes();
+                    lp.setDesiredHdrHeadroom(enable && desiredHeadroom >= 1.0f ? desiredHeadroom : 0.0f);
+                    w.setAttributes(lp);
+                }
+                a.applyStrictImmersive();
+                android.view.Display d = a.getDisplay();
+                if (d != null) a.pushHdrDisplayInfo(d);
+                android.view.View dv = w.getDecorView();
+                boolean isBench = a.getIntent() != null && a.getIntent().getBooleanExtra("benchmark", false);
+                if (!isBench && dv != null) {
+                    dv.postDelayed(() -> {
+                        if (a.isDestroyed() || a.isFinishing()) return;
+                        android.view.Display cur = a.getDisplay();
+                        if (cur != null) a.pushHdrDisplayInfo(cur);
+                    }, 150);
+                    dv.postDelayed(() -> {
+                        if (a.isDestroyed() || a.isFinishing()) return;
+                        android.view.Display cur = a.getDisplay();
+                        if (cur != null) a.pushHdrDisplayInfo(cur);
+                    }, 500);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "setWindowHdrMode: " + t);
+            }
+        });
+        return true;
+    }
+
     private static final int DLC_INSTALLED = 0, DLC_CANCELLED = 2, DLC_NONE = 3, DLC_FAILED = 4, DLC_BALLAD_ONLY = 5;
 
     public static void pickDlcFolder() {
