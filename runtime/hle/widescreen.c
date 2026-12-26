@@ -5,9 +5,8 @@
 // (Vert+, expanding fovy in rt_persp_update while fitting the 16:9 UI layout to the width). The HUD's panes nearer
 // the edges move out to the screen's edges (widescreen_hud_shift / widescreen_hud_anchor in vulkan/exec.c; not on 1.6.0: the menus are told apart only on
 // 1.8.2 and 1.9.0, so its HUD stays in the centred 16:9 part). 1.0.0 has no hooks: 16:9 with bars
-// (LARECOMP_WIDESCREEN=1 forces the wide targets there for tests); 1.6.0's two hooks are at tools/patches.py
-// PATCHES_160 (getAspect 0x7001271870, doUpdateMatrix 0x70012718b0; no frustum hook there: the shadow cascades of a
-// narrow Vert+ view keep the 16:9 frustum);
+// (LARECOMP_WIDESCREEN=1 forces the wide targets there for tests); 1.6.0's three hooks are at tools/patches.py
+// PATCHES_160 (getAspect 0x7001271870, doUpdateMatrix 0x70012718b0, the view-frustum builder 0x700139c8d0, #839);
 // LARECOMP_NO_WIDESCREEN=1: never; LARECOMP_NARROW_HOR_MINUS=1: keep original vertical FOV in narrow mode.
 // How the main camera was found (2026-10-23): LARECOMP_FIND_PROJ (vulkan/exec.c) found its projection in the G-buffer
 // vertex shaders' first constant buffer (0x920 bytes, P at +0x70: fovy 50 degrees, 16:9, near 1, far 25000), from a
@@ -341,7 +340,7 @@ uint32_t rt_persp_aspect(uint64_t proj) {
 
 // Effective vertical FOV (radians) matching the reshaped projection matrix (mFovyTan at +0xAC), while leaving
 // stored mAngle (+0xA0) untouched so camera blends reading getFovy() cannot creep. Called after the virtual
-// getFovy() call in the view-frustum builder (1.8.2: 0x7000e7d0b4, 1.9.0: 0x7000f90da4); non-PerspectiveProjection
+// getFovy() call in the view-frustum builder (1.6.0: 0x700139c8d0, 1.8.2: 0x7000e7d0b4, 1.9.0: 0x7000f90da4); non-PerspectiveProjection
 // subclasses keep orig_s0.
 uint32_t rt_persp_fovy(uint64_t proj, uint32_t orig_s0) {
     float shape = load_shape();

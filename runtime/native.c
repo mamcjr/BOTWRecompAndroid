@@ -646,6 +646,7 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {160, 0x7001c01224, 0, 0xb9407808, fix_vfr_160, "VFR ratio"},
     {160, 0x70012718b0, 0, 0xbd409801, fix_persp_matrix, "projection matrix"},
     {160, 0x7001271870, 0, 0xbd40b000, fix_persp_aspect, "projection aspect"},
+    {160, 0x700139c8d0, 0, 0x4ea01c0a, fix_persp_fovy, "frustum fovy"},
     {160, 0x7001296cfc, 0, 0xf9400388, trace_task160_setup, "task queue setup trace"},
     {160, 0x7001297080, 0, 0xf81d0ff5, trace_task160_cancel, "task queue cancellation trace"},
     {160, 0x70012962f4, 0, 0xf900967f, trace_task160_reset, "task node reset trace"},
