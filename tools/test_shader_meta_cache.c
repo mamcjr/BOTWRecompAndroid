@@ -151,6 +151,10 @@ int main(void) {
     assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_VERTEX, &vk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, h1a, h2a);
     vk_var = vkey; vk_var.soft_linear_rep_v = 1ull;
     assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_VERTEX, &vk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, h1a, h2a);
+    vk_var = vkey; vk_var.tex_uint = 1u;
+    assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_VERTEX, &vk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, h1a, h2a);
+    vk_var = vkey; vk_var.tex_sint = 1u;
+    assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_VERTEX, &vk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, h1a, h2a);
 
     vk_var = vkey; vk_var.perf = MW_PERF_IPA | MW_PERF_VSTRIM;
     assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_VERTEX, &vk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, h1a, h2a);
@@ -193,6 +197,15 @@ int main(void) {
     assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_FRAGMENT, &fk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, fh1, fh2);
     fk_var = fkey; fk_var.soft_linear_rep_v = 2ull;
     assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_FRAGMENT, &fk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, fh1, fh2);
+    fk_var = fkey; fk_var.tex_uint = 2u;
+    assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_FRAGMENT, &fk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, fh1, fh2);
+    fk_var = fkey; fk_var.tex_sint = 2u;
+    assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_FRAGMENT, &fk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, fh1, fh2);
+    fk_var = fkey; fk_var.emulate_linear_inputs = true;
+    assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_FRAGMENT, &fk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, fh1, fh2);
+    fk_var = fkey; fk_var.local_read_slot[0] = 1; fk_var.local_read_att[0] = 0;
+    assert_key_differs_vs(blob_a, cmax, const_sz, STAGE_FRAGMENT, &fk_var, tf, 0x100000000ull, 0x80000000ull, TEST_BUILD_ID, fh1, fh2);
+    _Static_assert(MW_META_VERSION == 6u, "smeta schema v6 expected for ShaderKey.perf + EXT ROAA");
 
     // w == 0 && i > 4 stop + BRX in dead padding past w == 0 ignored
     uint8_t zero_pad_a[1024], zero_pad_b[1024];
@@ -405,6 +418,13 @@ int main(void) {
     assert(mw_meta_load(dir, h1a, h2a, STAGE_FRAGMENT, &got_spv, &got_vid, &got_gather) == NULL);
 
     bad_hdr.h1 = h1a;
+    bad_hdr.version = 5u;  // legacy v5 .smeta must be rejected cleanly
+    bad_hdr.payload_hash = mw_meta_payload_hash(&bad_hdr, bad_tex, 2);
+    f = fopen(path, "wb");
+    assert(f && fwrite(&bad_hdr, sizeof bad_hdr, 1, f) == 1 && fwrite(bad_tex, sizeof bad_tex, 1, f) == 1);
+    fclose(f);
+    assert(mw_meta_load(dir, h1a, h2a, STAGE_FRAGMENT, &got_spv, &got_vid, &got_gather) == NULL);
+
     bad_hdr.version = MW_META_VERSION + 1;
     bad_hdr.payload_hash = mw_meta_payload_hash(&bad_hdr, bad_tex, 2);
     f = fopen(path, "wb");
@@ -507,7 +527,128 @@ int main(void) {
 
     remove(path);
     assert(!mw_meta_exists(dir, h1a));
+
+    // MW_PERF_VSTRIM multi-FS pair keys + warm-vs-cold inline fastpath gate
+    {
+        uint8_t vs_blob[1024], fs_full_blob[1024], fs_depth_blob[1024];
+        size_t vs_cmax = 0, vs_csz = 0, ff_cmax = 0, ff_csz = 0, fd_cmax = 0, fd_csz = 0;
+        build_fake_maxwell_shader(vs_blob, sizeof vs_blob, &vs_cmax, &vs_csz, false);
+        build_fake_maxwell_shader(fs_full_blob, sizeof fs_full_blob, &ff_cmax, &ff_csz, false);
+        build_fake_maxwell_shader(fs_depth_blob, sizeof fs_depth_blob, &fd_cmax, &fd_csz, false);
+        // Distinguish FS_full (reads varyings 0..3) from FS_depth (reads varying 0 only)
+        put_u64(fs_full_blob + 0x80 + 2 * 8, 0x5c98078000070111ull);
+        put_u64(fs_depth_blob + 0x80 + 2 * 8, 0x5c98078000070222ull);
+
+        ShaderKey vk_trim = vkey;
+        vk_trim.perf = MW_PERF_IPA | MW_PERF_VSTRIM;
+        ShaderKey fk_full_pre = {.glsl = 1, .flip_y = true, .perf = MW_PERF_IPA | MW_PERF_VSTRIM, .vs_out_mask = 0};
+        ShaderKey fk_depth_pre = fk_full_pre;
+        fk_depth_pre.no_ds_write = true;
+
+        uint64_t vs_raw_h1 = 0, vs_raw_h2 = 0;
+        uint64_t ff_pre_h1 = 0, ff_pre_h2 = 0, fd_pre_h1 = 0, fd_pre_h2 = 0;
+        assert(mw_stage_key(vs_blob, vs_cmax, vs_csz, STAGE_VERTEX, &vk_trim, tf, 0x100000000ull, 0x80000000ull,
+                            TEST_BUILD_ID, &vs_raw_h1, &vs_raw_h2));
+        assert(mw_stage_key(fs_full_blob, ff_cmax, ff_csz, STAGE_FRAGMENT, &fk_full_pre, tf, 0x100000000ull, 0x80000000ull,
+                            TEST_BUILD_ID, &ff_pre_h1, &ff_pre_h2));
+        assert(mw_stage_key(fs_depth_blob, fd_cmax, fd_csz, STAGE_FRAGMENT, &fk_depth_pre, tf, 0x100000000ull, 0x80000000ull,
+                            TEST_BUILD_ID, &fd_pre_h1, &fd_pre_h2));
+
+        uint64_t pv_full_h1 = 0, pv_full_h2 = 0, pv_depth_h1 = 0, pv_depth_h2 = 0;
+        assert(!mw_vstrim_pair_key(0, vs_raw_h2, ff_pre_h1, ff_pre_h2, &pv_full_h1, &pv_full_h2));
+        assert(!mw_vstrim_pair_key(vs_raw_h1, vs_raw_h2, 0, ff_pre_h2, &pv_full_h1, &pv_full_h2));
+        assert(mw_vstrim_pair_key(vs_raw_h1, vs_raw_h2, ff_pre_h1, ff_pre_h2, &pv_full_h1, &pv_full_h2));
+        assert(mw_vstrim_pair_key(vs_raw_h1, vs_raw_h2, fd_pre_h1, fd_pre_h2, &pv_depth_h1, &pv_depth_h2));
+        // Same VS paired with two distinct FS shaders produces two distinct pair keys, both distinct from standalone VS key.
+        assert(pv_full_h1 != pv_depth_h1 && pv_full_h2 != pv_depth_h2);
+        assert(pv_full_h1 != vs_raw_h1 && pv_depth_h1 != vs_raw_h1);
+
+        // Both trimmed VS entries preserve full vs_out_mask=0x0Fu for FS key derivation while pointing to distinct trimmed SPVs.
+        const uint64_t spv_vs_full  = 0x1111222233334444ull;
+        const uint64_t spv_vs_depth = 0x5555666677778888ull;
+        const uint64_t spv_fs_full  = 0x9999aaaabbbbccccull;
+        const uint64_t spv_fs_depth = 0xddddeeeeffff1111ull;
+
+        ShaderInfo vs_info = {.stage = STAGE_VERTEX, .out_mask = 0x0Fu};
+        ShaderInfo fs_full_info = {.stage = STAGE_FRAGMENT, .attr_mask = 0x0Fu, .out_mask = 0x01u};
+        ShaderInfo fs_depth_info = {.stage = STAGE_FRAGMENT, .attr_mask = 0x01u, .out_mask = 0x00u, .writes_depth = true};
+
+        ShaderKey fk_full = fk_full_pre;   fk_full.vs_out_mask = vs_info.out_mask;
+        ShaderKey fk_depth = fk_depth_pre; fk_depth.vs_out_mask = vs_info.out_mask;
+        uint64_t ff_h1 = 0, ff_h2 = 0, fd_h1 = 0, fd_h2 = 0;
+        assert(mw_stage_key(fs_full_blob, ff_cmax, ff_csz, STAGE_FRAGMENT, &fk_full, tf, 0x100000000ull, 0x80000000ull,
+                            TEST_BUILD_ID, &ff_h1, &ff_h2));
+        assert(mw_stage_key(fs_depth_blob, fd_cmax, fd_csz, STAGE_FRAGMENT, &fk_depth, tf, 0x100000000ull, 0x80000000ull,
+                            TEST_BUILD_ID, &fd_h1, &fd_h2));
+
+        assert(mw_meta_store(dir, pv_full_h1, pv_full_h2, STAGE_VERTEX, &vs_info, spv_vs_full, false, 0));
+        assert(mw_meta_store(dir, pv_depth_h1, pv_depth_h2, STAGE_VERTEX, &vs_info, spv_vs_depth, true, 0));
+        assert(mw_meta_store(dir, ff_h1, ff_h2, STAGE_FRAGMENT, &fs_full_info, spv_fs_full, false, 1));
+        assert(mw_meta_store(dir, fd_h1, fd_h2, STAGE_FRAGMENT, &fs_depth_info, spv_fs_depth, false, 1));
+
+        // Before .spv binaries exist on disk: .smeta peeks succeed, but mw_spv_exists returns false -> cold miss punts async.
+        uint32_t mask_got = 0;
+        uint64_t spv_got = 0;
+        assert(mw_meta_peek_stage(dir, pv_full_h1, pv_full_h2, STAGE_VERTEX, &mask_got, &spv_got));
+        assert(mask_got == 0x0Fu && spv_got == spv_vs_full);
+        assert(!mw_spv_exists(dir, spv_vs_full));
+        assert(!mw_spv_exists(NULL, spv_vs_full));
+        assert(!mw_spv_exists(dir, 0));
+
+        // Write all 4 .spv binaries -> both (VS, FS_full) and (VS, FS_depth) are warm-ready for inline load (0 skipped draws).
+        const uint64_t spv_list[4] = {spv_vs_full, spv_vs_depth, spv_fs_full, spv_fs_depth};
+        char spv_paths[4][600];
+        for (int i = 0; i < 4; i++) {
+            snprintf(spv_paths[i], sizeof spv_paths[i], "%s/%016llx.spv", dir, (unsigned long long)spv_list[i]);
+            FILE *sf = fopen(spv_paths[i], "wb");
+            assert(sf && fwrite(&spv_list[i], sizeof(uint64_t), 1, sf) == 1);
+            fclose(sf);
+            assert(mw_spv_exists(dir, spv_list[i]));
+        }
+
+        // Verify both pairs resolve to their exact distinct trimmed VS .spv hashes & FS .spv hashes.
+        uint32_t m1 = 0, m2 = 0;
+        uint64_t sv1 = 0, sv2 = 0, sf1 = 0, sf2 = 0;
+        assert(mw_meta_peek_stage(dir, pv_full_h1, pv_full_h2, STAGE_VERTEX, &m1, &sv1) && m1 == 0x0Fu && sv1 == spv_vs_full);
+        assert(mw_meta_peek_stage(dir, ff_h1, ff_h2, STAGE_FRAGMENT, NULL, &sf1) && sf1 == spv_fs_full);
+        assert(mw_spv_exists(dir, sv1) && mw_spv_exists(dir, sf1));
+
+        assert(mw_meta_peek_stage(dir, pv_depth_h1, pv_depth_h2, STAGE_VERTEX, &m2, &sv2) && m2 == 0x0Fu && sv2 == spv_vs_depth);
+        assert(mw_meta_peek_stage(dir, fd_h1, fd_h2, STAGE_FRAGMENT, NULL, &sf2) && sf2 == spv_fs_depth);
+        assert(mw_spv_exists(dir, sv2) && mw_spv_exists(dir, sf2));
+        assert(sv1 != sv2 && sf1 != sf2);
+
+        // Full mw_meta_load check on pair-keyed VS entries
+        uint64_t loaded_spv = 0;
+        bool loaded_vid = false;
+        ShaderInfo *l_full = mw_meta_load(dir, pv_full_h1, pv_full_h2, STAGE_VERTEX, &loaded_spv, &loaded_vid, NULL);
+        assert(l_full && loaded_spv == spv_vs_full && !loaded_vid && l_full->out_mask == 0x0Fu);
+        free(l_full);
+        ShaderInfo *l_depth = mw_meta_load(dir, pv_depth_h1, pv_depth_h2, STAGE_VERTEX, &loaded_spv, &loaded_vid, NULL);
+        assert(l_depth && loaded_spv == spv_vs_depth && loaded_vid && l_depth->out_mask == 0x0Fu);
+        free(l_depth);
+
+        // Remove only depth trimmed VS .spv -> (VS, FS_depth) becomes cold miss (async), while (VS, FS_full) stays warm.
+        remove(spv_paths[1]);
+        assert(!mw_spv_exists(dir, sv2));
+        assert(mw_spv_exists(dir, sv1) && mw_spv_exists(dir, sf1));
+
+        // Remove only full FS .spv -> (VS, FS_full) also becomes cold miss.
+        remove(spv_paths[2]);
+        assert(!mw_spv_exists(dir, sf1));
+
+        // Clean up temporary files
+        remove(spv_paths[0]);
+        remove(spv_paths[3]);
+        const uint64_t meta_list[4] = {pv_full_h1, pv_depth_h1, ff_h1, fd_h1};
+        for (int i = 0; i < 4; i++) {
+            char mp[600];
+            snprintf(mp, sizeof mp, "%s/%016llx.smeta", dir, (unsigned long long)meta_list[i]);
+            remove(mp);
+        }
+    }
+
     mw_rmdir(dir);
-    puts("PASS: test_shader_meta_cache (.smeta key/store/load/corruption)");
+    puts("PASS: test_shader_meta_cache (.smeta key/store/load/corruption/VSTRIM pair)");
     return 0;
 }

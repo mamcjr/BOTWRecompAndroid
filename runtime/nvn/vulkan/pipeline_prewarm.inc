@@ -7,6 +7,10 @@
 // Included from runtime/nvn/vulkan/exec.c (#ifdef __ANDROID__) and tools/test_pipeline_prewarm.c.
 // All profile, cache, and queue state runs on the render owner except Prog.pw_id write in compile_program().
 
+#ifndef PW_HASH_WORDS
+#define PW_HASH_WORDS hash_words
+#endif
+
 #define PW_MAGIC "BOTWPW01"
 enum {
     PW_VERSION = 1,
@@ -92,7 +96,9 @@ static uint32_t prewarm_vk_flags(void) {
                       (g_vk.eds ? 2u : 0u) |
                       (g_vk.eds2 ? 4u : 0u) |
                       (g_vk.divisor ? 8u : 0u) |
-                      (g_vk.dyn_vi ? 16u : 0u));
+                      (g_vk.dyn_vi ? 16u : 0u) |
+                      (g_vk.classic_roaa ? 32u : 0u) |
+                      (g_vk.roaa_color ? 64u : 0u));
 }
 
 static bool prewarm_supported(void) {
@@ -141,7 +147,7 @@ static void prewarm_clear_records(void) {
 }
 
 static uint64_t pw_record_hash(const PwRecord *r) {
-    uint64_t h = hash_words(0xcbf29ce484222325ull, r, sizeof *r);
+    uint64_t h = PW_HASH_WORDS(0xcbf29ce484222325ull, r, sizeof *r);
     return h ? h : 1;
 }
 
@@ -210,6 +216,8 @@ static bool prewarm_valid_record(const PwRecord *r) {
     }
     if (k.topo_class > 2 || k.poly_fill > 1 || k.depth_clamp > 1 ||
         k.prim_restart > 1 || k.a2c > 1 || k.fx.on > 1) return false;
+    if (!vk_rp_key_valid(k.rp_roaa_mode, k.rp_subpass)) return false;
+    if (!g_vk.classic_roaa && (k.rp_roaa_mode || k.rp_subpass)) return false;
     if (g_vk.eds && k.fx.on) return false;
     if (k.fx.on) {
         if (k.fx.cull > 3 || k.fx.ff > 1 || k.fx.topo > 10 ||
@@ -246,7 +254,7 @@ static unsigned prewarm_parse_and_validate(const uint8_t *data, size_t size) {
         return 0;
 
     const uint8_t *payload = data + sizeof(PwHeader);
-    uint64_t ph = hash_words(0xcbf29ce484222325ull, payload, (size_t)hdr.count * sizeof(PwRecord));
+    uint64_t ph = PW_HASH_WORDS(0xcbf29ce484222325ull, payload, (size_t)hdr.count * sizeof(PwRecord));
     if (ph != hdr.payload_hash) return 0;
     if (!prewarm_ensure_storage()) return 0;
 
@@ -299,7 +307,7 @@ static bool pw_write_file(const PwRecord *recs, unsigned n) {
     mkdir("cache", 0755);
     PwHeader hdr;
     pw_fill_header(&hdr, n);
-    hdr.payload_hash = hash_words(0xcbf29ce484222325ull, recs, (size_t)n * sizeof(PwRecord));
+    hdr.payload_hash = PW_HASH_WORDS(0xcbf29ce484222325ull, recs, (size_t)n * sizeof(PwRecord));
     FILE *f = fopen(PW_TMP_PATH, "wb");
     if (!f) return false;
     bool ok = fwrite(&hdr, sizeof hdr, 1, f) == 1 &&

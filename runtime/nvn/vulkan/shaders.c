@@ -7,6 +7,15 @@
 
 #include "shaders.h"
 #include "shader_cache.h"
+#include "shader_pack.h"
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+#ifdef __ANDROID__
+#include <stdatomic.h>
+#endif
 
 void vk_shaders_init(void) {  // (compilers are per thread: check shaderc works at all)
     shaderc_compiler_t c = shaderc_compiler_initialize();
@@ -28,10 +37,11 @@ static uint64_t src_hash(const char *src, int stage) {
 }
 #endif
 
-static _Atomic uint64_t spirv_misses;  // (hle/benchmark.c: shaders not in the disk cache so far)
-uint64_t vk_spirv_misses(void) { return spirv_misses; }
+static _Atomic uint64_t spirv_misses, spirv_hits;  // (hle/benchmark.c: disk cache misses and hits)
+uint64_t vk_spirv_misses(void) { return atomic_load_explicit(&spirv_misses, memory_order_relaxed); }
+uint64_t vk_spirv_hits(void) { return atomic_load_explicit(&spirv_hits, memory_order_relaxed); }
 
-static uint32_t *cache_load(uint64_t h, size_t *nwords) {
+static uint32_t *cache_load_loose(uint64_t h, size_t *nwords) {
     char path[64];
     snprintf(path, sizeof path, "cache/spirv/%016llx.spv", (unsigned long long)h);
     FILE *f = fopen(path, "rb");
@@ -50,6 +60,26 @@ static uint32_t *cache_load(uint64_t h, size_t *nwords) {
     return d;
 }
 
+static uint32_t *cache_load(uint64_t h, size_t *nwords) {
+    ShaderPack *pk = vk_shader_pack_global();
+    if (pk) {
+        size_t sz = 0;
+        uint8_t *raw = shader_pack_load(pk, SHADER_PACK_KIND_SPV, h, 0, &sz, NULL, NULL);
+        if (raw) {
+            if ((sz & 3u) == 0 && vk_shader_cache_framed((const uint32_t *)raw, sz / 4)) {
+                *nwords = sz / 4;
+                return (uint32_t *)raw;
+            }
+            free(raw);
+        }
+        if (!vk_shader_pack_allow_loose_fallback()) return NULL;
+        uint32_t *loose = cache_load_loose(h, nwords);
+        if (loose) shader_pack_store(pk, SHADER_PACK_KIND_SPV, 0, h, 0, (uint32_t)*nwords, 0, loose, *nwords * 4, false);
+        return loose;
+    }
+    return cache_load_loose(h, nwords);
+}
+
 static pthread_once_t cache_dirs_once = PTHREAD_ONCE_INIT;
 static void cache_dirs_init(void) { mkdir("cache", 0755); mkdir("cache/spirv", 0755); }
 void vk_shader_cache_ensure_dirs(void) { pthread_once(&cache_dirs_once, cache_dirs_init); }
@@ -57,7 +87,28 @@ uint32_t *vk_spirv_load_cached(uint64_t h, size_t *nwords) {
     if (getenv("LARECOMP_VK_NO_SPIRV_CACHE") != NULL) return NULL;
     return cache_load(h, nwords);
 }
+bool vk_spirv_has_cached(uint64_t h) {
+    if (!h || getenv("LARECOMP_VK_NO_SPIRV_CACHE") != NULL) return false;
+    ShaderPack *pk = vk_shader_pack_global();
+    if (pk) {
+        if (shader_pack_has(pk, SHADER_PACK_KIND_SPV, h, 0)) return true;
+        if (!vk_shader_pack_allow_loose_fallback()) return false;
+    }
+    char path[64];
+    snprintf(path, sizeof path, "cache/spirv/%016llx.spv", (unsigned long long)h);
+#ifdef _WIN32
+    return _access(path, 4) == 0;
+#else
+    return access(path, R_OK) == 0;
+#endif
+}
+
 static void cache_store(uint64_t h, const uint32_t *spv, size_t nwords) {
+    ShaderPack *pk = vk_shader_pack_global();
+    if (pk) {
+        shader_pack_store(pk, SHADER_PACK_KIND_SPV, 0, h, 0, (uint32_t)nwords, 0, spv, nwords * 4, false);
+        return;
+    }
     pthread_once(&cache_dirs_once, cache_dirs_init);
     char path[64], tmp[80];
     snprintf(path, sizeof path, "cache/spirv/%016llx.spv", (unsigned long long)h);
@@ -157,7 +208,8 @@ uint32_t *vk_glsl_to_spirv_ex(const char *src, int stage, const char *name, size
     if (out_hash) *out_hash = h;
     bool nocache = getenv("LARECOMP_VK_NO_SPIRV_CACHE") != NULL;
     uint32_t *out = nocache ? NULL : cache_load(h, nwords);
-    if (!out) spirv_misses++;
+    if (out) atomic_fetch_add_explicit(&spirv_hits, 1, memory_order_relaxed);
+    else atomic_fetch_add_explicit(&spirv_misses, 1, memory_order_relaxed);
     if (out) return out;
     static __thread shaderc_compiler_t comp;
     if (!comp) comp = shaderc_compiler_initialize();
@@ -197,6 +249,80 @@ uint32_t *vk_glsl_to_spirv_ex(const char *src, int stage, const char *name, size
         strip_names(out, nwords);
         if (stage == STAGE_VERTEX) out = no_contraction(out, nwords);
         if (!nocache) cache_store(h, out, *nwords);
+    }
+    shaderc_result_release(r);
+    return out;
+}
+
+void *vk_shaderc_worker_create(void **out_opts) {
+    shaderc_compiler_t c = shaderc_compiler_initialize();
+    if (!c) return NULL;
+    shaderc_compile_options_t o = shaderc_compile_options_initialize();
+    if (!o) {
+        shaderc_compiler_release(c);
+        return NULL;
+    }
+    bool optimized = getenv("LARECOMP_VK_OPT") != NULL;
+#ifdef __ANDROID__
+    uint32_t api = g_vk.api ? g_vk.api : VK_API_VERSION_1_3;
+    shaderc_compile_options_set_target_env(o, shaderc_target_env_vulkan,
+                                           api >= VK_API_VERSION_1_3 ? shaderc_env_version_vulkan_1_3
+                                           : api >= VK_API_VERSION_1_2 ? shaderc_env_version_vulkan_1_2
+                                                                       : shaderc_env_version_vulkan_1_1);
+#else
+    shaderc_compile_options_set_target_env(o, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_3);
+#endif
+    shaderc_compile_options_set_optimization_level(o, optimized ? shaderc_optimization_level_performance
+                                                                : shaderc_optimization_level_zero);
+    if (out_opts) *out_opts = (void *)o;
+    else shaderc_compile_options_release(o);
+    return (void *)c;
+}
+
+void vk_shaderc_worker_destroy(void *comp, void *opts) {
+    if (opts) shaderc_compile_options_release((shaderc_compile_options_t)opts);
+    if (comp) shaderc_compiler_release((shaderc_compiler_t)comp);
+}
+
+uint32_t *vk_glsl_to_spirv_worker(void *comp_ptr, void *opts_ptr, const char *src, int stage, const char *name,
+                                  size_t *nwords, uint64_t *out_hash) {
+    if (!comp_ptr || !opts_ptr || !src || !nwords) return NULL;
+    bool optimized = getenv("LARECOMP_VK_OPT") != NULL;
+#ifdef __ANDROID__
+    uint64_t h = vk_shader_source_hash(src, stage, optimized);
+    uint32_t api = g_vk.api ? g_vk.api : VK_API_VERSION_1_3;
+    if (api < VK_API_VERSION_1_3) h ^= (uint64_t)api << 32;
+#else
+    uint64_t h = src_hash(src, stage);
+#endif
+    if (out_hash) *out_hash = h;
+    bool nocache = getenv("LARECOMP_VK_NO_SPIRV_CACHE") != NULL;
+    uint32_t *out = nocache ? NULL : cache_load(h, nwords);
+    if (out) {
+        atomic_fetch_add_explicit(&spirv_hits, 1, memory_order_relaxed);
+        return out;
+    }
+    atomic_fetch_add_explicit(&spirv_misses, 1, memory_order_relaxed);
+#ifdef __ANDROID__
+    uint64_t fpcr = vk_fp_host("shaderc");
+#endif
+    shaderc_compilation_result_t r = shaderc_compile_into_spv(
+        (shaderc_compiler_t)comp_ptr, src, strlen(src), kind_of(stage), name, "main",
+        (shaderc_compile_options_t)opts_ptr);
+#ifdef __ANDROID__
+    vk_fp_put(fpcr);
+#endif
+    if (!r) return NULL;
+    if (shaderc_result_get_compilation_status(r) == shaderc_compilation_status_success) {
+        size_t n = shaderc_result_get_length(r);
+        out = malloc(n);
+        if (out) {
+            memcpy(out, shaderc_result_get_bytes(r), n);
+            *nwords = n / 4;
+            strip_names(out, nwords);
+            if (stage == STAGE_VERTEX) out = no_contraction(out, nwords);
+            if (!nocache) cache_store(h, out, *nwords);
+        }
     }
     shaderc_result_release(r);
     return out;

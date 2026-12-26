@@ -2,6 +2,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -30,7 +31,17 @@
 #include "../output_scale.h"
 #include "../renderer.h"
 
+#include "local_read.h"
+#include "mali_barriers.h"
+#ifdef __ANDROID__
+#include "mali_rp_opt.h"
+#include "shader_pack.h"
+#include "pipe_manifest.h"
+#include "romfs_precompile.h"
+#endif
+
 static size_t g_pcache_loaded_bytes;  // (the pipeline cache file read at start: the autosave's first size to grow from)
+size_t vk_pipeline_cache_loaded_bytes(void) { return g_pcache_loaded_bytes; }
 
 VkG g_vk;
 #ifdef __ANDROID__
@@ -39,12 +50,17 @@ VkG g_vk;
 // switched between a driver of their own (Settings > Video > Driver) and the system's: the other driver's file was
 // read, refused, then overwritten. "-fp0": compiled with the host's FPCR (vk_fp_host below); the old single file may hold
 // pipelines compiled with the game's flush-to-zero, so it is not read, only removed after this driver's first save.
-static char pcache_path[96];
+static char pcache_path[256];
 static const char *pcache_file(void) {
     if (!pcache_path[0]) {
-        const uint8_t *u = g_vk.props.pipelineCacheUUID;
-        snprintf(pcache_path, sizeof pcache_path, "cache/vk_pipelines-%08x-%02x%02x%02x%02x%02x%02x%02x%02x-fp0.bin",
-                 g_vk.props.driverVersion, u[0], u[1], u[2], u[3], u[12], u[13], u[14], u[15]);
+        const char *env_p = getenv("LARECOMP_PCACHE_PATH");
+        if (env_p && *env_p) {
+            snprintf(pcache_path, sizeof pcache_path, "%s", env_p);
+        } else {
+            const uint8_t *u = g_vk.props.pipelineCacheUUID;
+            snprintf(pcache_path, sizeof pcache_path, "cache/vk_pipelines-%08x-%02x%02x%02x%02x%02x%02x%02x%02x-fp0.bin",
+                     g_vk.props.driverVersion, u[0], u[1], u[2], u[3], u[12], u[13], u[14], u[15]);
+        }
     }
     return pcache_path;
 }
@@ -397,6 +413,7 @@ static void compat_aliases(void) {  // (after volkLoadDevice)
         vkCmdSetDepthBiasEnable = vkCmdSetDepthBiasEnableEXT;
     }
     if (g_vk.api < VK_API_VERSION_1_2) {
+        vkCreateRenderPass2 = vkCreateRenderPass2KHR;
         vkWaitSemaphores = vkWaitSemaphoresKHR;
         vkGetSemaphoreCounterValue = vkGetSemaphoreCounterValueKHR;
         vkSignalSemaphore = vkSignalSemaphoreKHR;
@@ -600,6 +617,10 @@ static void create_device(void) {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
     VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vids_have = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
+    VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT roaa_have = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT};
+    VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT smf_have = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT};
     VkPhysicalDeviceFeatures2 optional = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
 #define QUERY_OPTIONAL(name, feature) do { if (has_ext(ep, ne, name)) { \
         feature.pNext = optional.pNext; optional.pNext = &feature; } } while (0)
@@ -610,10 +631,12 @@ static void create_device(void) {
     QUERY_OPTIONAL(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, maintenance5_have);
     QUERY_OPTIONAL(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME, executable_have);
     QUERY_OPTIONAL(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME, vids_have);
+    QUERY_OPTIONAL(VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME, roaa_have);
+    QUERY_OPTIONAL(VK_EXT_SUBPASS_MERGE_FEEDBACK_EXTENSION_NAME, smf_have);
 #undef QUERY_OPTIONAL
     vkGetPhysicalDeviceFeatures2(g_vk.phys, &optional);
 #endif
-    const char *ext[48];
+    const char *ext[64];
     uint32_t n_ext = 0;
     ext[n_ext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
 #ifdef __ANDROID__
@@ -762,6 +785,9 @@ static void create_device(void) {
     // (frame generation, lsfg/: its shaders read unbound slots - null descriptors)
     bool robustness2 = has_ext(ep, ne, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME) && !env_on("LARECOMP_NO_ROBUSTNESS2");
     bool have_dyn_vi = has_ext(ep, ne, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+    bool have_roaa_ext = has_ext(ep, ne, VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME);
+    bool have_smf_ext = has_ext(ep, ne, VK_EXT_SUBPASS_MERGE_FEEDBACK_EXTENSION_NAME);
+    bool have_rp2 = g_vk.api >= VK_API_VERSION_1_2 || has_ext(ep, ne, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
 #endif
     free(ep);
 
@@ -1090,6 +1116,64 @@ static void create_device(void) {
         vids.pNext = f.pNext;
         f.pNext = &vids;
     }
+    const char *roaa_env = getenv("LARECOMP_MALI_CLASSIC_ROAA");
+    bool no_roaa = env_on("LARECOMP_NO_CLASSIC_ROAA") || env_on("LARECOMP_NO_LOCAL_READ") || env_on("LARECOMP_NO_RASTER_ORDER");
+    bool want_roaa = vk_classic_roaa_want((uint32_t)driver.driverID, driver.driverInfo, driver_props, roaa_env, no_roaa);
+    uint32_t max_lr = g_vk.props.limits.maxPerStageDescriptorInputAttachments < g_vk.props.limits.maxDescriptorSetInputAttachments
+                    ? g_vk.props.limits.maxPerStageDescriptorInputAttachments
+                    : g_vk.props.limits.maxDescriptorSetInputAttachments;
+    g_vk.classic_roaa = vk_classic_roaa_can_enable(want_roaa, g_vk.dyn_render, g_vk.sync2, have_rp2,
+                                                   have_roaa_ext, roaa_have.rasterizationOrderColorAttachmentAccess != VK_FALSE,
+                                                   max_lr);
+    g_vk.roaa_color = g_vk.classic_roaa;
+    const char *roaa_why = no_roaa ? "disabled by env"
+        : (roaa_env && *roaa_env && !want_roaa) ? "LARECOMP_MALI_CLASSIC_ROAA=0"
+        : !want_roaa ? (driver_props ? "driver excluded by default" : "no driver properties")
+        : g_vk.dyn_render ? "dynamic rendering active"
+        : !g_vk.sync2 ? "no synchronization2"
+        : !have_rp2 ? "no vkCreateRenderPass2"
+        : !have_roaa_ext ? "missing EXT_rasterization_order_attachment_access"
+        : !roaa_have.rasterizationOrderColorAttachmentAccess ? "color feature unsupported"
+        : max_lr < 1u ? "maxInputAttachments < 1"
+        : (roaa_env && *roaa_env) ? "LARECOMP_MALI_CLASSIC_ROAA" : "driver default";
+    LOG("[vk-cap] classic RP ROAA: %s (%s)\n", g_vk.classic_roaa ? "on" : "off", roaa_why);
+    VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT roaa_f = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT,
+        .rasterizationOrderColorAttachmentAccess = VK_TRUE};
+    if (g_vk.classic_roaa) {
+        if (g_vk.api < VK_API_VERSION_1_2 && !cg[OPT_DR] && n_ext < sizeof ext / sizeof ext[0])
+            ext[n_ext++] = VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME;
+        if (n_ext < sizeof ext / sizeof ext[0])
+            ext[n_ext++] = VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME;
+        roaa_f.pNext = f.pNext;
+        f.pNext = &roaa_f;
+    }
+    g_vk.subpass_merge_fb = g_vk.classic_roaa && have_smf_ext && smf_have.subpassMergeFeedback;
+    VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT smf_f = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT,
+        .subpassMergeFeedback = VK_TRUE};
+    if (g_vk.subpass_merge_fb && n_ext < sizeof ext / sizeof ext[0]) {
+        ext[n_ext++] = VK_EXT_SUBPASS_MERGE_FEEDBACK_EXTENSION_NAME;
+        smf_f.pNext = f.pNext;
+        f.pNext = &smf_f;
+    }
+    LOG("[vk-cap] subpass merge feedback: %s\n", g_vk.subpass_merge_fb ? "on" : "off");
+    bool has_bc = have.features.textureCompressionBC != VK_FALSE;
+    bool has_astc_ldr = have.features.textureCompressionASTC_LDR != VK_FALSE;
+    const char *mrm_why = NULL, *mrs_why = NULL;
+    g_vk.mali_rp_merge_opt = vk_mali_rp_merge_opt_want(
+        has_bc, has_astc_ldr, (uint32_t)driver.driverID, driver.driverInfo, driver_props,
+        getenv("LARECOMP_MALI_RP_MERGE_OPT"), &mrm_why);
+    g_vk.mali_rp_store_opt = vk_mali_rp_store_opt_want(
+        has_bc, has_astc_ldr, g_vk.api, (uint32_t)driver.driverID, driver.driverInfo, driver_props,
+        getenv("LARECOMP_MALI_RP_STORE_OPT"), &mrs_why);
+    LOG("[vk-cap] Mali RP merge opt: %s (%s)\n", g_vk.mali_rp_merge_opt ? "on" : "off", mrm_why);
+    LOG("[vk-cap] Mali RP store opt: %s (%s)\n", g_vk.mali_rp_store_opt ? "on" : "off", mrs_why);
+    const char *mnb_why = NULL;
+    g_vk.mali_narrow_barriers = vk_mali_narrow_barriers_want(
+        (uint32_t)driver.driverID, driver.driverInfo, driver_props,
+        getenv("LARECOMP_MALI_NARROW_BARRIERS"), g_vk.sync2, &mnb_why);
+    LOG("[vk-cap] Mali narrow pass barriers: %s (%s)\n", g_vk.mali_narrow_barriers ? "on" : "off", mnb_why);
     // Enable Vulkan 1.3 pipelineCreationCacheControl on verified Mali r49+ drivers so warm cache hits resolve inline
     // without skipping frames (LARECOMP_VK_CACHE_CTRL=1/0 overrides, LARECOMP_VK_NO_CACHE_CTRL=1: off).
     const char *pcc_env = getenv("LARECOMP_VK_CACHE_CTRL");
@@ -1153,6 +1237,12 @@ static void create_device(void) {
     VkCommandPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                                   .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = g_vk.qfam};
     VK_CHECK(vkCreateCommandPool(g_vk.dev, &pi, NULL, &g_vk.pool));
+#ifdef __ANDROID__
+    {
+        extern bool vk_pr1_packs_bg_watch(void *user, SDL_Event *e);
+        SDL_AddEventWatch(vk_pr1_packs_bg_watch, NULL);
+    }
+#endif
 
     // A null cache disables both persistence and in-memory retention by the driver. Merely
     // skipping the file still left an ever-growing cache during long Mali sessions.
@@ -1168,11 +1258,12 @@ static void create_device(void) {
     if (fp) {
 #ifdef __ANDROID__  // (a size cap and the public header checked: a file from another driver or a cut-off write)
         long length = -1;
+        size_t cache_limit = vk_backend_pipeline_cache_limit();
         if (!fseek(fp, 0, SEEK_END)) length = ftell(fp);
-        if (length >= 32 && (unsigned long)length <= VK_BACKEND_PIPELINE_CACHE_MAX && !fseek(fp, 0, SEEK_SET)) {
+        if (length >= 32 && (unsigned long)length <= cache_limit && !fseek(fp, 0, SEEK_SET)) {
             data = malloc((size_t)length);
             if (data && fread(data, 1, (size_t)length, fp) == (size_t)length &&
-                vk_backend_cache_compatible(data, (size_t)length, &g_vk.props)) sz = (size_t)length;
+                vk_backend_cache_compatible_ex(data, (size_t)length, cache_limit, &g_vk.props)) sz = (size_t)length;
         }
         if (!sz) { LOG("[vk-cache] ignoring unreadable, malformed or incompatible pipeline cache; starting empty\n");
             free(data); data = NULL; }
@@ -1185,7 +1276,8 @@ static void create_device(void) {
 #endif
         fclose(fp);
     }
-    VkPipelineCacheCreateInfo pc = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = sz,
+    // Pipeline cache is shared concurrently between Thread-5 and vk-shaderc workers; keep flags == 0 (never EXTERNALLY_SYNCHRONIZED).
+    VkPipelineCacheCreateInfo pc = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .flags = 0, .initialDataSize = sz,
                                     .pInitialData = data};
     if (vkCreatePipelineCache(g_vk.dev, &pc, NULL, &g_vk.pcache) != VK_SUCCESS) {
 #ifdef __ANDROID__
@@ -1202,39 +1294,113 @@ static void create_device(void) {
     free(data);
 }
 
+#ifdef __ANDROID__
+bool vk_pr1_packs_bg_watch(void *user, SDL_Event *e) {
+    (void)user;
+    if (g_vk.dev && e && (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND || e->type == SDL_EVENT_DID_ENTER_BACKGROUND)) {
+        extern void vk_pipe_manifest_flush(void);
+        extern void vk_shader_pack_flush(void);
+        vk_pipe_manifest_flush();
+        vk_shader_pack_flush();
+    }
+    return true;
+}
+#endif
+
 void vk_pipeline_cache_save(void) {
-    if (!g_vk.pcache) return;
+    bool vk_pipeline_cache_save_checked(size_t *out_written);
+    vk_pipeline_cache_save_checked(NULL);
+}
+
+bool vk_pipeline_cache_save_checked(size_t *out_written) {
+    if (out_written) *out_written = 0;
+    if (!g_vk.pcache) return false;
+#ifndef _WIN32
+    static pthread_mutex_t s_save_lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&s_save_lock);
+#endif
+    static _Atomic uint64_t s_tmp_seq;
     size_t sz = 0;
-    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS || !sz) return;
-    // The loader rejects larger files too. Avoid a large temporary allocation under memory pressure.
-    if (sz > VK_BACKEND_PIPELINE_CACHE_MAX) {
-        static bool told;
-        if (!told) { told = true; LOG("[vk-cache] save skipped: %zu bytes exceeds the cache file limit\n", sz); }
-        return;
+    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS || !sz) {
+#ifndef _WIN32
+        pthread_mutex_unlock(&s_save_lock);
+#endif
+        return false;
+    }
+    size_t limit = vk_backend_pipeline_cache_limit();
+    // Avoid a huge allocation under memory pressure or an uncapped cache blob.
+    if (sz > limit) {
+        static _Atomic bool told;
+        if (!atomic_exchange_explicit(&told, true, memory_order_relaxed))
+            LOG("[vk-cache] save skipped: %zu bytes exceeds the cache file limit (%zu)\n", sz, limit);
+#ifndef _WIN32
+        pthread_mutex_unlock(&s_save_lock);
+#endif
+        return false;
     }
     void *data = malloc(sz);
     if (!data) {
         LOG("[vk-cache] save skipped: cannot allocate %zu bytes\n", sz);
-        return;
-    }
-    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data) == VK_SUCCESS) {
-        mkdir("cache", 0755);
-        char tmp[128];
-        snprintf(tmp, sizeof tmp, "%s.tmp", PCACHE_FILE);
-        FILE *f = fopen(tmp, "wb");
-        if (f) {
-            bool ok = fwrite(data, 1, sz, f) == sz;
-            fclose(f);
-            if (ok) {
-                remove(PCACHE_FILE);
-                rename(tmp, PCACHE_FILE);
-#ifdef __ANDROID__
-                remove("cache/vk_pipelines.bin");  // (the old single file: this driver's own is written now)
+#ifndef _WIN32
+        pthread_mutex_unlock(&s_save_lock);
 #endif
+        return false;
+    }
+    bool saved_ok = false;
+    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data) == VK_SUCCESS && sz > 0 && sz <= limit) {
+        mkdir("cache", 0755);
+        const char *dst = PCACHE_FILE;
+        uint64_t seq = atomic_fetch_add_explicit(&s_tmp_seq, 1, memory_order_relaxed);
+        char tmp[320];
+        if (snprintf(tmp, sizeof tmp, "%s.tmp.%llu", dst, (unsigned long long)seq) < (int)sizeof tmp) {
+            FILE *f = fopen(tmp, "wb");
+            if (!f) {
+                LOG("[vk-cache] save skipped: fopen tmp failed (%s)\n", strerror(errno));
+            } else {
+                errno = 0;
+                size_t wrote = fwrite(data, 1, sz, f);
+                int ferr = ferror(f);
+                int saved_errno = (wrote != sz || ferr) ? errno : 0;
+                int ffl = fflush(f);
+                if (ffl && !saved_errno) saved_errno = errno;
+                int fs = 0;
+#ifndef _WIN32
+                if (wrote == sz && !ferr && !ffl) {
+                    fs = fsync(fileno(f));
+                    if (fs && !saved_errno) saved_errno = errno;
+                }
+#endif
+                int fcl = fclose(f);
+                if (fcl && !saved_errno) saved_errno = errno;
+                if (wrote == sz && !ferr && !ffl && fs == 0 && fcl == 0) {
+#ifdef _WIN32
+                    remove(dst);
+#endif
+                    if (rename(tmp, dst) == 0) {
+#ifdef __ANDROID__
+                        if (strcmp(dst, "cache/vk_pipelines.bin") != 0)
+                            remove("cache/vk_pipelines.bin");  // (the old single file: this driver's own is written now)
+#endif
+                        saved_ok = true;
+                        if (out_written) *out_written = sz;
+                    } else {
+                        saved_errno = errno;
+                        LOG("[vk-cache] save skipped: rename tmp failed (%s)\n", strerror(saved_errno));
+                        remove(tmp);
+                    }
+                } else {
+                    LOG("[vk-cache] save incomplete: wrote %zu/%zu ferr=%d ffl=%d fsync=%d fclose=%d (%s)\n",
+                        wrote, sz, ferr, ffl, fs, fcl, strerror(saved_errno));
+                    remove(tmp);
+                }
             }
         }
     }
     free(data);
+#ifndef _WIN32
+    pthread_mutex_unlock(&s_save_lock);
+#endif
+    return saved_ok;
 }
 
 // ================================================================== swapchain
@@ -2636,6 +2802,14 @@ static void quick_exit_handler(void) {
     if (trace < 0) trace = getenv("LARECOMP_VK_TRACE") != NULL;
     if (g_vk.dev) {
         vk_shader_build_report("exit");
+#ifdef __ANDROID__
+        {
+            extern void vk_pipe_manifest_flush(void);
+            extern void vk_shader_pack_flush(void);
+            vk_pipe_manifest_flush();
+            vk_shader_pack_flush();
+        }
+#endif
 #ifndef __ANDROID__
         if (trace) LOG("[vk] exit: waiting for the GPU\n");
         vkDeviceWaitIdle(g_vk.dev);
@@ -3113,11 +3287,15 @@ static void pcs_save_if_grown(void) {
     if (grown <= 65536) return;
     // (a large cache with little new in it: later, a rewrite is all of it)
     if (pcs_saved_ms && sz >> 20 >= pcs_big_mb() && grown < (1u << 20) && t0 - pcs_saved_ms < pcs_big_wait_ms()) return;
-    vk_pipeline_cache_save();
-    pcs_saved = sz;
-    pcs_saved_ms = SDL_GetTicks();
-    LOG("[vk-cache] saved %zu KB (+%zu KB) in %llu ms (thread %d)\n", sz >> 10, grown >> 10,
-        (unsigned long long)(pcs_saved_ms - t0), (int)pcs_up);
+    size_t wrote = 0;
+    if (vk_pipeline_cache_save_checked(&wrote)) {
+        pcs_saved = wrote;
+        pcs_saved_ms = SDL_GetTicks();
+        LOG("[vk-cache] saved %zu KB (+%zu KB) in %llu ms (thread %d)\n", wrote >> 10, grown >> 10,
+            (unsigned long long)(pcs_saved_ms - t0), (int)pcs_up);
+    } else if (sz > vk_backend_pipeline_cache_limit()) {
+        pcs_saved = sz;
+    }
 }
 static void *pcache_saver(void *a) {
     (void)a;
@@ -3155,6 +3333,8 @@ static void pcache_autosave_poll(void) {
         pcs_save_if_grown();
     }
 }
+
+void vk_pcache_flush_if_grown(void) { pcs_save_if_grown(); }
 #endif
 
 int ui_run(void) {

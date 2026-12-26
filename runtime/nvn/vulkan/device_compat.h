@@ -7,17 +7,49 @@
 #include <vulkan/vulkan_core.h>
 #endif
 
-#define VK_BACKEND_PIPELINE_CACHE_MAX (64u * 1024u * 1024u)
+// Mali/BOTW warm pipeline cache exceeds 64 MiB (~67+ MiB); allow 192 MiB with atomic writes.
+#define VK_BACKEND_PIPELINE_CACHE_MAX (192u * 1024u * 1024u)
+
+static inline size_t vk_backend_pipeline_cache_limit_from_env(const char *e) {
+    if (e && *e) {
+        while (*e == ' ' || *e == '\t') e++;
+        if (*e >= '0' && *e <= '9') {
+            long mb = 0;
+            while (*e >= '0' && *e <= '9') {
+                if (mb < 1000000L) mb = mb * 10L + (*e - '0');
+                e++;
+            }
+            if (mb < 16) mb = 16;
+            if (mb > 512) mb = 512;
+            return (size_t)mb * 1024u * 1024u;
+        }
+    }
+    return (size_t)VK_BACKEND_PIPELINE_CACHE_MAX;
+}
+
+#if !defined(__wasm__) && defined(__STDC_HOSTED__) && __STDC_HOSTED__
+#include <stdlib.h>
+static inline size_t vk_backend_pipeline_cache_limit(void) {
+    return vk_backend_pipeline_cache_limit_from_env(getenv("LARECOMP_PIPELINE_CACHE_MAX_MB"));
+}
+#else
+static inline size_t vk_backend_pipeline_cache_limit(void) { return (size_t)VK_BACKEND_PIPELINE_CACHE_MAX; }
+#endif
 static inline uint32_t vk_backend_read_le32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 // Only the public header is checked; opaque driver payload integrity is not established here.
-static inline VkBool32 vk_backend_cache_compatible(const uint8_t *p, size_t size, const VkPhysicalDeviceProperties *gpu) {
-    if (!p || size < 32 || size > VK_BACKEND_PIPELINE_CACHE_MAX) return VK_FALSE;
+static inline VkBool32 vk_backend_cache_compatible_ex(const uint8_t *p, size_t size, size_t max_size,
+                                                      const VkPhysicalDeviceProperties *gpu) {
+    if (!p || size < 32 || size > max_size) return VK_FALSE;
     if (vk_backend_read_le32(p) != 32 || vk_backend_read_le32(p + 4) != VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
         vk_backend_read_le32(p + 8) != gpu->vendorID || vk_backend_read_le32(p + 12) != gpu->deviceID) return VK_FALSE;
     for (unsigned i = 0; i < VK_UUID_SIZE; i++) if (p[16 + i] != gpu->pipelineCacheUUID[i]) return VK_FALSE;
     return VK_TRUE;
+}
+
+static inline VkBool32 vk_backend_cache_compatible(const uint8_t *p, size_t size, const VkPhysicalDeviceProperties *gpu) {
+    return vk_backend_cache_compatible_ex(p, size, vk_backend_pipeline_cache_limit(), gpu);
 }
 
 static inline VkCompositeAlphaFlagBitsKHR vk_backend_composite_alpha(VkCompositeAlphaFlagsKHR supported) {
