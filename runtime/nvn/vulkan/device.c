@@ -18,6 +18,9 @@
 
 #include "../../benchmark_perf.h"
 #include "../../paths.h"
+#include "../../framepace.h"
+#include "../../platform/thread_name.h"
+#include "mali_frame_pacer.h"
 #include "../../settings.h"
 #include "../../ui/menu.h"
 #include "vk.h"
@@ -1242,6 +1245,72 @@ static bool swapchain_readback = true;  // (Android: false where the surface can
 #ifdef __ANDROID__
 static bool g_sc_fifo120;  // (the swapchain was made FIFO for Frame rate 120: made again when that changes)
 static bool want_fifo120(void) { return !getenv("LARECOMP_VK_PRESENT") && g_settings.present_fifo < 0 && fps_mode_now() == 5; }
+static MaliFramePacer g_mali_pacer;
+static _Atomic uint32_t g_mali_pacer_recenter_gen;
+static uint32_t g_mali_pacer_applied_recenter_gen;
+static MaliPacerRefreshGuard g_pacer_refresh_guard;
+static _Atomic bool g_pacer_120hz_disengaged;
+static bool g_mali_pacer_logged;
+static bool sc_for_120hz_fifo;
+static _Atomic uint64_t g_mali_pacer_step_ns;
+static uint64_t vs_anchor, vs_period, vs_delay;
+static _Atomic uint64_t vs_period_ts_ns;
+static bool vs_fit;
+static uint8_t vs_recover_left;  // bounded fast-reprobe budget after transient 120 Hz -> LTPO 48 Hz drop
+bool vk_mali_40fps_pacer_env_on(void) {
+    static _Atomic int env = -2;
+    int e = atomic_load_explicit(&env, memory_order_relaxed);
+    if (e == -2) {
+        const char *v = getenv("LARECOMP_MALI_40FPS_PACER");
+        e = (!v || !*v) ? -1 : (atoi(v) != 0 ? 1 : 0);
+        atomic_store_explicit(&env, e, memory_order_relaxed);
+    }
+    return e >= 0 ? e > 0 : vk_driver_is_mali();
+}
+bool vk_mali_120hz_pacer_live(void) {
+    if (!vk_mali_40fps_pacer_env_on()) return false;
+    float dm_hz = plat_live_display_hz();
+    if (dm_hz >= 20.0f && (dm_hz < 108.0f || dm_hz > 132.0f)) return false;
+    return framepace_wants_120hz() && !atomic_load_explicit(&g_pacer_120hz_disengaged, memory_order_acquire);
+}
+uint64_t vk_mali_pacer_step_ns(void) {
+    return atomic_load_explicit(&g_mali_pacer_step_ns, memory_order_relaxed);
+}
+void vk_mali_pacer_recenter(void) {
+    atomic_fetch_add_explicit(&g_mali_pacer_recenter_gen, 1, memory_order_release);
+}
+static void reset_pacer_timing_state(void) {
+    if (g_mali_pacer.frames_paced > 0) {
+        LOG("[pace] mali pacer stats: frames=%llu shifts=%llu pullbacks=%llu late=%llu slip=%llu net=%d\n",
+            (unsigned long long)g_mali_pacer.frames_paced, (unsigned long long)g_mali_pacer.phase_shift_count,
+            (unsigned long long)g_mali_pacer.phase_pullback_count, (unsigned long long)g_mali_pacer.resync_late_count,
+            (unsigned long long)g_mali_pacer.slip_resync_count, g_mali_pacer.net_phase_steps);
+    }
+    mali_pacer_reset(&g_mali_pacer);
+    g_mali_pacer_applied_recenter_gen = atomic_load_explicit(&g_mali_pacer_recenter_gen, memory_order_acquire);
+    g_pacer_refresh_guard = (MaliPacerRefreshGuard){0};
+    atomic_store_explicit(&g_pacer_120hz_disengaged, false, memory_order_release);
+    g_mali_pacer_logged = false;
+    atomic_store_explicit(&g_mali_pacer_step_ns, 0, memory_order_relaxed);
+    __atomic_store_n(&vs_anchor, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&vs_period, 0, __ATOMIC_RELAXED);
+    atomic_store_explicit(&vs_period_ts_ns, 0, memory_order_relaxed);
+    __atomic_store_n(&vs_delay, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&vs_fit, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&vs_recover_left, 0, __ATOMIC_RELAXED);
+    vk_late_latch_reset();
+}
+static bool mali_40fps_pacer_active(void) {
+    extern int vk_framegen_status(const char **why);
+    float dm_hz = plat_live_display_hz();
+    if (dm_hz >= 20.0f && (dm_hz < 108.0f || dm_hz > 132.0f)) return false;
+    return vk_mali_40fps_pacer_env_on() && g_nmodules > 0 && g_game_version >= 182 &&
+           framepace_on() && framepace_wants_120hz() && vk_framegen_status(NULL) <= 0 &&
+           !atomic_load_explicit(&g_pacer_120hz_disengaged, memory_order_acquire);
+}
+RT_ON_RESET(mali_pacer_reboot_reset) {
+    reset_pacer_timing_state();
+}
 #endif
 static VkPresentModeKHR present_mode(void) {
     // MAILBOX by default: the game paces itself (vi.c's emulated 60 Hz vsync), and with FIFO every submission
@@ -1260,7 +1329,9 @@ static VkPresentModeKHR present_mode(void) {
     }
     // (Frame rate 120, Automatic: FIFO - its queue holds the frame the pacer runs ahead, nvn/objects.c; with MAILBOX a
     // frame queued is replaced by the next and a late one shows late)
-    g_sc_fifo120 = !e && g_settings.present_fifo < 0 && fps_mode_now() == 5;
+    bool want_mali40_fifo = vk_mali_40fps_pacer_env_on() && framepace_wants_120hz();
+    sc_for_120hz_fifo = !e && g_settings.present_fifo < 0 && want_mali40_fifo;
+    g_sc_fifo120 = (!e && g_settings.present_fifo < 0 && fps_mode_now() == 5) || sc_for_120hz_fifo;
     if (g_sc_fifo120) fifo = true;
 #endif
     VkPresentModeKHR want = fifo ? VK_PRESENT_MODE_FIFO_KHR
@@ -1515,55 +1586,112 @@ static void android_create_surface(struct ANativeWindow *aw) {
 // Frame rate 40 / 45 (#207, #216): between 30 and 60, at a rate the screen shows evenly - 40 fps is three vsyncs at
 // 120 Hz, 45 two at 90 Hz; at 60 Hz neither is (25 / 16.7 ms frames), so 30 there. The POCO F7 Ultra's system kept
 // its 120 Hz when asked for 45 fps content (2026-11-03): the screen's own rate decides, read once a second.
+static _Atomic uint32_t s_resume_fr_gen;
 static int between_for(float hz) { return hz > 110 ? 40 : hz > 80 ? 45 : hz > 50 ? 30 : 45; }
+double vk_display_hz(void);
 
 int vk_between_fps(void) {
-    static int fps = 45;
-    static uint64_t next;
+    if (vk_mali_120hz_pacer_live()) return 40;
+    static _Atomic int fps = 45;
+    static _Atomic uint64_t next;
+    static _Atomic uint32_t last_dm_gen;
     uint64_t now = SDL_GetTicksNS();
-    if (now >= next) {
-        next = now + 1000000000ull;
-        const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
-        float hz = m ? m->refresh_rate : 0;
-        int f = between_for(hz);
-        if (f != fps) LOG("[vk] Frame rate 40 / 45: %d fps on a %.0f Hz screen\n", f, hz);
-        fps = f;
+    uint64_t nxt = atomic_load_explicit(&next, memory_order_relaxed);
+    uint32_t dm_gen = plat_live_display_hz_gen();
+    uint32_t prev_gen = atomic_load_explicit(&last_dm_gen, memory_order_relaxed);
+    bool disengaged = atomic_load_explicit(&g_pacer_120hz_disengaged, memory_order_acquire);
+    if (now >= nxt || dm_gen != prev_gen || (disengaged && atomic_load_explicit(&fps, memory_order_relaxed) == 40)) {
+        atomic_store_explicit(&next, now + 1000000000ull, memory_order_relaxed);
+        atomic_store_explicit(&last_dm_gen, dm_gen, memory_order_relaxed);
+        float hz = (float)vk_display_hz();
+        int f = hz > 0.0f ? between_for(hz) : 30;
+        int prev = atomic_load_explicit(&fps, memory_order_relaxed);
+        if (f != prev) LOG("[vk] Frame rate 40 / 45: %d fps on a %.0f Hz screen\n", f, hz);
+        atomic_store_explicit(&fps, f, memory_order_relaxed);
+        return f;
     }
-    return fps;
+    return atomic_load_explicit(&fps, memory_order_relaxed);
 }
 
 // ... and the one the window asks for (android_frame_rate): from the fastest rate the screen offers, not the current
 // one - HyperOS keeps a game at 60 Hz on a 120 Hz screen until it asks for more, so from the current rate 40 / 45 fell
 // to 30 and never asked (POCO F7 Pro, 2026-11-15). The frame rate itself still follows the screen's rate
 // (vk_between_fps): 30 until the system switches, and on a system that won't.
-static int vk_between_target(void) {
-    static int fps;
-    if (!fps) {
-        extern float plat_max_refresh_hz(void);
-        float hz = plat_max_refresh_hz();
-        fps = hz > 0 ? between_for(hz) : -1;
+int vk_between_target(void) {
+    static _Atomic int s_fps;
+    int fps = atomic_load_explicit(&s_fps, memory_order_relaxed);
+    if (fps > 0) return fps;
+    extern float plat_max_refresh_hz(void);
+    float hz = plat_max_refresh_hz();
+    if (hz > 0.0f) {
+        fps = between_for(hz);
+        atomic_store_explicit(&s_fps, fps, memory_order_relaxed);
         LOG("[vk] Frame rate 40 / 45: the screen offers up to %.0f Hz\n", hz);
+        return fps;
     }
-    return fps > 0 ? fps : vk_between_fps();
+    const SDL_DisplayMode *m = window ? SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)) : NULL;
+    return m && m->refresh_rate > 0 ? between_for(m->refresh_rate) : 30;
 }
 
-// (hle/benchmark.c) the screen's refresh rate now
+// (hle/benchmark.c) the screen's live refresh rate now
 double vk_display_hz(void) {
-    const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
+    float dm_hz = plat_live_display_hz();
+    uint64_t dm_ns = plat_live_display_hz_ns();
+    uint64_t vp = __atomic_load_n(&vs_period, __ATOMIC_RELAXED);
+    uint64_t vp_ns = atomic_load_explicit(&vs_period_ts_ns, memory_order_relaxed);
+    if (dm_hz >= 20.0f && (vp == 0 || dm_ns > vp_ns + 50000000ull)) return (double)dm_hz;
+    if (vp >= 4000000ull && vp <= 50000000ull) return 1e9 / (double)vp;
+    if (dm_hz >= 20.0f) return (double)dm_hz;
+    const SDL_DisplayMode *m = window ? SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)) : NULL;
     return m ? m->refresh_rate : 0;
 }
 
 // ... and while it's set the window says so (40 or 45 fps content): a system that can switch to a rate where it's even
 // may (a 120 Hz screen that offers 90 for 45); otherwise the system's own choice again. Asked again for a new window
 // (from the background).
+
+void vk_android_on_resume(void) {
+    atomic_fetch_add_explicit(&s_resume_fr_gen, 1, memory_order_release);
+    plat_cpu_reapply_affinity();
+    plat_adpf_on_resume();
+#ifdef __ELF__
+    extern void audio_on_resume(void) __attribute__((weak));
+    if (audio_on_resume) audio_on_resume();
+#endif
+    LOG("[android] resume: reset 120Hz/pacer/affinity/ADPF/audio\n");
+}
+
+static void android_update_auto_affinity(void) {
+    if (!g_vk.phys) return;
+    extern bool vk_adreno_8xx(const char *name);
+    int fm = fps_mode_now(), tgt = framepace_target();
+    bool mali_high_fps = vk_driver_is_mali() && (fm == 4 || tgt == 40 || fm == 2 || tgt == 60);
+    bool oryon_turnip = vk_driver_is_turnip() && plat_cpu_is_dual_6plus2() && vk_adreno_8xx(g_vk.props.deviceName);
+    // Empirical SM-X730 (Dimensity 9400+ 4+3+1 shared-L3) A/B showed mode 1 (shared big cluster cpu4-7,
+    // workers isolated on cpu0-3) beats mode 2 on both Kakariko (96.55% <=3V) and Zora (91.66% <=3V).
+    plat_cpu_set_auto_affinity(mali_high_fps ? 1 : oryon_turnip ? 3 : 0);
+}
+
 static void android_frame_rate(struct ANativeWindow *aw) {
+    android_update_auto_affinity();
     static struct ANativeWindow *asked_aw;
     static float asked = -1;
-    float want = fps_mode_now() == 4 && vk_between_target() != 30 ? (float)vk_between_target() : 0.0f;
-    // (Frame rate 120: the screen's 120 Hz - HyperOS keeps a game at 60 Hz until it asks, and FIFO then held the frames
-    // to 60; hle/framepace.c framepace_120_ok offers 120 only where the screen has it)
-    if (fps_mode_now() == 5) want = 120.0f;
+    static float asked_pref_hz = -1;
+    static uint32_t last_fr_gen;
+    uint32_t fr_gen = atomic_load_explicit(&s_resume_fr_gen, memory_order_acquire);
+    if (fr_gen != last_fr_gen) {
+        last_fr_gen = fr_gen;
+        asked_aw = NULL;
+        asked = -1;
+        asked_pref_hz = -1;
+        reset_pacer_timing_state();
+    }
+    bool wants_120 = framepace_wants_120hz();
     bool fg = false;
+    bool lock_120_display = wants_120 || ((fps_mode_now() == 2 || framepace_target() == 60) && plat_max_refresh_hz() >= 115.0f);
+    float want = lock_120_display ? 120.0f
+               : fps_mode_now() == 5 ? 120.0f
+               : (fps_mode_now() == 4 && vk_between_target() != 30) ? (float)vk_between_target() : 0.0f;
     {   // Frame generation on: room on the screen for the frames it makes - the chosen frame rate times its multiplier
         // (60 fps x 2: 120 Hz). Android leaves a game at 60 Hz unless asked, and then a 40-50 fps game left no refresh
         // between its frames, nothing was generated (ROG Phone 8, 165 Hz screen; lsfg_present.c's refresh cap). The
@@ -1574,7 +1702,15 @@ static void android_frame_rate(struct ANativeWindow *aw) {
             int base = fps_mode_fps();  // (120 x 2 fits no phone screen: none generated, the menu says so)
             int mult = vk_nfg_on() ? 2 : g_settings.lsfg_mult < 2 ? 2 : g_settings.lsfg_mult > 4 ? 4 : g_settings.lsfg_mult;
             want = (float)(base * mult), fg = true;
+            lock_120_display = false;
         }
+    }
+    if (lock_120_display && !fg) {
+        if (aw != asked_aw || asked_pref_hz != 120.0f) {
+            if (plat_set_preferred_display_hz(120.0f)) asked_pref_hz = 120.0f;
+        }
+    } else if (asked_pref_hz > 0.0f) {
+        if (plat_set_preferred_display_hz(0.0f)) asked_pref_hz = 0.0f;
     }
     if (aw == asked_aw && want == asked) return;
     // (libnativewindow's, looked up, not linked. Android 12+: with the change strategy ALWAYS - the plain call changes
@@ -1588,11 +1724,12 @@ static void android_frame_rate(struct ANativeWindow *aw) {
         set_rate = lib ? (int (*)(struct ANativeWindow *, float, int8_t))dlsym(lib, "ANativeWindow_setFrameRate") : NULL;
         set_rate2 = lib ? (int (*)(struct ANativeWindow *, float, int8_t, int8_t))dlsym(lib, "ANativeWindow_setFrameRateWithChangeStrategy") : NULL;
     }
-    int8_t compat = want > 0 && !fg ? ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE  // (generated: at least that rate)
-                                    : ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT;
+    // Always request 120 Hz (NEVER 40 Hz!) with FIXED_SOURCE when locking LTPO panels for 40 (1:3) or 60 (1:2) FPS.
+    int8_t compat = (want > 0 && !fg) ? ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+                                      : ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT;
     int r = set_rate2 ? set_rate2(aw, want, compat, 1 /* ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS */)
           : set_rate ? set_rate(aw, want, compat) : -1;
-    if (want != asked) LOG("[vk] the window asks for %.0f fps content (%d)\n", want, r);
+    if (want != asked) LOG("[vk] the window asks for %.0f fps content (compat %d, rc %d)\n", want, compat, r);
     asked_aw = aw, asked = want;
 }
 
@@ -1811,10 +1948,51 @@ static void save_window_image(VkCommandBuffer cb, VkSpan *out) {
 // (when the latest timed frame reached the screen), the vsync period, and the time from the game's hand-over of a
 // frame to its queueBuffer (the median of the last 9: after a load the render thread's backlog runs to tens of ms,
 // and an average of it kept moving for seconds after), ns. vs_fit: the latest frame reached the screen on the grid.
-static uint64_t vs_anchor, vs_period, vs_delay;
-static bool vs_fit;
 static uint32_t present_id;
 static uint64_t present_asked;  // when the game's thread handed over the frame being presented (vk_present_now)
+
+static void poll_past_presents(uint64_t p) {
+    VkPastPresentationTimingGOOGLE past[16];
+    uint64_t a = 0, a_margin = 0;
+    uint32_t a_id = 0;
+    VkResult pr = VK_SUCCESS;
+    int iters = 0;
+    do {
+        uint32_t n = (uint32_t)(sizeof past / sizeof past[0]);
+        pr = vkGetPastPresentationTimingGOOGLE(g_vk.dev, g_vk.swapchain, &n, past);
+        if (pr < 0) break;
+        if (g_benchmark) {
+            for (uint32_t i = 0; i < n; i++) bench_present_actual(past[i].presentID, past[i].actualPresentTime);
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            if (past[i].actualPresentTime > a) {
+                a = past[i].actualPresentTime;
+                a_id = past[i].presentID;
+                a_margin = past[i].presentMargin;
+            }
+        }
+    } while (pr == VK_INCOMPLETE && ++iters < 16);
+    uint64_t cur_anchor = __atomic_load_n(&vs_anchor, __ATOMIC_RELAXED);
+    if (a <= cur_anchor) return;
+    if (mali_40fps_pacer_active()) {
+        uint64_t shifts_before = g_mali_pacer.phase_shift_count;
+        uint64_t pb_before = g_mali_pacer.phase_pullback_count;
+        mali_pacer_observe_present_ex(&g_mali_pacer, a_id, a, a_margin, p, true);
+        if (g_mali_pacer.phase_shift_count > shifts_before || g_mali_pacer.phase_pullback_count > pb_before) {
+            static uint64_t logged_shifts;
+            if (logged_shifts++ < 24)
+                LOG("[pace] mali 120Hz phase %s (shifts=%llu, net=%d, pullbacks=%llu)\n",
+                    g_mali_pacer.phase_shift_count > shifts_before ? "escape +1 VSync" : "pullback -1 VSync",
+                    (unsigned long long)g_mali_pacer.phase_shift_count, g_mali_pacer.net_phase_steps,
+                    (unsigned long long)g_mali_pacer.phase_pullback_count);
+        }
+    }
+    if (cur_anchor && p) {
+        uint64_t r = (a - cur_anchor) % p;
+        __atomic_store_n(&vs_fit, (r < p - r ? r : p - r) < p / 8, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&vs_anchor, a, __ATOMIC_RELAXED);
+}
 
 static void vsync_update(uint64_t queued) {
     uint64_t asked = present_asked, d = asked && queued > asked ? queued - asked : 0;
@@ -1832,27 +2010,50 @@ static void vsync_update(uint64_t queued) {
         }
         __atomic_store_n(&vs_delay, s[n / 2], __ATOMIC_RELAXED);
     }
-    uint64_t p = vs_period;
-    if (present_id % 32 == 1 || !p || !vs_fit) {  // (about once a second: the panel's rate may change)
+    uint64_t p = __atomic_load_n(&vs_period, __ATOMIC_RELAXED);
+    uint8_t rec = __atomic_load_n(&vs_recover_left, __ATOMIC_RELAXED);
+    static uint32_t last_dm_gen;
+    uint32_t dm_gen = plat_live_display_hz_gen();
+    bool dm_changed = dm_gen != last_dm_gen;
+    if (present_id % 16 == 1 || !p || !__atomic_load_n(&vs_fit, __ATOMIC_RELAXED) || rec > 0 || dm_changed) {
+        last_dm_gen = dm_gen;
         VkRefreshCycleDurationGOOGLE rc;
         if (vkGetRefreshCycleDurationGOOGLE(g_vk.dev, g_vk.swapchain, &rc) == VK_SUCCESS)
             p = rc.refreshDuration >= 4000000 && rc.refreshDuration <= 50000000 ? rc.refreshDuration : 0;
-        uint64_t was = vs_period;  // (the period is measured: it moves by microseconds)
+        uint64_t was = __atomic_load_n(&vs_period, __ATOMIC_RELAXED);  // (the period is measured: it moves by microseconds)
         if (!p != !was || (p > was ? p - was : was - p) > was / 100) LOG("[pace] display vsync %.3f ms\n", p / 1e6);
         __atomic_store_n(&vs_period, p, __ATOMIC_RELAXED);
+        atomic_store_explicit(&vs_period_ts_ns, plat_now_ns(), memory_order_relaxed);
+        if (mali_pacer_valid_period(p, true)) {
+            rec = 0;
+        } else if (mali_pacer_valid_period(was, true) && p && !mali_pacer_valid_period(p, true)) {
+            rec = 12;
+        } else if (rec > 0) {
+            rec--;
+        }
+        __atomic_store_n(&vs_recover_left, rec, __ATOMIC_RELAXED);
+        if (vk_mali_40fps_pacer_env_on() && framepace_wants_120hz()) {
+            bool was_dis = g_pacer_refresh_guard.disengaged;
+            bool ok120 = mali_pacer_refresh_guard_update(&g_pacer_refresh_guard, p, plat_live_display_hz());
+            atomic_store_explicit(&g_pacer_120hz_disengaged, !ok120, memory_order_release);
+            if (!was_dis && !ok120) {
+                mali_pacer_reset(&g_mali_pacer);
+                g_mali_pacer_logged = false;
+                atomic_store_explicit(&g_mali_pacer_step_ns, 0, memory_order_relaxed);
+                vk_late_latch_reset();
+                LOG("[pace] live refresh dropped to %.1f Hz: disengaging 120Hz 1:3 pacer (graceful fallback)\n",
+                    vk_display_hz());
+            } else if (was_dis && ok120) {
+                mali_pacer_reset(&g_mali_pacer);
+                g_mali_pacer_logged = false;
+                LOG("[pace] live refresh restored to %.1f Hz: re-engaging 120Hz 1:3 pacer\n", vk_display_hz());
+            }
+        }
+#ifdef __ELF__
+    { extern void bench_trace_note_refresh(double, uint64_t) __attribute__((weak)); if (bench_trace_note_refresh) if (g_benchmark) bench_trace_note_refresh(vk_display_hz(), p); }
+#endif
     }
-    VkPastPresentationTimingGOOGLE past[8];
-    uint32_t n = 8;
-    if (vkGetPastPresentationTimingGOOGLE(g_vk.dev, g_vk.swapchain, &n, past) < 0) n = 0;  // (INCOMPLETE: the newest 8)
-    if (g_benchmark) for (uint32_t i = 0; i < n; i++) bench_present_actual(past[i].presentID, past[i].actualPresentTime);
-    uint64_t a = 0;
-    for (uint32_t i = 0; i < n; i++) if (past[i].actualPresentTime > a) a = past[i].actualPresentTime;
-    if (a <= vs_anchor) return;
-    if (vs_anchor && p) {
-        uint64_t r = (a - vs_anchor) % p;
-        __atomic_store_n(&vs_fit, (r < p - r ? r : p - r) < p / 8, __ATOMIC_RELAXED);
-    }
-    __atomic_store_n(&vs_anchor, a, __ATOMIC_RELAXED);
+    poll_past_presents(p);
 }
 
 bool backend_vsync_offset(uint64_t t, uint64_t grid, int64_t *off, uint64_t *period) {
@@ -3121,6 +3322,9 @@ static void pcs_save_if_grown(void) {
 }
 static void *pcache_saver(void *a) {
     (void)a;
+#ifdef __ANDROID__
+    plat_set_thread_name("vk-pcache");
+#endif
     setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
     for (;;) {
         pthread_mutex_lock(&pcs_lock);

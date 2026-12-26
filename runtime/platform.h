@@ -105,7 +105,41 @@ typedef struct {
     int game_cpu, render_cpu;  // the core each last ran on (-1: unknown)
 } PlatAdpfStats;
 void plat_adpf_stats(PlatAdpfStats *out);
+int plat_thermal_status(void);
 #ifdef __ANDROID__
+#ifndef PLAT_CPU_ROLE_DEFINED
+#define PLAT_CPU_ROLE_DEFINED
+enum {
+    PLAT_CPU_ROLE_ALL = 0,
+    PLAT_CPU_ROLE_RENDER = 1,
+    PLAT_CPU_ROLE_PRESENT = 2,
+    PLAT_CPU_ROLE_GUEST_HOT = 3,
+    PLAT_CPU_ROLE_WORKER = 4,
+    PLAT_CPU_ROLE_AUX = 5,
+};
+#endif
+#ifndef PLAT_CPU_AFFINITY_X925_SOLO
+#define PLAT_CPU_AFFINITY_X925_SOLO 4
+#endif
+int plat_cpu_affinity_mode(void);  // 0=off, 1=cluster, 2=split, 3=render+workers, 4=X925 solo
+void plat_cpu_set_auto_affinity(int mode);
+uint32_t plat_cpu_affinity_epoch(void);
+void plat_cpu_reapply_affinity(void);
+void plat_adpf_on_resume(void);
+void vk_android_on_resume(void);
+bool plat_cpu_is_dual_6plus2(void);
+bool plat_adpf_guests_enabled(void);
+bool plat_worker_thread_pin(void);
+void plat_render_thread_pin(void);
+bool plat_render_verify_solo_affinity(void);
+uint64_t plat_cpu_role_mask(int role);
+uint64_t plat_cpu_all_cores_mask(void);
+bool plat_thread_pin_role(int32_t tid, int role);
+void plat_adpf_set_guest_tids(const int32_t *tids, int count);
+bool plat_set_preferred_display_hz(float hz);
+float plat_live_display_hz(void);
+uint32_t plat_live_display_hz_gen(void);
+uint64_t plat_live_display_hz_ns(void);
 // A new thread back on every core: threads inherit the creating thread's affinity, and the presenting thread is
 // pinned to the fastest cores (platform/android.c)
 void plat_thread_unpin(void);

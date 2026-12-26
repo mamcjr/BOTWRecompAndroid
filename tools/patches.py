@@ -571,6 +571,93 @@ for _a190, _a182, _f in HIGH_FPS_SITES.values():
     PATCHES_182[_a182] = _f
 
 
+# Continuous 40/60 FPS smoothness sites for BOTW 1.9.0 (non-overlapping with upstream HIGH_FPS_SITES; arrow gravity
+# and GUI speed are handled by upstream's _arrow_gravity and _gui_speed above).
+def _phys190_shield_surf(gen, a):
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == 0x1e210c00, hex(w)  # fcsel s0, s0, s1, eq
+    return ('{ extern bool phys190_shield_surf_cpu(Cpu *); '
+            'if (!phys190_shield_surf_cpu(c)) c->v[0] = (uint32_t)(COND_EQ(c) ? c->v[0] : c->v[1]); }'
+            f'  /* {a:#x}: fcsel s0, s0, s1, eq (ShieldSurf continuous dt; tools/patches.py) */')
+
+
+def _phys190_slope_slide(gen, a):
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == 0x1e280c08, hex(w)  # fcsel s8, s0, s8, eq
+    return ('{ extern bool phys190_slope_slide_cpu(Cpu *); '
+            'if (!phys190_slope_slide_cpu(c)) c->v[8] = (uint32_t)(COND_EQ(c) ? c->v[0] : c->v[8]); }'
+            f'  /* {a:#x}: fcsel s8, s0, s8, eq (SlopeSlide continuous dt; tools/patches.py) */')
+
+
+def _phys190_time_mult(gen, a):
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == 0x7100041f, hex(w)  # cmp w0, #0x1
+    return ('{ extern bool phys190_time_mult_update_cpu(Cpu *); '
+            '(void)phys190_time_mult_update_cpu(c); (void)subs32(c, (uint32_t)c->x[0], 1u); }'
+            f'  /* {a:#x}: cmp w0, #1 (VFR::TimeSpeedMultiplier::update continuous; tools/patches.py) */')
+
+
+def _phys190_demo_fade(gen, a):
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == 0x1e210800, hex(w)  # fmul s0, s0, s1
+    return ('{ extern bool phys190_demo_fade_cpu(Cpu *); '
+            'if (!phys190_demo_fade_cpu(c)) { float s0_, s1_, r_; '
+            'memcpy(&s0_, &c->v[0], 4); memcpy(&s1_, &c->v[1], 4); r_ = s0_ * s1_; '
+            'c->v[0] = 0; memcpy(&c->v[0], &r_, 4); } }'
+            f'  /* {a:#x}: fmul s0, s0, s1 (Demo fade continuous dt; tools/patches.py) */')
+
+
+def _phys190_cam_zoom_s10(gen, a):
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == 0xbc68592a, hex(w)  # ldr s10, [x9, w8, uxtw #2]
+    return ('{ extern bool phys190_cam_zoom_s10_cpu(Cpu *); '
+            'if (!phys190_cam_zoom_s10_cpu(c)) c->v[10] = LD32(c->x[9] + ((uint64_t)(uint32_t)c->x[8] << 2)); }'
+            f'  /* {a:#x}: ldr s10 (Camera zoom continuous dt; tools/patches.py) */')
+
+
+def _phys190_cam_zoom_s9(gen, a):
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == 0x1e210c09, hex(w)  # fcsel s9, s0, s1, eq
+    return ('{ extern bool phys190_cam_zoom_s9_cpu(Cpu *); '
+            'if (!phys190_cam_zoom_s9_cpu(c)) c->v[9] = (uint32_t)(COND_EQ(c) ? c->v[0] : c->v[1]); }'
+            f'  /* {a:#x}: fcsel s9 (Camera zoom continuous dt; tools/patches.py) */')
+
+
+def _phys190_cam_zoom_s1(gen, a):
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == 0xbc695901, hex(w)  # ldr s1, [x8, w9, uxtw #2]
+    return ('{ extern bool phys190_cam_zoom_s1_cpu(Cpu *); '
+            'if (!phys190_cam_zoom_s1_cpu(c)) c->v[1] = LD32(c->x[8] + ((uint64_t)(uint32_t)c->x[9] << 2)); }'
+            f'  /* {a:#x}: ldr s1 (Camera zoom clamp continuous dt; tools/patches.py) */')
+
+
+def _phys190_interval_div(gen, a):
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == 0x1ac00a81, hex(w)  # udiv w1, w20, w0
+    return ('{ extern bool phys190_interval_div_cpu(Cpu *); '
+            'if (!phys190_interval_div_cpu(c)) c->x[1] = udiv32((uint32_t)c->x[20], (uint32_t)c->x[0]); }'
+            f'  /* {a:#x}: udiv w1, w20, w0 (VFR interval divider; tools/patches.py) */')
+
+
+def _phys190_cloth_stride(gen, a):
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == 0x1a880128, hex(w)  # csel w8, w9, w8, eq
+    return ('{ extern bool phys190_armor_cloth_stride_cpu(Cpu *); '
+            'if (!phys190_armor_cloth_stride_cpu(c)) c->x[8] = (uint32_t)(COND_EQ(c) ? c->x[9] : c->x[8]); }'
+            f'  /* {a:#x}: csel w8, w9, w8, eq (Armor/Player cloth stride; tools/patches.py) */')
+
+
+PATCHES_190[0x70011ea8c8] = _phys190_shield_surf
+PATCHES_190[0x7000cb01f8] = _phys190_slope_slide
+PATCHES_190[0x700151d574] = _phys190_time_mult
+PATCHES_190[0x700125f128] = _phys190_demo_fade
+PATCHES_190[0x7000de8f78] = _phys190_cam_zoom_s10
+PATCHES_190[0x7000de8f8c] = _phys190_cam_zoom_s9
+PATCHES_190[0x7000de8fd4] = _phys190_cam_zoom_s1
+PATCHES_190[0x70005830d8] = _phys190_interval_div
+PATCHES_190[0x70010bc864] = _phys190_cloth_stride
+
+
 def patches_for(build_id):
     """The patches for a module, by its build id (sdk and anything unknown: none)."""
     return {BUILD_1_0_0: PATCHES, BUILD_1_6_0: PATCHES_160, BUILD_1_8_2: PATCHES_182, BUILD_1_9_0: PATCHES_190}.get(build_id[:32], {})

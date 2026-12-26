@@ -192,6 +192,19 @@ static void *pinned_render_thread_entry(void *varg) {
     return NULL;
 }
 
+static void test_fast_pin_task(void *ctx, uint32_t start, uint32_t count) {
+    (void)start;
+    (void)count;
+    _Atomic uint64_t *seen_mask = (_Atomic uint64_t *)ctx;
+#ifdef __ANDROID__
+    uint64_t m = 0;
+    if (vk_bc_read_affinity_mask(0, &m))
+        atomic_fetch_or_explicit(seen_mask, m, memory_order_relaxed);
+#else
+    (void)seen_mask;
+#endif
+}
+
 static void test_pinned_render_thread_recovery(void) {
     uint64_t pid_mask = 0;
     assert(vk_bc_read_affinity_mask(getpid(), &pid_mask) && pid_mask != 0);
@@ -297,6 +310,8 @@ int main(void) {
     assert(vk_bc_parallel_should_split(VK_FORMAT_BC4_SNORM_BLOCK, 64, 32, false, 4) == true);
     assert(vk_bc_parallel_should_split(VK_FORMAT_BC5_UNORM_BLOCK, 2048, 2, false, 4) == false);
 
+    assert(vk_bc_parallel_should_split(VK_FORMAT_BC1_RGB_UNORM_BLOCK, 32, 16, true, 4) == false);
+    assert(vk_bc_parallel_should_split(VK_FORMAT_BC1_RGB_UNORM_BLOCK, 32, 32, true, 4) == false);
     assert(vk_bc_parallel_should_split(VK_FORMAT_BC1_RGB_UNORM_BLOCK, 64, 32, true, 4) == false);
     assert(vk_bc_parallel_should_split(VK_FORMAT_BC1_RGB_UNORM_BLOCK, 64, 64, true, 4) == true);
     assert(vk_bc_parallel_should_split(VK_FORMAT_BC1_RGB_UNORM_BLOCK, 0, 64, true, 4) == false);
@@ -358,6 +373,26 @@ int main(void) {
     }
 #ifdef __ANDROID__
     test_pinned_render_thread_recovery();
+    {
+        // Verify transient BC_FAST_PIN env toggle and full worker affinity cleanup across pool run + destroy.
+        setenv("LARECOMP_BC_FAST_PIN", "0", 1);
+        assert(!vk_bc_fast_pin_enabled());
+        unsetenv("LARECOMP_BC_FAST_PIN");
+        assert(vk_bc_fast_pin_enabled());
+
+        uint64_t initial_mask = 0;
+        if (vk_bc_read_affinity_mask(0, &initial_mask) && initial_mask) {
+            VkBcPool pfast = {0};
+            _Atomic uint64_t seen_mask = 0;
+            vk_bc_pool_run(&pfast, test_fast_pin_task, &seen_mask, 64, 4, 2);
+            uint64_t expected_fast = vk_bc_capture_fast_mask(2);
+            if (expected_fast && pfast.nworkers > 0) {
+                uint64_t got = atomic_load_explicit(&seen_mask, memory_order_relaxed);
+                assert((got & expected_fast) != 0);
+            }
+            vk_bc_pool_destroy(&pfast);
+        }
+    }
 #endif
 
     VkBcPool pool = {0};

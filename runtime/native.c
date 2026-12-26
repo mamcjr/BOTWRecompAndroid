@@ -23,6 +23,8 @@
 
 #include "cheatvm.h"
 #include "hle.h"
+#include "hle/physics_190.h"
+#include "hle/yaz0_fast.h"
 #include "kernel.h"
 #include "codemods.h"
 #include "rt.h"
@@ -255,6 +257,18 @@ void rt_coop_lookat(uint64_t cam);  // (coop_looks.inc: the view camera's eye an
 static int fix_lookat(Cpu *c) { rt_coop_lookat(c->x[0]); return 0; }
 static int fix_persp_aspect(Cpu *c) { c->v[0] = rt_persp_aspect(c->x[0]); return 3; }
 static int fix_persp_fovy(Cpu *c) { c->v[10] = rt_persp_fovy(c->x[0], (uint32_t)c->v[0]); return 3; }
+// Continuous 40/60 FPS smoothness helpers for BOTW 1.9.0 (non-overlapping with SavageWind HIGH_FPS_SITES).
+static int fix_phys190_shield_surf(Cpu *c) { return phys190_shield_surf_cpu(c) ? 3 : 0; }
+static int fix_phys190_slope_slide(Cpu *c) { return phys190_slope_slide_cpu(c) ? 3 : 0; }
+static int fix_phys190_time_mult(Cpu *c) { (void)phys190_time_mult_update_cpu(c); return 0; }
+static int fix_phys190_demo_fade(Cpu *c) { return phys190_demo_fade_cpu(c) ? 3 : 0; }
+static int fix_phys190_cam_zoom_s10(Cpu *c) { return phys190_cam_zoom_s10_cpu(c) ? 3 : 0; }
+static int fix_phys190_cam_zoom_s9(Cpu *c) { return phys190_cam_zoom_s9_cpu(c) ? 3 : 0; }
+static int fix_phys190_cam_zoom_s1(Cpu *c) { return phys190_cam_zoom_s1_cpu(c) ? 3 : 0; }
+static int fix_phys190_interval_div(Cpu *c) { return phys190_interval_div_cpu(c) ? 3 : 0; }
+static int fix_phys190_cloth_stride(Cpu *c) { return phys190_armor_cloth_stride_cpu(c) ? 3 : 0; }
+static int fix_yaz0_decomp_190(Cpu *c) { return yaz0_decomp_190_cpu(c) ? 2 : 0; }
+static int fix_yaz0_stream_decomp_190(Cpu *c) { return yaz0_stream_decomp_190_cpu(c) ? 2 : 0; }
 // An actor's tag check (`if (!a) return 0; return hasTag(a->[0x570]->[0x88], hash)`) reached with the actor's +0x570
 // still null - a rune's target (Magnesis, Stasis) being made or let go: the game read address 0x88 and Native mode
 // crashed (#235, #241, #248). The same answer as for no actor. Not only null: opening the Slate's camera it was -1
@@ -761,6 +775,17 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {190, 0x7001551004, 0, 0x1e2c1001, fix_snd_floor, "high fps: sound frame floor"},
     {190, 0x7001280ee8, 0, 0xbd0b2100, fix_gui_speed, "high fps: GUI speed"},
     {190, 0x7000e26a38, 0x7000e26a54, 0x540000e1, fix_quick_capture, "high fps: quick menu backdrop"},
+    {190, 0x70011ea8c8, 0, 0x1e210c00, fix_phys190_shield_surf, "ShieldSurf continuous dt"},
+    {190, 0x7000cb01f8, 0, 0x1e280c08, fix_phys190_slope_slide, "SlopeSlide continuous dt"},
+    {190, 0x700151d574, 0, 0x7100041f, fix_phys190_time_mult, "TimeSpeedMultiplier continuous"},
+    {190, 0x700125f128, 0, 0x1e210800, fix_phys190_demo_fade, "Demo fade continuous dt"},
+    {190, 0x7000de8f78, 0, 0xbc68592a, fix_phys190_cam_zoom_s10, "Camera zoom s10 continuous dt"},
+    {190, 0x7000de8f8c, 0, 0x1e210c09, fix_phys190_cam_zoom_s9, "Camera zoom s9 continuous dt"},
+    {190, 0x7000de8fd4, 0, 0xbc695901, fix_phys190_cam_zoom_s1, "Camera zoom clamp continuous dt"},
+    {190, 0x70005830d8, 0, 0x1ac00a81, fix_phys190_interval_div, "VFR interval divider continuous dt"},
+    {190, 0x70010bc864, 0, 0x1a880128, fix_phys190_cloth_stride, "Armor/Player cloth stride continuous dt"},
+    {190, 0x700131d840, 0, 0xa9bd7bfd, fix_yaz0_decomp_190, "Yaz0 fast host decompressor"},
+    {190, 0x700131d674, 0, 0xa9bd7bfd, fix_yaz0_stream_decomp_190, "Yaz0 fast host streamDecomp"},
 };
 int native_patch_c(Cpu *c, uint32_t i) { return fixes[i].fn(c); }
 

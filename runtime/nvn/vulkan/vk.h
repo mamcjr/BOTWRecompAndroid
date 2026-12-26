@@ -239,3 +239,15 @@ uint64_t vk_fp_host(const char *where);
 void vk_fp_put(uint64_t v);
 void vk_fp_thread(const char *name);
 #endif
+
+#ifdef __ANDROID__
+bool vk_mali_40fps_pacer_env_on(void);
+bool vk_mali_120hz_pacer_live(void);
+uint64_t vk_mali_pacer_step_ns(void);
+void vk_mali_pacer_recenter(void);
+uint64_t vk_adpf_target_ns(void);
+uint64_t vk_late_latch_wait_ns(void);
+void vk_late_latch_reset(void);
+void vk_async_note_block_wait_ns(uint64_t ns);
+int vk_between_target(void);
+#endif

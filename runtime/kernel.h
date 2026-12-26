@@ -38,6 +38,9 @@ struct KThread {
     uint32_t wait_tag, wait_result;
     KThread *wnext;
     KThread *snext;        // in WaitSynchronization (g_syncwaiters)
+    KObject *sync_objs[8]; // handles this thread waits on (g_klock; avoids wake-all thundering herd)
+    int sync_nobjs;
+    bool sync_overflow;
     pthread_cond_t cond;   // each thread sleeps on its own condition; wakers signal it directly
     // in-place reboot (kernel_stop_threads): thread_main's setjmp point, where the thread unwinds to and ends
     jmp_buf unwind;
@@ -46,6 +49,7 @@ struct KThread {
     // the svc in progress (LARECOMP_WATCHDOG, kernel.c): number + 1 (0: none), since when, its arguments and caller
     volatile uint32_t svc_now;
     volatile uint64_t svc_since, svc_args[4], svc_lr;
+    uint64_t blocked_ns;   // accumulated blocked time on this thread (avoids TLS lookup on hot path)
 #ifdef __ANDROID__
     void *dcache;          // dispatch.c: this thread's guest -> host function cache (TLS is slow in a dlopened library)
     bool core0_held;       // kernel.c: this thread has its core's turn (core lock_core: the others of that core wait)
@@ -56,6 +60,11 @@ struct KThread {
     bool turn_owed;        // ... and a wait ended inside one: its core's turn is taken back on the way out
     int turn_inh;           // kernel.c turn_inherit: a priority taken from a thread waiting for this one's mutex (0: none)
     bool turn_yield;       // kernel.c: a thread of higher priority waits for this one's core (c0_m; read atomically)
+    int blocking_depth;
+    uint64_t blocking_t0;
+    int32_t host_tid;      // Linux host tid for dynamic hot-thread affinity
+    uint64_t aff_cpu_ns;   // previous thread CPU-clock sample for hot-thread ranking
+    bool aff_promoted;     // currently pinned to PLAT_CPU_ROLE_GUEST_HOT
 #endif
 };
 
@@ -82,3 +91,8 @@ void kernel_signal(KObject *o);  // caller holds g_klock
 KEvent *kernel_create_event_pair(uint32_t *writable, uint32_t *readable);
 KThread *kernel_current_thread(void);
 uint64_t kernel_heap_size(void);  // bytes from HEAP_BASE set by SetHeapSize
+uint64_t kernel_blocked_ns(void);
+#ifdef __ANDROID__
+extern bool g_core_turns_past0;
+void kernel_affinity_tick(void);
+#endif

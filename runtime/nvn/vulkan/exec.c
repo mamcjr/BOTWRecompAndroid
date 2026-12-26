@@ -27,6 +27,9 @@
 
 #include "../../benchmark_perf.h"
 #include "job_queue.h"
+#include "../../framepace.h"
+#include "../../platform/thread_name.h"
+#include "mali_frame_pacer.h"
 #include "../../hle.h"
 #include "../../kernel.h"
 #include "shaders.h"
@@ -408,6 +411,9 @@ void vk_wait_seq(uint64_t seq) {
 #endif
     uint64_t elapsed = SDL_GetTicksNS() - t0;
     if (bench_on() && !already_done) bench_record(BP_GPU_WAIT_NS, elapsed);
+#ifdef __ANDROID__
+    if (!already_done && elapsed > 0) vk_async_note_block_wait_ns(elapsed);
+#endif
     stat_wait_ns += elapsed;
     cum_wait += SDL_GetTicksNS() - t0;
     wait_account(SDL_GetTicksNS() - t0);
@@ -553,11 +559,111 @@ static int vk_counter_mode(void) {
 // at most 2 of the last 60 frames over). The game itself also tries 60 again now and then.
 // LARECOMP_PACE=0: off.
 #define PACE_SLOW_NS 20000000ull
-extern __thread uint64_t g_blocked_ns;  // kernel.c: this thread's time blocked in waits / sleeps
+extern uint64_t kernel_blocked_ns(void);  // kernel.c: this thread's time blocked in waits / sleeps
 // Written by the game's presenting thread, read while resolving GPU counters on the render thread.
 static _Atomic bool pace_slow;
 static uint64_t stat_pace_over;
 static _Atomic int pace_on = -1;
+
+#ifdef __ANDROID__
+static _Atomic uint64_t g_adpf_target_ns = 16666667ull;
+static _Atomic uint64_t g_late_latch_wait_ns;
+static _Atomic uint32_t g_latch_reset_gen;
+static _Atomic uint32_t g_latch_full_reset_gen;
+static LateLatchPacer g_late_latch;
+static MaliAdpfCtrl g_adpf_ctrl = {.eff_target_ms = 22.0};
+static _Atomic uint32_t g_adpf_ctrl_reset_gen;
+
+uint64_t vk_late_latch_wait_ns(void) {
+    return atomic_load_explicit(&g_late_latch_wait_ns, memory_order_acquire);
+}
+void vk_late_latch_reset(void) {
+    atomic_store_explicit(&g_late_latch_wait_ns, 0, memory_order_release);
+    atomic_fetch_add_explicit(&g_latch_reset_gen, 1, memory_order_release);
+}
+RT_ON_RESET(vk_adpf_target_reset) {
+    atomic_store_explicit(&g_adpf_target_ns, 16666667ull, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_latch_full_reset_gen, 1, memory_order_release);
+    atomic_fetch_add_explicit(&g_adpf_ctrl_reset_gen, 1, memory_order_release);
+    vk_late_latch_reset();
+}
+static uint64_t vk_adpf_compute_ns(void) {
+    static _Atomic int follow = -1;
+    static _Atomic int relax = -1;
+    static double budget30 = -1.0;
+    int fl = atomic_load_explicit(&follow, memory_order_relaxed);
+    if (fl < 0) {
+        fl = getenv("LARECOMP_ADPF_FOLLOW") != NULL ? 1 : 0;
+        atomic_store_explicit(&follow, fl, memory_order_relaxed);
+    }
+    int rx = atomic_load_explicit(&relax, memory_order_relaxed);
+    if (rx < 0) {
+        const char *re = getenv("LARECOMP_ADPF_RELAX");
+        rx = (re && *re) ? (atoi(re) != 0 ? 1 : 0) : 0;
+        atomic_store_explicit(&relax, rx, memory_order_relaxed);
+    }
+    if (budget30 < 0.0) budget30 = getenv("LARECOMP_ADPF30_MS") ? atof(getenv("LARECOMP_ADPF30_MS")) : 0.0;
+    bool slow = atomic_load_explicit(&pace_slow, memory_order_relaxed);
+    return mali_pacer_adpf_target_ns(framepace_target(), fps_mode_now(), framepace_env_target_fps(), slow,
+                                       fl != 0, AB("adpf30") == 1, vk_driver_is_mali(), rx != 0, budget30);
+}
+static __attribute__((noinline)) uint64_t vk_adpf_adapt_target_ns(double gpu_ms, double rt_cpu_ms, uint64_t base_ns) {
+    static _Atomic int adapt_on = -1;
+    static uint32_t last_rgen;
+    static uint64_t logged_changes;
+    int en = atomic_load_explicit(&adapt_on, memory_order_relaxed);
+    if (en < 0) {
+        const char *e = getenv("LARECOMP_ADPF_ADAPT");
+        en = (e && *e) ? (atoi(e) != 0 ? 1 : 0) : (vk_driver_is_mali() ? 1 : 0);
+        atomic_store_explicit(&adapt_on, en, memory_order_relaxed);
+    }
+    uint32_t rgen = atomic_load_explicit(&g_adpf_ctrl_reset_gen, memory_order_acquire);
+    if (rgen != last_rgen) {
+        last_rgen = rgen;
+        mali_adpf_ctrl_reset(&g_adpf_ctrl);
+    }
+    if (!en) return base_ns;
+    bool active_40 = (framepace_target() == 40) && !framepace_in_menu() && !framepace_in_event() &&
+                     (base_ns >= 25000000ull && base_ns <= 30000000ull);
+    double prev_eff = g_adpf_ctrl.eff_target_ms;
+    int ts = plat_thermal_status();
+    uint64_t out = mali_adpf_ctrl_update(&g_adpf_ctrl, active_40, gpu_ms, rt_cpu_ms, ts, base_ns);
+    if (g_adpf_ctrl.eff_target_ms != prev_eff && logged_changes++ < 32) {
+        LOG("[adpf] adaptive target %.1f -> %.1f ms (gpu_p95=%.2f rt_p95=%.2f ts=%d down=%llu up=%llu)\n",
+            prev_eff, g_adpf_ctrl.eff_target_ms, g_adpf_ctrl.last_gpu_p95_ms, g_adpf_ctrl.last_rt_p95_ms, ts,
+            (unsigned long long)g_adpf_ctrl.retarget_down_count, (unsigned long long)g_adpf_ctrl.retarget_up_count);
+    }
+    return out;
+}
+uint64_t vk_adpf_target_ns(void) {
+    return atomic_load_explicit(&g_adpf_target_ns, memory_order_relaxed);
+}
+#endif
+
+#ifdef __ANDROID__
+// Cross-platform safe query for PR 4's late_input_latch setting (Refinement #2):
+// Direct call when settings.h defines LARECOMP_HAS_LATE_LATCH_SETTING; ELF weak probe otherwise;
+// pure env fallback on non-ELF targets (Windows PE/COFF, macOS Mach-O).
+static bool late_latch_setting_on(void) {
+    static _Atomic int env_override = -2;
+    int ev = atomic_load_explicit(&env_override, memory_order_relaxed);
+    if (ev == -2) {
+        const char *e = getenv("LARECOMP_LATE_LATCH");
+        ev = (!e || !*e) ? -1 : (atoi(e) != 0 ? 1 : 0);
+        atomic_store_explicit(&env_override, ev, memory_order_relaxed);
+    }
+    if (ev >= 0) return ev != 0;
+#if defined(LARECOMP_HAS_LATE_LATCH_SETTING)
+    return settings_eff_late_input_latch();
+#elif defined(__ELF__)
+    extern bool settings_eff_late_input_latch(void) __attribute__((weak));
+    if (settings_eff_late_input_latch) return settings_eff_late_input_latch();
+    return false;
+#else
+    return false;
+#endif
+}
+#endif
 
 // A frame's work in ms (the longest of the game's thread, the render thread and the GPU; smoothed), -1 unknown
 static double g_work_ms;
@@ -602,7 +708,7 @@ void vk_pace_frame(void) {
         LOG("[pace] settings changed: fresh %s pacing history\n", fps_mode_now() ? "fixed" : "auto");
     }
 #endif
-    uint64_t now = plat_now_ns(), w = g_blocked_ns;
+    uint64_t now = plat_now_ns(), w = kernel_blocked_ns();
     uint64_t p = now - last, wt = w - last_wait;
     bool first = !last;
     last = now, last_wait = w;
@@ -616,8 +722,60 @@ void vk_pace_frame(void) {
     extern bool vk_async_on(void);
     extern uint64_t vk_async_frame_work_ns(void);
     double render_busy = vk_async_on() ? vk_async_frame_work_ns() / 1e6 : 0;
+    atomic_store_explicit(&g_adpf_target_ns, vk_adpf_compute_ns(), memory_order_relaxed);
     double game_busy = busy;
     if (render_busy > busy) busy = render_busy;
+    {
+        static uint32_t last_full_gen, last_reset_gen;
+        static uint64_t prev_compiles, prev_skips, latch_log_n;
+        uint32_t fgen = atomic_load_explicit(&g_latch_full_reset_gen, memory_order_acquire);
+        if (fgen != last_full_gen) {
+            last_full_gen = fgen;
+            g_late_latch = (LateLatchPacer){0};
+            prev_compiles = prev_skips = latch_log_n = 0;
+            last_reset_gen = atomic_load_explicit(&g_latch_reset_gen, memory_order_acquire);
+        }
+        extern bool vk_mali_120hz_pacer_live(void);
+        bool latch_active = pace_on && framepace_on() && late_latch_setting_on() && vk_mali_120hz_pacer_live();
+        if (!latch_active) {
+            if (g_late_latch.current_offset_ms != 0.0) {
+                g_late_latch.current_offset_ms = 0.0;
+                if (g_late_latch.cooldown_frames < 8u) g_late_latch.cooldown_frames = 8u;
+            }
+            if (atomic_load_explicit(&g_late_latch_wait_ns, memory_order_relaxed) != 0)
+                atomic_store_explicit(&g_late_latch_wait_ns, 0, memory_order_release);
+        } else {
+            uint64_t cur_compiles = (uint64_t)atomic_load_explicit(&stat_compiles, memory_order_relaxed);
+            uint64_t cur_skips = (uint64_t)stat_skipped_building;
+            uint32_t rgen = atomic_load_explicit(&g_latch_reset_gen, memory_order_acquire);
+            bool had_cs = (cur_compiles > prev_compiles) || (cur_skips > prev_skips);
+            bool slipped = (rgen != last_reset_gen);
+            prev_compiles = cur_compiles;
+            prev_skips = cur_skips;
+            last_reset_gen = rgen;
+            static double latch_guard = -1.0;
+            if (latch_guard < 0.0) {
+                const char *ge = getenv("LARECOMP_LATE_LATCH_GUARD_MS");
+                latch_guard = (ge && *ge) ? atof(ge) : 4.5;
+                if (latch_guard < 1.0) latch_guard = 1.0;
+            }
+            uint64_t target_p_ns = framepace_period_ns();
+            bool eligible = !framepace_in_menu() && !framepace_in_event() &&
+                            target_p_ns >= 24000000ull && target_p_ns <= 26000000ull;
+            double active_cost = busy > g_pace_gpu_ms ? busy : g_pace_gpu_ms;
+            uint64_t lns = late_latch_update(&g_late_latch, eligible, p / 1e6, active_cost,
+                                             had_cs, slipped, latch_guard, 7.5);
+            atomic_store_explicit(&g_late_latch_wait_ns, lns, memory_order_release);
+            if (++latch_log_n % 240 == 0 && (eligible || g_late_latch.active_frames)) {
+                double avg = g_late_latch.active_frames
+                                 ? g_late_latch.sum_offset_ms / (double)g_late_latch.active_frames : 0.0;
+                LOG("[latch] offset=%.2fms avg=%.2fms cost=%.2fms ewma=%.2fms active=%llu/%llu clamps=%llu\n",
+                    g_late_latch.current_offset_ms, avg, active_cost, g_late_latch.ewma_cost_ms,
+                    (unsigned long long)g_late_latch.active_frames, (unsigned long long)g_late_latch.total_frames,
+                    (unsigned long long)g_late_latch.panic_clamps);
+            }
+        }
+    }
 #endif
 #ifdef __ANDROID__
     // (ADPF: clocks for 60 fps even in the 30 fps mode - with that mode's 33 ms as the target, a 21 ms frame looked
@@ -1771,7 +1929,9 @@ static uint64_t helper_fast_cores(void) {  // (render thread first; 0: nothing t
     const char *e = getenv("LARECOMP_BUILD_HELPER_BIG");
     long cap[64] = {0}, best = 0;
     int n = 0, m = 0;
-    if ((e && !atoi(e)) || syscall(__NR_sched_getaffinity, 0, sizeof helper_all_cores, &helper_all_cores) <= 0) return 0;
+    if (e && !atoi(e)) return 0;
+    helper_all_cores = plat_cpu_all_cores_mask();
+    if (!helper_all_cores && syscall(__NR_sched_getaffinity, 0, sizeof helper_all_cores, &helper_all_cores) <= 0) return 0;
     for (int c = 0; c < 64; c++) {
         char path[96];
         snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", c);
@@ -1900,9 +2060,13 @@ static _Thread_local int t_wd_slot = -1;  // (this shader thread's watchdog slot
 static void *worker(void *a) {
     (void)a;
 #ifdef __ANDROID__
+    plat_set_thread_name("vk-compile");
     vk_fp_thread("vk-compile");  // (made from a game thread: its FPCR - device.c vk_fp_host)
     int wd_slot = vk_wd_job_slot("vk-compile");  // (watchdog.c: a job over 10 s is logged)
     t_wd_slot = wd_slot;
+    int aff_mode = plat_cpu_affinity_mode();
+    uint32_t aff_epoch = plat_cpu_affinity_epoch();
+    plat_worker_thread_pin();
 #endif
     for (;;) {
         Job *j = mw_job_pop_active(&jobs_lock, &jobs_cond, &jobs_head, &jobs_tail, &jobs_active);
@@ -8679,6 +8843,9 @@ void vk_exec_reset(void) {
     dchain_after = false;
     dchain_cb = VK_NULL_HANDLE;
     dchain_env = -1;
+#ifdef __ANDROID__
+    vk_late_latch_reset();
+#endif
     st_defaults();
 }
 

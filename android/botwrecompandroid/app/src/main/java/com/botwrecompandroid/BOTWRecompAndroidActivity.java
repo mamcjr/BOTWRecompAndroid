@@ -24,6 +24,8 @@ import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
+import android.hardware.display.DisplayManager;
+import android.view.Display;
 import android.net.Uri;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
@@ -59,6 +61,10 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     private static final String TAG = "BOTWRecompAndroid";
     private static String bootState;
     private static native void nativeMemoryPressure(int level, long available, long total, long threshold, boolean low, int pss);
+    private static native void nativeOnResume();
+    private static native void nativeDisplayRefreshHz(float hz);
+    private DisplayManager.DisplayListener displayRefreshListener;
+    private float lastPushedRefreshHz = -1.0f;
 
     // ---- Controllers SDL has no gamepad mapping for (#370; runtime/hle/input.c input_raw_pad_*). Android lists them as a
     // gamepad or joystick and sends their buttons and axes in its standard layout (KEYCODE_BUTTON_*, AXIS_*), so those events
@@ -301,6 +307,8 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         if (im != null) im.registerInputDeviceListener(rawPadListener, stats);
         if (getIntent() != null && WatchMapServer.ACTION.equals(getIntent().getAction()))
             stats.post(() -> watchMap.showSettings());
+        registerDisplayRefreshListener();
+        pushDisplayRefreshHz(getDisplay());
     }
 
     @Override
@@ -580,6 +588,92 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     }
 
     // a new process: the driver is loaded once, at start
+
+    @Override
+    protected void onPostResume() {
+        super.onPostResume();
+        pushDisplayRefreshHz(getDisplay());
+        try {
+            nativeOnResume();
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    public static boolean setPreferredDisplayHz(float targetHz) {
+        final BOTWRecompAndroidActivity a = self;
+        if (a == null) return false;
+        final boolean[] res = {false};
+        Runnable task = () -> {
+            try {
+                Display d = a.getDisplay();
+                if (d == null) return;
+                android.view.WindowManager.LayoutParams lp = a.getWindow().getAttributes();
+                if (targetHz <= 0.0f) {
+                    lp.preferredDisplayModeId = 0;
+                    lp.preferredRefreshRate = 0.0f;
+                } else {
+                    Display.Mode best = null;
+                    float bestDiff = 2.0f;
+                    for (Display.Mode m : d.getSupportedModes()) {
+                        if (m.getPhysicalWidth() != d.getMode().getPhysicalWidth() ||
+                            m.getPhysicalHeight() != d.getMode().getPhysicalHeight()) continue;
+                        float diff = Math.abs(m.getRefreshRate() - targetHz);
+                        if (diff < bestDiff) { bestDiff = diff; best = m; }
+                    }
+                    if (best != null) lp.preferredDisplayModeId = best.getModeId();
+                    lp.preferredRefreshRate = targetHz;
+                }
+                a.getWindow().setAttributes(lp);
+                res[0] = true;
+            } catch (Throwable t) {
+                Log.w(TAG, "setPreferredDisplayHz: " + t);
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) task.run();
+        else a.runOnUiThread(task);
+        return res[0];
+    }
+
+    private void pushDisplayRefreshHz(Display d) {
+        if (d == null) return;
+        float hz = d.getRefreshRate();
+        if (hz >= 20.0f && hz <= 300.0f && Math.abs(hz - lastPushedRefreshHz) > 0.25f) {
+            lastPushedRefreshHz = hz;
+            try { nativeDisplayRefreshHz(hz); } catch (UnsatisfiedLinkError ignored) {}
+        }
+    }
+
+    private void registerDisplayRefreshListener() {
+        final DisplayManager dm = getSystemService(DisplayManager.class);
+        if (dm == null || displayRefreshListener != null) return;
+        displayRefreshListener = new DisplayManager.DisplayListener() {
+            @Override public void onDisplayAdded(int displayId) {}
+            @Override public void onDisplayRemoved(int displayId) {}
+            @Override public void onDisplayChanged(int displayId) {
+                Display d = getDisplay();
+                if (d != null && d.getDisplayId() == displayId) pushDisplayRefreshHz(d);
+            }
+        };
+        dm.registerDisplayListener(displayRefreshListener, stats);
+        getApplication().registerActivityLifecycleCallbacks(new android.app.Application.ActivityLifecycleCallbacks() {
+            @Override public void onActivityCreated(Activity act, Bundle b) {}
+            @Override public void onActivityStarted(Activity act) {}
+            @Override public void onActivityResumed(Activity act) {}
+            @Override public void onActivityPaused(Activity act) {}
+            @Override public void onActivityStopped(Activity act) {}
+            @Override public void onActivitySaveInstanceState(Activity act, Bundle b) {}
+            @Override public void onActivityDestroyed(Activity act) {
+                if (act == BOTWRecompAndroidActivity.this) {
+                    if (displayRefreshListener != null) {
+                        try { dm.unregisterDisplayListener(displayRefreshListener); } catch (Throwable ignored) {}
+                        displayRefreshListener = null;
+                    }
+                    getApplication().unregisterActivityLifecycleCallbacks(this);
+                }
+            }
+        });
+    }
+
     public static void restartApp() {
         self.runOnUiThread(() -> {
             Intent i = self.getPackageManager().getLaunchIntentForPackage(self.getPackageName());

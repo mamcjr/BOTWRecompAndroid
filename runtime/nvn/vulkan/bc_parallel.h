@@ -126,8 +126,14 @@ static inline uint64_t vk_bc_select_fast_cpus(const long *mhz, int n, uint64_t a
     return (n_fast >= 2 && n_fast >= threads) ? fast : 0;
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) && defined(__ELF__)
 extern void plat_thread_unpin(void) __attribute__((weak));
+extern bool plat_worker_thread_pin(void) __attribute__((weak));
+extern int plat_cpu_affinity_mode(void) __attribute__((weak));
+extern uint64_t plat_cpu_role_mask(int role) __attribute__((weak));
+extern uint32_t plat_cpu_affinity_epoch(void) __attribute__((weak));
+#endif
+#ifdef __ANDROID__
 
 static inline bool vk_bc_read_affinity_mask(pid_t pid, uint64_t *mask_out) {
     unsigned long allowed[16] = {0};
@@ -185,10 +191,50 @@ static inline int vk_bc_detect_default_threads(void) {
 #endif
 }
 
+static inline bool vk_bc_fast_pin_enabled(void) {
+    const char *e = getenv("LARECOMP_BC_FAST_PIN");
+    return !e || atoi(e) != 0;
+}
+
+#ifdef __ANDROID__
+static inline void vk_bc_set_affinity_tid(pid_t tid, uint64_t mask) {
+    if (!mask) return;
+    unsigned long amask[16] = {0};
+    if (sizeof(unsigned long) == 8) {
+        amask[0] = (unsigned long)mask;
+    } else {
+        amask[0] = (unsigned long)(uint32_t)mask;
+        amask[1] = (unsigned long)(uint32_t)(mask >> 32);
+    }
+    syscall(__NR_sched_setaffinity, tid, sizeof amask, amask);
+}
+
+static inline void vk_bc_set_affinity(uint64_t mask) { vk_bc_set_affinity_tid(0, mask); }
+
+static inline uint64_t vk_bc_capture_fast_mask(int threads) {
+    if (plat_cpu_affinity_mode && plat_cpu_role_mask) {
+        int m = plat_cpu_affinity_mode();
+        if (m == 4) {
+            uint64_t x4_mask = plat_cpu_role_mask(3 /* PLAT_CPU_ROLE_GUEST_HOT */);
+            if (x4_mask) return x4_mask;
+        }
+    }
+    uint64_t allowed_mask = vk_bc_effective_affinity(NULL);
+    if (!allowed_mask) return 0;
+    long mhz[64];
+    vk_bc_read_max_freqs(allowed_mask, mhz);
+    return vk_bc_select_fast_cpus(mhz, 64, allowed_mask, threads);
+}
+#endif
+
 static inline void vk_bc_worker_setup(int threads) {
 #ifdef __ANDROID__
     prctl(PR_SET_NAME, "vk-bc", 0, 0, 0);
-    if (plat_thread_unpin) plat_thread_unpin();
+    if (plat_worker_thread_pin) {
+        if (plat_worker_thread_pin()) return;
+    } else if (plat_thread_unpin) {
+        plat_thread_unpin();
+    }
     uint64_t cur_mask = 0;
     uint64_t allowed_mask = vk_bc_effective_affinity(&cur_mask);
     if (!allowed_mask) return;
@@ -196,16 +242,7 @@ static inline void vk_bc_worker_setup(int threads) {
     vk_bc_read_max_freqs(allowed_mask, mhz);
     uint64_t fast = vk_bc_select_fast_cpus(mhz, 64, allowed_mask, threads);
     uint64_t target = fast ? fast : (allowed_mask != cur_mask ? allowed_mask : 0);
-    if (target && target != cur_mask) {
-        unsigned long mask[16] = {0};
-        if (sizeof(unsigned long) == 8) {
-            mask[0] = (unsigned long)target;
-        } else {
-            mask[0] = (unsigned long)(uint32_t)target;
-            mask[1] = (unsigned long)(uint32_t)(target >> 32);
-        }
-        syscall(__NR_sched_setaffinity, 0, sizeof mask, mask);
-    }
+    if (target && target != cur_mask) vk_bc_set_affinity(target);
 #else
     (void)threads;
 #endif
@@ -242,6 +279,16 @@ struct VkBcPool {
     uint32_t total;
     pthread_t th[VK_BC_PARALLEL_MAX_THREADS - 1];
     VkBcWorkerArg warg[VK_BC_PARALLEL_MAX_THREADS - 1];
+#ifdef __ANDROID__
+    pid_t wtid[VK_BC_PARALLEL_MAX_THREADS - 1];
+    bool wready[VK_BC_PARALLEL_MAX_THREADS - 1];
+    uint64_t wrest_mask[VK_BC_PARALLEL_MAX_THREADS - 1];
+    uint64_t fast_mask;
+    bool fast_cfg_ready;
+    int fast_threads;
+    int aff_mode;
+    uint32_t aff_epoch;
+#endif
 };
 
 static inline void vk_bc_pool_drain(VkBcPool *p, VkBcTaskFn fn, void *ctx, uint32_t total, uint32_t chunk) {
@@ -261,6 +308,13 @@ static inline void *vk_bc_pool_worker(void *arg) {
     uint64_t seen = wa->start_gen;
     vk_bc_worker_setup(wa->threads);
     pthread_mutex_lock(&p->mu);
+#ifdef __ANDROID__
+    p->wtid[id - 1] = (pid_t)syscall(__NR_gettid);
+    uint64_t my_rest = 0;
+    if (vk_bc_read_affinity_mask(0, &my_rest)) p->wrest_mask[id - 1] = my_rest;
+    p->wready[id - 1] = true;
+    pthread_cond_signal(&p->done_cv);
+#endif
     for (;;) {
         while (!p->stop && p->gen == seen) pthread_cond_wait(&p->work_cv, &p->mu);
         if (p->stop) break;
@@ -326,8 +380,50 @@ static inline void vk_bc_pool_run(VkBcPool *p, VkBcTaskFn fn, void *ctx, uint32_
         return;
     }
     uint32_t chunk = vk_bc_chunk_size(total, active_threads, min_chunk);
+#ifdef __ANDROID__
+    int cur_mode = plat_cpu_affinity_mode ? plat_cpu_affinity_mode() : 0;
+    uint32_t cur_epoch = plat_cpu_affinity_epoch ? plat_cpu_affinity_epoch() : 0;
+    bool epoch_changed = p->fast_cfg_ready && (cur_mode != p->aff_mode || cur_epoch != p->aff_epoch);
+    if (!p->fast_cfg_ready || cur_mode != p->aff_mode || cur_epoch != p->aff_epoch || threads != p->fast_threads) {
+        p->fast_mask = vk_bc_capture_fast_mask(threads);
+        p->fast_threads = threads;
+        p->aff_mode = cur_mode;
+        p->aff_epoch = cur_epoch;
+        p->fast_cfg_ready = true;
+    }
+#endif
 
     pthread_mutex_lock(&p->mu);
+#ifdef __ANDROID__
+    while (!p->stop) {
+        bool all_ready = true;
+        for (int i = 0; i < active_threads - 1; i++) {
+            if (!p->wready[i]) {
+                all_ready = false;
+                break;
+            }
+        }
+        if (all_ready) break;
+        pthread_cond_wait(&p->done_cv, &p->mu);
+    }
+    if (epoch_changed) {
+        uint64_t role_rest = plat_cpu_role_mask ? plat_cpu_role_mask(4 /* PLAT_CPU_ROLE_WORKER */) : 0;
+        for (int i = 0; i < active_threads - 1; i++) {
+            if (role_rest) p->wrest_mask[i] = role_rest;
+            else if (p->wtid[i] > 0) {
+                uint64_t cur = 0;
+                if (vk_bc_read_affinity_mask(p->wtid[i], &cur)) p->wrest_mask[i] = cur;
+            }
+        }
+    }
+    bool boosted = vk_bc_fast_pin_enabled() && p->fast_mask != 0;
+    if (boosted) {
+        for (int i = 0; i < active_threads - 1; i++) {
+            if (p->wtid[i] > 0 && p->wrest_mask[i] != p->fast_mask)
+                vk_bc_set_affinity_tid(p->wtid[i], p->fast_mask);
+        }
+    }
+#endif
     p->fn = fn;
     p->ctx = ctx;
     p->total = total;
@@ -344,6 +440,14 @@ static inline void vk_bc_pool_run(VkBcPool *p, VkBcTaskFn fn, void *ctx, uint32_
     pthread_mutex_lock(&p->mu);
     while (p->remaining > 0) pthread_cond_wait(&p->done_cv, &p->mu);
     pthread_mutex_unlock(&p->mu);
+#ifdef __ANDROID__
+    if (boosted) {
+        for (int i = 0; i < active_threads - 1; i++) {
+            if (p->wtid[i] > 0 && p->wrest_mask[i] && p->wrest_mask[i] != p->fast_mask)
+                vk_bc_set_affinity_tid(p->wtid[i], p->wrest_mask[i]);
+        }
+    }
+#endif
 }
 
 static inline void vk_bc_pool_destroy(VkBcPool *p) {
