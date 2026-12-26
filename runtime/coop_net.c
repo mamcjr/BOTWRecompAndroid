@@ -173,23 +173,25 @@ typedef int CoopSocket;
                         // 100: (public 0.1.0, security review 3) the room-code key is stretched (2^20 SipHash rounds): a
                         //      captured datagram no longer lets someone guess the 8-letter code offline in hours;
                         //      same datagram sizes (a 99 peer just looks like a wrong code)
-// (BOTWRecompAndroid, 2026-12-04; 2026-12-11; 2026-12-13) PC compatibility mode: this build talks to a PC running Savage
-// Wind Co-op 0.6.x, whose protocols 125 (0.6.0 .. 0.6.2), 126 (0.6.3 .. 0.6.6.1), 127 (0.6.7, 0.6.8) and 128 (0.6.9 ..) are not
-// ours (101..104 mean other things there). The version on the wire is then the PC's and the datagrams are translated at the
+// (BOTWRecompAndroid, 2026-12-04; 2026-12-11; 2026-12-13; 2026-12-23) PC compatibility mode: this build talks to a PC running
+// Savage Wind Co-op 0.6 or 0.7, whose protocols 125 (0.6.0 .. 0.6.2), 126 (0.6.3 .. 0.6.6.1), 127 (0.6.7, 0.6.8), 128 (0.6.9 ..
+// 0.7.0) and 129 (0.7.1 ..) are not ours (101..104 mean other things there). The version on the wire is then the PC's and the datagrams are translated at the
 // edges (pc_out / pc_in / pc_event_*, below): everything above them stays in our own format. The PC checks the version byte
 // for equality; 126 only adds what we ignore (reliable event 55, enemy flag bits 21..31), and 127 / 128 change no struct, only
 // what two item names in a shared chest's EV_ITEM mean (127 FOUNDRUPEES: "CurrentRupee" is wallet rupees; 128 SMALLKEY:
-// "SmallKey" is the map's small-key count; an older PC would put either in the pouch, so pc_event_out keeps them from it).
-// So we answer each PC in the version it sent (pc_ver); before a PC was heard, 128, 127, 126 and 125 take turns. 0.3.5 (protocol 111) is no longer spoken: a 0.6 PC does not connect to it either
+// "SmallKey" is the map's small-key count; an older PC would put either in the pouch, so pc_event_out keeps them from it);
+// 129 only adds reliable event 56 (BEASTWP: Dark Beast Ganon's weak points), which we ignore.
+// So we answer each PC in the version it sent (pc_ver); before a PC was heard, 129 .. 125 take turns. 0.3.5 (protocol 111) is no longer spoken: a 0.6 PC does not connect to it either
 // (its wire structs are the same sizes; what 112..126 added is listed at "the differences" below).
-#define COOP_VERSION_PC 128      // (0.6.9 ..: SMALLKEY)
+#define COOP_VERSION_PC 129      // (0.7.1 ..: BEASTWP)
+#define COOP_VERSION_PC_SMALLKEY 128  // (0.6.9 .. 0.7.0)
 #define COOP_VERSION_PC_RUPEES 127  // (0.6.7, 0.6.8: FOUNDRUPEES)
 #define COOP_VERSION_PC_EWLOOSE 126  // (0.6.3 .. 0.6.6.1)
 #define COOP_VERSION_PC_OLD 125      // (0.6.0 .. 0.6.2)
 #define PC_VERSION(v) ((v) >= COOP_VERSION_PC_OLD && (v) <= COOP_VERSION_PC)
 static uint8_t pc_ver[COOP_MAX_PLAYERS];  // the version each PC link speaks (0: not heard yet)
 static uint8_t pc_ver_last;               // the last one heard from any PC (an address not admitted yet)
-static uint8_t pc_only;  // SAVAGEWIND_COOP_PC_ONLY=125..128 with the quirks (tools/coop_bot -P): a PC of that version only
+static uint8_t pc_only;  // SAVAGEWIND_COOP_PC_ONLY=125..129 with the quirks (tools/coop_bot -P): a PC of that version only
 static bool pc_mode;    // Joining a PC, or emulating the PC in the test bot.
 static bool pc_wanted;  // coop_net_set_pc_mode
 static bool pc_quirks;  // SAVAGEWIND_COOP_PC_QUIRKS=1 (tools/coop_bot -P, tests): send what a PC sends that we never would
@@ -816,7 +818,7 @@ static CoopSocket sock = COOP_BAD_SOCKET;
 //  - reliable events 47 ENEMY_WEAPON (116 WEAPONSYNC) and 55 ENEMY_WEAPON_REST (126 EWLOOSE): ours too (the same numbers and
 //    layouts), taken and sent as they are;
 //  - reliable events 44..54 otherwise (bullet time, partners' hearts, "gone" flags, host save, dropped-item lightning, map
-//    pings, cutscene start, live trees, fruit): acknowledged and ignored;
+//    pings, cutscene start, live trees, fruit) and 56 (129 BEASTWP): acknowledged and ignored;
 //  - enemy flag bit 20 NOTICED (116): not taken (take_remote_enemies keeps only the bits we know), never sent;
 //  - enemy flag bits 21..31 HITKIND (126: the kind and power of the sender's player's last hit): ours too (the same bits
 //    between phones), taken and sent;
@@ -826,7 +828,7 @@ static CoopSocket sock = COOP_BAD_SOCKET;
 // Sent: held items as name[24] with no rotation, respawn / share_opts 0 and revive = off as a host (what we do not have),
 // event 39 (ours) swallowed, drops with an unknown orientation (rot all 0: the receiver keeps the
 // item's own), no speed and no spin. Received: everything above accepted and turned into ours; events 40..43 acknowledged
-// and ignored; so are 44..54 (47 and 55 taken: see above).
+// and ignored; so are 44..56 (47 and 55 taken: see above).
 typedef struct { char name[24]; float pos[3]; int16_t rot[4]; } PcHeldItem;
 _Static_assert(sizeof(PcHeldItem) == sizeof(CoopHeldItem) && sizeof(PcHeldItem) == 44, "PC held item layout");
 typedef struct {
@@ -856,9 +858,9 @@ _Static_assert(sizeof(CoopDrop) == 80 && sizeof(CoopThrowFly) == 92, "event size
 #define PC_EV_SHAREDINV 40
 #define PC_EV_KOROK 43
 // (0.4 .. 0.6: 44 BULLET, 45 VITALS, 46 GONE, 47 ENEMY_WEAPON, 48 HOSTSAVE, 49 DROPBOLT, 50 PING, 51 STORYREQ, 52 TREE_LIVE,
-// 54 FRUIT, 55 ENEMY_WEAPON_REST (126): none here either)
+// 54 FRUIT, 55 ENEMY_WEAPON_REST (126), 56 BEAST_WP (129): none here either)
 #define PC_EV_NEW_FIRST 44
-#define PC_EV_NEW_LAST 55
+#define PC_EV_NEW_LAST 56
 #define PC_AIM_BOLTWARN 8u
 #define PC_FIRE_BLUE 1u
 #define PC_DROP_F_TREE 4u
@@ -1083,7 +1085,7 @@ static bool pc_event_out(int link, int origin, uint16_t type, const void **data,
         const CoopEvItem *it = (const CoopEvItem *)*data;
         uint8_t v = pc_only ? pc_only : pc_ver[host_mode ? link : 0];
         if (!strncmp(it->name, COOP_ITEM_RUPEES, sizeof it->name) && v < COOP_VERSION_PC_RUPEES) return pc_seen[link].old_items++, false;
-        if (!strncmp(it->name, COOP_ITEM_SMALLKEY, sizeof it->name) && v < COOP_VERSION_PC) return pc_seen[link].old_items++, false;
+        if (!strncmp(it->name, COOP_ITEM_SMALLKEY, sizeof it->name) && v < COOP_VERSION_PC_SMALLKEY) return pc_seen[link].old_items++, false;
     }
     if (type == 39 && *len == (int)sizeof(CoopThrowFly)) return false;  // (ours; the PC's 39 is a 16-byte revive)
     if (type == COOP_EV_DROP && *len == (int)sizeof(CoopDrop)) {
@@ -1118,7 +1120,7 @@ static bool pc_event_in(int link, CoopEvent *e) {
     if (type >= PC_EV_SHAREDINV && type <= PC_EV_KOROK) return pc_seen[link].ignored_events++, false;  // (40..43: see above)
     // (47 ENEMY_WEAPON, 55 ENEMY_WEAPON_REST: ours too, the same layout: taken as they are)
     if (type == COOP_EV_ENEMY_WEAPON || type == COOP_EV_ENEMY_WEAPON_REST) return true;
-    if (type >= PC_EV_NEW_FIRST && type <= PC_EV_NEW_LAST) return pc_seen[link].ignored_events++, false;  // (44..55: 0.4 .. 0.6.3)
+    if (type >= PC_EV_NEW_FIRST && type <= PC_EV_NEW_LAST) return pc_seen[link].ignored_events++, false;  // (44..56: 0.4 .. 0.7.1)
     if (type == COOP_EV_FIRE && e->len == sizeof(CoopFire)) {  // (112: the blue flame of the Hateno lanterns)
         CoopFire f;
         memcpy(&f, e->data, sizeof f);
@@ -1200,8 +1202,8 @@ static bool destination_pc(const struct sockaddr_in *to) {
     int g = host_mode ? connection_at(to) : -1;
     return g > 0 && conn[g].pc;
 }
-// The version byte a datagram to this PC carries: the one it speaks; a host: else the last any PC spoke, else 128; a guest
-// whose PC host has not answered yet: 128, 127, 126 and 125 in turn, until the host answers in one of them.
+// The version byte a datagram to this PC carries: the one it speaks; a host: else the last any PC spoke, else 129; a guest
+// whose PC host has not answered yet: 129 .. 125 in turn, until the host answers in one of them.
 static uint8_t pc_version_to(const struct sockaddr_in *to) {
     if (pc_only) return pc_only;
     int g = host_mode ? connection_at(to) : 0;
@@ -3728,7 +3730,8 @@ static void handle_datagram(const unsigned char *wire, int n, struct sockaddr_in
             int g = host_mode ? known : 0;
             if (g >= 0 && pc_ver[g] != pcin[4])
                 LOG("[coop] %s %d speaks protocol %u (Savage Wind Co-op %s)\n", host_mode ? "PC player" : "PC host", g,
-                    (unsigned)pcin[4], pcin[4] == COOP_VERSION_PC          ? "0.6.9 or later"
+                    (unsigned)pcin[4], pcin[4] == COOP_VERSION_PC          ? "0.7.1 or later"
+                                       : pcin[4] == COOP_VERSION_PC_SMALLKEY ? "0.6.9 .. 0.7.0"
                                        : pcin[4] == COOP_VERSION_PC_RUPEES   ? "0.6.7 / 0.6.8"
                                        : pcin[4] == COOP_VERSION_PC_EWLOOSE  ? "0.6.3 .. 0.6.6.1"
                                                                              : "0.6.0 .. 0.6.2");
@@ -3750,7 +3753,7 @@ static void handle_datagram(const unsigned char *wire, int n, struct sockaddr_in
             said_ns = now;
             LOG("[coop] %s runs co-op protocol %u, this build has %u: %s\n", addr_str(&from), (unsigned)wire[4],
                 (unsigned)COOP_VERSION_OWN,
-                pc_mode ? "PC mode needs Savage Wind Co-op 0.6 (protocol 125 or 126) on the PC"
+                pc_mode ? "PC mode needs Savage Wind Co-op 0.6.0 or later (protocol 125 .. 129) on the PC; a newer one needs a newer app"
                         : "both PCs need the same co-op build (send the new SavageWind-Coop.zip and run Co-op Setup.bat again)");
         }
         return;
