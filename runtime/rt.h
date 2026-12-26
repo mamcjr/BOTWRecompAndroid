@@ -117,6 +117,9 @@ void guest_call(Cpu *c, uint64_t addr);   // call guest function at addr (saves/
 bool native_wanted(void);                 // (the setting, or LARECOMP_NATIVE)
 void native_begin_boot(void);             // native_on() for this boot
 bool native_on(void);
+uint64_t native_boot_count(void);         // how many times the game's code was made ready (Native mode; 0 never)
+struct CheatWord;
+bool native_code_write(const struct CheatWord *w, int n);  // instructions of main changed while it runs (runtime/cheatvm.c)
 void native_prepare(void);                // the loaded modules rewritten and made executable
 void native_call(Cpu *c, uint64_t addr);  // guest_call's native path
 void native_thread_end(void);

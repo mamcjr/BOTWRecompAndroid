@@ -1167,8 +1167,8 @@ static void tab_cheats(void) {
     for (int i = 0; i < cheatvm_count(); i++) {
         const char *why = "";
         bool usable = cheatvm_usable(i, &why), v = cheatvm_on(i);
-        char d[200] = "";
-        if (!usable) snprintf(d, sizeof d, tr("Can't run: %s"), why), opt_disable_next();
+        char d[400] = "";
+        if (!usable) snprintf(d, sizeof d, tr("Can't run: %s"), tr(why)), opt_disable_next();
         else if (cheatvm_moved(i) == 2) snprintf(d, sizeof d, "%s", tr("Moved: the offsets inside objects it reaches through pointers were not checked."));
         ImGui::PushID(i);
         if (i18n_want_glyphs(cheatvm_name(i))) g_fonts_again = true;  // (its letters: the fonts have only the menu's, #791)
