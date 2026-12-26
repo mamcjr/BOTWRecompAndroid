@@ -19,7 +19,9 @@
 #include <sys/mman.h>
 
 #include <pthread.h>
+#include <unistd.h>
 
+#include "cheatvm.h"
 #include "hle.h"
 #include "kernel.h"
 #include "codemods.h"
@@ -646,6 +648,7 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {160, 0x7001c01224, 0, 0xb9407808, fix_vfr_160, "VFR ratio"},
     {160, 0x70012718b0, 0, 0xbd409801, fix_persp_matrix, "projection matrix"},
     {160, 0x7001271870, 0, 0xbd40b000, fix_persp_aspect, "projection aspect"},
+    {160, 0x700139c8d0, 0, 0x4ea01c0a, fix_persp_fovy, "frustum fovy"},
     {160, 0x7001296cfc, 0, 0xf9400388, trace_task160_setup, "task queue setup trace"},
     {160, 0x7001297080, 0, 0xf81d0ff5, trace_task160_cancel, "task queue cancellation trace"},
     {160, 0x70012962f4, 0, 0xf900967f, trace_task160_reset, "task node reset trace"},
@@ -922,7 +925,39 @@ static void prepare_hle(void) {
         FATAL("[native] the HLE slots can't be made executable (errno %d)\n", errno);
 }
 
+// Instructions of main changed while the game runs (cheats: runtime/cheatvm.c), in order. The pages stay executable all
+// along: the game's other threads run in them. One aligned word at a time, so a thread sees the old instruction or the
+// new one. false: not allowed here, nothing changed.
+bool native_code_write(const CheatWord *w, int n) {
+    if (!native_on() || !g_nmodules) return false;
+    const Module *m = &g_modules[0];
+    uint64_t lo = m->base + m->text_off, hi = lo + m->text_size, pg = (uint64_t)sysconf(_SC_PAGESIZE);
+    for (int i = 0; i < n; i++)
+        if (w[i].addr < lo || w[i].addr > hi - 4 || w[i].addr & 3) return false;
+    for (int i = 0; i < n; i++) {
+        void *p = (void *)(uintptr_t)(w[i].addr & ~(pg - 1));
+        if (mprotect(p, pg, PROT_READ | PROT_WRITE | PROT_EXEC)) {
+            static int told;
+            if (!told++) LOG("[native] code page %p can't be written (errno %d)\n", p, errno);
+            for (int k = 0; k < i; k++) mprotect((void *)(uintptr_t)(w[k].addr & ~(pg - 1)), pg, PROT_READ | PROT_EXEC);
+            return false;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        __atomic_store_n((uint32_t *)(uintptr_t)w[i].addr, w[i].word, __ATOMIC_RELEASE);
+        __builtin___clear_cache((char *)(uintptr_t)w[i].addr, (char *)(uintptr_t)(w[i].addr + 4));
+    }
+    for (int i = 0; i < n; i++) mprotect((void *)(uintptr_t)(w[i].addr & ~(pg - 1)), pg, PROT_READ | PROT_EXEC);
+    static unsigned logs;
+    if (logs++ < 40) LOG("[native] %d instructions of the game changed by cheats, the first at main+%llx: %08x\n", n,
+                         (unsigned long long)(w[0].addr - m->base), w[0].word);
+    return true;
+}
+static uint64_t g_boots;
+uint64_t native_boot_count(void) { return g_boots; }
+
 void native_prepare(void) {
+    g_boots++;
     if (!native_on()) return;
     tick_init();
     memset(g_native_tab, 0, sizeof g_native_tab);
@@ -937,6 +972,7 @@ uint64_t native_ticks(void) {
     return g_tick_mul ? (uint64_t)(((__uint128_t)v * g_tick_mul) >> 32) : v;
 }
 #else
+#include "cheatvm.h"
 #include "rt.h"
 bool native_wanted(void) { return false; }
 void native_begin_boot(void) {}
@@ -945,4 +981,6 @@ void native_prepare(void) {}
 void native_call(Cpu *c, uint64_t addr) { (void)c; (void)addr; }
 void native_thread_end(void) {}
 uint64_t native_ticks(void) { return 0; }
+uint64_t native_boot_count(void) { return 0; }
+bool native_code_write(const CheatWord *w, int n) { (void)w; (void)n; return false; }
 #endif
