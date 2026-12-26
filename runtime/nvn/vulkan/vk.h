@@ -51,6 +51,15 @@ typedef struct {
     VkCommandPool pool;        // render thread only
     bool custom_border, divisor, host_import, shader_int64;
     VkDivisorCaps divisor_caps;  // (vk_divisor.h: KHR / EXT / none, max divisor, non-zero firstInstance)
+    bool rt_format_list;
+    VkDescriptorSetLayout bc4_dsl;
+    VkPipelineLayout bc4_layout;
+    VkPipeline bc4_pipe;
+    VkSampler bc4_sampler;
+    VkBuffer bc4_buf;
+    VmaAllocation bc4_mem;
+    uint64_t bc4_buf_size;
+    bool bc4_init_tried;
     bool lsfg_features, null_descriptors;  // (frame generation, lsfg/: what its shaders need, device.c)
     bool dyn_render;              // VK_KHR_dynamic_rendering in use; without it, classic render passes (rpcompat.c)
     bool sync2;                   // synchronization2 in use; without it, Vulkan 1.0 barriers (device.c sync1_*)
@@ -136,6 +145,10 @@ typedef struct TexBackend {
     uint64_t data_hash, sample_hash, checked_frame, full_frame;
     uint32_t wgen, full_wgen;  // page write tracking generations (sampled/periodic and last full-hash check)
     uint8_t skip;   // guest levels left out at the top (half-size textures on low RAM: textures.c create_image)
+    uint64_t wt_clean_gen;  // O(1) plat_wt_dirty_gen() snapshot when all pages are PROT_READ clean
+    uint32_t wt_vc_epoch;   // vc_epoch matching wt_clean_gen (invalidated on any vc_mark_gpu)
+    uint32_t hash_gen;      // monotonic upload generation (__atomic builtins) to ignore stale worker hashes
+    uint8_t check_queued;   // (textures.c tcheck_lock) non-zero while a job for this texture is queued or in-flight
     uint64_t discarded;  // (low RAM) guest bytes currently discarded via MADV_DONTNEED (0 if none; textures.c)
     uint64_t disc_hash;  // (discarded) the full hash of its memory right after: still that one = unchanged
     bool scalable, presented;
@@ -184,6 +197,11 @@ VkImageView vk_dummy_view(int textype);
 // views[i] when has_view[i]; outside any pass, before anything reads them; waits for the GPU).
 VkImageView vk_bc_shadow_view(NvnTexture *t, const NvnTextureView *v, VkFormat *fmt, uint32_t *w, uint32_t *h);
 void vk_bc_shadows_resolve(NvnTexture *const *targets, const NvnTextureView *views, const uint8_t *has_view, int ntargets);
+void vk_bc_shadows_destroy(void);
+VkSpan vk_bc_decode_copy(const TexBackend *b, const uint8_t *src, uint64_t row, uint64_t img, uint32_t wb, uint32_t hb, uint32_t nz,
+                         uint32_t bsize);
+int vk_pages_changed_fast(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now,
+                          uint64_t *wt_gen_io, uint32_t *vc_epoch_io, uint64_t *o1_skips_out);
 #endif
 VkFormat vk_sampled_format(NvnTexture *t, const NvnTextureView *v, bool has_view);
 bool vk_format_filters_linear(VkFormat f);

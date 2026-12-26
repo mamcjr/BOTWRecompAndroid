@@ -27,6 +27,9 @@
 #include "warm_cache_fastpath.h"
 #include "timing_trace.h"
 #include "device_compat.h"
+#ifdef __ANDROID__
+#include "astc_pack.h"
+#endif
 #include "../output_scale.h"
 #include "../renderer.h"
 
@@ -2631,6 +2634,13 @@ void vk_shaders_init(void);
 
 // exit() from any thread: let the GPU finish, keep the pipeline cache, then end the process without the DLL
 // teardown (driver / validation-layer threads can stall it for minutes while the game's threads still run).
+#ifdef __ANDROID__
+bool vk_astc_pack_bg_watch(void *user, SDL_Event *e) {
+    (void)user;
+    if (e && e->type == SDL_EVENT_DID_ENTER_BACKGROUND) vk_astc_pack_drain_and_flush();
+    return true;
+}
+#endif
 static void quick_exit_handler(void) {
     static int trace = -1;
     if (trace < 0) trace = getenv("LARECOMP_VK_TRACE") != NULL;
@@ -2644,6 +2654,10 @@ static void quick_exit_handler(void) {
         vk_pipeline_cache_save();
     }
     if (trace) LOG("[vk] exit: terminating\n");
+#ifdef __ANDROID__
+    vk_astc_pack_drain_and_flush();
+    vk_astc_pack_report("exit");
+#endif
     fflush(stdout);
     fflush(stderr);
 #if defined(_WIN32) || defined(__linux__)
@@ -2743,6 +2757,12 @@ void ui_window_init(void) {
     SDL_AddEventWatch(background_watch, NULL);
 #endif
     settings_load();
+#ifdef __ANDROID__
+    {
+        extern bool vk_astc_pack_bg_watch(void *user, SDL_Event *e);
+        SDL_AddEventWatch(vk_astc_pack_bg_watch, NULL);
+    }
+#endif
 #ifdef __ANDROID__
     {   // Driver compatibility (the start screen's Settings > Prelaunch): applied before the driver loads
         extern void android_log_file(bool on);

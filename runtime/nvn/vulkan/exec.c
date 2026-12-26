@@ -56,6 +56,20 @@ typedef VkSpan CbwinSpan;
 #endif
 #define MW_META_BUILD_ID BENCHMARK_COMMIT ":" MW_TRANSLATOR_ID
 #include "buffer_copy.h"
+#include "fast_hash.h"
+#include "gres_wt_policy.h"
+#include "tex_hash_policy.h"
+#define VK_BINDING_INFO_DEFINED
+#include "render_hotpath.h"
+#include "dyn_ubo_policy.h"
+#include "vc_flush_sort.h"
+#ifdef __ANDROID__
+static bool k1_cache_enabled(void);
+static void k1_slab_reset(void);
+#else
+static inline bool k1_cache_enabled(void) { return false; }
+static inline void k1_slab_reset(void) {}
+#endif
 #ifdef __ANDROID__
 #include "device_compat.h"
 #endif
@@ -2512,6 +2526,8 @@ const char *renderer_stats(void) {
                  prof_dsw / 1e6, prof_cbuf / 1e6, (unsigned long long)prof_set_hits, (unsigned long long)prof_set_miss);
         prof_dsw = prof_cbuf = prof_set_hits = prof_set_miss = 0;
         extern uint64_t prof_tex_checks, prof_tex_samples, prof_tex_full, prof_tex_full_bytes, prof_tex_dyn;
+        extern uint64_t prof_tex_periodic_async, prof_tex_periodic_deferred, prof_tex_periodic_hits, prof_tex_wt_o1_skips;
+        (void)prof_tex_periodic_async; (void)prof_tex_periodic_deferred; (void)prof_tex_periodic_hits; (void)prof_tex_wt_o1_skips;
         n = strlen(stats_text);
         snprintf(stats_text + n, sizeof stats_text - n, " | tex checks %llu samples %llu full %llu (%.1f MB, dynamic %llu)",
                  (unsigned long long)prof_tex_checks, (unsigned long long)prof_tex_samples, (unsigned long long)prof_tex_full,
@@ -3778,7 +3794,6 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
 #ifdef __ANDROID__
 // Reflection is immutable once a program is published. Partition its bindings once, rather than scanning both
 // stages twice per draw. Only metadata is reused: live buffers, texture views and UBO contents are still resolved.
-typedef struct { uint8_t regular[MAX_BIND], deferred[MAX_BIND]; int nregular, ndeferred; } DescriptorPlan;
 static void descriptor_plan(const VkBindingInfo *binds, int count, uint32_t set, DescriptorPlan *plan) {
     plan->nregular = plan->ndeferred = 0;
     for (int i = 0; i < count; i++) {
@@ -4048,16 +4063,9 @@ static void compile_program_from_spirv(Prog *p, uint32_t *sv, size_t nv, uint32_
             is_off = getenv("LARECOMP_NO_DYN_UBO") != NULL;
             atomic_store_explicit(&off, is_off, memory_order_relaxed);
         }
-        uint32_t lim = is_off ? 0 : g_vk.props.limits.maxDescriptorSetUniformBuffersDynamic, used = 0;
+        uint32_t lim = is_off ? 0 : g_vk.props.limits.maxDescriptorSetUniformBuffersDynamic;
         if (lim > 64) lim = 64;  // (draw_'s offset arrays)
-        for (int pass = 0; pass < 2; pass++)
-            for (int i = 0; i < p->nbinds && used < lim; i++) {
-                VkBindingInfo *b = &p->binds[i];
-                bool game = b->binding >= 1 && b->binding < 17;
-                if (b->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || game != (pass == 0)) continue;
-                b->type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-                used++;
-            }
+        vk_assign_dynamic_ubos(p->binds, p->nbinds, lim, k1_cache_enabled());
     }
 #endif
     p->layout = make_layout(p, 2, VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT);
@@ -4984,12 +4992,8 @@ static void prog_evict(void) {
 
 // 8 bytes a step (PipeKey is ~700 bytes, hashed per draw); in-memory tables only - hmix values are compared with
 // stored constants (fragment-shader hashes) and must not change.
-static uint64_t hash_words(uint64_t h, const void *p, size_t n) {
-    const uint8_t *b = p;
-    for (; n >= 8; n -= 8, b += 8) { uint64_t w; memcpy(&w, b, 8); h = (h ^ w) * 0x9E3779B97F4A7C15ull; h ^= h >> 29; }
-    for (; n; n--, b++) { h = (h ^ *b) * 0x100000001B3ull; }
-    return h ^ (h >> 32);
-}
+static uint64_t hash_words(uint64_t h, const void *p, size_t n) { return vk_fast_hash_words(h, p, n); }
+
 
 static uint64_t hmix(uint64_t h, const void *p, size_t n) {
     const uint8_t *b = p;
@@ -5964,6 +5968,97 @@ static VkDescriptorBufferInfo ubo_span(VkSpan s, uint64_t size) {
 }
 
 #ifdef __ANDROID__
+enum { K1_MAX_SLABS = 16, K1_TAB_SIZE = 2048 };
+typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t size, used; bool coherent; } K1Slab;
+typedef struct { uint64_t addr, size; VkBuffer buf; uint32_t off, gen; } K1Ent;
+static K1Slab k1_slabs[K1_MAX_SLABS];
+static int k1_nslabs;
+static K1Ent k1_tab[K1_TAB_SIZE];
+static uint32_t k1_gen = 1;
+static _Atomic int k1_cache_env = -1;
+
+static bool k1_cache_enabled(void) {
+    int v = atomic_load_explicit(&k1_cache_env, memory_order_relaxed);
+    if (v < 0) {
+        const char *e = getenv("LARECOMP_VK_K1_CACHE");
+        v = (!e || atoi(e) != 0) ? 1 : 0;
+        atomic_store_explicit(&k1_cache_env, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+static void k1_slab_reset(void) {
+    for (int i = 0; i < k1_nslabs; i++)
+        if (k1_slabs[i].buf) vmaDestroyBuffer(g_vk.vma, k1_slabs[i].buf, k1_slabs[i].mem);
+    memset(k1_slabs, 0, sizeof k1_slabs);
+    k1_nslabs = 0;
+    memset(k1_tab, 0, sizeof k1_tab);
+    k1_gen++;
+    if (!k1_gen) k1_gen = 1;
+    atomic_store_explicit(&k1_cache_env, -1, memory_order_relaxed);
+}
+
+static bool k1_cbuf_lookup(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) {
+    if (!k1_cache_enabled() || !addr || !size || size > 4096) return false;
+    uint64_t h = (addr * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full);
+    uint32_t slot = (uint32_t)(h ^ (h >> 32)) & (K1_TAB_SIZE - 1);
+    K1Ent *empty = NULL;
+    for (int probe = 0; probe < 8; probe++, slot = (slot + 1) & (K1_TAB_SIZE - 1)) {
+        K1Ent *e = &k1_tab[slot];
+        if (e->gen == k1_gen && e->addr == addr && e->size == size) {
+            *out = ubo_span((VkSpan){e->buf, e->off, NULL}, size);
+            return true;
+        }
+        if (!empty && e->gen != k1_gen) empty = e;
+    }
+    if (!empty) return false;
+    uint64_t align = g_vk.props.limits.minUniformBufferOffsetAlignment;
+    if (align < 256) align = 256;
+    K1Slab *s = NULL;
+    uint64_t off = 0;
+    for (int i = 0; i < k1_nslabs; i++) {
+        uint64_t o = (k1_slabs[i].used + align - 1) & ~(align - 1);
+        if (o + size <= k1_slabs[i].size) { s = &k1_slabs[i]; off = o; break; }
+    }
+    if (!s && k1_nslabs < K1_MAX_SLABS) {
+        uint64_t slab_sz = vk_low_ram() ? (2ull << 20) : (8ull << 20);
+        K1Slab *ns = &k1_slabs[k1_nslabs];
+        memset(ns, 0, sizeof *ns);
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = slab_sz,
+                                 .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+                                      .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                                               VMA_ALLOCATION_CREATE_MAPPED_BIT};
+        VmaAllocationInfo info = {0};
+        if (vmaCreateBuffer(g_vk.vma, &bi, &ai, &ns->buf, &ns->mem, &info) == VK_SUCCESS && info.pMappedData) {
+            VkMemoryPropertyFlags props = 0;
+            vmaGetMemoryTypeProperties(g_vk.vma, info.memoryType, &props);
+            ns->ptr = info.pMappedData;
+            ns->size = slab_sz;
+            ns->coherent = (props & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+            s = ns;
+            k1_nslabs++;
+        } else if (ns->buf) {
+            vmaDestroyBuffer(g_vk.vma, ns->buf, ns->mem);
+            memset(ns, 0, sizeof *ns);
+        }
+    }
+    if (!s) return false;
+    memcpy(s->ptr + off, (const void *)(uintptr_t)addr, size);
+    if (!s->coherent) {
+        VkDeviceSize fsz = (size + align - 1) & ~(align - 1);
+        if (off + fsz > s->size) fsz = VK_WHOLE_SIZE;
+        vmaFlushAllocations(g_vk.vma, 1, &s->mem, &off, &fsz);
+    }
+    s->used = off + size;
+    if (empty) *empty = (K1Ent){addr, size, s->buf, (uint32_t)off, k1_gen};
+    *out = ubo_span((VkSpan){s->buf, off, NULL}, size);
+    return true;
+}
+#endif
+
+
+#ifdef __ANDROID__
 // Constant buffers read in place (LARECOMP_UBO_DIRECT=1): with the guest heap placed in GPU memory (vk_heap_place) a
 // constant buffer there can be bound as it is, at its offset in the heap buffer, instead of copied for every draw
 // (~3 ms of a 60 fps frame in BOTW 1.8.2's world, ~8000 copies). Not the ones the game rewrites inside a command list
@@ -6156,6 +6251,10 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         NvnShaderStage *ss = &st.program->stages[stage];
         uint64_t size = ss->const_size ? ss->const_size : 16;
         if (size < si->cbuf_size[1]) size = si->cbuf_size[1];
+#ifdef __ANDROID__
+        VkDescriptorBufferInfo kd;
+        if (ss->const_offset && k1_cbuf_lookup(ss->code_addr + ss->const_offset, size, &kd)) return kd;
+#endif
         return ubo_span(guest_copy(ss->code_addr + ss->const_offset, size), size);  // (constant: shared per submission)
     }
     int idx = k - 3;  // cbuf_base
@@ -7404,10 +7503,11 @@ typedef struct { uint64_t lo, hi; bool store, learned; uint8_t age; } GcRange;  
 #define GA_SEG (8ull << 20)
 #define GA_NRES 512
 typedef struct {
-    uint64_t lo, hi, off, checked;
+    uint64_t lo, hi, off, checked, wt_gen;
     uint8_t *shadow;
-    bool live;
+    bool live, wt_dirty_seen;
     uint64_t *bseq;  // (per 256 B)
+    uint32_t vc_seen_gen;
     bool learned, stored;  // (made by gres_learn; a shader has stored into it: never let go)
     bool spare;            // (a learned window out of gl_learned: let go when the space runs out - ga_res_alloc)
     uint64_t dead_seq;     // (let go: its space reusable once that submission is done - ga_free)
@@ -7421,6 +7521,29 @@ static uint8_t *ga_ptr;
 static uint64_t ga_res_top, ga_head = GA_RES, ga_seg_seq[GA_SIZE / GA_SEG];
 static int gres_state = -1;
 static uint64_t stat_gres_res, stat_gres_sync;  // (resident ranges used, CPU-changed bytes uploaded)
+uint64_t stat_gres_wt_skips, stat_gres_wt_page_skips, stat_gres_wt_scans, stat_gres_wt_stale, stat_gres_wt_races;
+static _Atomic int gres_wt_skip_env = -1, gres_wt_verify_env = -1;
+static bool pt_init(void);
+static uint32_t *vc_page_gen;
+static uint32_t vc_gen, vc_last_dirty_gen;
+static bool gres_wt_skip_on(void) {
+    int v = atomic_load_explicit(&gres_wt_skip_env, memory_order_relaxed);
+    if (v < 0) {
+        const char *e = getenv("LARECOMP_NO_GRES_WT_SKIP");
+        v = !(e && atoi(e) != 0);
+        atomic_store_explicit(&gres_wt_skip_env, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+static bool gres_wt_verify_on(void) {
+    int v = atomic_load_explicit(&gres_wt_verify_env, memory_order_relaxed);
+    if (v < 0) {
+        const char *e = getenv("LARECOMP_GRES_WT_VERIFY");
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        atomic_store_explicit(&gres_wt_verify_env, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
 
 // The arena's memory not coherent (Mali: its cached type 0xb; no type is both cached and coherent): what the CPU
 // writes there is flushed before the next submission (ga_wrote, ga_flush_dirty), what the GPU stored is invalidated
@@ -7512,6 +7635,57 @@ static uint64_t ga_ring(uint64_t size) {
     return off;
 }
 
+static void gres_sync_range(GaRes *e, const uint8_t *g, uint64_t rlo, uint64_t rhi, uint64_t pend,
+                            VkCommandBuffer *barrier_cb) {
+    for (uint64_t b = rlo; b < rhi;) {
+        uint64_t rem = rhi - b;
+        if (rem >= 512) {
+            uint64_t chunk = rem < 4096 ? (rem & ~255ull) : 4096;
+            if (!memcmp(g + b, e->shadow + b, chunk)) { b += chunk; continue; }
+            uint64_t stop = b + chunk;
+            while (b < stop && !memcmp(g + b, e->shadow + b, 256)) b += 256;
+            if (b == stop) continue;
+        } else if (!memcmp(g + b, e->shadow + b, rem < 256 ? rem : 256)) {
+            b += 256;
+            continue;
+        }
+        uint64_t s0 = b;
+        while (b < rhi) {
+            uint64_t bsz = rhi - b < 256 ? rhi - b : 256;
+            if (!memcmp(g + b, e->shadow + b, bsz)) break;
+            b += 256;
+        }
+        uint64_t end = b < rhi ? b : rhi;
+        VkSpan sp = vk_transient(end - s0, 256);  // (before the lock: it retires too)
+        VkCommandBuffer up = vk_upload_cmd();
+        if (up != *barrier_cb) { vk_full_barrier(up); *barrier_cb = up; }  // once per upload command buffer
+        // (#731: a write-back on another thread - SyncWait - moves guest memory and the shadow together under
+        // gc_lock: re-check and read guest once into the shadow, then copy from shadow into transient.)
+        pthread_mutex_lock(&gc_lock);
+        while (s0 < end) {
+            uint64_t bsz = end - s0 < 256 ? end - s0 : 256;
+            if (memcmp(g + s0, e->shadow + s0, bsz)) break;
+            s0 += bsz;
+        }
+        for (b = s0; b < end;) {
+            uint64_t bsz = end - b < 256 ? end - b : 256;
+            if (!memcmp(g + b, e->shadow + b, bsz)) break;
+            b += bsz;
+        }
+        uint64_t n = b - s0;
+        if (n) {
+            memcpy(e->shadow + s0, g + s0, n);
+            memcpy(sp.ptr, e->shadow + s0, n);
+            for (uint64_t k = s0 / 256; k < (s0 + n + 255) / 256; k++) e->bseq[k] = pend;
+        }
+        pthread_mutex_unlock(&gc_lock);
+        if (!n) continue;
+        VkBufferCopy cp = {sp.off, e->off + s0, n};
+        copy_buffer(up, sp.buf, ga_buf, 1, &cp);
+        stat_gres_sync += n;
+    }
+}
+
 // The CPU's writes to a resident range since its last upload, into its slot (by the GPU, first thing in the
 // submission: once per frame - its first submission using the range - before any of its uses; once per submission
 // compared the learned ranges, hundreds of KB, ~6 times a frame with the chunked submissions: memcmp was ~8% of
@@ -7523,36 +7697,109 @@ static void gres_sync(GaRes *e) {
     const uint8_t *g = (const uint8_t *)(uintptr_t)(HEAP_BASE + e->lo);
     uint64_t len = e->hi - e->lo;
     VkCommandBuffer barrier_cb = VK_NULL_HANDLE;
-    for (uint64_t b = 0; b < len;) {
-        if (resident_lookup_cache_on() && !(b & 4095) && len - b >= 4096 && !memcmp(g + b, e->shadow + b, 4096)) {
-            b += 4096;
-            continue;
+    if (gres_wt_skip_on() && e->lo < e->hi && e->hi <= HEAP_MAX && pt_init()) {
+        uint64_t pre_wt_gen = plat_wt_dirty_gen();
+        bool verify_on = gres_wt_verify_on();
+        uint64_t p0 = e->lo >> 12, p1 = (e->hi + 0xFFFull) >> 12;
+        static uint32_t race_logs = 0;
+        // Hard per-range WT_HOT_TTL invariant: e->wt_gen is only stamped non-zero when plat_wt_range_has_hot() == false.
+        bool can_skip = gres_wt_can_skip(pre_wt_gen, e->wt_gen, e->vc_seen_gen, vc_last_dirty_gen, e->wt_dirty_seen);
+        if (can_skip) {
+            stat_gres_wt_skips++;
+            if (!verify_on || !memcmp(g, e->shadow, len)) return;
+            for (uint64_t p = p0; p < p1; p++) {
+                uint64_t g0 = p << 12, g1 = g0 + 4096;
+                uint64_t a0 = g0 > e->lo ? g0 : e->lo, a1 = g1 < e->hi ? g1 : e->hi;
+                uint64_t off0 = a0 - e->lo, off1 = a1 - e->lo;
+                if (!memcmp(g + off0, e->shadow + off0, off1 - off0)) continue;
+                int st_now = plat_wt_page_state(HEAP_BASE + (p << 12));
+                if (st_now == 1) {
+                    stat_gres_wt_stale++;
+                    LOG("[gres-wt] STALE skip frame %llu lo %#llx+%#llx off %#llx+%#llx wt_state=1\n",
+                        (unsigned long long)frame, (unsigned long long)e->lo, (unsigned long long)len,
+                        (unsigned long long)off0, (unsigned long long)(off1 - off0));
+                    gres_sync_range(e, g, off0, off1, pend, &barrier_cb);
+                } else {
+                    stat_gres_wt_races++;
+                    if (race_logs < 8) {
+                        race_logs++;
+                        LOG("[gres-wt] race skip frame %llu lo %#llx+%#llx off %#llx+%#llx wt_state=%d\n",
+                            (unsigned long long)frame, (unsigned long long)e->lo, (unsigned long long)len,
+                            (unsigned long long)off0, (unsigned long long)(off1 - off0), st_now);
+                    }
+                }
+            }
+            return;
         }
-        if (!memcmp(g + b, e->shadow + b, 256)) { b += 256; continue; }
-        uint64_t s0 = b;
-        while (b < len && memcmp(g + b, e->shadow + b, 256)) b += 256;
-        VkSpan sp = vk_transient(b - s0, 256);  // (before the lock: it retires too)
-        VkCommandBuffer up = vk_upload_cmd();
-        if (up != barrier_cb) { vk_full_barrier(up); barrier_cb = up; }  // once per upload command buffer
-        // (a write-back on another thread - a SyncWait - moves guest memory and the shadow together under the lock:
-        // blocks it has made equal meanwhile aren't the CPU's. The first run of different ones now; the loop goes on
-        // from its end)
-        pthread_mutex_lock(&gc_lock);
-        uint64_t end = b;
-        while (s0 < end && !memcmp(g + s0, e->shadow + s0, 256)) s0 += 256;
-        for (b = s0; b < end && memcmp(g + b, e->shadow + b, 256);) b += 256;
-        uint64_t n = b - s0;
-        // (the game's memory read once, the slot's copy taken from the shadow: a game write between two reads left the
-        // slot with older bytes than the shadow, which the write-back took for the GPU's and put over the game's)
-        memcpy(e->shadow + s0, g + s0, n);
-        memcpy(sp.ptr, e->shadow + s0, n);
-        for (uint64_t k = s0 / 256; k < (s0 + n + 255) / 256; k++) e->bseq[k] = pend;
-        pthread_mutex_unlock(&gc_lock);
-        if (!n) continue;
-        VkBufferCopy cp = {sp.off, e->off + s0, n};
-        copy_buffer(up, sp.buf, ga_buf, 1, &cp);
-        stat_gres_sync += n;
+        uint64_t pg = 4096;
+        static uint64_t pages[4096];
+        int n = plat_written_pages(HEAP_BASE + (p0 << 12), (p1 - p0) << 12, pages, 4096, &pg);
+        uint32_t g_now = vc_gen;
+        if (n != 0) {
+            g_now = ++vc_gen;
+            vc_last_dirty_gen = g_now;
+            if (n < 0 || n >= 4096) {
+                for (uint64_t p = p0; p < p1; p++) vc_page_gen[p] = g_now;
+            } else {
+                for (int k = 0; k < n; k++) vc_page_gen[(pages[k] - HEAP_BASE) >> 12] = g_now;
+            }
+        }
+        bool full_scan = gres_wt_needs_full_scan(n, 4096, e->wt_dirty_seen, e->vc_seen_gen);
+        if (full_scan) {
+            stat_gres_wt_scans++;
+            gres_sync_range(e, g, 0, len, pend, &barrier_cb);
+        } else {
+            uint64_t dirty_s = 0, dirty_e = 0;
+            for (uint64_t p = p0; p < p1; p++) {
+                uint64_t g0 = p << 12, g1 = g0 + 4096;
+                uint64_t a0 = g0 > e->lo ? g0 : e->lo, a1 = g1 < e->hi ? g1 : e->hi;
+                uint64_t off0 = a0 - e->lo, off1 = a1 - e->lo;
+                bool p_dirty = vc_page_gen[p] > e->vc_seen_gen;
+                if (!p_dirty) {
+                    stat_gres_wt_page_skips++;
+                    if (verify_on && memcmp(g + off0, e->shadow + off0, off1 - off0) != 0) {
+                        int st_now = plat_wt_page_state(HEAP_BASE + (p << 12));
+                        if (st_now == 1) {
+                            stat_gres_wt_stale++;
+                            LOG("[gres-wt] STALE page frame %llu lo %#llx+%#llx off %#llx+%#llx wt_state=1\n",
+                                (unsigned long long)frame, (unsigned long long)e->lo, (unsigned long long)len,
+                                (unsigned long long)off0, (unsigned long long)(off1 - off0));
+                            p_dirty = true;
+                        } else {
+                            stat_gres_wt_races++;
+                            if (race_logs < 8) {
+                                race_logs++;
+                                LOG("[gres-wt] race page frame %llu lo %#llx+%#llx off %#llx+%#llx wt_state=%d\n",
+                                    (unsigned long long)frame, (unsigned long long)e->lo, (unsigned long long)len,
+                                    (unsigned long long)off0, (unsigned long long)(off1 - off0), st_now);
+                            }
+                        }
+                    }
+                }
+                if (p_dirty) {
+                    if (!dirty_e) dirty_s = off0;
+                    dirty_e = off1;
+                } else if (dirty_e > dirty_s) {
+                    stat_gres_wt_scans++;
+                    gres_sync_range(e, g, dirty_s, dirty_e, pend, &barrier_cb);
+                    dirty_s = dirty_e = 0;
+                }
+            }
+            if (dirty_e > dirty_s) {
+                stat_gres_wt_scans++;
+                gres_sync_range(e, g, dirty_s, dirty_e, pend, &barrier_cb);
+            }
+        }
+        uint64_t post_wt_gen = plat_wt_dirty_gen();
+        bool has_hot = (post_wt_gen != 0 && post_wt_gen == pre_wt_gen)
+                           ? plat_wt_range_has_hot(HEAP_BASE + (p0 << 12), (p1 - p0) << 12)
+                           : true;
+        e->vc_seen_gen = vc_gen;
+        e->wt_dirty_seen = false;
+        e->wt_gen = gres_wt_next_gen(pre_wt_gen, post_wt_gen, has_hot);
+        return;
     }
+    gres_sync_range(e, g, 0, len, pend, &barrier_cb);
 }
 
 // The resident part's space let go (merged slots, spare learned windows - gres_learn) and taken again: a slot only
@@ -7661,7 +7908,11 @@ static GaRes *gres_get(uint64_t lo, uint64_t hi, bool create) {
     uint64_t *bseq = calloc((len + 255) / 256, sizeof *bseq);
     if (!shadow || !bseq) { free(shadow); free(bseq); if (slot == ga_nres - 1) ga_nres--; return NULL; }
     const uint8_t *g = (const uint8_t *)(uintptr_t)(HEAP_BASE + ulo);
-    *n = (GaRes){ulo, uhi, at, renderer_present_count() + 1, shadow, true, bseq};  // (synced: this frame)
+    *n = (GaRes){.lo = ulo, .hi = uhi, .off = at, .checked = renderer_present_count() + 1,
+                 .shadow = shadow, .live = true, .bseq = bseq};
+    // Safeguard 1 (#607/#731/#831): force-invalidate WT generation state on new/merged/widened slots
+    // so a widened window cannot skip CPU upload on inventory / arrow-menu transitions.
+    gres_wt_invalidate_slot(&n->wt_gen, &n->vc_seen_gen, &n->wt_dirty_seen, no ? &n->checked : NULL);
     memcpy(shadow, g, len);
     memcpy(ga_ptr + n->off, shadow, len);  // (a new slot: nothing on the GPU uses it yet; the same bytes as the shadow)
     ga_wrote(n->off, len);
@@ -7670,6 +7921,7 @@ static GaRes *gres_get(uint64_t lo, uint64_t hi, bool create) {
         vk_full_barrier(cb);
         for (int k = 0; k < no; k++) {
             GaRes *e = &ga_res[over[k]];
+            gres_wt_invalidate_slot(&e->wt_gen, &e->vc_seen_gen, &e->wt_dirty_seen, &e->checked);
             gres_sync(e);
             VkBufferCopy cp = {e->off, n->off + (e->lo - ulo), e->hi - e->lo};
             copy_buffer(cb, ga_buf, ga_buf, 1, &cp);
@@ -7900,7 +8152,9 @@ static bool gres_prepare(const GcRange *r, int m, bool store) {
     if (!gres_init()) return false;
     {   // LARECOMP_GMISS: the arena's state every ~5 s
         static uint64_t last;
-        if (getenv("LARECOMP_GMISS") && renderer_present_count() - last >= 300) {
+        static int log_gmiss = -1;
+        if (log_gmiss < 0) log_gmiss = getenv("LARECOMP_GMISS") != NULL;
+        if (log_gmiss && renderer_present_count() - last >= 300) {
             last = renderer_present_count();
             int live = 0;
             for (int i = 0; i < ga_nres; i++) live += ga_res[i].live;
@@ -8037,6 +8291,9 @@ static void gres_reset(void) {
     ga_ndirty = 0;
     gl_n = 0;
     memset(ga_seg_seq, 0, sizeof ga_seg_seq);
+    stat_gres_wt_skips = stat_gres_wt_page_skips = stat_gres_wt_scans = stat_gres_wt_stale = stat_gres_wt_races = 0;
+    atomic_store_explicit(&gres_wt_skip_env, -1, memory_order_relaxed);
+    atomic_store_explicit(&gres_wt_verify_env, -1, memory_order_relaxed);
 }
 
 // The storage buffers of the stages in stage_mask (bit = st.sbuf index) into the ring; store: copied back later.
@@ -8397,24 +8654,56 @@ static bool pt_init(void) {
 // Texture upload checks (textures.c): may guest memory [addr, addr + size) have changed since generation `since`?
 // 0: no CPU write since, 1: written, -1: unknown (no tracking, outside the heap, or pages the GPU writes).
 // *now: the generation to pass next time.
-int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now) {
-    if (!size || addr < HEAP_BASE || addr - HEAP_BASE + size > HEAP_MAX || !pt_init()) return -1;
+int vk_pages_changed_fast(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now,
+                          uint64_t *wt_clean_gen, uint32_t *wt_vc_epoch, uint64_t *o1_skips) {
+    if (!size || addr < HEAP_BASE || addr - HEAP_BASE + size > HEAP_MAX || !pt_init()) {
+        if (wt_clean_gen) *wt_clean_gen = 0;
+        return -1;
+    }
+    uint64_t pre_wt_gen = plat_wt_dirty_gen();
+    if (wt_clean_gen && wt_vc_epoch &&
+        vk_tex_wt_can_skip(pre_wt_gen, *wt_clean_gen, vc_epoch, *wt_vc_epoch)) {
+        *now = since;
+        if (o1_skips) (*o1_skips)++;
+        return 0;
+    }
     uint64_t lo = (addr - HEAP_BASE) & ~(VC_PAGE - 1), hi = (addr - HEAP_BASE + size + VC_PAGE - 1) & ~(VC_PAGE - 1);
     static uint64_t pages[4096];
     uint64_t pg = VC_PAGE;
     int n = plat_written_pages(HEAP_BASE + lo, hi - lo, pages, 4096, &pg);
-    if (n < 0) return -1;
-    uint32_t g = ++vc_gen;
-    if (n >= 4096) for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE; p++) vc_page_gen[p] = g;
-    else for (int k = 0; k < n; k++) vc_page_gen[(pages[k] - HEAP_BASE) / VC_PAGE] = g;
+    if (n < 0) {
+        if (wt_clean_gen) *wt_clean_gen = 0;
+        return -1;
+    }
+    uint32_t g = vc_gen;
+    if (n > 0) {
+        g = ++vc_gen;
+        vc_last_dirty_gen = g;
+        if (n >= 4096) for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE; p++) vc_page_gen[p] = g;
+        else for (int k = 0; k < n; k++) vc_page_gen[(pages[k] - HEAP_BASE) / VC_PAGE] = g;
+    }
     *now = g;
     int changed = 0;
     for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE; p++) {
-        if (vc_page_gpu[p]) return -1;
+        if (vc_page_gpu[p]) {
+            if (wt_clean_gen) *wt_clean_gen = 0;
+            return -1;
+        }
         if (vc_page_gen[p] > since) changed = 1;
+    }
+    if (wt_clean_gen && wt_vc_epoch) {
+        uint64_t post_wt_gen = plat_wt_dirty_gen();
+        uint64_t next_gen = vk_tex_wt_next_clean_gen(pre_wt_gen, post_wt_gen, n, changed);
+        *wt_clean_gen = next_gen;
+        if (next_gen) *wt_vc_epoch = vc_epoch;
     }
     return changed;
 }
+
+int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now) {
+    return vk_pages_changed_fast(addr, size, since, now, NULL, NULL, NULL);
+}
+
 
 // Heap pages [lo, hi) (offsets) written by the GPU: never cached from now on.
 static void vc_mark_gpu(uint64_t lo, uint64_t hi) {
@@ -8660,6 +8949,7 @@ void vk_exec_reset(void) {
     gmem_placed = false;
     gcopy_mode = !g_vk.host_import && !getenv("LARECOMP_VK_NO_GCOPY");  // (until the next heap is placed: vk_heap_place)
     gres_reset();  // (the arena's resident ranges: keyed by the old heap's addresses)
+    k1_slab_reset();
 #endif
     pthread_mutex_lock(&wb_lock);
     for (int i = 0; i < WB_SLOTS; i++) wb_ent[i].busy = false;
@@ -11191,21 +11481,28 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst, uint64_t 
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);
     uint64_t out_row = (uint64_t)wb * out_bpb;
-    VkSpan s = vk_transient(out_row * hb * nz, 16);
-    for (uint32_t z = 0; z < nz; z++)
-        for (uint32_t y = 0; y < hb; y++) {
-            const uint8_t *sr = (const uint8_t *)(uintptr_t)(src + (uint64_t)z * img + (uint64_t)y * row);
-            uint8_t *dr = (uint8_t *)s.ptr + ((uint64_t)z * hb + y) * out_row;
-            if (out_bpb == fi->bpb) memcpy(dr, sr, out_row);
-            else if (depth16_expand) {
-                for (uint32_t x = 0; x < wb; x++) {
-                    uint16_t value;
-                    memcpy(&value, sr + x * 2, sizeof value);
-                    uint32_t wide = vk_depth16_out(value, b->format);
-                    memcpy(dr + x * 4, &wide, sizeof wide);
-                }
-            } else for (uint32_t x = 0; x < wb; x++) { memcpy(dr + x * 4, sr + x * 3, 3); dr[x * 4 + 3] = 255; }
-        }
+    VkSpan s;
+#ifdef __ANDROID__
+    if (b->bc_vf) s = vk_bc_decode_copy(b, (const uint8_t *)(uintptr_t)src, row, img, wb, hb, nz, fi->bpb);
+    else
+#endif
+    {
+        s = vk_transient(out_row * hb * nz, 16);
+        for (uint32_t z = 0; z < nz; z++)
+            for (uint32_t y = 0; y < hb; y++) {
+                const uint8_t *sr = (const uint8_t *)(uintptr_t)(src + (uint64_t)z * img + (uint64_t)y * row);
+                uint8_t *dr = (uint8_t *)s.ptr + ((uint64_t)z * hb + y) * out_row;
+                if (out_bpb == fi->bpb) memcpy(dr, sr, out_row);
+                else if (depth16_expand) {
+                    for (uint32_t x = 0; x < wb; x++) {
+                        uint16_t value;
+                        memcpy(&value, sr + x * 2, sizeof value);
+                        uint32_t wide = vk_depth16_out(value, b->format);
+                        memcpy(dr + x * 4, &wide, sizeof wide);
+                    }
+                } else for (uint32_t x = 0; x < wb; x++) { memcpy(dr + x * 4, sr + x * 3, 3); dr[x * 4 + 3] = 255; }
+            }
+    }
     VkBufferImageCopy c = {.bufferOffset = s.off, .bufferRowLength = wb * fi->bw, .bufferImageHeight = hb * fi->bh,
                            .imageSubresource = {b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : b->aspect,
                                                 (uint32_t)level, array ? (uint32_t)rg[2] : 0, array ? nz : 1},

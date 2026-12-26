@@ -434,19 +434,40 @@ bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
 
 static uint64_t wt_lo, wt_hi;  // (page write tracking, below)
 static uint8_t *wt_state;
+static uint8_t *wt_hot_ttl;
+static int wt_hot_ttl_cfg = 32;
+static _Atomic uint64_t wt_dirty_gen = 1;
+static _Atomic uint64_t wt_hot_active;
 static void wt_lock(void);
 static void wt_unlock(void);
+static inline void wt_bump_dirty_gen(void) {
+    uint64_t g = atomic_fetch_add_explicit(&wt_dirty_gen, 1, memory_order_release) + 1;
+    if (!g) atomic_compare_exchange_strong_explicit(&wt_dirty_gen, &g, 1, memory_order_release, memory_order_relaxed);
+}
 
 // Fresh zero pages over the whole window (the old ones are released at once).
 bool plat_reset_guest(uint64_t lo, uint64_t hi) {
     if (wt_state && lo < wt_hi && hi > wt_lo) {  // (fresh pages are writable: nothing tracked there any more)
         uint64_t a = lo < wt_lo ? wt_lo : lo, e = hi > wt_hi ? wt_hi : hi;
+        uint64_t p0 = (a - wt_lo) >> 12, p1 = (e - wt_lo + 0xFFF) >> 12;
         wt_lock();
-        memset(wt_state + ((a - wt_lo) >> 12), 0, (size_t)((e - a) >> 12));
+        memset(wt_state + p0, 0, (size_t)(p1 - p0));
+        if (wt_hot_ttl) {
+            uint64_t cleared = 0;
+            for (uint64_t k = p0; k < p1; k++) {
+                if (wt_hot_ttl[k]) {
+                    wt_hot_ttl[k] = 0;
+                    cleared++;
+                }
+            }
+            if (cleared) atomic_fetch_sub_explicit(&wt_hot_active, cleared, memory_order_release);
+        }
+        wt_bump_dirty_gen();
         wt_unlock();
     }
-    return mmap((void *)(uintptr_t)lo, hi - lo, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED,
-                -1, 0) == (void *)(uintptr_t)lo;
+    bool ok = mmap((void *)(uintptr_t)lo, hi - lo, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED,
+                   -1, 0) == (void *)(uintptr_t)lo;
+    return ok;
 }
 
 void plat_commit(uint64_t addr, uint64_t size) { (void)addr; (void)size; }
@@ -468,28 +489,40 @@ static uint8_t *wt_state;  // per 4 KB page: 0 not tracked (counts as written), 
 // trips too. The pages of the run count as written (state 2), as the faulting one: what lies over them (vertex buffers,
 // textures) is checked again at its next use. From Swap2-Native's fault_run (Banana Native 6624426f, MIT), as in
 // TOTKRecompAndroid 4fd9095.
-static uint64_t wt_frun = 256;  // (pages)
+static uint64_t wt_frun = 32;  // (pages; default 128 KB)
 static uint64_t wt_n_runs, wt_n_run_pages;  // (counted for the mappings log, plat_written_pages)
 static atomic_flag wt_spin = ATOMIC_FLAG_INIT;  // (taken in the signal handler too: no mutex)
 static bool wt_broken;  // (an mprotect failed - out of memory mappings: no new pages tracked)
 static void wt_lock(void) { while (atomic_flag_test_and_set_explicit(&wt_spin, memory_order_acquire)) {} }
 static void wt_unlock(void) { atomic_flag_clear_explicit(&wt_spin, memory_order_release); }
 
+
 void plat_write_tracking_enable(uint64_t lo, uint64_t hi) {
     if (wt_state || getenv("LARECOMP_NO_WRITE_TRACKING")) return;
     lo &= ~0xFFFull;
     hi = (hi + 0xFFF) & ~0xFFFull;
-    uint8_t *s = calloc((size_t)((hi - lo) >> 12), 1);
+    size_t np = (size_t)((hi - lo) >> 12);
+    uint8_t *s = calloc(np, 1);
     if (!s) return;
+    uint8_t *ht = calloc(np, 1);
     wt_lo = lo; wt_hi = hi;
+    wt_hot_ttl = ht;
+    atomic_store_explicit(&wt_hot_active, 0, memory_order_relaxed);
+    atomic_store_explicit(&wt_dirty_gen, 1, memory_order_release);
     wt_state = s;
+#ifdef MADV_NOHUGEPAGE
+    if (hi > lo) madvise((void *)(uintptr_t)lo, (size_t)(hi - lo), MADV_NOHUGEPAGE);
+#endif
     {  // (read here, not in the fault handler: getenv isn't signal-safe)
         const char *e = getenv("LARECOMP_WT_FAULT_RUN_KB");
-        long kb = e ? atol(e) : 1024;
+        long kb = e ? atol(e) : 128;
         wt_frun = kb < 4 ? 1 : (uint64_t)kb >> 2;  // (at least the next page: a store across a boundary, wt_fault)
+        const char *he = getenv("LARECOMP_WT_HOT_TTL");
+        long ttl = he ? atol(he) : 32;
+        wt_hot_ttl_cfg = ttl <= 0 ? 0 : (ttl > 255 ? 255 : (int)ttl);
     }
-    fprintf(stderr, "[android] page write tracking on %#llx-%#llx (a fault reopens up to %llu KB each way)\n",
-            (unsigned long long)lo, (unsigned long long)hi, (unsigned long long)wt_frun << 2);
+    fprintf(stderr, "[android] page write tracking on %#llx-%#llx (a fault reopens up to %llu KB each way, hot_ttl=%d)\n",
+            (unsigned long long)lo, (unsigned long long)hi, (unsigned long long)wt_frun << 2, wt_hot_ttl_cfg);
 }
 
 // (signal handler) a write to a page made read-only here: true when handled
@@ -508,9 +541,19 @@ static int wt_odd_repeats;
 static volatile int wt_reopened;  // (times it happened: plat_written_pages logs it)
 static bool wt_reopen_all(void) {
     if (mprotect((void *)(uintptr_t)wt_lo, wt_hi - wt_lo, PROT_READ | PROT_WRITE)) return false;
-    memset(wt_state, 0, (size_t)((wt_hi - wt_lo) >> 12));
+    size_t np = (size_t)((wt_hi - wt_lo) >> 12);
+    memset(wt_state, 0, np);
+    if (wt_hot_ttl) memset(wt_hot_ttl, 0, np);
+    atomic_store_explicit(&wt_hot_active, 0, memory_order_release);
+    wt_bump_dirty_gen();
     wt_reopened++;
     return true;
+}
+
+static inline void wt_mark_hot_page(uint64_t p) {
+    if (!wt_hot_ttl || wt_hot_ttl_cfg <= 0) return;
+    if (wt_hot_ttl[p] == 0) atomic_fetch_add_explicit(&wt_hot_active, 1, memory_order_relaxed);
+    wt_hot_ttl[p] = (uint8_t)wt_hot_ttl_cfg;
 }
 
 static bool wt_fault(uint64_t a) {
@@ -526,11 +569,15 @@ static bool wt_fault(uint64_t a) {
         uint64_t s = p, e = p + 1;  // (e: one past the run's last page; the faulting page always, the next while read-only)
         while (s > 0 && p - s < wt_frun && wt_state[s - 1] == 1) s--;
         while (e < np && e - p <= wt_frun && wt_state[e] == 1) e++;
-        for (uint64_t k = s; k < e; k++) wt_state[k] = 2;  // (state first, then the protection)
+        for (uint64_t k = s; k < e; k++) wt_state[k] = 2;  // (state first, then generation, then the protection)
         wt_n_runs++, wt_n_run_pages += e - s;
+        wt_bump_dirty_gen();
         if (mprotect((void *)(uintptr_t)(wt_lo + (s << 12)), (size_t)(e - s) << 12, PROT_READ | PROT_WRITE))
             ours = wt_reopen_all();  // (out of mappings, above; else it stays a fault)
-        else ours = true;
+        else {
+            ours = true;
+            wt_mark_hot_page(p);
+        }
         wt_unlock();
         return ours;
     }
@@ -540,19 +587,23 @@ static bool wt_fault(uint64_t a) {
     for (uint64_t k = p; k < p + 2 && k < np; k++) {
         if (k != p && wt_state[k] != 1) continue;
         if (k == p && wt_state[k] == 0) {  // (untracked: writable unless mprotect can't make it so - a real fault)
+            wt_bump_dirty_gen();
             if (mprotect((void *)(uintptr_t)(wt_lo + (k << 12)), 4096, PROT_READ | PROT_WRITE)) {
                 if (errno == ENOMEM && wt_reopen_all()) ours = true;  // (out of mappings, above)
                 break;
             }
             ours = true;
+            wt_mark_hot_page(p);
             continue;
         }
         wt_state[k] = 2;
+        wt_bump_dirty_gen();
         if (mprotect((void *)(uintptr_t)(wt_lo + (k << 12)), 4096, PROT_READ | PROT_WRITE)) {
             ours = wt_reopen_all();  // (out of mappings, above; else it stays a fault)
             break;
         }
         ours = true;
+        if (k == p) wt_mark_hot_page(p);
     }
     wt_unlock();
     return ours;
@@ -566,18 +617,56 @@ static int plat_write_tracking_state(uint64_t a, uint64_t *odd) {
 }
 
 void plat_write_prepare(uint64_t addr, uint64_t size) {
-    if (!wt_state || !size || addr + size <= wt_lo || addr >= wt_hi) return;
-    uint64_t a = addr < wt_lo ? wt_lo : addr, e = addr + size > wt_hi ? wt_hi : addr + size;
+    if (!wt_state || !size || addr >= wt_hi) return;
+    uint64_t end = (size > UINT64_MAX - addr) ? wt_hi : addr + size;
+    if (end <= wt_lo) return;
+    uint64_t a = addr < wt_lo ? wt_lo : addr, e = end > wt_hi ? wt_hi : end;
     uint64_t p0 = (a - wt_lo) >> 12, p1 = (e - wt_lo + 0xFFF) >> 12;
     wt_lock();
     for (uint64_t p = p0; p < p1;) {
         if (wt_state[p] != 1) { p++; continue; }
         uint64_t q = p;
         while (q < p1 && wt_state[q] == 1) wt_state[q++] = 2;
+        wt_bump_dirty_gen();
         mprotect((void *)(uintptr_t)(wt_lo + (p << 12)), (q - p) << 12, PROT_READ | PROT_WRITE);
         p = q;
     }
     wt_unlock();
+}
+
+uint64_t plat_wt_dirty_gen(void) {
+    if (!wt_state || wt_broken) return 0;
+    uint64_t g = atomic_load_explicit(&wt_dirty_gen, memory_order_acquire);
+    return g ? g : 1;
+}
+
+bool plat_wt_range_has_hot(uint64_t addr, uint64_t size) {
+    if (!wt_state || wt_broken) return true;
+    if (!size || addr >= wt_hi) return false;
+    uint64_t end = (size > UINT64_MAX - addr) ? wt_hi : addr + size;
+    if (end <= wt_lo) return false;
+    uint64_t a = addr < wt_lo ? wt_lo : addr, e = end > wt_hi ? wt_hi : end;
+    if (e <= a) return false;
+    uint64_t p0 = (a - wt_lo) >> 12, p1 = (e - wt_lo + 0xFFF) >> 12;
+    bool check_hot = wt_hot_ttl && atomic_load_explicit(&wt_hot_active, memory_order_acquire) != 0;
+    bool hot = false;
+    wt_lock();
+    for (uint64_t p = p0; p < p1; p++) {
+        if ((check_hot && wt_hot_ttl[p] > 0) || wt_state[p] != 1) {
+            hot = true;
+            break;
+        }
+    }
+    wt_unlock();
+    return hot;
+}
+
+int plat_wt_page_state(uint64_t addr) {
+    if (!wt_state || addr < wt_lo || addr >= wt_hi) return -1;
+    wt_lock();
+    int st = (int)wt_state[(addr - wt_lo) >> 12];
+    wt_unlock();
+    return st;
 }
 
 int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, uint64_t *page) {
@@ -586,12 +675,14 @@ int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, u
     {   // (the process's mappings, every 5 minutes - how near the limit the tracked pages bring it; and wt_reopen_all)
         static int logged;
         static uint64_t next;
-        uint64_t now = plat_now_ns();
+        static uint32_t maps_tick;
         if (wt_reopened != logged) {
             logged = wt_reopened;
             fprintf(stderr, "[android] page write tracking: out of memory mappings, the window reopened whole (%d)\n", logged);
         }
-        if (now >= next) {
+        if ((++maps_tick & 255u) == 0) {
+            uint64_t now = plat_now_ns();
+            if (now >= next) {
             // (and whose: the tracked window's own, the GPU driver's device files, the rest - on a Mali the count stayed
             // at 62000 after the window was reopened whole, #249: not all of them the tracking's)
             static long every = -1;  // (LARECOMP_LOG_MAPS_S=<s>: another interval, a test)
@@ -644,6 +735,7 @@ int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, u
                 fprintf(stderr, "[android] malloc %zu MB in use%s; command shadow pages %d, host command chunks %d; %s\n",
                         (size_t)mi.uordblks >> 20, hbs, g_cmd_shadow_pages, g_cmd_host_chunks, vk);
             }
+            }
         }
     }
     uint64_t p0 = (addr - wt_lo) >> 12, p1 = (addr + size - wt_lo + 0xFFF) >> 12;
@@ -653,11 +745,13 @@ int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, u
         static int every = -1;
         static uint64_t next;
         if (every < 0) every = getenv("LARECOMP_WT_REOPEN_TEST") ? atoi(getenv("LARECOMP_WT_REOPEN_TEST")) : 0;
-        uint64_t now = plat_now_ns();
-        if (every > 0 && now >= next) {
-            bool first = !next;
-            next = now + (uint64_t)every * 1000000000ull;
-            if (!first && wt_reopen_all()) { wt_unlock(); return -1; }
+        if (every > 0) {
+            uint64_t now = plat_now_ns();
+            if (now >= next) {
+                bool first = !next;
+                next = now + (uint64_t)every * 1000000000ull;
+                if (!first && wt_reopen_all()) { wt_unlock(); return -1; }
+            }
         }
     }
     for (uint64_t p = p0; p < p1;) {
@@ -669,14 +763,38 @@ int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, u
         }
         if (!wt_broken) {
             // (state first, then the protection: a write in between lands before the caller copies the page)
-            for (uint64_t k = p; k < q; k++) wt_state[k] = 1;
-            if (mprotect((void *)(uintptr_t)(wt_lo + (p << 12)), (q - p) << 12, PROT_READ)) {
-                if (errno == ENOMEM && wt_reopen_all()) { wt_unlock(); return -1; }  // (out of mappings: start over - all
-                                                                                    // counts as written, wt_reopen_all)
-                for (uint64_t k = p; k < q; k++) wt_state[k] = 0;
-                mprotect((void *)(uintptr_t)(wt_lo + (p << 12)), (q - p) << 12, PROT_READ | PROT_WRITE);
-                wt_broken = true;
-                fprintf(stderr, "[android] page write tracking: mprotect failed (%d), no new pages tracked\n", errno);
+            // Keep any page with remaining WT_HOT_TTL > 0 writable (wt_state = 2), coalescing cooled pages into runs.
+            uint64_t cooled = 0;
+            for (uint64_t k = p; k < q; k++) {
+                if (wt_hot_ttl && wt_hot_ttl[k] > 0) {
+                    if (--wt_hot_ttl[k] > 0) {
+                        wt_state[k] = 2;
+                        continue;
+                    }
+                    cooled++;
+                }
+                wt_state[k] = 1;
+            }
+            for (uint64_t r0 = p; r0 < q;) {
+                if (wt_state[r0] != 1) { r0++; continue; }
+                uint64_t r1 = r0 + 1;
+                while (r1 < q && wt_state[r1] == 1) r1++;
+                if (mprotect((void *)(uintptr_t)(wt_lo + (r0 << 12)), (r1 - r0) << 12, PROT_READ)) {
+                    if (errno == ENOMEM && wt_reopen_all()) { wt_unlock(); return -1; }  // (out of mappings: start over - all
+                                                                                        // counts as written, wt_reopen_all)
+                    for (uint64_t k = r0; k < r1; k++) wt_state[k] = 0;
+                    mprotect((void *)(uintptr_t)(wt_lo + (r0 << 12)), (r1 - r0) << 12, PROT_READ | PROT_WRITE);
+                    wt_broken = true;
+                    fprintf(stderr, "[android] page write tracking: mprotect failed (%d), no new pages tracked\n", errno);
+                    break;
+                }
+                r0 = r1;
+            }
+            if (cooled && !wt_broken) {
+                wt_bump_dirty_gen();
+                atomic_fetch_sub_explicit(&wt_hot_active, cooled, memory_order_release);
+            } else if (cooled && wt_broken) {
+                atomic_fetch_sub_explicit(&wt_hot_active, cooled, memory_order_release);
             }
         }
         p = q;

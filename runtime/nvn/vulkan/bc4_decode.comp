@@ -1,0 +1,87 @@
+#version 450
+// Exact BCDEC_BC4BC5_PRECISE unsigned BC4 decoder:
+// Reads raw 8-byte BC4 blocks from an integer shadow RT via usampler2D (preserving Mali AFBC on RTs),
+// decodes 4x4 R8_UNORM texels into an intermediate SSBO for vkCmdCopyBufferToImage.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform usampler2D u_src;
+layout(std430, set = 0, binding = 1) writeonly buffer OutBuf {
+    uint data[];
+} u_out;
+
+layout(push_constant) uniform Push {
+    uint wb;
+    uint hb;
+    uint out_base_u32;
+    uint fmt_mode;  // 0 = VK_FORMAT_R16G16B16A16_UINT, 1 = VK_FORMAT_R32G32_UINT
+} pc;
+
+void main() {
+    uint bx = gl_GlobalInvocationID.x;
+    uint by = gl_GlobalInvocationID.y;
+    if (bx >= pc.wb || by >= pc.hb) return;
+
+    uvec4 t = texelFetch(u_src, ivec2(bx, by), 0);
+    uint w0, w1;
+    if (pc.fmt_mode == 0u) {
+        w0 = (t.x & 0xFFFFu) | ((t.y & 0xFFFFu) << 16u);
+        w1 = (t.z & 0xFFFFu) | ((t.w & 0xFFFFu) << 16u);
+    } else {
+        w0 = t.x;
+        w1 = t.y;
+    }
+
+    uint a0 = w0 & 0xFFu;
+    uint a1 = (w0 >> 8u) & 0xFFu;
+    uint pal[8];
+    pal[0] = a0;
+    pal[1] = a1;
+    if (a0 > a1) {
+        pal[2] = (56173u * a0 +  9363u * a1 + 32768u) >> 16u;
+        pal[3] = (46812u * a0 + 18724u * a1 + 32768u) >> 16u;
+        pal[4] = (37450u * a0 + 28086u * a1 + 32768u) >> 16u;
+        pal[5] = (28086u * a0 + 37450u * a1 + 32768u) >> 16u;
+        pal[6] = (18724u * a0 + 46812u * a1 + 32768u) >> 16u;
+        pal[7] = ( 9363u * a0 + 56173u * a1 + 32768u) >> 16u;
+    } else {
+        pal[2] = (52429u * a0 + 13107u * a1 + 32768u) >> 16u;
+        pal[3] = (39321u * a0 + 26215u * a1 + 32768u) >> 16u;
+        pal[4] = (26215u * a0 + 39321u * a1 + 32768u) >> 16u;
+        pal[5] = (13107u * a0 + 52429u * a1 + 32768u) >> 16u;
+        pal[6] = 0u;
+        pal[7] = 255u;
+    }
+
+    uint idx_lo = (w0 >> 16u) | (w1 << 16u);
+    uint idx_hi = w1 >> 16u;
+
+    uint p0 = pal[idx_lo & 7u];
+    uint p1 = pal[(idx_lo >> 3u) & 7u];
+    uint p2 = pal[(idx_lo >> 6u) & 7u];
+    uint p3 = pal[(idx_lo >> 9u) & 7u];
+    uint row0 = p0 | (p1 << 8u) | (p2 << 16u) | (p3 << 24u);
+
+    uint q0 = pal[(idx_lo >> 12u) & 7u];
+    uint q1 = pal[(idx_lo >> 15u) & 7u];
+    uint q2 = pal[(idx_lo >> 18u) & 7u];
+    uint q3 = pal[(idx_lo >> 21u) & 7u];
+    uint row1 = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+
+    uint r0 = pal[(idx_lo >> 24u) & 7u];
+    uint r1 = pal[(idx_lo >> 27u) & 7u];
+    uint r2 = pal[((idx_lo >> 30u) & 3u) | ((idx_hi & 1u) << 2u)];
+    uint r3 = pal[(idx_hi >> 1u) & 7u];
+    uint row2 = r0 | (r1 << 8u) | (r2 << 16u) | (r3 << 24u);
+
+    uint s0 = pal[(idx_hi >> 4u) & 7u];
+    uint s1 = pal[(idx_hi >> 7u) & 7u];
+    uint s2 = pal[(idx_hi >> 10u) & 7u];
+    uint s3 = pal[(idx_hi >> 13u) & 7u];
+    uint row3 = s0 | (s1 << 8u) | (s2 << 16u) | (s3 << 24u);
+
+    uint base = pc.out_base_u32 + by * 4u * pc.wb + bx;
+    u_out.data[base] = row0;
+    u_out.data[base + pc.wb] = row1;
+    u_out.data[base + 2u * pc.wb] = row2;
+    u_out.data[base + 3u * pc.wb] = row3;
+}
