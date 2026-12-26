@@ -228,6 +228,89 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     private static native void nativeDlcDone(int result, String detail);
     private static BOTWRecompAndroidActivity self;
     private WatchMapServer watchMap;
+    private com.botwrecompandroid.display.ExternalDisplaySession externalDisplay;
+    private int externalDisplayId = android.view.Display.INVALID_DISPLAY;
+    private boolean externalRequested;
+    private static native void nativeExternalAvailable(boolean available);
+    private static native void nativeExternalSurface(long generation, android.view.Surface surface, int width, int height, float refresh);
+    private static native void nativeExternalLost(long generation);
+    private static native void nativeExternalRequestState(boolean requested);
+
+    // Called by the render thread. UI remains on the activity; the non-focusable
+    // Presentation supplies only the external rendering surface.
+    public static void selectExternalDisplay(boolean select) {
+        BOTWRecompAndroidActivity a = self;
+        if (a == null) return;
+        a.runOnUiThread(() -> {
+            if (a.externalDisplay == null || !select || !gameOn || !a.hasWindowFocus()
+                    || a.externalDisplayId == android.view.Display.INVALID_DISPLAY) {
+                a.stopExternalDisplay();
+                return;
+            }
+            a.externalRequested = true;
+            nativeExternalRequestState(true);
+            a.externalDisplay.select(a.externalDisplayId);
+        });
+    }
+
+    public static void externalFrame(long generation, boolean success) {
+        BOTWRecompAndroidActivity a = self;
+        if (a == null) return;
+        a.runOnUiThread(() -> {
+            if (a.externalDisplay == null || !a.externalRequested || !a.externalDisplay.isCurrent(generation)) return;
+            if (success) a.externalDisplay.firstFrame(generation);
+            else {
+                a.stopExternalDisplay();
+                android.widget.Toast.makeText(a, "External display failed. Using tablet output.", android.widget.Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
+    private void stopExternalDisplay() {
+        externalRequested = false;
+        if (externalDisplay != null) {
+            nativeExternalRequestState(false);
+            externalDisplay.stop(null);
+        }
+    }
+
+    private void initExternalDisplay() {
+        // SDLActivity owns the FrameLayout that contains its SurfaceView. Do not
+        // hide/destroy that SurfaceView; it is the live fallback render target.
+        android.view.View content = findViewById(android.R.id.content);
+        if (!(content instanceof android.widget.FrameLayout)) return;
+        externalDisplay = new com.botwrecompandroid.display.ExternalDisplaySession(
+            this, (android.widget.FrameLayout)content,
+            new com.botwrecompandroid.display.ExternalDisplaySession.Callbacks() {
+                @Override public void destinationsChanged(java.util.List<android.view.Display> displays) {
+                    externalDisplayId = displays.isEmpty() ? android.view.Display.INVALID_DISPLAY : displays.get(0).getDisplayId();
+                    nativeExternalAvailable(externalDisplayId != android.view.Display.INVALID_DISPLAY);
+                }
+                @Override public void surfaceReady(long generation, android.view.Surface surface, int width, int height) {
+                    if (!externalRequested || !hasWindowFocus()) { stopExternalDisplay(); return; }
+                    android.hardware.display.DisplayManager dm = (android.hardware.display.DisplayManager)getSystemService(DISPLAY_SERVICE);
+                    android.view.Display target = dm.getDisplay(externalDisplayId);
+                    nativeExternalSurface(generation, surface, width, height, target != null ? target.getRefreshRate() : 0);
+                }
+                @Override public void surfaceLost(long generation) {
+                    nativeExternalLost(generation);
+                    externalRequested = false;
+                    nativeExternalRequestState(false);
+                }
+                @Override public void status(String message) {
+                    Log.i(TAG, message);
+                    android.widget.Toast.makeText(BOTWRecompAndroidActivity.this, message, android.widget.Toast.LENGTH_LONG).show();
+                    externalRequested = false;
+                    nativeExternalRequestState(false);
+                }
+                @Override public void setupState(String state) { Log.i(TAG, "[external] " + state); }
+                @Override public void returnToTabletRequested() {
+                    externalRequested = false;
+                    nativeExternalRequestState(false);
+                }
+            });
+        externalDisplay.startObserving();
+    }
     private CoopVoiceTest coopVoiceTest;
     private CoopVoiceRoom coopVoiceRoom;
 
@@ -294,6 +377,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         // SDL's own immersive full screen (no status / navigation bar, the camera cutout used): SDL's onCreate asks
         // for the windowed style, and keeps the bars hidden once its full screen mode is on
         setWindowStyle(true);
+        initExternalDisplay();
         watchMap = new WatchMapServer(this);
         coopVoiceTest = new CoopVoiceTest(this);
         coopVoiceRoom = new CoopVoiceRoom(this);
@@ -314,6 +398,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
 
     @Override
     protected void onPause() {
+        stopExternalDisplay();
         try {
             nativeLogSync();  // (the log file closed and opened again: some providers write it out only on close, #634)
         } catch (Throwable t) {
@@ -332,6 +417,11 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
 
     @Override
     protected void onDestroy() {
+        stopExternalDisplay();
+        if (externalDisplay != null) {
+            externalDisplay.stopObserving();
+            nativeExternalAvailable(false);
+        }
         gameOn = false;
         GameKeepAlive.stop(this);
         android.hardware.input.InputManager im = (android.hardware.input.InputManager) getSystemService(Context.INPUT_SERVICE);
@@ -350,6 +440,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus && externalRequested) stopExternalDisplay();
         if (!hasFocus && coopVoiceTest != null) coopVoiceTest.interrupt();
         if (coopVoiceRoom != null) coopVoiceRoom.windowFocus(hasFocus);
     }
@@ -453,7 +544,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         BOTWRecompAndroidActivity a = self;
         if (a == null) return;
         if (on) GameKeepAlive.ensure(a);
-        else GameKeepAlive.stop(a);
+        else { GameKeepAlive.stop(a); a.runOnUiThread(a::stopExternalDisplay); }
     }
 
     public static void buildServiceProgress(int percent) { BuildService.progress(self, percent); }
