@@ -31,6 +31,7 @@
 #include "imgui.h"
 #include "imgui_internal.h"  // (SetKeyOwner)
 #include "option_rows.h"
+#include "ui_span.h"
 #include "ui_theme.h"
 #include "osk.h"
 #ifdef __APPLE__
@@ -2977,7 +2978,9 @@ extern "C" void launcher_run(const char *root) {
             ImGui::NewFrame();
 
             ImVec2 ds = io.DisplaySize;
-            float s = ds.y / 720.0f;  // layout scale (fonts are built for ~2x)
+            // layout scale (fonts are built for ~2x); upright with Video > Portrait, to a 16:9 band as wide as the
+            // window (ui_span.h); in landscape the height, Portrait on or off
+            float s = ui_span(ds.x, ds.y, g_settings.portrait) / 720.0f;
             ImGui::GetIO().FontGlobalScale = s * 0.5f;
             ImDrawList *bg = ImGui::GetBackgroundDrawList();
 #ifdef __ANDROID__
