@@ -184,11 +184,22 @@ def _persp_matrix_160(gen, a):
             f'  /* {a:#x}: ldr s1, [x0, #0x98] (projection matrix: widescreen; tools/patches.py) */')
 
 
+# The view-frustum builder (shadow cascades and culling; _frustum_fovy_182 above, #839): the same calls of the projection's
+# getNear, getFar, getFovy and getOffset (vtable + 0x20 to + 0x38) in a row, its getFovy() result kept with a vector
+# move here. x0 is still the projection (set for the call that follows).
+def _frustum_fovy_160(gen, a):
+    assert _w(gen, a) == 0x4ea01c0a, hex(_w(gen, a))  # mov v10.16b, v0.16b
+    return ('{ extern uint32_t rt_persp_fovy(uint64_t, uint32_t); '
+            'c->v[10] = rt_persp_fovy(c->x[0], (uint32_t)c->v[0]); }'
+            f'  /* {a:#x}: mov v10.16b, v0.16b (frustum fovy: widescreen; tools/patches.py) */')
+
+
 PATCHES_160[0x700124f20c] = _frame_wait_160(0x700124f30c, 0x91078274)
 PATCHES_160[0x700124f278] = _frame_wait_160(0x700124f2e0, 0x91078275)
 PATCHES_160[0x7001c01224] = _vfr_ratio_160
 PATCHES_160[0x70012718b0] = _persp_matrix_160
 PATCHES_160[0x7001271870] = _persp_get_aspect_182  # (the same getter: ldr s0, [x0, #0xb0])
+PATCHES_160[0x700139c8d0] = _frustum_fovy_160
 
 
 # A stale actor (SavageWindRecomp's, MIT: Revivedx bc6031e, 3fd31e5 and d13afb5, its #391 #393 #766 #1011 #1130): the
