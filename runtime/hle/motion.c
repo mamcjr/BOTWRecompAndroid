@@ -509,8 +509,24 @@ static void feed_pad_locked(MotionPad *p, SDL_SensorType type, const float pd[3]
     }
 }
 
+static bool motion_bench_on(void) {
+#ifdef __ANDROID__
+    static int bench = -1;
+    int v = __atomic_load_n(&bench, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char *e = getenv("LARECOMP_BENCHMARK");
+        v = (e && *e) ? 1 : 0;
+        __atomic_store_n(&bench, v, __ATOMIC_RELAXED);
+    }
+    return v > 0;
+#else
+    return false;
+#endif
+}
+
 // (the event thread: runtime/hle/input.c) The phone's gyroscope and accelerometer, once the setting is on
 void motion_open(void) {
+    if (motion_bench_on()) return;
     static bool opened;
     if (opened || !g_settings.motion) return;
     opened = true;
@@ -735,6 +751,10 @@ static bool pad_auto_alive_locked(MotionPad *p, SDL_SensorType type, const float
 }
 
 void motion_event(const SDL_Event *e) {
+    if (motion_bench_on()) {
+        pad_until_ns = 0;
+        return;
+    }
     bool motion = g_settings.motion;
     if (!motion || ENV("LARECOMP_MOTION_TEST")) {
         if (!motion) pad_until_ns = 0;

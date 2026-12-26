@@ -1060,11 +1060,12 @@ static uint64_t read_u64(const char *path) {
 
 // The CPU clusters (cpufreq policies) and the thermal zones an app may read, found once.
 static char g_policy[8][96];
-static int g_npolicy = -1;
+static int g_npolicy;
+static pthread_once_t g_sources_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t g_cpu_tick_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_tzone[96];  // a readable SoC / CPU temperature (most aren't readable by apps)
 
-static void find_sources(void) {
-    if (g_npolicy >= 0) return;
+static void find_sources_once(void) {
     g_npolicy = 0;
     DIR *d = opendir("/sys/devices/system/cpu/cpufreq");
     if (d) {
@@ -1097,6 +1098,39 @@ static void find_sources(void) {
     fprintf(stderr, "[perf] %d CPU clusters, temperature from %s\n", g_npolicy, g_tzone[0] ? g_tzone : "(none readable)");
 }
 
+static void find_sources(void) {
+    pthread_once(&g_sources_once, find_sources_once);
+}
+
+bool plat_proc_cpu_ticks(uint64_t *ticks_out, uint64_t *ns_out) {
+    char buf[1024] = {0};
+    int fd = open("/proc/self/stat", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    const char *p = n > 0 ? strrchr(buf, ')') : NULL;
+    unsigned long long ut = 0, st = 0;
+    if (!p || sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &ut, &st) != 2) return false;
+    if (ticks_out) *ticks_out = (uint64_t)ut + (uint64_t)st;
+    if (ns_out) *ns_out = plat_now_ns();
+    return true;
+}
+
+uint32_t plat_proc_anon_huge_mb(void) {
+    uint32_t mb = 0;
+    FILE *f = fopen("/proc/self/smaps_rollup", "re");
+    if (!f) return 0;
+    char line[256];
+    while (fgets(line, sizeof line, f)) {
+        if (!strncmp(line, "AnonHugePages:", 14)) {
+            mb = (uint32_t)(atoll(line + 14) / 1024);
+            break;
+        }
+    }
+    fclose(f);
+    return mb;
+}
+
 void plat_device_stats(PlatDeviceStats *out) {
     find_sources();
     pthread_mutex_lock(&g_ds_lock);
@@ -1107,23 +1141,18 @@ void plat_device_stats(PlatDeviceStats *out) {
     out->soc_temp_c = g_tzone[0] ? (float)read_u64(g_tzone) / 1000.0f : -1;
     // this process's CPU time since the last call, as a share of every core
     static uint64_t last_ticks, last_ns;
-    char buf[1024] = {0};
-    int fd = open("/proc/self/stat", O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-        ssize_t n = read(fd, buf, sizeof buf - 1);
-        close(fd);
-        const char *p = n > 0 ? strrchr(buf, ')') : NULL;  // (fields after the command name: utime = 14th, stime = 15th)
-        unsigned long long ut = 0, st = 0;
-        if (p && sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &ut, &st) == 2) {
-            uint64_t ticks = ut + st, ns = plat_now_ns();
-            long hz = sysconf(_SC_CLK_TCK), cores = sysconf(_SC_NPROCESSORS_ONLN);
-            if (last_ns && ns > last_ns && hz > 0 && cores > 0)
-                out->cpu_pct = (float)((double)(ticks - last_ticks) / hz / ((ns - last_ns) / 1e9) / cores * 100.0);
-            last_ticks = ticks, last_ns = ns;
-        }
+    uint64_t ticks = 0, ns = 0;
+    if (plat_proc_cpu_ticks(&ticks, &ns)) {
+        pthread_mutex_lock(&g_cpu_tick_lock);
+        long hz = sysconf(_SC_CLK_TCK), cores = sysconf(_SC_NPROCESSORS_ONLN);
+        if (last_ns && ns > last_ns && ticks >= last_ticks && hz > 0 && cores > 0)
+            out->cpu_pct = (float)((double)(ticks - last_ticks) / hz / ((ns - last_ns) / 1e9) / cores * 100.0);
+        last_ticks = ticks, last_ns = ns;
+        pthread_mutex_unlock(&g_cpu_tick_lock);
     }
-    // memory: this process's resident set, and what the system has available
+    // memory: this process's resident set, anonymous THP, and what the system has available
     out->rss_mb = out->avail_mb = 0;
+    out->anon_huge_mb = plat_proc_anon_huge_mb();
     FILE *f = fopen("/proc/self/status", "re");
     if (f) {
         char line[256];

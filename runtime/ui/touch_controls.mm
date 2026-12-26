@@ -830,6 +830,20 @@ static bool overlay_drag(const SDL_Event *e, float x, float y) {  // true: the f
 
 // SDL events (the UI thread): true when the event was for the on-screen controls.
 extern "C" bool touch_controls_event(const SDL_Event *e) {
+#ifdef __ANDROID__
+    extern bool g_benchmark;
+    if (g_benchmark) {
+        release_all();
+        switch (e->type) {
+        case SDL_EVENT_KEY_DOWN:
+            return e->key.scancode == SDL_SCANCODE_AC_BACK;
+        case SDL_EVENT_FINGER_DOWN: case SDL_EVENT_FINGER_MOTION: case SDL_EVENT_FINGER_UP: case SDL_EVENT_FINGER_CANCELED:
+            return true;
+        default:
+            return false;
+        }
+    }
+#endif
     switch (e->type) {
     case SDL_EVENT_WINDOW_FOCUS_LOST: release_all(); return false;
     case SDL_EVENT_GAMEPAD_ADDED:

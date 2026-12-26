@@ -129,6 +129,23 @@ static bool test_event(const SDL_Event *e) {
 // Scripted test runs ignore the user's own input (a key or stick touched while a test drives Link spoils it):
 // LARECOMP_NO_USER_INPUT=1, on by default whenever LARECOMP_INPUT is set
 // (or LARECOMP_HOST_INPUT / LARECOMP_BIND_TEST; LARECOMP_NO_USER_INPUT=0 lets it through again).
+static bool bench_user_blocked(void) {
+#ifdef __ANDROID__
+    extern bool g_benchmark;
+    static _Atomic int allow = -1;
+    if (!g_benchmark) return false;
+    int a = atomic_load_explicit(&allow, memory_order_relaxed);
+    if (a < 0) {
+        const char *v = getenv("LARECOMP_NO_USER_INPUT");
+        a = (v && atoi(v) == 0) ? 1 : 0;
+        atomic_store_explicit(&allow, a, memory_order_relaxed);
+    }
+    return a == 0;
+#else
+    return false;
+#endif
+}
+
 bool input_user_blocked(const SDL_Event *e) {
     static int on = -1;
     if (on < 0) {
@@ -136,12 +153,13 @@ bool input_user_blocked(const SDL_Event *e) {
         on = v ? atoi(v) != 0 : (getenv("LARECOMP_INPUT") || getenv("LARECOMP_HOST_INPUT") || getenv("LARECOMP_BIND_TEST"));
         if (on) LOG("[input] scripted run: keyboard, mouse and controllers ignored\n");
     }
-    if (!on) return false;
+    if (!on && !bench_user_blocked()) return false;
     if (test_event(e)) return false;  // (LARECOMP_HOST_INPUT type: / sdlkey: / sdlpad: - the test's own presses)
     switch (e->type) {
     case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: case SDL_EVENT_TEXT_INPUT: case SDL_EVENT_TEXT_EDITING:
     case SDL_EVENT_MOUSE_MOTION: case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP:
     case SDL_EVENT_MOUSE_WHEEL:
+    case SDL_EVENT_FINGER_DOWN: case SDL_EVENT_FINGER_MOTION: case SDL_EVENT_FINGER_UP: case SDL_EVENT_FINGER_CANCELED:
     case SDL_EVENT_GAMEPAD_ADDED: case SDL_EVENT_GAMEPAD_AXIS_MOTION: case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
     case SDL_EVENT_GAMEPAD_BUTTON_UP: case SDL_EVENT_JOYSTICK_ADDED: case SDL_EVENT_JOYSTICK_AXIS_MOTION:
     case SDL_EVENT_JOYSTICK_BUTTON_DOWN: case SDL_EVENT_JOYSTICK_BUTTON_UP:
@@ -438,6 +456,7 @@ static void raw_apply(struct RawPad *p) {
 
 // An Android key of a gamepad (KeyEvent.KEYCODE_*): true when it is one the pad's layout has
 bool input_raw_pad_key(int dev, int keycode, bool down) {
+    if (bench_user_blocked()) return false;
     int bit = -1, trig = -1;
     switch (keycode) {
     case 96: bit = SDL_GAMEPAD_BUTTON_SOUTH; break;           // BUTTON_A
@@ -476,6 +495,7 @@ bool input_raw_pad_key(int dev, int keycode, bool down) {
 // The pad's axes as the activity read them: the sticks -1..1 (up is negative, as Android has it), the triggers 0..1, the
 // hat -1, 0, 1 (up is negative)
 void input_raw_pad_axes(int dev, float lx, float ly, float rx, float ry, float lt, float rt, float hx, float hy) {
+    if (bench_user_blocked()) return;
     pthread_mutex_lock(&raw_lock);
     for (int i = 0; i < MAX_RAW; i++) {
         struct RawPad *p = &raw_pads[i];
@@ -506,6 +526,7 @@ void input_handle_event(const SDL_Event *e) {
         motion_event(e);
         break;
     case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP:
+        if (bench_user_blocked()) break;
         if (e->type == SDL_EVENT_KEY_DOWN && e->key.scancode == SDL_SCANCODE_F9 && !e->key.repeat) g_debug_frame_request = 1;
         if (e->key.scancode < SDL_SCANCODE_COUNT) keys_down[e->key.scancode] = e->type == SDL_EVENT_KEY_DOWN;
         recompute_keyboard();
@@ -684,11 +705,34 @@ static void host_test_frame(uint64_t frame) {
     }
 }
 
+static const char *g_input_env, *g_watch_pad_env;
+static void init_input_env(void) { g_input_env = getenv("LARECOMP_INPUT"); }
+static void init_watch_pad_env(void) { g_watch_pad_env = getenv("LARECOMP_WATCH_PAD"); }
+static const char *cached_input_env(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, init_input_env);
+    return g_input_env;
+}
+static bool cached_dump_pad_env(void) {
+    static _Atomic int v = -1;
+    int c = atomic_load_explicit(&v, memory_order_relaxed);
+    if (c < 0) {
+        c = getenv("LARECOMP_DUMP_PAD") != NULL;
+        atomic_store_explicit(&v, c, memory_order_relaxed);
+    }
+    return c != 0;
+}
+static const char *cached_watch_pad_env(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, init_watch_pad_env);
+    return g_watch_pad_env;
+}
+
 static uint64_t g_pad_obj;
 volatile int g_inject_plus;  // frames to hold Plus for the game (movie.c: A/B skip a skippable movie)
 RT_ON_RESET(input_reboot_reset) { g_pad_obj = 0; g_inject_plus = 0; }  // (reboot: the controller object was guest memory)
 void input_frame(uint64_t frame) {
-    if (g_pad_obj && getenv("LARECOMP_DUMP_PAD") && frame % 600 == 0) {
+    if (g_pad_obj && cached_dump_pad_env() && frame % 600 == 0) {
         const uint8_t *m = (const uint8_t *)(uintptr_t)(g_pad_obj - 0x98);
         LOG("[pad] mgr %llx 4e0=%u 4e4=%u 4e8=%u 548=%#x 54c..=%02x %02x %02x 56c=%02x\n", g_pad_obj - 0x98,
             *(uint32_t *)(m + 0x4e0), *(uint32_t *)(m + 0x4e4), *(uint32_t *)(m + 0x4e8), *(uint32_t *)(m + 0x548),
@@ -713,7 +757,7 @@ void input_frame(uint64_t frame) {
         script_buttons = b, script_lx = lx, script_ly = ly, script_rx = rx, script_ry = ry;
         return;
     }
-    const char *spec = getenv("LARECOMP_INPUT");
+    const char *spec = cached_input_env();
     if (!spec) return;
     static const char *const names[] = {"A", "B", "X", "Y", "LSTICK", "RSTICK", "L", "R", "ZL", "ZR", "PLUS",
                                         "MINUS", "LEFT", "UP", "RIGHT", "DOWN"};
@@ -766,7 +810,7 @@ extern _Atomic int32_t g_touch_lx, g_touch_ly, g_touch_rx, g_touch_ry;
 #define TOUCH_RX 0
 #define TOUCH_RY 0
 #endif
-uint64_t input_buttons_now(void) { return (menu_input_captured() ? 0 : key_buttons | pad_buttons | TOUCH_BUTTONS) | script_buttons; }
+uint64_t input_buttons_now(void) { return ((menu_input_captured() || bench_user_blocked()) ? 0 : key_buttons | pad_buttons | TOUCH_BUTTONS) | script_buttons; }
 
 static int32_t clamp_axis(int32_t v) { return v > 32767 ? 32767 : v < -32767 ? -32767 : v; }
 
@@ -782,16 +826,17 @@ static void fill_state(Cpu *c) {
     if (id != 0) return;  // docked: only player 1 (FullKey); Handheld stays disconnected
     extern uint64_t g_watch_lo, g_watch_hi;
     if (id == 0 && !g_pad_obj) g_pad_obj = c->x[1] - 8;
-    if (id == 0 && !g_watch_lo && getenv("LARECOMP_WATCH_PAD")) {
+    const char *watch_pad = id == 0 && !g_watch_lo ? cached_watch_pad_env() : NULL;
+    if (watch_pad) {
         unsigned lo = 0x98 + 0x10, hi = 0x98 + 0x48;  // offsets from the controller manager
-        sscanf(getenv("LARECOMP_WATCH_PAD"), "%x,%x", &lo, &hi);
+        sscanf(watch_pad, "%x,%x", &lo, &hi);
         g_watch_lo = c->x[1] - 8 - 0x98 + lo;
         g_watch_hi = c->x[1] - 8 - 0x98 + hi;
         LOG("[input] watching controller object %llx\n", c->x[1] - 8);
     }
-    bool menu = menu_input_captured();  // the overlay menu / name entry has the controls (typing there isn't for the game)
+    bool menu = menu_input_captured() || bench_user_blocked();  // the overlay menu / benchmark owns controls
     uint64_t b = menu ? script_buttons : key_buttons | pad_buttons | TOUCH_BUTTONS | script_buttons;
-    {   // injected Plus: held for ~10 presented frames (the game polls several times per frame)
+    if (!bench_user_blocked()) {   // injected Plus: held for ~10 presented frames (the game polls several times per frame)
         extern uint64_t renderer_present_count(void);
         static uint64_t until;
         if (g_inject_plus > 0) { until = renderer_present_count() + 10; g_inject_plus = 0; }
@@ -811,7 +856,7 @@ static void fill_state(Cpu *c) {
     if (coop_session_hold()) b &= ~(1ull << BTN_A | 1ull << BTN_PLUS);  // (a co-op guest's title screen: the host isn't in its world)
     *(uint64_t *)(s + 8) = b;
     static uint64_t last_b;
-    if (b != last_b && getenv("LARECOMP_INPUT")) LOG("[input] id %#x buttons %#llx (sampling %lld, lr %llx)\n", id, (unsigned long long)b, (long long)sampling, c->x[30]);
+    if (b != last_b && cached_input_env()) LOG("[input] id %#x buttons %#llx (sampling %lld, lr %llx)\n", id, (unsigned long long)b, (long long)sampling, c->x[30]);
     last_b = b;
     *(int32_t *)(s + 16) = lx;
     *(int32_t *)(s + 20) = ly;

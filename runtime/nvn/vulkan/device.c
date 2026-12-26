@@ -569,6 +569,7 @@ void vk_device_fault_probe(void) {
 // GPU) gives the vsync period and when earlier frames reached the screen; the pacer keeps each frame queued half a
 // vsync before one (backend_vsync_offset). LARECOMP_PACE_VSYNC=0: off, the extension not even enabled.
 static bool display_timing;
+bool vk_display_timing_on(void) { return display_timing; }
 static bool g_driver_props;
 // Huawei Maleoon (vendor 0x19e5): classic render passes on Automatic. The 920C crashed in its vkCmdBeginRendering
 // on entering the world in all five #240 logs (0.5.3 with each 16-bit depth, 0.6.0 with copies instead of in-place
@@ -579,6 +580,8 @@ static bool dyn_render_maleoon_off(const char *no_dr_env, int setting) {
     bool v;
     return g_vk.props.vendorID == 0x19e5 && setting < 0 && !vk_compat_parse_env_bool(no_dr_env, &v);
 }
+#else
+bool vk_display_timing_on(void) { return false; }
 #endif
 
 static void create_device(void) {
@@ -2311,7 +2314,24 @@ void backend_present(NvnTexture *t) {
         static long win_shot = -1;
         if (win_shot < 0) win_shot = getenv("LARECOMP_WINDOW_SHOT") ? atol(getenv("LARECOMP_WINDOW_SHOT")) : 0;
         bool shot = win_shot && (long)total_frames + 1 == win_shot;
+#ifdef __ANDROID__
+        char bench_shot[1200] = "";
+        extern bool benchmark_take_shot_path(char *dst, size_t cap);
+        extern void benchmark_shot_done(bool ok);
+        bool is_bench_shot = g_benchmark && benchmark_take_shot_path(bench_shot, sizeof bench_shot);
+        const char *end_shot = is_bench_shot ? (swapchain_readback ? bench_shot : NULL) : (shot ? "build/window.png" : NULL);
+        vk_frame_end(end_shot);
+        if (is_bench_shot) {
+            bool end_ok = swapchain_readback ? access(bench_shot, F_OK) == 0 : false;
+            if (!swapchain_readback) {
+                renderer_save_texture_tex(b, bench_shot);
+                end_ok = access(bench_shot, F_OK) == 0;
+            }
+            benchmark_shot_done(end_ok);
+        }
+#else
         vk_frame_end(shot ? "build/window.png" : NULL);
+#endif
         if (shot && getenv("LARECOMP_EXIT_AFTER_SHOT")) { fflush(stderr); _exit(0); }
 #ifdef __ANDROID__
         if (after) vk_nfg_record();  // (its GPU work, behind the game's frame)

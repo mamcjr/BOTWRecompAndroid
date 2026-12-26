@@ -10,7 +10,9 @@
 extern bool g_benchmark;
 enum { BP_BUILDS, BP_BUILD_NS, BP_BUILD_WAIT_NS, BP_GPU_WAIT_NS, BP_TEX_NS, BP_TEX_BYTES,
        BP_BC_NS, BP_ASTC_NS, BP_FILE_READS, BP_FILE_BYTES, BP_FILE_NS,
-       BP_REBUILDS, BP_EVICT_NS, BP_EVICTED, BP_COUNT };
+       BP_REBUILDS, BP_EVICT_NS, BP_EVICTED,
+       BP_ACQUIRE_NS, BP_PRESENT_NS, BP_ASYNC_QUEUE_NS, BP_ASYNC_WAIT_NS, BP_ASYNC_DRAIN_NS,
+       BP_COUNT };
 extern _Atomic uint64_t g_bench_perf[BP_COUNT];
 // Keep arguments (notably clock reads) behind the same flag as the update.
 #define bench_add(k, n) do { if (g_benchmark) atomic_fetch_add_explicit(&g_bench_perf[(k)], (n), memory_order_relaxed); } while (0)
@@ -28,13 +30,32 @@ static inline void bench_io_done(int time, int bytes, uint64_t start, uint64_t s
     bench_record(bytes, size);
     if (time == BP_FILE_NS) bench_record(BP_FILE_READS, 1);
 }
-#define BENCH_REASONS 8
+enum BenchReason {
+    BR_PIPELINE_WAIT = 0,
+    BR_GPU_WAIT,
+    BR_TEXTURE_DECODE,
+    BR_TEXTURE_UPLOAD,
+    BR_FILE_READ,
+    BR_PIPELINE_EVICT,
+    BR_SWAPCHAIN_ACQUIRE,
+    BR_RENDER_QUEUE_WAIT,
+    BR_PIPELINE_ACTIVITY,
+    BR_UNKNOWN,
+    BENCH_REASONS
+};
 typedef struct { double p50, p95, p99; int samples; } BenchPct;
 typedef struct {
     uint64_t totals[BP_COUNT];
     int long_frames, causes[BENCH_REASONS], display_frames, missing_display;
-    double budget_ms, display_fps, display_low1, display_low01;
-    int display_over_budget, display_over50;
+    int dropped_presents;
+    double budget_ms, budget_eps_ms;
+    double refresh_hz_min, refresh_hz_max;
+    int refresh_change_count;
+    double display_feedback_coverage_pct;
+    int display_vsync_le_1v, display_vsync_le_2v, display_vsync_le_3v, display_vsync_gt_3v;
+    double display_vsync_le_1v_pct, display_vsync_le_2v_pct, display_vsync_le_3v_pct;
+    double display_fps, display_low1, display_low01;
+    int display_over_budget, display_over50, display_over_1_5x, display_over_2x;
     BenchPct headroom, display;
 } BenchStats;
 static inline void bench_build_done(uint64_t *t) { if (*t) { bench_elapsed(BP_BUILD_NS, *t); bench_record(BP_BUILDS, 1); } }
@@ -47,6 +68,8 @@ static inline int bench_cooling_check(int limit, int status, double elapsed, int
     if (status <= limit) return 1;
     return elapsed >= timeout ? -2 : 0;
 }
+void bench_trace_set_target_fps(int fps);
+void bench_trace_note_refresh(double hz, uint64_t vsync_period_ns);
 void bench_trace_begin(int target_fps);
 void bench_trace_frame(const char *phase, bool window, double period, double cpu, double game, double render, double gpu);
 void bench_trace_finish(const char *dir, const char *scene, int repeat, BenchStats *stats);

@@ -80,6 +80,7 @@ typedef struct {
     uint32_t cluster_mhz[8];
     float cpu_pct;                 // this process's CPU time, as a share of all cores
     uint32_t rss_mb, avail_mb;     // this process's memory, the system's available memory
+    uint32_t anon_huge_mb;         // AnonHugePages from /proc/self/smaps_rollup
     float soc_temp_c;              // a thermal zone the app may read
     float batt_temp_c, batt_pct, watts;  // from the activity (BatteryManager)
     int thermal;                   // PowerManager thermal status: 0 none ... 6 shutdown
@@ -87,6 +88,8 @@ typedef struct {
     int plugged;                   // BatteryManager's EXTRA_PLUGGED: 0 on battery, else the charger's kind
 } PlatDeviceStats;
 void plat_device_stats(PlatDeviceStats *out);
+uint32_t plat_proc_anon_huge_mb(void);
+bool plat_proc_cpu_ticks(uint64_t *ticks_out, uint64_t *ns_out);
 // ADPF: the calling thread's work for a frame (busy, ns) and its target (the frame time it must fit)
 void plat_frame_work(uint64_t work_ns, uint64_t target_ns);
 // (the presenting thread: cpu_ns is the frame's critical path - the longer of its own and the render thread's work -,
