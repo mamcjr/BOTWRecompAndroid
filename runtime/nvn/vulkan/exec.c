@@ -10666,9 +10666,12 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
         }
     }
     if (smp && tfmt != VK_FORMAT_UNDEFINED && h && st.spool && tsc < (uint32_t)st.spool->count) {
-        // (a format the GPU doesn't filter linearly: the sampler's nearest twin - textures.c vk_format_filters_linear)
-        if (!vk_format_filters_linear(tfmt))
-            smp = vk_sampler_nearest(&((NvnSamplerDesc *)st.spool->entries)[tsc], st_->shadow);
+        // (a format the GPU doesn't filter linearly: the sampler's nearest twin - textures.c vk_format_filters_linear. A
+        // depth comparison keeps its filter: Vulkan asks for a filterable format only without one, and the Xclipse mixes
+        // the four results over D16, which it doesn't list as filterable: the game's soft shadow edges)
+        NvnSamplerDesc *sd = &((NvnSamplerDesc *)st.spool->entries)[tsc];
+        if (!(st_->shadow && sd->compare_mode) && !vk_format_filters_linear(tfmt))
+            smp = vk_sampler_nearest(sd, st_->shadow);
     }
     if (!view) view = vk_dummy_view(st_->type);
     if (!smp) smp = vk_default_sampler(true);
