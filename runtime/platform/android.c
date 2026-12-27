@@ -1029,11 +1029,19 @@ uint32_t plat_live_display_hz_gen(void) { return atomic_load_explicit(&g_live_di
 uint64_t plat_live_display_hz_ns(void) { return atomic_load_explicit(&g_live_disp_hz_ns, memory_order_acquire); }
 bool plat_set_preferred_display_hz(float hz) {
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
-    jclass cls = env ? (*env)->FindClass(env, "com/botwrecompandroid/BOTWRecompAndroidActivity") : NULL;
-    if (!cls) return false;
-    jmethodID mid = (*env)->GetStaticMethodID(env, cls, "setPreferredDisplayHz", "(F)Z");
-    jboolean ok = mid ? (*env)->CallStaticBooleanMethod(env, cls, mid, (jfloat)hz) : JNI_FALSE;
-    (*env)->DeleteLocalRef(env, cls);
+    if (!env) return false;
+    jobject act = (jobject)SDL_GetAndroidActivity();
+    if (!act) return false;
+    jclass cls = (*env)->GetObjectClass(env, act);
+    jboolean ok = JNI_FALSE;
+    if (cls) {
+        jmethodID mid = (*env)->GetStaticMethodID(env, cls, "setPreferredDisplayHz", "(F)Z");
+        if (mid) ok = (*env)->CallStaticBooleanMethod(env, cls, mid, (jfloat)hz);
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); ok = JNI_FALSE; }
+        (*env)->DeleteLocalRef(env, cls);
+    }
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); ok = JNI_FALSE; }
+    (*env)->DeleteLocalRef(env, act);
     return ok == JNI_TRUE;
 }
 JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeDisplayRefreshHz(
@@ -1229,6 +1237,7 @@ static int g_cpu_aff_mode;
 static bool g_cpu_aff_env_set;
 static atomic_int g_cpu_auto_mode;
 static atomic_bool g_x925_solo_fallen_back;
+static atomic_bool g_ui_mask_was_subset;
 
 static bool read_cpu_mask(pid_t tid, uint64_t *mask_out) {
     cpu_set_t set;
@@ -1252,6 +1261,26 @@ static bool apply_cpu_mask(pid_t tid, uint64_t mask) {
     return sched_setaffinity(tid, sizeof set, &set) == 0;
 }
 
+static bool android_read_self_cpu_mask(void *ctx, uint64_t *out_mask) {
+    (void)ctx;
+    return read_cpu_mask(0, out_mask);
+}
+
+static bool android_write_self_cpu_mask(void *ctx, uint64_t mask) {
+    (void)ctx;
+    return apply_cpu_mask(0, mask);
+}
+
+static uint64_t read_online_cpu_mask(void) {
+    FILE *f = fopen("/sys/devices/system/cpu/online", "re");
+    if (!f) return 0;
+    char buf[128] = "";
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    return plat_cpu_topo_parse_cpulist(buf);
+}
+
 static void plat_cpu_topo_init(void) {
     // LARECOMP_CPU_AFFINITY=0..4: override automatic heterogeneous cluster/worker pinning (0=off, 1=cluster,
     // 2=split, 3=render+workers only, 4=opt-in X925 solo).
@@ -1265,15 +1294,22 @@ static void plat_cpu_topo_init(void) {
     const char *solo_e = getenv("LARECOMP_MALI_X925_SOLO");
     bool want_solo = (solo_e && atoi(solo_e) != 0);
 
-    cpu_set_t proc_set;
-    CPU_ZERO(&proc_set);
-    uint64_t allowed = 0;
-    if (sched_getaffinity(getpid(), sizeof proc_set, &proc_set) == 0) {
-        g_all_cores = proc_set;
-        g_all_cores_valid = true;
+    uint64_t ui_allowed = 0;
+    read_cpu_mask(getpid(), &ui_allowed);
+    uint64_t online_mask = read_online_cpu_mask();
+    uint64_t allowed = plat_cpu_topo_probe_effective_mask(
+        ui_allowed, online_mask, android_read_self_cpu_mask, android_write_self_cpu_mask, NULL);
+    if (allowed != 0) {
+        CPU_ZERO(&g_all_cores);
         for (int c = 0; c < 64 && c < CPU_SETSIZE; c++) {
-            if (CPU_ISSET(c, &proc_set)) allowed |= 1ull << c;
+            if (allowed & (1ull << c)) CPU_SET(c, &g_all_cores);
         }
+        g_all_cores_valid = true;
+    }
+    if (allowed != ui_allowed && allowed != 0) {
+        atomic_store_explicit(&g_ui_mask_was_subset, true, memory_order_release);
+        LOG("[android] cpu topology: expanded allowed mask 0x%llx -> 0x%llx (online=0x%llx; UI thread subset-pinned)\n",
+            (unsigned long long)ui_allowed, (unsigned long long)allowed, (unsigned long long)online_mask);
     }
 
     uint32_t cap[64] = {0};
@@ -1330,10 +1366,19 @@ static void plat_cpu_topo_init(void) {
         (unsigned long long)g_cpu_topo.guest_hot_mask, g_cpu_topo.n_guest_hot);
 }
 
+static _Atomic uint32_t g_aff_resume_gen;
+
+static void bump_cpu_affinity_epoch(bool clear_solo_fallback, const char *why);
+
 void plat_cpu_set_auto_affinity(int mode) {
+    pthread_once(&g_topo_once, plat_cpu_topo_init);
     if (mode < 0) mode = 0;
     if (mode > PLAT_CPU_AFFINITY_MAX) mode = PLAT_CPU_AFFINITY_MAX;
-    atomic_store_explicit(&g_cpu_auto_mode, mode, memory_order_release);
+    if (atomic_load_explicit(&g_cpu_auto_mode, memory_order_relaxed) == mode) return;
+    int prev = atomic_exchange_explicit(&g_cpu_auto_mode, mode, memory_order_acq_rel);
+    if (prev != mode && !g_cpu_aff_env_set) {
+        bump_cpu_affinity_epoch(false, "auto-affinity");
+    }
 }
 
 bool plat_cpu_is_dual_6plus2(void) {
@@ -1361,8 +1406,6 @@ bool plat_adpf_guests_enabled(void) {
     }
     return cur != 0;
 }
-
-static _Atomic uint32_t g_aff_resume_gen;
 
 uint32_t plat_cpu_affinity_epoch(void) {
     return atomic_load_explicit(&g_aff_resume_gen, memory_order_acquire);
@@ -1464,16 +1507,6 @@ static void x925_solo_fallback_to_big(uint64_t got_mask) {
     }
 }
 
-static bool android_read_self_cpu_mask(void *ctx, uint64_t *out_mask) {
-    (void)ctx;
-    return read_cpu_mask(0, out_mask);
-}
-
-static bool android_write_self_cpu_mask(void *ctx, uint64_t mask) {
-    (void)ctx;
-    return apply_cpu_mask(0, mask);
-}
-
 bool plat_render_verify_solo_affinity(void) {
     if (plat_cpu_affinity_mode() != PLAT_CPU_AFFINITY_X925_SOLO) return true;
     uint64_t got = 0;
@@ -1501,6 +1534,7 @@ void plat_render_thread_pin(void) {
         if (!ok && mode == PLAT_CPU_AFFINITY_X925_SOLO) x925_solo_fallback_to_big(0);
         return;
     }
+    if (g_cpu_topo.valid) plat_thread_pin_role(0, PLAT_CPU_ROLE_ALL);
     const char *e = getenv("LARECOMP_RENDER_BIG");
     extern bool vk_low_ram(void);
     if (e ? !atoi(e) : !vk_low_ram()) return;
@@ -1536,7 +1570,9 @@ void plat_thread_unpin(void) {
         uclamp_min_thread();
         return;
     }
-    if ((atomic_load_explicit(&g_pinned, memory_order_acquire) || mode != 0) && g_all_cores_valid)
+    if ((atomic_load_explicit(&g_pinned, memory_order_acquire) || mode != 0 ||
+         atomic_load_explicit(&g_ui_mask_was_subset, memory_order_acquire)) &&
+        g_all_cores_valid)
         sched_setaffinity(0, sizeof g_all_cores, &g_all_cores);
     uclamp_min_thread();
 }
@@ -1784,6 +1820,10 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
                     state[0] = 1;
                     create_fails = 0;
                     LOG("[android] performance hint single session (%d thread%s): on\n", ntids, ntids > 1 ? "s" : "");
+                    if (mode != 0 && g_cpu_topo.valid) {
+                        plat_thread_pin_role(0, PLAT_CPU_ROLE_PRESENT);
+                        bump_cpu_affinity_epoch(false, "adpf-session");
+                    }
                 } else {
                     s_errors++;
                     s_last_error = errno;
@@ -1801,6 +1841,10 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
                     s_session_threads = ntids;
                     s_applied_guest_gen = s_guest_gen;
                     LOG("[android] performance hint session updated: %d threads (guests=%d)\n", ntids, s_guest_ntids);
+                    if (mode != 0 && g_cpu_topo.valid) {
+                        plat_thread_pin_role(0, PLAT_CPU_ROLE_PRESENT);
+                        bump_cpu_affinity_epoch(false, "adpf-session");
+                    }
                 } else {
                     s_errors++;
                     s_last_error = r;
@@ -1821,6 +1865,10 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
                     s_recreated++;
                     LOG("[android] performance hint session recreated with %d threads (guests=%d): on\n",
                         ntids, s_guest_ntids);
+                    if (mode != 0 && g_cpu_topo.valid) {
+                        plat_thread_pin_role(0, PLAT_CPU_ROLE_PRESENT);
+                        bump_cpu_affinity_epoch(false, "adpf-session");
+                    }
                 } else {  // (the old one closed: the branch above asks again, with its waits)
                     s_errors++;
                     s_last_error = errno;

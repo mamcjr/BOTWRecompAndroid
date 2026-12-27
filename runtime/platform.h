@@ -105,8 +105,9 @@ typedef struct {
     int game_cpu, render_cpu;  // the core each last ran on (-1: unknown)
 } PlatAdpfStats;
 void plat_adpf_stats(PlatAdpfStats *out);
-int plat_thermal_status(void);
 #ifdef __ANDROID__
+int plat_thermal_status(void);
+float plat_max_refresh_hz(void);
 #ifndef PLAT_CPU_ROLE_DEFINED
 #define PLAT_CPU_ROLE_DEFINED
 enum {

@@ -703,28 +703,50 @@ void vk_pace_frame(void) {
         avg = 0;
         slow_since = probe_at = 0;
         probe_wait = 10000000000ull;
-        pace_slow = pace_on && (fps_mode_now() == 1 || fps_mode_now() == 3);
+        int env_fps = framepace_env_target_fps();
+        pace_slow = pace_on && (env_fps >= 0 ? (env_fps > 0 && env_fps <= 30)
+                                             : (fps_mode_now() == 1 || fps_mode_now() == 3));
         last = 0;  // discard the transition frame's timing, including menu time and resource reallocation
-        LOG("[pace] settings changed: fresh %s pacing history\n", fps_mode_now() ? "fixed" : "auto");
+        atomic_fetch_add_explicit(&g_adpf_ctrl_reset_gen, 1, memory_order_release);
+        atomic_store_explicit(&g_adpf_target_ns, vk_adpf_compute_ns(), memory_order_relaxed);
+        LOG("[pace] settings changed: fresh %s pacing history\n", (env_fps >= 0 || fps_mode_now()) ? "fixed" : "auto");
     }
 #endif
     uint64_t now = plat_now_ns(), w = kernel_blocked_ns();
     uint64_t p = now - last, wt = w - last_wait;
     bool first = !last;
     last = now, last_wait = w;
-    extern bool g_benchmark;
-    extern void benchmark_frame(double period, double busy, double game, double render, double gpu);
-    if (g_benchmark && !first && p > 100000000ull) benchmark_frame(p / 1e6, (p > wt ? p - wt : 0) / 1e6, (p > wt ? p - wt : 0) / 1e6, -1, -1);  // (its window keeps these too)
-    if (first || p > 100000000ull) return;  // (loading, a hitch: not a pace)
     double busy = (p > wt ? p - wt : 0) / 1e6;
+    double game_busy = busy;
 #ifdef __ANDROID__
     // LARECOMP_VK_ASYNC: the frame is two threads' work - the game's (busy) and the render thread's (its last frame)
     extern bool vk_async_on(void);
     extern uint64_t vk_async_frame_work_ns(void);
     double render_busy = vk_async_on() ? vk_async_frame_work_ns() / 1e6 : 0;
-    atomic_store_explicit(&g_adpf_target_ns, vk_adpf_compute_ns(), memory_order_relaxed);
-    double game_busy = busy;
     if (render_busy > busy) busy = render_busy;
+    static uint64_t last_busy;
+    uint64_t total = atomic_load_explicit(&gpu_busy_total, memory_order_relaxed);
+    uint64_t gpu = first ? 0 : (total - last_busy);
+    last_busy = total;
+#endif
+    extern bool g_benchmark;
+    extern void benchmark_frame(double period, double busy, double game, double render, double gpu);
+    if (g_benchmark && !first && p > 100000000ull) {
+#ifdef __ANDROID__
+        double gpu_ms = (vk_counter_mode() == 2 && gpu > 0) ? gpu / 1e6 : -1.0;
+        benchmark_frame(p / 1e6, busy, game_busy, render_busy, gpu_ms);
+#else
+        benchmark_frame(p / 1e6, busy, game_busy, 0.0, -1.0);
+#endif
+    }
+    if (first || p > 100000000ull) {
+#ifdef __ANDROID__
+        vk_late_latch_reset();
+#endif
+        return;  // (loading, a hitch: not a pace)
+    }
+#ifdef __ANDROID__
+    g_pace_gpu_ms = gpu / 1e6;
     {
         static uint32_t last_full_gen, last_reset_gen;
         static uint64_t prev_compiles, prev_skips, latch_log_n;
@@ -778,39 +800,24 @@ void vk_pace_frame(void) {
     }
 #endif
 #ifdef __ANDROID__
-    // (ADPF: clocks for 60 fps even in the 30 fps mode - with that mode's 33 ms as the target, a 21 ms frame looked
-    // comfortable, the clocks stayed low and so did the mode)
-    static int follow = -1;  // LARECOMP_ADPF_FOLLOW=1: the old target (the mode's own)
-    if (follow < 0) follow = getenv("LARECOMP_ADPF_FOLLOW") != NULL;
-    {   // LARECOMP_ADPF_GPU=1 (a test): the GPU's time too (API 35+), so its governor would raise its clock for 60 fps
-        // as well. Accepted on the Snapdragon 8 Elite (2026-10-16) but nothing measurable changed: off by default.
+    {   // LARECOMP_ADPF_GPU=1|0: GPU duration in API 35+ AWorkDuration (default ON on Mali so MediaTek GED
+        // sees GPU overload when CPU is below budget; LARECOMP_ADPF_GPU=0 disables, off by default on non-Mali).
         static int no_gpu = -1;
-        if (no_gpu < 0) no_gpu = getenv("LARECOMP_ADPF_GPU") == NULL;
-        static uint64_t last_busy;
-        uint64_t total = gpu_busy_total, gpu = total - last_busy;
-        last_busy = total;
-        g_pace_gpu_ms = gpu / 1e6;
-        // (per presented frame, against 60 fps's budget in either mode: a 30 fps frame renders one image too - its GPU
-        // time is what a 60 fps frame would take, and halved it looked comfortable: the clock stayed low)
-        // The render hint defaults to the established wall-time signal; CPU-only timing is opt-in.
+        if (no_gpu < 0) {
+            const char *ge = getenv("LARECOMP_ADPF_GPU");
+            no_gpu = (ge && *ge) ? (atoi(ge) == 0) : !vk_driver_is_mali();
+        }
+        // render_cpu strips blocking swapchain acquire/present and GPU fence waits so FIFO backpressure
+        // signals GPU overload rather than falsely boosting big-cluster CPU clocks.
         extern uint64_t vk_async_frame_cpu_ns(void);
         double hint_busy = game_busy;
         double render_cpu = vk_async_on() ? vk_async_frame_cpu_ns() / 1e6 : 0;
         if (render_cpu > hint_busy) hint_busy = render_cpu;
-        // (Frame rate 30, fixed: no 60 fps trial to make room for - the budget is 30 fps's, so the governor stops
-        // running the threads at clocks that would finish them in 13 ms of their 33. LARECOMP_AB=<n>:adpf30: the 60
-        // fps budget on side B)
-        // Three quarters of the frame, not all of it: the governor lowers the clocks until the work just fits its
-        // target, and a phone whose frames weigh near 33 ms then went over it every few frames - each a vsync late, 50
-        // ms: 17-20 fps at any quality where 0.2.6 held 30 (Mali-G925, #89; 0.2.9 brought the 33 ms budget)
-        bool fixed30 = fps_mode_now() == 1 && AB("adpf30") != 1;
-        uint64_t budget = fps_mode_now() == 3 ? 37500000ull  // (Frame rate 20: 20 fps's, three quarters)
-                          : (follow && pace_slow) || fixed30 ? 25000000ull
-                          : fps_mode_now() == 5 ? 8333333ull : 16666667ull;  // (Frame rate 120: 120 fps's)
-        static double budget30 = -1;  // (LARECOMP_ADPF30_MS=<ms>, a test: the 30 fps budget instead of 25 ms)
-        if (budget30 < 0) budget30 = getenv("LARECOMP_ADPF30_MS") ? atof(getenv("LARECOMP_ADPF30_MS")) : 0;
-        if (budget30 > 0 && budget == 25000000ull) budget = (uint64_t)(budget30 * 1e6);
-        plat_frame_work_gpu((uint64_t)(hint_busy * 1e6), no_gpu ? 0 : gpu, budget, (uint64_t)(game_busy * 1e6));
+        uint64_t adpf_budget = vk_adpf_adapt_target_ns(g_pace_gpu_ms, render_cpu, vk_adpf_compute_ns());
+        atomic_store_explicit(&g_adpf_target_ns, adpf_budget, memory_order_relaxed);
+        uint64_t gpu_report = (!no_gpu && vk_counter_mode() == 2 && gpu > 0 && gpu < 100000000ull) ? gpu : 0;
+        plat_frame_work_gpu((uint64_t)(hint_busy * 1e6), gpu_report, adpf_budget, (uint64_t)(game_busy * 1e6));
+        kernel_affinity_tick();
     }
 #endif
 #ifdef __ANDROID__
@@ -889,10 +896,12 @@ void vk_pace_frame(void) {
     idx = (idx + 1) % 60;
     if (!pace_on) return;  // (measured and counted all the same: LARECOMP_LOG_PACE, the stats)
 #ifdef __ANDROID__
-    if (fps_mode_now()) {  // (Video: Frame rate 20 / 30 / 40-45 / 60 / 120) fixed: no measuring, no trials
-        bool slow = fps_mode_now() == 1 || fps_mode_now() == 3;
-        static int logged_fps;
-        if (slow != pace_slow || fps_mode_fps() != logged_fps) LOG("[pace] frame rate set to %d fps\n", logged_fps = fps_mode_fps());
+    int env_fps = framepace_env_target_fps();
+    if (env_fps >= 0 || fps_mode_now()) {  // (Video: Frame rate 20 / 30 / 40-45 / 60 / 120 or env override) fixed: no measuring, no trials
+        bool slow = env_fps >= 0 ? (env_fps > 0 && env_fps <= 30) : (fps_mode_now() == 1 || fps_mode_now() == 3);
+        int cur_fps = env_fps >= 0 ? env_fps : fps_mode_fps();
+        static int logged_fps = -1;
+        if (slow != pace_slow || cur_fps != logged_fps) LOG("[pace] frame rate set to %d fps\n", logged_fps = cur_fps);
         pace_slow = slow;
         return;
     }
@@ -1012,7 +1021,7 @@ static void cq_resolve(int i) {  // (cq_lock held) submission slot i is done: it
             }
             if (s1 > s0) {
                 uint64_t ns = (uint64_t)(s1 - (s0 > last_end ? s0 : last_end > s1 ? s1 : last_end));
-                gpu_busy_total += ns;
+                atomic_fetch_add_explicit(&gpu_busy_total, ns, memory_order_relaxed);
                 vk_timing_trace_submission(ns, q->presentation);
             }
             if (s1 > last_end) last_end = s1;
@@ -2071,6 +2080,15 @@ static void *worker(void *a) {
     for (;;) {
         Job *j = mw_job_pop_active(&jobs_lock, &jobs_cond, &jobs_head, &jobs_tail, &jobs_active);
 #ifdef __ANDROID__
+        {
+            int cur_mode = plat_cpu_affinity_mode();
+            uint32_t cur_epoch = plat_cpu_affinity_epoch();
+            if (cur_mode != aff_mode || cur_epoch != aff_epoch) {
+                aff_mode = cur_mode;
+                aff_epoch = cur_epoch;
+                plat_worker_thread_pin();
+            }
+        }
         vk_wd_job_begin(wd_slot, (void *)j->fn);
 #endif
         j->fn(j->arg);
@@ -2103,13 +2121,26 @@ static int tjobs_active;
 static void *translator(void *a) {
     (void)a;
 #ifdef __ANDROID__
+    plat_set_thread_name("vk-translate");
     vk_fp_thread("vk-translate");  // (made from a game thread: its FPCR - device.c vk_fp_host)
     int wd_slot = vk_wd_job_slot("vk-translate");  // (watchdog.c: a job over 10 s is logged)
     t_wd_slot = wd_slot;
+    int aff_mode = plat_cpu_affinity_mode();
+    uint32_t aff_epoch = plat_cpu_affinity_epoch();
+    plat_worker_thread_pin();
 #endif
     for (;;) {
         Job *j = mw_job_pop_active(&tjobs_lock, &tjobs_cond, &tjobs_head, &tjobs_tail, &tjobs_active);
 #ifdef __ANDROID__
+        {
+            int cur_mode = plat_cpu_affinity_mode();
+            uint32_t cur_epoch = plat_cpu_affinity_epoch();
+            if (cur_mode != aff_mode || cur_epoch != aff_epoch) {
+                aff_mode = cur_mode;
+                aff_epoch = cur_epoch;
+                plat_worker_thread_pin();
+            }
+        }
         vk_wd_job_begin(wd_slot, (void *)j->fn);
 #endif
         j->fn(j->arg);
@@ -2141,9 +2172,23 @@ static void *warm_lane(void *a) {
 #endif
     pthread_setname_np(pthread_self(), "vk-warm");
     setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
+#ifdef __ANDROID__
+    int aff_mode = plat_cpu_affinity_mode();
+    uint32_t aff_epoch = plat_cpu_affinity_epoch();
+    plat_worker_thread_pin();
+#endif
     for (;;) {
         Job *j = mw_job_pop_active(&wjobs_lock, &wjobs_cond, &wjobs_head, &wjobs_tail, &wjobs_active);
 #ifdef __ANDROID__
+        {
+            int cur_mode = plat_cpu_affinity_mode();
+            uint32_t cur_epoch = plat_cpu_affinity_epoch();
+            if (cur_mode != aff_mode || cur_epoch != aff_epoch) {
+                aff_mode = cur_mode;
+                aff_epoch = cur_epoch;
+                plat_worker_thread_pin();
+            }
+        }
         vk_wd_job_begin(wd_slot, (void *)j->fn);
 #endif
         j->fn(j->arg);

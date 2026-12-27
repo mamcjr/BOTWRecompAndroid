@@ -299,7 +299,7 @@ static inline uint64_t mali_pacer_next_present_ex(MaliFramePacer *p, uint64_t no
     }
     p->frames_paced++;
     // Android SurfaceFlinger displays no earlier than desiredPresentTime (strict <= V_k latch):
-    // aim half a VSync before V_k (V_k - P/2) for full ±P/2 (±4.17 ms at 120 Hz) phase margin.
+    // aim half a VSync before V_k (V_k - P/2) for full +/-P/2 (+/-4.17 ms at 120 Hz) phase margin.
     return p->next_vsync_ns > P / 2 ? p->next_vsync_ns - P / 2 : 0;
 }
 

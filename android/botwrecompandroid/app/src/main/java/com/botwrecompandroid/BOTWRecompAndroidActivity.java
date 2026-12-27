@@ -601,37 +601,44 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
 
     public static boolean setPreferredDisplayHz(float targetHz) {
         final BOTWRecompAndroidActivity a = self;
-        if (a == null) return false;
+        if (a == null || a.isDestroyed() || a.isFinishing()) return false;
         final boolean[] res = {false};
         Runnable task = () -> {
+            if (a.isDestroyed() || a.isFinishing()) return;
             try {
                 Display d = a.getDisplay();
-                if (d == null) return;
-                android.view.WindowManager.LayoutParams lp = a.getWindow().getAttributes();
+                android.view.Window w = a.getWindow();
+                if (d == null || w == null) return;
+                android.view.WindowManager.LayoutParams lp = w.getAttributes();
                 if (targetHz <= 0.0f) {
                     lp.preferredDisplayModeId = 0;
                     lp.preferredRefreshRate = 0.0f;
                 } else {
+                    Display.Mode cur = d.getMode();
+                    if (cur == null) return;
                     Display.Mode best = null;
                     float bestDiff = 2.0f;
                     for (Display.Mode m : d.getSupportedModes()) {
-                        if (m.getPhysicalWidth() != d.getMode().getPhysicalWidth() ||
-                            m.getPhysicalHeight() != d.getMode().getPhysicalHeight()) continue;
+                        if (m.getPhysicalWidth() != cur.getPhysicalWidth() ||
+                            m.getPhysicalHeight() != cur.getPhysicalHeight()) continue;
                         float diff = Math.abs(m.getRefreshRate() - targetHz);
                         if (diff < bestDiff) { bestDiff = diff; best = m; }
                     }
                     if (best != null) lp.preferredDisplayModeId = best.getModeId();
                     lp.preferredRefreshRate = targetHz;
                 }
-                a.getWindow().setAttributes(lp);
+                w.setAttributes(lp);
                 res[0] = true;
             } catch (Throwable t) {
                 Log.w(TAG, "setPreferredDisplayHz: " + t);
             }
         };
-        if (Looper.myLooper() == Looper.getMainLooper()) task.run();
-        else a.runOnUiThread(task);
-        return res[0];
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            task.run();
+            return res[0];
+        }
+        a.runOnUiThread(task);
+        return true;
     }
 
     private void pushDisplayRefreshHz(Display d) {

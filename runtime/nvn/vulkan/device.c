@@ -584,6 +584,10 @@ static bool dyn_render_maleoon_off(const char *no_dr_env, int setting) {
 }
 #endif
 
+#ifdef __ANDROID__
+static void android_update_auto_affinity(void);
+#endif
+
 static void create_device(void) {
     uint32_t ne = 0;
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
@@ -1162,6 +1166,9 @@ static void create_device(void) {
     if (getenv("LARECOMP_VK_NO_PIPELINE_CACHE")) {
         g_vk.pcache = VK_NULL_HANDLE;
         LOG("[vk-cache] disabled: no in-memory or disk pipeline cache\n");
+#ifdef __ANDROID__
+        android_update_auto_affinity();
+#endif
         return;
     }
     // pipeline cache: cache/vk_pipelines.bin (written by vk_pipeline_cache_save); Android: one file per driver
@@ -1201,6 +1208,7 @@ static void create_device(void) {
     g_pcache_loaded_bytes = sz;
 #ifdef __ANDROID__
     LOG("[vk-cache] %s: %zu KB\n", PCACHE_FILE, sz >> 10);
+    android_update_auto_affinity();
 #endif
     free(data);
 }
@@ -1243,15 +1251,17 @@ void vk_pipeline_cache_save(void) {
 // ================================================================== swapchain
 static bool swapchain_readback = true;  // (Android: false where the surface can't be a transfer source)
 #ifdef __ANDROID__
-static bool g_sc_fifo120;  // (the swapchain was made FIFO for Frame rate 120: made again when that changes)
-static bool want_fifo120(void) { return !getenv("LARECOMP_VK_PRESENT") && g_settings.present_fifo < 0 && fps_mode_now() == 5; }
+static bool g_sc_fifo120;  // (the swapchain was made FIFO for Frame rate 120 or Mali 120 Hz pacer: made again when that changes)
+static bool want_fifo120(void) {
+    if (getenv("LARECOMP_VK_PRESENT") || g_settings.present_fifo >= 0) return false;
+    return fps_mode_now() == 5 || (vk_mali_40fps_pacer_env_on() && framepace_wants_120hz());
+}
 static MaliFramePacer g_mali_pacer;
 static _Atomic uint32_t g_mali_pacer_recenter_gen;
 static uint32_t g_mali_pacer_applied_recenter_gen;
 static MaliPacerRefreshGuard g_pacer_refresh_guard;
 static _Atomic bool g_pacer_120hz_disengaged;
 static bool g_mali_pacer_logged;
-static bool sc_for_120hz_fifo;
 static _Atomic uint64_t g_mali_pacer_step_ns;
 static uint64_t vs_anchor, vs_period, vs_delay;
 static _Atomic uint64_t vs_period_ts_ns;
@@ -1327,11 +1337,9 @@ static VkPresentModeKHR present_mode(void) {
         extern bool vk_adreno_7xx(const char *name);
         fifo = g_settings.present_fifo < 0 ? vk_adreno_7xx(g_vk.props.deviceName) : g_settings.present_fifo != 0;
     }
-    // (Frame rate 120, Automatic: FIFO - its queue holds the frame the pacer runs ahead, nvn/objects.c; with MAILBOX a
-    // frame queued is replaced by the next and a late one shows late)
-    bool want_mali40_fifo = vk_mali_40fps_pacer_env_on() && framepace_wants_120hz();
-    sc_for_120hz_fifo = !e && g_settings.present_fifo < 0 && want_mali40_fifo;
-    g_sc_fifo120 = (!e && g_settings.present_fifo < 0 && fps_mode_now() == 5) || sc_for_120hz_fifo;
+    // (Frame rate 120 / Mali 120 Hz pacer, Automatic: FIFO - its queue holds the frame the pacer runs ahead,
+    // nvn/objects.c; with MAILBOX a frame queued is replaced by the next and a late one shows late)
+    g_sc_fifo120 = want_fifo120();
     if (g_sc_fifo120) fifo = true;
 #endif
     VkPresentModeKHR want = fifo ? VK_PRESENT_MODE_FIFO_KHR
@@ -1653,7 +1661,6 @@ double vk_display_hz(void) {
 void vk_android_on_resume(void) {
     atomic_fetch_add_explicit(&s_resume_fr_gen, 1, memory_order_release);
     plat_cpu_reapply_affinity();
-    plat_adpf_on_resume();
 #ifdef __ELF__
     extern void audio_on_resume(void) __attribute__((weak));
     if (audio_on_resume) audio_on_resume();
@@ -1664,8 +1671,8 @@ void vk_android_on_resume(void) {
 static void android_update_auto_affinity(void) {
     if (!g_vk.phys) return;
     extern bool vk_adreno_8xx(const char *name);
-    int fm = fps_mode_now(), tgt = framepace_target();
-    bool mali_high_fps = vk_driver_is_mali() && (fm == 4 || tgt == 40 || fm == 2 || tgt == 60);
+    int fm = fps_mode_now(), env_fps = framepace_env_target_fps();
+    bool mali_high_fps = vk_driver_is_mali() && (fm == 4 || fm == 2 || env_fps == 40 || env_fps == 60);
     bool oryon_turnip = vk_driver_is_turnip() && plat_cpu_is_dual_6plus2() && vk_adreno_8xx(g_vk.props.deviceName);
     // Empirical SM-X730 (Dimensity 9400+ 4+3+1 shared-L3) A/B showed mode 1 (shared big cluster cpu4-7,
     // workers isolated on cpu0-3) beats mode 2 on both Kakariko (96.55% <=3V) and Zora (91.66% <=3V).
@@ -1677,6 +1684,7 @@ static void android_frame_rate(struct ANativeWindow *aw) {
     static struct ANativeWindow *asked_aw;
     static float asked = -1;
     static float asked_pref_hz = -1;
+    static float cached_max_hz;
     static uint32_t last_fr_gen;
     uint32_t fr_gen = atomic_load_explicit(&s_resume_fr_gen, memory_order_acquire);
     if (fr_gen != last_fr_gen) {
@@ -1684,11 +1692,16 @@ static void android_frame_rate(struct ANativeWindow *aw) {
         asked_aw = NULL;
         asked = -1;
         asked_pref_hz = -1;
+        cached_max_hz = 0.0f;
         reset_pacer_timing_state();
     }
     bool wants_120 = framepace_wants_120hz();
     bool fg = false;
-    bool lock_120_display = wants_120 || ((fps_mode_now() == 2 || framepace_target() == 60) && plat_max_refresh_hz() >= 115.0f);
+    bool mali_60_cfg = vk_driver_is_mali() && (fps_mode_now() == 2 || framepace_env_target_fps() == 60);
+    if (mali_60_cfg && cached_max_hz <= 0.0f) {
+        cached_max_hz = plat_max_refresh_hz();
+    }
+    bool lock_120_display = wants_120 || (mali_60_cfg && cached_max_hz >= 115.0f);
     float want = lock_120_display ? 120.0f
                : fps_mode_now() == 5 ? 120.0f
                : (fps_mode_now() == 4 && vk_between_target() != 30) ? (float)vk_between_target() : 0.0f;
@@ -1738,7 +1751,7 @@ static bool android_surface_ready(void) {  // false: no window to draw into now
     if (!aw) { surface_lost = true; return false; }
     android_frame_rate(aw);
     if (aw == surface_aw && !surface_lost && g_vk.swapchain && want_fifo120() != g_sc_fifo120) {
-        LOG("[vk] Frame rate 120 %s: the swapchain made again (%s)\n", want_fifo120() ? "on" : "off",
+        LOG("[vk] 120 Hz FIFO pacing %s: the swapchain made again (%s)\n", want_fifo120() ? "on" : "off",
             want_fifo120() ? "FIFO" : "the usual present mode");
         recreate_swapchain();
     }
@@ -1850,11 +1863,14 @@ static bool frame_begin_timed(const float clear[4], uint64_t render_start) {
     const uint64_t acquire_ns = 1000000000ull;
 #ifdef __ANDROID__
     WdMark wd_mark = vk_wd_enter(WD_R_ACQUIRE, 0);  // (freeze watchdog)
-    if (render_start) s->acquire = plat_now_ns();
+    uint64_t acq_t0 = plat_now_ns();
+    if (render_start) s->acquire = acq_t0;
 #endif
     VkResult r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, acquire_ns, acquire_sem[slot], VK_NULL_HANDLE, &cur_frame.image);
 #ifdef __ANDROID__
-    if (render_start) s->acquired = plat_now_ns();
+    uint64_t acq_t1 = plat_now_ns();
+    if (acq_t1 > acq_t0) vk_async_note_block_wait_ns(acq_t1 - acq_t0);
+    if (render_start) s->acquired = acq_t1;
     vk_wd_leave(wd_mark);
 #endif
     if (r == VK_TIMEOUT || r == VK_NOT_READY) {
@@ -1868,9 +1884,12 @@ static bool frame_begin_timed(const float clear[4], uint64_t render_start) {
 #ifdef __ANDROID__
         s->render = 0;  // A retry would combine multiple acquires with swapchain reconstruction.
         wd_mark = vk_wd_enter(WD_R_ACQUIRE, 1);
+        acq_t0 = plat_now_ns();
 #endif
         r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, acquire_ns, acquire_sem[slot], VK_NULL_HANDLE, &cur_frame.image);
 #ifdef __ANDROID__
+        acq_t1 = plat_now_ns();
+        if (acq_t1 > acq_t0) vk_async_note_block_wait_ns(acq_t1 - acq_t0);
         vk_wd_leave(wd_mark);
 #endif
         if (r == VK_TIMEOUT || r == VK_NOT_READY) { LOG("[vk] still no window image: frame skipped\n"); return false; }
@@ -2232,6 +2251,41 @@ void vk_frame_end(const char *shot_path) {
         if (display_timing) when.desiredPresentTime = g_present_at;
         else if (g_present_at > plat_now_ns()) plat_sleep_until_ns(g_present_at);
         g_present_at = 0;
+    } else if (mali_40fps_pacer_active()) {
+        uint32_t rgen = atomic_load_explicit(&g_mali_pacer_recenter_gen, memory_order_acquire);
+        if (rgen != g_mali_pacer_applied_recenter_gen) {
+            g_mali_pacer_applied_recenter_gen = rgen;
+            mali_pacer_recenter(&g_mali_pacer);
+        }
+        uint64_t vp = __atomic_load_n(&vs_period, __ATOMIC_RELAXED);
+        if (display_timing) poll_past_presents(vp);
+        uint64_t desired = mali_pacer_next_present_ex(&g_mali_pacer, plat_now_ns(), vp, framepace_target(),
+                                                      display_timing, when.presentID, framepace_wants_120hz());
+        uint64_t step_ns = g_mali_pacer.vsync_period_ns && g_mali_pacer.last_divisor
+                               ? (uint64_t)g_mali_pacer.last_divisor * g_mali_pacer.vsync_period_ns : 0;
+        atomic_store_explicit(&g_mali_pacer_step_ns, step_ns, memory_order_relaxed);
+        if (!g_mali_pacer_logged) {
+            g_mali_pacer_logged = true;
+            LOG("[pace] mali 120Hz 1:3/1:4 pacer active (display_timing=%d, vsync=%.3f ms, div=%u)\n",
+                display_timing, g_mali_pacer.vsync_period_ns / 1e6, g_mali_pacer.last_divisor);
+        }
+        if (desired) {
+            if (display_timing) {
+                when.desiredPresentTime = desired;
+            } else {
+                uint64_t st0 = plat_now_ns();
+                if (desired > st0) {
+                    WdMark sleep_wd = vk_wd_enter(WD_R_QUEUE_PRESENT, present_id);
+                    plat_sleep_until_ns(desired);
+                    vk_wd_leave(sleep_wd);
+                    uint64_t st1 = plat_now_ns();
+                    extern void vk_async_note_present_sleep_ns(uint64_t ns);
+                    if (st1 > st0) vk_async_note_present_sleep_ns(st1 - st0);
+                }
+            }
+        }
+    } else if (atomic_load_explicit(&g_mali_pacer_step_ns, memory_order_relaxed) != 0) {
+        atomic_store_explicit(&g_mali_pacer_step_ns, 0, memory_order_relaxed);
     }
     uint64_t queued = plat_now_ns();
 #endif
@@ -2242,8 +2296,10 @@ void vk_frame_end(const char *shot_path) {
     VkResult r = vkQueuePresentKHR(g_vk.queue, &pi);
     vk_queue_lock(false);
 #ifdef __ANDROID__
+    uint64_t pres_ret_ns = plat_now_ns();
+    if (pres_ret_ns > queued) vk_async_note_block_wait_ns(pres_ret_ns - queued);
     if (s) {
-        s->returned = plat_now_ns();
+        s->returned = pres_ret_ns;
         s->present = queued;
     }
     vk_wd_leave(wd_mark);

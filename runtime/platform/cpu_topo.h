@@ -269,6 +269,64 @@ static inline uint32_t plat_x925_solo_bump_epoch(PlatX925SoloState *s, bool clea
 typedef bool (*PlatCpuMaskReadFn)(void *ctx, uint64_t *out_mask);
 typedef bool (*PlatCpuMaskWriteFn)(void *ctx, uint64_t mask);
 
+// Parse a Linux sysfs cpulist (e.g. "0-7\n", "0-3,5,7") into a 64-bit CPU bitmask.
+static inline uint64_t plat_cpu_topo_parse_cpulist(const char *s) {
+    if (!s) return 0;
+    uint64_t mask = 0;
+    while (*s) {
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n' || *s == ',') s++;
+        if (!*s) break;
+        if (*s < '0' || *s > '9') break;
+        unsigned lo = 0;
+        while (*s >= '0' && *s <= '9') {
+            if (lo < 1000u) lo = lo * 10u + (unsigned)(*s - '0');
+            s++;
+        }
+        unsigned hi = lo;
+        if (*s == '-') {
+            s++;
+            if (*s < '0' || *s > '9') break;
+            hi = 0;
+            while (*s >= '0' && *s <= '9') {
+                if (hi < 1000u) hi = hi * 10u + (unsigned)(*s - '0');
+                s++;
+            }
+        }
+        if (*s && *s != ',' && *s != ' ' && *s != '\t' && *s != '\r' && *s != '\n') break;
+        if (hi >= lo) {
+            for (unsigned c = lo; c <= hi && c < 64u; c++) mask |= 1ull << c;
+        }
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+        if (*s == ',') s++;
+        else if (*s) break;
+    }
+    return mask;
+}
+
+// Recover the process's true cgroup-allowed CPU mask when an OEM Game Booster (e.g. ColorOS 17 on MT6993)
+// pins the Java UI thread (getpid()) to a subset such as 0xf0 (cpu4-7) while online CPUs are 0xff (cpu0-7).
+// Probing via write_self(online_mask) lets the kernel intersect against cpuset_cpus_allowed, then restores
+// the calling thread's prior affinity.
+static inline uint64_t plat_cpu_topo_probe_effective_mask(uint64_t ui_mask, uint64_t online_mask,
+                                                          PlatCpuMaskReadFn read_self,
+                                                          PlatCpuMaskWriteFn write_self, void *ctx) {
+    uint64_t eff = ui_mask;
+    if (!online_mask || !read_self || !write_self) return eff;
+    if ((ui_mask & online_mask) == online_mask && ui_mask != 0) return eff;
+
+    uint64_t saved_self = 0;
+    if (!read_self(ctx, &saved_self) || !saved_self) return eff;
+    uint64_t probed = 0;
+    bool wrote = write_self(ctx, online_mask);
+    if (wrote && read_self(ctx, &probed)) {
+        if (plat_cpu_popcnt64(probed) > plat_cpu_popcnt64(eff)) eff = probed;
+    }
+    if (wrote && saved_self != probed) {
+        write_self(ctx, saved_self);
+    }
+    return eff;
+}
+
 // Verify render-thread X925_SOLO mask, retrying once before triggering big-cluster fallback.
 static inline bool plat_x925_solo_verify_mask(const PlatCpuTopo *t, PlatCpuMaskReadFn read_fn,
                                               PlatCpuMaskWriteFn write_fn, void *ctx,

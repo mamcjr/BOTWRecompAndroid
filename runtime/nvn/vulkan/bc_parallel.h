@@ -131,6 +131,7 @@ extern void plat_thread_unpin(void) __attribute__((weak));
 extern bool plat_worker_thread_pin(void) __attribute__((weak));
 extern int plat_cpu_affinity_mode(void) __attribute__((weak));
 extern uint64_t plat_cpu_role_mask(int role) __attribute__((weak));
+extern uint64_t plat_cpu_all_cores_mask(void) __attribute__((weak));
 extern uint32_t plat_cpu_affinity_epoch(void) __attribute__((weak));
 #endif
 #ifdef __ANDROID__
@@ -408,19 +409,28 @@ static inline void vk_bc_pool_run(VkBcPool *p, VkBcTaskFn fn, void *ctx, uint32_
     }
     if (epoch_changed) {
         uint64_t role_rest = plat_cpu_role_mask ? plat_cpu_role_mask(4 /* PLAT_CPU_ROLE_WORKER */) : 0;
-        for (int i = 0; i < active_threads - 1; i++) {
+        if (!role_rest && plat_cpu_all_cores_mask) role_rest = plat_cpu_all_cores_mask();
+        for (int i = 0; i < p->nworkers; i++) {
+            if (!p->wready[i]) continue;
             if (role_rest) p->wrest_mask[i] = role_rest;
             else if (p->wtid[i] > 0) {
                 uint64_t cur = 0;
                 if (vk_bc_read_affinity_mask(p->wtid[i], &cur)) p->wrest_mask[i] = cur;
             }
+            if (p->wtid[i] > 0 && p->wrest_mask[i] && i >= active_threads - 1)
+                vk_bc_set_affinity_tid(p->wtid[i], p->wrest_mask[i]);
         }
     }
     bool boosted = vk_bc_fast_pin_enabled() && p->fast_mask != 0;
     if (boosted) {
         for (int i = 0; i < active_threads - 1; i++) {
-            if (p->wtid[i] > 0 && p->wrest_mask[i] != p->fast_mask)
+            if (p->wtid[i] > 0 && (epoch_changed || p->wrest_mask[i] != p->fast_mask))
                 vk_bc_set_affinity_tid(p->wtid[i], p->fast_mask);
+        }
+    } else if (epoch_changed) {
+        for (int i = 0; i < active_threads - 1; i++) {
+            if (p->wtid[i] > 0 && p->wrest_mask[i])
+                vk_bc_set_affinity_tid(p->wtid[i], p->wrest_mask[i]);
         }
     }
 #endif

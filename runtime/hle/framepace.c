@@ -82,7 +82,8 @@ bool framepace_on(void) {
 static bool in_menu(void) {
     if (!KNOWN_GLOBALS) return false;
     if (*(uint32_t *)(uintptr_t)PAUSE_STATE) return true;
-    uint64_t mgr = *(uint64_t *)(uintptr_t)*(uint64_t *)(uintptr_t)UI_SCREENS;
+    uint64_t holder = *(uint64_t *)(uintptr_t)UI_SCREENS;
+    uint64_t mgr = holder ? *(uint64_t *)(uintptr_t)holder : 0;
     return mgr && VF(uint32_t, mgr, 0x28) > 1 && VF(uint64_t, mgr, 0x30) &&
            *(uint64_t *)(uintptr_t)(VF(uint64_t, mgr, 0x30) + 8);
 }
@@ -195,7 +196,11 @@ void framepace_thermal_sample(int thermal, float headroom) {
     if (hot) {
         cool = 0;
         int cur_th = __atomic_load_n(&g_thermal_hot, __ATOMIC_RELAXED);
+#ifdef __ANDROID__
         int fm = __atomic_load_n(&g_settings.fps_mode, __ATOMIC_RELAXED);
+#else
+        int fm = 0;
+#endif
         if (!cur_th) {
             __atomic_store_n(&g_thermal_hot, 1, __ATOMIC_RELAXED);
             still = 0;
@@ -222,18 +227,20 @@ void framepace_thermal_sample(int thermal, float headroom) {
 bool framepace_120_ok(void) {
     if (g_game_version && g_game_version < 182) return false;
 #ifdef __ANDROID__
-    static float hz = -1;
-    static uint64_t next;
-    if (hz <= 0) {  // (0: not known yet - asked again a second later; a rate once known stays)
+    static _Atomic int hz_x100 = -1;
+    static _Atomic uint64_t next;
+    int cur = atomic_load_explicit(&hz_x100, memory_order_relaxed);
+    if (cur <= 0) {  // (0: not known yet - asked again a second later; a rate once known stays)
         uint64_t now = plat_now_ns();
-        if (now >= next) {
-            extern float plat_max_refresh_hz(void);
-            next = now + 1000000000ull;
-            hz = plat_max_refresh_hz();
-            if (hz > 0) LOG("[framepace] the screen offers up to %.0f Hz: 120 fps %s\n", hz, hz >= 110 ? "offered" : "not offered");
+        if (now >= atomic_load_explicit(&next, memory_order_relaxed)) {
+            atomic_store_explicit(&next, now + 1000000000ull, memory_order_relaxed);
+            float hz = plat_max_refresh_hz();
+            cur = hz > 0.0f ? (int)(hz * 100.0f + 0.5f) : 0;
+            atomic_store_explicit(&hz_x100, cur, memory_order_relaxed);
+            if (hz > 0.0f) LOG("[framepace] the screen offers up to %.0f Hz: 120 fps %s\n", hz, hz >= 110.0f ? "offered" : "not offered");
         }
     }
-    return hz >= 110;
+    return cur >= 11000;
 #else
     return true;
 #endif
@@ -300,11 +307,14 @@ int fps_mode_fps(void) {
 }
 
 int framepace_target(void) {
-    static int movie = -2, menu = -2, event = -2;
+    static _Atomic int movie_c = -2, menu_c = -2, event_c = -2;
     int forced = framepace_env_target_fps();
-    if (movie == -2) movie = env_int("LARECOMP_MOVIE_FPS", 30);
-    if (menu == -2) menu = env_int("LARECOMP_MENU_FPS", 30);
-    if (event == -2) event = env_int("LARECOMP_EVENT_FPS", -1);  // (-1: the setting - Cutscenes at 60 fps, else 30)
+    int movie = atomic_load_explicit(&movie_c, memory_order_relaxed);
+    if (movie == -2) { movie = env_int("LARECOMP_MOVIE_FPS", 30); atomic_store_explicit(&movie_c, movie, memory_order_relaxed); }
+    int menu = atomic_load_explicit(&menu_c, memory_order_relaxed);
+    if (menu == -2) { menu = env_int("LARECOMP_MENU_FPS", 30); atomic_store_explicit(&menu_c, menu, memory_order_relaxed); }
+    int event = atomic_load_explicit(&event_c, memory_order_relaxed);
+    if (event == -2) { event = env_int("LARECOMP_EVENT_FPS", -1); atomic_store_explicit(&event_c, event, memory_order_relaxed); }  // (-1: the setting - Cutscenes at 60 fps, else 30)
     // (Video > Frame rate: 20, 30, 40 / 45, 60, 120; Auto is 60 here - the clock follows whatever the frames really take.
     // 40 / 45: whichever the screen shows evenly, vulkan/device.c vk_between_fps - the game in its 60 fps way)
     // (120: framepace_120_ok)
