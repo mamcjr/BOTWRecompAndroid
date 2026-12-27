@@ -1361,16 +1361,28 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         }
     }
 
-    private void probeHdrCapabilities() {
+    private void ensureHdrRatioListener() {
+        if (isDestroyed() || isFinishing()) return;
         try {
             android.view.Display d = getDisplay();
             if (d == null) return;
-            pushHdrDisplayInfo(d);
             if (!hdrRatioListenerRegistered && Build.VERSION.SDK_INT >= 34 && d.isHdrSdrRatioAvailable()) {
                 hdrRatioListener = this::pushHdrDisplayInfo;
                 hdrRatioListenerRegistered = true;
                 d.registerHdrSdrRatioChangedListener(getMainExecutor(), hdrRatioListener);
             }
+        } catch (Throwable t) {
+            Log.w(TAG, "ensureHdrRatioListener: " + t);
+        }
+    }
+
+    private void probeHdrCapabilities() {
+        try {
+            android.view.Display d = getDisplay();
+            if (d == null) return;
+            pushHdrDisplayInfo(d);
+            if (Looper.myLooper() == Looper.getMainLooper()) ensureHdrRatioListener();
+            else runOnUiThread(this::ensureHdrRatioListener);
         } catch (Throwable t) {
             Log.w(TAG, "probeHdrCapabilities: " + t);
         }

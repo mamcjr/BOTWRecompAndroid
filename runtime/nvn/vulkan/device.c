@@ -57,6 +57,7 @@ const char *vk_pipeline_cache_file(void) { return pcache_file(); }
 static SDL_Window *window;
 static atomic_bool ui_ready;
 static VkDebugUtilsMessengerEXT messenger;
+static PFN_vkSetHdrMetadataEXT pfn_set_hdr_metadata;
 #ifdef __ANDROID__
 static void vk_dyn_render_note_start(bool supported, bool auto_on, bool active);
 #endif
@@ -104,8 +105,11 @@ static void create_instance(void) {
                 if (!strcmp(iep[j].extensionName, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)) {
                     bool dup = false;
                     for (uint32_t k = 0; k < n_ext; k++) if (!strcmp(ext[k], VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)) dup = true;
-                    if (!dup && n_ext < (uint32_t)(sizeof ext / sizeof ext[0])) ext[n_ext++] = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
-                    g_vk.ext_swapchain_colorspace = true;
+                    if (!dup && n_ext < (uint32_t)(sizeof ext / sizeof ext[0])) {
+                        ext[n_ext++] = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
+                        dup = true;
+                    }
+                    g_vk.ext_swapchain_colorspace = dup;
                     break;
                 }
             }
@@ -780,7 +784,9 @@ static void create_device(void) {
     bool robustness2 = has_ext(ep, ne, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME) && !env_on("LARECOMP_NO_ROBUSTNESS2");
     bool have_dyn_vi = has_ext(ep, ne, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
 #endif
+    bool have_hdr_metadata = has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);
     free(ep);
+    ep = NULL;
 
     // features the backend relies on (all present on current desktop drivers)
     VkPhysicalDeviceFeatures2 have = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -1121,8 +1127,8 @@ static void create_device(void) {
         f13.pipelineCreationCacheControl = pcc_enable_v13;
     LOG("[vk-cap] pipeline cache control: %s (%s)\n", g_vk.pipe_cache_ctrl ? "on" : "off", pcc_why);
 #endif
-    bool have_hdr_metadata = has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);
-    if (have_hdr_metadata && n_ext < sizeof ext / sizeof ext[0]) ext[n_ext++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
+    bool hdr_meta_enabled = have_hdr_metadata && n_ext < sizeof ext / sizeof ext[0];
+    if (hdr_meta_enabled) ext[n_ext++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.qfam,
                                   .queueCount = 1, .pQueuePriorities = &prio};
@@ -1149,7 +1155,10 @@ static void create_device(void) {
     }
     LOG("[vk] Vulkan %u.%u device, %u extensions\n", VK_API_VERSION_MAJOR(g_vk.api), VK_API_VERSION_MINOR(g_vk.api), n_ext);
 #endif
-    g_vk.ext_hdr_metadata = have_hdr_metadata && vkSetHdrMetadataEXT != NULL;
+    pfn_set_hdr_metadata = hdr_meta_enabled
+                               ? (PFN_vkSetHdrMetadataEXT)vkGetDeviceProcAddr(g_vk.dev, "vkSetHdrMetadataEXT")
+                               : NULL;
+    g_vk.ext_hdr_metadata = pfn_set_hdr_metadata != NULL;
     vkGetDeviceQueue(g_vk.dev, g_vk.qfam, 0, &g_vk.queue);
 
     VmaAllocatorCreateInfo ai = {.physicalDevice = g_vk.phys, .device = g_vk.dev, .instance = g_vk.inst,
@@ -1395,7 +1404,6 @@ static float vk_hdr_effective_peak(float pw, int want_mode) {
 }
 
 static VkHdrAutoPwState g_hdr_auto_pw;
-static _Atomic uint32_t s_resume_fr_gen;
 
 static float vk_hdr_resolve_paper_white(bool force_snap) {
     if (!settings_eff_hdr_paper_white_auto()) {
@@ -1405,11 +1413,9 @@ static float vk_hdr_resolve_paper_white(bool force_snap) {
 #ifdef __ANDROID__
     float norm = plat_display_brightness_norm();
     if (norm < 0.0f) return settings_eff_hdr_paper_white();
-    static uint32_t last_res_gen, last_snap_gen;
-    uint32_t res_gen = atomic_load_explicit(&s_resume_fr_gen, memory_order_acquire);
+    static uint32_t last_snap_gen;
     uint32_t snap_gen = plat_display_brightness_snap_gen();
-    bool snap = force_snap || !g_hdr_auto_pw.initialized || (res_gen != last_res_gen) || (snap_gen != last_snap_gen);
-    last_res_gen = res_gen;
+    bool snap = force_snap || !g_hdr_auto_pw.initialized || (snap_gen != last_snap_gen);
     last_snap_gen = snap_gen;
     static int pw_profile = -1;
     if (pw_profile < 0) {
@@ -1448,7 +1454,7 @@ static void vk_apply_hdr_metadata(float pw, float peak) {
     float headroom = vk_hdr_desired_headroom(pw);
     plat_set_window_hdr(g_vk.hdr_active, g_vk.hdr_active ? headroom : 0.0f);
 #endif
-    if (!g_vk.swapchain || !g_vk.hdr_active || !g_vk.ext_hdr_metadata || !vkSetHdrMetadataEXT) return;
+    if (!g_vk.swapchain || !g_vk.hdr_active || !g_vk.ext_hdr_metadata || !pfn_set_hdr_metadata) return;
     VkHdrMetadataEXT md = {
         .sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT,
         .displayPrimaryRed = {0.708f, 0.292f},
@@ -1460,7 +1466,7 @@ static void vk_apply_hdr_metadata(float pw, float peak) {
         .maxContentLightLevel = peak,
         .maxFrameAverageLightLevel = pw,
     };
-    vkSetHdrMetadataEXT(g_vk.dev, 1, &g_vk.swapchain, &md);
+    pfn_set_hdr_metadata(g_vk.dev, 1, &g_vk.swapchain, &md);
 }
 
 static void create_swapchain(void) {

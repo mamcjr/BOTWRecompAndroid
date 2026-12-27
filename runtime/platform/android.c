@@ -186,13 +186,17 @@ JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nati
 
 void plat_hdr_probe_now(void) {
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    if (!env) return;
     jobject act = (jobject)SDL_GetAndroidActivity();
-    if (!env || !act) return;
+    if (!act) return;
     jclass c = (*env)->GetObjectClass(env, act);
-    jmethodID m = (*env)->GetStaticMethodID(env, c, "refreshHdrCapabilities", "()V");
-    if (m) (*env)->CallStaticVoidMethod(env, c, m);
+    if (c) {
+        jmethodID m = (*env)->GetStaticMethodID(env, c, "refreshHdrCapabilities", "()V");
+        if (m) (*env)->CallStaticVoidMethod(env, c, m);
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        (*env)->DeleteLocalRef(env, c);
+    }
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-    (*env)->DeleteLocalRef(env, c);
     (*env)->DeleteLocalRef(env, act);
 }
 
@@ -212,14 +216,18 @@ float plat_hdr_sdr_ratio(void) {
 
 bool plat_set_window_hdr(bool enable, float desired_headroom) {
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    if (!env) return false;
     jobject act = (jobject)SDL_GetAndroidActivity();
-    if (!env || !act) return false;
+    if (!act) return false;
     bool ok = false;
     jclass c = (*env)->GetObjectClass(env, act);
-    jmethodID m = (*env)->GetStaticMethodID(env, c, "setWindowHdrMode", "(ZF)Z");
-    if (m) ok = (*env)->CallStaticBooleanMethod(env, c, m, (jboolean)enable, (jfloat)desired_headroom);
+    if (c) {
+        jmethodID m = (*env)->GetStaticMethodID(env, c, "setWindowHdrMode", "(ZF)Z");
+        if (m) ok = (*env)->CallStaticBooleanMethod(env, c, m, (jboolean)enable, (jfloat)desired_headroom);
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); ok = false; }
+        (*env)->DeleteLocalRef(env, c);
+    }
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); ok = false; }
-    (*env)->DeleteLocalRef(env, c);
     (*env)->DeleteLocalRef(env, act);
     return ok;
 }

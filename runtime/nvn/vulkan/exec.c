@@ -11879,10 +11879,6 @@ static bool hdr_tonemap_intercept(Prog *pr, CmdRec *r) {
     const float *cb3 = (const float *)(uintptr_t)cb3_r.addr;
     TexBackend *b0 = vk_tex(t0, false), *b1 = vk_tex(t1, false);
     if (!b0 || !b0->image || !b1 || !b1->image) return false;
-#ifdef __ANDROID__
-
-    
-#endif
     (void)r;
     vk_end_pass();
     VkImageView v0 = vk_view(t0, &e0->view, e0->has_view, false, pr->fi->tex[0].type);
@@ -12006,10 +12002,6 @@ static bool scene_upscale(Prog *pr, CmdRec *r) {
             ((!src_linear && dst_req_srgb) || (src_linear && !dst_has_srgb_att)))
             replace_fxaa = false;
         if (!need_upscale && !do_aa && !replace_fxaa) return false;
-#ifdef __ANDROID__
-        
-        if (replace_fxaa && rt_b) 
-#endif
         vk_end_pass();
         VkCommandBuffer cb = vk_cmd();
         static const VkComponentMapping id = {0};
