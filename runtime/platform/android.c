@@ -1150,9 +1150,11 @@ void plat_device_stats(PlatDeviceStats *out) {
         last_ticks = ticks, last_ns = ns;
         pthread_mutex_unlock(&g_cpu_tick_lock);
     }
-    // memory: this process's resident set, anonymous THP, and what the system has available
+    // memory: this process's resident set and what the system has available.
+    // Leave anon_huge_mb = 0 here so 1 Hz polling never triggers a /proc/self/smaps_rollup VMA walk;
+    // callers that need THP residency call plat_proc_anon_huge_mb() directly at window boundaries.
     out->rss_mb = out->avail_mb = 0;
-    out->anon_huge_mb = plat_proc_anon_huge_mb();
+    out->anon_huge_mb = 0;
     FILE *f = fopen("/proc/self/status", "re");
     if (f) {
         char line[256];

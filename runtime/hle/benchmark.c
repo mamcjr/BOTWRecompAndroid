@@ -49,13 +49,6 @@
 #ifndef MW_TRANSLATOR_ID
 #define MW_TRANSLATOR_ID "unknown"
 #endif
-#ifndef LARECOMP_BUILD_TYPE
-#ifdef NDEBUG
-#define LARECOMP_BUILD_TYPE "Release"
-#else
-#define LARECOMP_BUILD_TYPE "Debug"
-#endif
-#endif
 
 #define GA(a) ((uint64_t)(a) - 0x7000000000ull + GUEST_LO)
 #define RD8(a) (*(volatile uint8_t *)(uintptr_t)(a))
@@ -1195,7 +1188,7 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
             phase_t = t;
             set_step("drain");
         } else {
-            if (t >= win_power_poll_ns) {
+            if (power_start.plugged == 0 && !win_power.usb_confounded && t >= win_power_poll_ns) {
                 Power p;
                 read_power(&p);
                 bench_power_accum_sample(&win_power, p.plugged, p.watts);

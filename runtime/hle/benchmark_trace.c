@@ -10,6 +10,7 @@
 // Cumulative snapshots and per-frame deltas follow SavageWindRecomp control_prof.c.
 // See third_party/licenses/SavageWindRecomp.txt.
 _Atomic uint64_t g_bench_perf[BP_COUNT];
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static double g_bench_budget_ms = 1000.0 / 30;
 static _Atomic uint32_t g_trace_hz_x100;
 static _Atomic uint64_t g_trace_vsync_ns;
@@ -17,7 +18,9 @@ static double bench_budget_eps_ms(void) {
     return g_bench_budget_ms > 0.0 ? fmin(2.0, g_bench_budget_ms * 0.06) : 0.0;
 }
 void bench_trace_set_target_fps(int fps) {
+    pthread_mutex_lock(&lock);
     g_bench_budget_ms = fps > 0 ? 1000.0 / fps : 0.0;
+    pthread_mutex_unlock(&lock);
 }
 void bench_trace_note_refresh(double hz, uint64_t vsync_period_ns) {
     bool vs_ok = vsync_period_ns >= 4000000ull && vsync_period_ns <= 50000000ull;
@@ -41,7 +44,6 @@ typedef struct {
 static TraceFrame *trace;
 static int count, capacity;
 static uint64_t previous[BP_COUNT], handoff;
-static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static struct { uint32_t id; uint64_t asked, actual; } pending[256];
 // Keep the extra timestamps out of the pending[] scan and the default frame allocation.
 static _Atomic bool capture_stages;
