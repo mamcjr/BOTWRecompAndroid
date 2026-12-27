@@ -244,13 +244,14 @@ int main(void) {
     // 9. Auto (Ambient) HDR Paper White: clamp Extra Brightness (>1), smooth 1.5s EMA, true 5-nit Schmitt deadband, resume snap
     near_f(vk_hdr_ambient_target_pw(-0.25f), 140.0f, 1e-4f, "ambient clamp low");
     near_f(vk_hdr_ambient_target_pw(11.0f / 255.0f), 140.0f, 1e-4f, "ambient dark room 11/255");
-    near_f(vk_hdr_ambient_target_pw(215.0f / 255.0f), 224.24f, 0.25f, "ambient lecture 215/255");
+    near_f(vk_hdr_ambient_target_pw(215.0f / 255.0f), 224.24f, 0.25f, "ambient bright room 215/255");
     near_f(vk_hdr_ambient_target_pw(1.60f), 225.0f, 1e-4f, "ambient clamp Extra Brightness >1.0");
+    near_f(vk_hdr_ambient_target_pw(NAN), 140.0f, 1e-4f, "ambient NaN -> floor");
 
     {
         VkHdrAutoPwState st = {0};
         uint64_t t = 10000000000ull;
-        // First frame snaps straight to lecture hall ~225 nits with zero ramp
+        // First frame snaps straight to bright room ~225 nits with zero ramp
         float p0 = vk_hdr_auto_pw_update(&st, 1.0f, t, true);
         near_f(p0, 225.0f, 1e-4f, "auto pw first-frame snap");
 
@@ -277,7 +278,7 @@ int main(void) {
         assert(commits >= 5 && commits <= 20);
         assert(st.committed_pw <= 145.0f);
 
-        // Foreground resume in bright lecture hall with snap=true jumps immediately to 225 nits on frame 1
+        // Foreground resume in bright ambient with snap=true jumps immediately to 225 nits on frame 1
         t += 25000000ull;
         float resumed = vk_hdr_auto_pw_update(&st, 1.0f, t, true);
         near_f(resumed, 225.0f, 1e-4f, "auto pw resume snap");
@@ -289,6 +290,7 @@ int main(void) {
     near_f(vk_hdr_ambient_target_pw_profile(1644.0f / 4095.0f, VK_HDR_PW_PROFILE_PROXDR), 234.12f, 0.35f, "proxdr indoor 1644/4095");
     near_f(vk_hdr_ambient_target_pw_profile(0.85f, VK_HDR_PW_PROFILE_PROXDR), 275.0f, 1e-4f, "proxdr sunny 85%");
     near_f(vk_hdr_ambient_target_pw_profile(1.40f, VK_HDR_PW_PROFILE_PROXDR), 275.0f, 1e-4f, "proxdr clamp >1.0");
+    near_f(vk_hdr_ambient_target_pw_profile(NAN, VK_HDR_PW_PROFILE_PROXDR), 203.0f, 1e-4f, "proxdr NaN -> floor");
     near_f(vk_hdr_ambient_target_pw_profile(0.0f, VK_HDR_PW_PROFILE_DEFAULT), 140.0f, 1e-4f, "default floor unchanged");
     near_f(vk_hdr_ambient_target_pw_profile(1.0f, VK_HDR_PW_PROFILE_DEFAULT), 225.0f, 1e-4f, "default ceiling unchanged");
 
@@ -297,14 +299,33 @@ int main(void) {
         uint64_t t = 20000000000ull;
         near_f(vk_hdr_auto_pw_update_profile(&st, 0.04f, t, true, VK_HDR_PW_PROFILE_PROXDR),
                203.0f, 1e-4f, "proxdr snap dark cabin");
+        // Smooth EMA ramp up toward bright ambient (0.85 -> 275 nits) with >= 5-nit Schmitt steps
+        float prev = st.committed_pw;
+        int commits = 0;
+        for (int i = 0; i < 200; i++) {
+            t += 25000000ull;
+            float p = vk_hdr_auto_pw_update_profile(&st, 0.85f, t, false, VK_HDR_PW_PROFILE_PROXDR);
+            if (fabsf(p - prev) > 1e-4f) {
+                assert(fabsf(p - prev) >= 5.0f - 1e-3f);
+                prev = p;
+                commits++;
+            }
+        }
+        assert(commits >= 4 && commits <= 20 && st.committed_pw >= 270.0f);
         t += 25000000ull;
         near_f(vk_hdr_auto_pw_update_profile(&st, 0.90f, t, true, VK_HDR_PW_PROFILE_PROXDR),
                275.0f, 1e-4f, "proxdr snap sunny");
     }
 
     // 10b. Fast exp2/log2 PQ OETF parity (<= 0.1 / 1023 code error, exact 0 -> 0) and ProXDR metadata peak calibration.
+    near_f(vk_hdr_pq_oetf(NAN), 0.0f, 1e-7f, "ref PQ NaN clamp");
+    near_f(vk_hdr_pq_eotf(NAN), 0.0f, 1e-7f, "ref PQ EOTF NaN clamp");
     near_f(vk_hdr_pq_oetf_fast(0.0f), 0.0f, 1e-7f, "fast PQ zero exact");
     near_f(vk_hdr_pq_oetf_fast(-0.1f), 0.0f, 1e-7f, "fast PQ neg clamp");
+    near_f(vk_hdr_pq_oetf_fast(2.5f), 1.0f, 1e-6f, "fast PQ >1 clamp");
+    near_f(vk_hdr_pq_oetf_fast(NAN), 0.0f, 1e-7f, "fast PQ NaN clamp");
+    near_f(vk_hdr_pq_oetf_fast(INFINITY), 1.0f, 1e-6f, "fast PQ +Inf clamp");
+    near_f(vk_hdr_pq_oetf_fast(-INFINITY), 0.0f, 1e-7f, "fast PQ -Inf clamp");
     for (int i = 1; i <= 1000; i++) {
         float L = (float)i / 1000.0f;
         float ref = vk_hdr_pq_oetf(L);
@@ -317,21 +338,34 @@ int main(void) {
         float fast = vk_hdr_pq_oetf_fast(L);
         assert(fabsf(fast - ref) * 1023.0f <= 0.1f);
     }
+    near_f(vk_hdr_proxdr_est_sdr_nits(-0.5f), 9.8f, 0.1f, "proxdr est sdr neg clamp");
+    near_f(vk_hdr_proxdr_est_sdr_nits(NAN), 9.8f, 0.1f, "proxdr est sdr NaN clamp");
     near_f(vk_hdr_proxdr_est_sdr_nits(0.0f), 9.8f, 0.1f, "proxdr est sdr 0%");
-    near_f(vk_hdr_proxdr_est_sdr_nits(1644.0f / 4095.0f), 108.6f, 3.0f, "proxdr est sdr 40.1%");
+    near_f(vk_hdr_proxdr_est_sdr_nits(1644.0f / 4095.0f), 108.44f, 0.25f, "proxdr est sdr 40.1%");
     near_f(vk_hdr_proxdr_est_sdr_nits(1.0f), 800.0f, 0.1f, "proxdr est sdr 100%");
-    // At 40.1% brightness + 4.926x EDR, ProXDR metadata peak clamps 1000 -> ~535 nits while DEFAULT stays 1000.
+    near_f(vk_hdr_proxdr_est_sdr_nits(1.5f), 800.0f, 0.1f, "proxdr est sdr >1 clamp");
+    // At 40.1% brightness + 4.9261x EDR, ProXDR metadata peak clamps 1000 -> ~534.2 nits while DEFAULT stays 1000.
     {
-        float md_indoor = vk_hdr_metadata_peak(234.0f, 1000.0f, 4.926f, 1644.0f / 4095.0f, VK_HDR_PW_PROFILE_PROXDR);
-        assert(md_indoor >= 500.0f && md_indoor <= 570.0f);
-        float md_bright = vk_hdr_metadata_peak(275.0f, 1000.0f, 4.926f, 0.85f, VK_HDR_PW_PROFILE_PROXDR);
+        float md_indoor = vk_hdr_metadata_peak(234.0f, 1000.0f, 4.9261f, 1644.0f / 4095.0f, VK_HDR_PW_PROFILE_PROXDR);
+        near_f(md_indoor, 534.18f, 1.0f, "proxdr indoor metadata peak");
+        float md_bright = vk_hdr_metadata_peak(275.0f, 1000.0f, 4.9261f, 0.85f, VK_HDR_PW_PROFILE_PROXDR);
         near_f(md_bright, 1000.0f, 1e-3f, "proxdr bright slider preserves full 1000 nits");
-        float md_dark = vk_hdr_metadata_peak(203.0f, 1000.0f, 4.926f, 0.05f, VK_HDR_PW_PROFILE_PROXDR);
+        float md_dark = vk_hdr_metadata_peak(203.0f, 1000.0f, 4.9261f, 0.05f, VK_HDR_PW_PROFILE_PROXDR);
         near_f(md_dark, 406.0f, 1e-3f, "proxdr dark slider respects 2x pw floor");
-        float md_def = vk_hdr_metadata_peak(170.0f, 1000.0f, 4.926f, 0.40f, VK_HDR_PW_PROFILE_DEFAULT);
+        float md_minfloor = vk_hdr_metadata_peak(140.0f, 1000.0f, 4.9261f, 0.05f, VK_HDR_PW_PROFILE_PROXDR);
+        near_f(md_minfloor, 350.0f, 1e-3f, "proxdr dark slider respects 350 nit floor");
+        float md_lowpeak = vk_hdr_metadata_peak(400.0f, 600.0f, 4.9261f, 0.05f, VK_HDR_PW_PROFILE_PROXDR);
+        near_f(md_lowpeak, 600.0f, 1e-3f, "proxdr never exceeds shader_peak");
+        float md_neg = vk_hdr_metadata_peak(234.0f, 1000.0f, 4.9261f, -1.0f, VK_HDR_PW_PROFILE_PROXDR);
+        near_f(md_neg, 1000.0f, 1e-3f, "negative brightness returns shader_peak");
+        float md_nan = vk_hdr_metadata_peak(234.0f, 1000.0f, 4.9261f, NAN, VK_HDR_PW_PROFILE_PROXDR);
+        near_f(md_nan, 1000.0f, 1e-3f, "NaN brightness returns shader_peak");
+        float md_def = vk_hdr_metadata_peak(170.0f, 1000.0f, 4.9261f, 0.40f, VK_HDR_PW_PROFILE_DEFAULT);
         near_f(md_def, 1000.0f, 1e-3f, "default profile metadata peak untouched");
-        float md_no_ratio = vk_hdr_metadata_peak(234.0f, 1000.0f, 1.0f, 0.40f, VK_HDR_PW_PROFILE_PROXDR);
-        near_f(md_no_ratio, 1000.0f, 1e-3f, "ratio<=1.05 leaves metadata peak untouched");
+        float md_b105 = vk_hdr_metadata_peak(234.0f, 1000.0f, 1.05f, 0.40f, VK_HDR_PW_PROFILE_PROXDR);
+        near_f(md_b105, 1000.0f, 1e-3f, "ratio==1.05 leaves metadata peak untouched");
+        float md_b106 = vk_hdr_metadata_peak(234.0f, 1000.0f, 1.06f, 0.40f, VK_HDR_PW_PROFILE_PROXDR);
+        near_f(md_b106, 468.0f, 1e-3f, "ratio==1.06 engages metadata peak floor");
     }
 
     // 11. Safeguard 2: 64-byte present / present_bicubic / vk_present_rotate push-constant layout & passthrough.

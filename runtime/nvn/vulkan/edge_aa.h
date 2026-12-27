@@ -1,4 +1,4 @@
-// Pure C reference implementation of AFBC-safe pre-upscale Morphological Silhouette Edge AA (Stage S7).
+// Pure C reference implementation of AFBC-safe pre-upscale Morphological Silhouette Edge AA.
 // Matches "edge_aa.frag" in shaders.c for unit verification without Vulkan/Android dependencies.
 #pragma once
 

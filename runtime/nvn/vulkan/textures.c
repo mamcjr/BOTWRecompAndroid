@@ -565,19 +565,27 @@ void renderer_set_ssao_scale(float half_sx, float half_sy, float q_sx, float q_s
 uint64_t renderer_present_count(void);
 static bool format_supports(VkFormat f, VkFormatFeatureFlags want);
 static bool tex_want_hdr_fp16(const NvnTexture *t, uint8_t rs_group, bool *is_display_0x25_out) {
-    if (!t) return false;
+    if (!g_vk.hdr_active || !t) return false;
     bool depthfmt = renderer_format_is_depth(t->format);
+    if (depthfmt || (t->format != 0x3Du && t->format != 0x25u)) return false;
+    static VkPhysicalDevice fp16_phys;
+    static bool fp16_ok;
+    if (fp16_phys != g_vk.phys) {
+        fp16_phys = g_vk.phys;
+        fp16_ok = format_supports(VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
+                  format_supports(VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
+    }
     uint32_t layers = (t->target == 4 || t->target == 6 || t->target == 8 || t->target == 9) ? (t->depth ? t->depth : 1) : 1;
     uint32_t depth = t->target == 2 ? (t->depth ? t->depth : 1) : 1;
     uint32_t samples = t->samples > 1 ? t->samples : 1;
-    bool fp16_ok = format_supports(VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
-                   format_supports(VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
-    return vk_hdr_promote_rt_target(g_vk.hdr_active, fp16_ok, depthfmt, (uint8_t)t->target, depth, layers, samples,
+    return vk_hdr_promote_rt_target(true, fp16_ok, false, (uint8_t)t->target, depth, layers, samples,
                                     t->flags, t->format, rs_group, is_display_0x25_out);
 }
 static bool rs_stale(const NvnTexture *t, const TexBackend *b) {
     if (b->rs_group && (b->sx != g_rs[b->rs_group][0] || b->sy != g_rs[b->rs_group][1]))
         return true;
+    if (!g_vk.hdr_active && !b->hdr_fp16_rt) return false;
+    if (b->hdr_fp16_failed && g_vk.hdr_active) return false;
     return b->hdr_fp16_rt != tex_want_hdr_fp16(t, b->rs_group, NULL);
 }
 
@@ -922,6 +930,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, ci.pNext = NULL, b->fixed_fmt = false;
         VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, NULL));
         depthfmt = false;
+        if (b->hdr_fp16_rt) b->hdr_fp16_failed = true;
         b->hdr_fp16_rt = false;
         b->promoted_linear_rt = false;
         b->linear_srgb = false;
@@ -1087,6 +1096,7 @@ static void destroy_image(TexBackend *b) {
     b->hdr_fp16_rt = false;
     b->promoted_linear_rt = false;
     b->linear_srgb = false;
+    b->hdr_fp16_failed = false;
 }
 
 // Live game textures: an in-place reboot (vk_textures_reset) destroys them all.
@@ -1326,7 +1336,7 @@ static void upload_scaled_fmt(VkCommandBuffer cb, TexBackend *b, VkSpan s, VkBuf
 }
 
 static void upload_scaled(VkCommandBuffer cb, TexBackend *b, VkSpan s, VkBufferImageCopy rg, uint32_t gw, uint32_t gh) {
-    VkFormat src_fmt = (b->promoted_linear_rt && b->format != VK_FORMAT_R8G8B8A8_UNORM)
+    VkFormat src_fmt = (b->hdr_fp16_rt && b->format != VK_FORMAT_R8G8B8A8_UNORM)
                            ? VK_FORMAT_R8G8B8A8_UNORM : b->format;
     upload_scaled_fmt(cb, b, s, rg, gw, gh, src_fmt);
     if (b->promoted_linear_rt) b->linear_srgb = false;
@@ -1348,9 +1358,9 @@ static void upload_pending(TexBackend *b) {
                             .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {w, h, 1}};
     VkCommandBuffer cb = vk_upload_cmd();
     if (scaled) { upload_scaled(cb, b, s, rg, w, h); return; }
-    if (b->promoted_linear_rt && b->format != VK_FORMAT_R8G8B8A8_UNORM) {
+    if (b->hdr_fp16_rt && b->format != VK_FORMAT_R8G8B8A8_UNORM) {
         upload_scaled_fmt(cb, b, s, rg, w, h, VK_FORMAT_R8G8B8A8_UNORM);
-        b->linear_srgb = false;
+        if (b->promoted_linear_rt) b->linear_srgb = false;
         return;
     }
     vk_dl_note_upload((void *)b->image, rg.imageExtent.width, rg.imageExtent.height, rg.imageSubresource.mipLevel);

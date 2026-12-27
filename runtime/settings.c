@@ -767,12 +767,22 @@ bool settings_eff_late_input_latch(void) {
 }
 #endif
 
+static bool ascii_ieq(const char *a, const char *b) {
+    while (*a && *b) {
+        int ca = (unsigned char)*a++, cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca += 'a' - 'A';
+        if (cb >= 'A' && cb <= 'Z') cb += 'a' - 'A';
+        if (ca != cb) return false;
+    }
+    return *a == *b;
+}
+
 static int parse_hdr_env(const char *v) {
     if (!v || !*v) return -1;
-    if (!strcmp(v, "0") || !strcasecmp(v, "off")) return HDR_OFF;
-    if (!strcasecmp(v, "auto")) return HDR_AUTO;
-    if (!strcmp(v, "1") || !strcasecmp(v, "pq") || !strcasecmp(v, "hdr10")) return HDR_PQ10;
-    if (!strcmp(v, "2") || !strcasecmp(v, "scrgb")) return HDR_SCRGB;
+    if (!strcmp(v, "0") || ascii_ieq(v, "off")) return HDR_OFF;
+    if (ascii_ieq(v, "auto")) return HDR_AUTO;
+    if (!strcmp(v, "1") || ascii_ieq(v, "pq") || ascii_ieq(v, "hdr10")) return HDR_PQ10;
+    if (!strcmp(v, "2") || ascii_ieq(v, "scrgb")) return HDR_SCRGB;
     return -1;
 }
 
@@ -1030,6 +1040,3 @@ bool settings_eff_lod_bias_ultra(void) {
 #endif
     return env >= 0 ? env != 0 : __atomic_load_n(&g_settings.lod_bias_ultra, __ATOMIC_RELAXED);
 }
-
-#ifdef __ANDROID__
-#endif

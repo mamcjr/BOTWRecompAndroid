@@ -1422,7 +1422,9 @@ static void *renderer_tick(void *arg) {
 #endif
     Renderer *r = arg;
     float out[2 * 4096];
+#ifdef __ANDROID__
     float out6[AUDIO_51_CHANNELS * 4096];
+#endif
     uint32_t N = r->sample_count > 4096 ? 4096 : r->sample_count;
     int frame_bytes = (int)(N * 2 * sizeof(float));
     uint64_t next = 0;

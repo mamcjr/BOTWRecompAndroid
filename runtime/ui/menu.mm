@@ -826,7 +826,7 @@ static void tab_display(void) {
             : st == 2 ? tr(s2nfg ? "on, waiting for the game's 3D world" : "on, waiting for a steady frame rate")
             : st == 3 ? tr("on, but none fit: the screen refreshes too few times between the game's frames - a higher "
                            "refresh rate in the phone's display (or game) settings, or a lower Frame rate here, makes room")
-            : why;
+            : tr(why);
         char d[2048];
         if (s2nfg)
             snprintf(d, sizeof d, "%s\n\n%s: %s", tr("Frames made between the game's own by Swap2 Neural Frame Generation "
@@ -1091,9 +1091,11 @@ static void tab_display(void) {
                    "High dynamic range output on supported displays. HDR10 (PQ): native 10-bit ST.2084 output with hardware DPU scanout. Auto: follows Android HDR headroom. scRGB: 16-bit extended range for comparison. Falls back to SDR if unsupported.");
         if (g_settings.hdr_mode != HDR_OFF) {
             opt_indent(1);
+#ifdef __ANDROID__
             opt_toggle("Auto HDR paper white", &g_settings.hdr_paper_white_auto, false,
-                       "Adapts HDR paper white smoothly (140-225 nits) to screen brightness across dark rooms and bright rooms.");
+                       "Adapts HDR paper white smoothly to screen brightness across dark and bright rooms.");
             if (!g_settings.hdr_paper_white_auto)
+#endif
                 opt_int("HDR paper white", &g_settings.hdr_paper_white, 80, 400, 5, 140, "%d nits",
                         "Brightness of UI menus and diffuse white in HDR mode. Higher makes the HUD brighter against highlights.");
             opt_int("HDR peak brightness", &g_settings.hdr_peak_nits, 600, 1600, 50, 1000, "%d nits",
@@ -1185,12 +1187,14 @@ static void tab_audio(void) {
     if (opt_slider("Sound effects", &effects, 0, 100, 5, 100, "%g%%",
                    "Interface, footsteps, combat and ambient sounds. Applies when the game restarts."))
         g_settings.effects_volume = (int)effects;
+#ifdef __ANDROID__
     {
         static const char *aud_ch[] = {"Stereo", "5.1 Surround"};
         enum { AUD_CH_DEF = AUDIO_CH_STEREO };
         opt_choice("Channel layout", &g_settings.audio_channels, aud_ch, 2, AUD_CH_DEF,
                    "5.1 Surround: discrete 6-channel spatial output on quad-speaker tablets and surround receivers, with automatic stereo fallback. Stereo: classic 2-channel mix.");
     }
+#endif
     opt_toggle("Reverb", &g_settings.reverb, true,
                "The game's reverb effect (echo in caves and big rooms).");
     opt_toggle("Movie audio", &g_settings.movie_audio, true,

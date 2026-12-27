@@ -1007,6 +1007,8 @@ static void create_device(void) {
     b->dualSrcBlend = h->dualSrcBlend;
     b->fillModeNonSolid = h->fillModeNonSolid;
     b->samplerAnisotropy = h->samplerAnisotropy;
+    g_vk.aniso = h->samplerAnisotropy != VK_FALSE;
+    g_vk.max_aniso = g_vk.props.limits.maxSamplerAnisotropy;
     b->textureCompressionBC = h->textureCompressionBC;
 #ifdef __ANDROID__
     b->textureCompressionASTC_LDR = h->textureCompressionASTC_LDR;  // (Adreno: the game's ASTC textures as they are)
@@ -1374,13 +1376,13 @@ static void swapchain_surface_lost(VkSwapchainKHR old) {
 
 static int s_sc_built_want_mode = -1;
 
+#ifdef __ANDROID__
 static float vk_hdr_desired_headroom(float pw) {
     float want_peak = settings_eff_hdr_peak_nits();
     return pw > 1.0f ? (want_peak / pw) : 1.0f;
 }
 
 static int vk_hdr_pw_profile_id(void) {
-#ifdef __ANDROID__
     static int pw_profile = -1;
     if (pw_profile < 0) {
         const char *env = getenv("LARECOMP_HDR_PW_PROFILE");
@@ -1398,10 +1400,8 @@ static int vk_hdr_pw_profile_id(void) {
             pw_profile == VK_HDR_PW_PROFILE_PROXDR ? "proxdr (203-275 nits)" : "default (140-225 nits)");
     }
     return pw_profile;
-#else
-    return VK_HDR_PW_PROFILE_DEFAULT;
-#endif
 }
+#endif
 
 static bool vk_hdr_metadata_env_enabled(void) {
     static int md_en = -1;
@@ -1417,14 +1417,18 @@ static float vk_hdr_effective_peak(float pw, int want_mode) {
 #ifdef __ANDROID__
     float ratio = plat_hdr_sdr_ratio();
     float panel_max = plat_hdr_max_nits();
-    const char *ign = getenv("LARECOMP_HDR_IGNORE_RATIO");
-    bool ignore_ratio = ign && atoi(ign) != 0;
+    static int ignore_ratio = -1;
+    if (ignore_ratio < 0) {
+        const char *ign = getenv("LARECOMP_HDR_IGNORE_RATIO");
+        ignore_ratio = (ign && atoi(ign) != 0) ? 1 : 0;
+    }
     if (panel_max > 0.0f && peak > panel_max) peak = panel_max;
+    float user_peak = peak;
     if (!ignore_ratio && (want_mode == HDR_AUTO || want_mode == HDR_PQ10) && ratio > 1.05f) {
         float ratio_peak = pw * ratio;
         if (ratio_peak < peak) peak = ratio_peak;
         float floor_nits = fmaxf(pw * 3.0f, 600.0f);
-        if (panel_max > 0.0f && floor_nits > panel_max) floor_nits = panel_max;
+        if (floor_nits > user_peak) floor_nits = user_peak;
         if (peak < floor_nits) peak = floor_nits;
     }
     (void)want_mode;
@@ -1482,8 +1486,12 @@ static void vk_apply_hdr_metadata(float pw, float peak) {
     float md_peak = vk_hdr_resolve_metadata_peak(pw, peak);
     s_hdr_applied_md_peak = md_peak;
 #ifdef __ANDROID__
-    float headroom = vk_hdr_desired_headroom(pw);
-    plat_set_window_hdr(g_vk.hdr_active, g_vk.hdr_active ? headroom : 0.0f);
+    static bool s_win_hdr_on = false;
+    if (g_vk.hdr_active || s_win_hdr_on) {
+        float headroom = vk_hdr_desired_headroom(pw);
+        plat_set_window_hdr(g_vk.hdr_active, g_vk.hdr_active ? headroom : 0.0f);
+        s_win_hdr_on = g_vk.hdr_active;
+    }
 #endif
     if (!g_vk.swapchain || !g_vk.hdr_active || !g_vk.ext_hdr_metadata || !pfn_set_hdr_metadata || !vk_hdr_metadata_env_enabled())
         return;
@@ -1872,8 +1880,9 @@ static bool frame_begin_timed(const float clear[4], uint64_t render_start) {
             float md_peak = vk_hdr_resolve_metadata_peak(pw, peak);
             if (fabsf(pw - g_vk.hdr_applied_paper_white) >= 0.5f || fabsf(peak - g_vk.hdr_applied_peak) >= 1.0f ||
                 fabsf(md_peak - s_hdr_applied_md_peak) >= 5.0f) {
+                float prev_pw = g_vk.hdr_applied_paper_white;
                 vk_apply_hdr_metadata(pw, peak);
-                vk_imgui_backend_refresh();
+                if (fabsf(pw - prev_pw) >= 0.5f) vk_imgui_backend_refresh();
 #ifdef __ANDROID__
                 LOG("[vk-hdr] headroom update: pw=%.0f peak=%.0f md_peak=%.0f sdr_ratio=%.2f\n",
                     pw, peak, md_peak, plat_hdr_sdr_ratio());
@@ -2188,6 +2197,20 @@ static bool late_give(uint32_t img, uint64_t hold) {
 void vk_queue_lock(bool lock) { (void)lock; }
 #endif
 
+void vk_device_wait_idle_safe(void) {
+    if (!g_vk.dev) return;
+#ifdef __ANDROID__
+    late_flush();
+    WdMark wd_mark = vk_wd_enter(WD_R_SWAPCHAIN, 0);
+#endif
+    vk_queue_lock(true);
+    vkDeviceWaitIdle(g_vk.dev);
+    vk_queue_lock(false);
+#ifdef __ANDROID__
+    vk_wd_leave(wd_mark);
+#endif
+}
+
 // End rendering into the window image and present it. shot_path: also save the window image as PNG.
 void vk_frame_end(const char *shot_path) {
     if (!cur_frame.ok) return;
@@ -2198,7 +2221,20 @@ void vk_frame_end(const char *shot_path) {
     VkCommandBuffer cb = vk_cmd();
     vk_end_rendering(cb);
     VkSpan shot = {0};
-    if (shot_path) save_window_image(cb, &shot);
+    uint32_t shot_w = 0, shot_h = 0;
+    VkFormat shot_fmt = VK_FORMAT_UNDEFINED;
+    VkColorSpaceKHR shot_cs = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    uint8_t shot_hdr_kind = VK_HDR_SC_NONE;
+    float shot_pw = 140.0f;
+    if (shot_path) {
+        shot_w = g_vk.sc_extent.width;
+        shot_h = g_vk.sc_extent.height;
+        shot_fmt = g_vk.sc_format;
+        shot_cs = g_vk.sc_colorspace;
+        shot_hdr_kind = g_vk.hdr_swapchain_kind;
+        shot_pw = g_vk.hdr_applied_paper_white > 1.0f ? g_vk.hdr_applied_paper_white : 140.0f;
+        save_window_image(cb, &shot);
+    }
     uint32_t img = cur_frame.image;
 #ifdef __ANDROID__
     if (prerot && img < prerot_n) {
@@ -2275,31 +2311,32 @@ void vk_frame_end(const char *shot_path) {
     cur_frame.ok = false;
     if (shot_path) {
         vk_wait_seq(seq);
-        uint32_t w = g_vk.sc_extent.width, h = g_vk.sc_extent.height;
+        uint32_t w = shot_w, h = shot_h;
         uint64_t npix = (uint64_t)w * h;
-        uint64_t bpp = g_vk.sc_format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4;
+        uint64_t bpp = shot_fmt == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4;
         vk_readback_ready(npix * bpp);
-        if (g_vk.hdr_swapchain_kind != VK_HDR_SC_NONE) {
+        if (shot_hdr_kind != VK_HDR_SC_NONE) {
             uint8_t *rgba8 = malloc(npix * 4);
             if (rgba8) {
-                float pw = g_vk.hdr_applied_paper_white > 1.0f ? g_vk.hdr_applied_paper_white : 140.0f;
+                float pw = shot_pw;
                 float peak_nits = 0.0f;
                 double sum_nits = 0.0;
                 uint64_t gt_pw = 0;
                 uint32_t hist[2001] = {0};
-                bool bgr10 = g_vk.sc_format == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+                bool bgr10 = shot_fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
                 for (uint64_t i = 0; i < npix; i++) {
                     float r709 = 0.0f, g709 = 0.0f, b709 = 0.0f, l_nits = 0.0f;
-                    if (g_vk.sc_format == VK_FORMAT_R16G16B16A16_SFLOAT) {
+                    if (shot_fmt == VK_FORMAT_R16G16B16A16_SFLOAT) {
                         const uint16_t *p = (const uint16_t *)shot.ptr + i * 4;
 #ifdef __ANDROID__
                         float sc_nits = pw;
 #else
                         float sc_nits = 80.0f;
 #endif
-                        float rr = fmaxf(fp16_to_f32(p[0]), 0.0f) * sc_nits;
-                        float gg = fmaxf(fp16_to_f32(p[1]), 0.0f) * sc_nits;
-                        float bb = fmaxf(fp16_to_f32(p[2]), 0.0f) * sc_nits;
+                        float r0 = fp16_to_f32(p[0]), g0 = fp16_to_f32(p[1]), b0 = fp16_to_f32(p[2]);
+                        float rr = (!isfinite(r0) ? (isnan(r0) ? 0.0f : 65504.0f) : fmaxf(r0, 0.0f)) * sc_nits;
+                        float gg = (!isfinite(g0) ? (isnan(g0) ? 0.0f : 65504.0f) : fmaxf(g0, 0.0f)) * sc_nits;
+                        float bb = (!isfinite(b0) ? (isnan(b0) ? 0.0f : 65504.0f) : fmaxf(b0, 0.0f)) * sc_nits;
                         l_nits = 0.2126f * rr + 0.7152f * gg + 0.0722f * bb;
                         float m_nits = fmaxf(rr, fmaxf(gg, bb));
                         if (m_nits > l_nits) l_nits = 0.5f * (l_nits + m_nits);
@@ -2317,12 +2354,11 @@ void vk_frame_end(const char *shot_path) {
                         g709 = (-0.1245505f * r20 + 1.1328999f * g20 - 0.0083494f * b20) / pw;
                         b709 = (-0.0181508f * r20 - 0.1005789f * g20 + 1.1187297f * b20) / pw;
                     }
+                    if (!isfinite(l_nits) || l_nits < 0.0f) l_nits = 0.0f;
                     if (l_nits > peak_nits) peak_nits = l_nits;
                     if (l_nits > pw * 1.05f) gt_pw++;
                     sum_nits += l_nits;
-                    int bin = (int)l_nits;
-                    if (bin < 0) bin = 0;
-                    if (bin > 2000) bin = 2000;
+                    int bin = l_nits >= 2000.0f ? 2000 : (int)l_nits;
                     hist[bin]++;
                     float mx = fmaxf(r709, fmaxf(g709, b709));
                     if (mx > 0.8f) {
@@ -2341,14 +2377,14 @@ void vk_frame_end(const char *shot_path) {
                     if (acc >= target) { p99_nits = b_i; break; }
                 }
                 LOG("[hdr-shot] fmt=%d cs=%d peak_nits=%.1f p99_nits=%d mean_nits=%.1f pct_gt_pw=%.2f%%\n",
-                    (int)g_vk.sc_format, (int)g_vk.sc_colorspace, peak_nits, p99_nits,
+                    (int)shot_fmt, (int)shot_cs, peak_nits, p99_nits,
                     npix ? sum_nits / (double)npix : 0.0, npix ? 100.0 * (double)gt_pw / (double)npix : 0.0);
                 vk_save_png(shot_path, rgba8, w, h);
                 free(rgba8);
             }
         } else {
             uint8_t *px = shot.ptr;
-            bool bgr = g_vk.sc_format == VK_FORMAT_B8G8R8A8_UNORM || g_vk.sc_format == VK_FORMAT_B8G8R8A8_SRGB;
+            bool bgr = shot_fmt == VK_FORMAT_B8G8R8A8_UNORM || shot_fmt == VK_FORMAT_B8G8R8A8_SRGB;
             for (uint64_t i = 0; bgr && i < npix; i++) { uint8_t t = px[i * 4]; px[i * 4] = px[i * 4 + 2]; px[i * 4 + 2] = t; }
             for (uint64_t i = 0; i < npix; i++) px[i * 4 + 3] = 255;
             vk_save_png(shot_path, px, w, h);

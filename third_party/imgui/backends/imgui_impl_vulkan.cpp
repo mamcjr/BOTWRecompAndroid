@@ -1243,8 +1243,7 @@ void ImGui_ImplVulkan_RebuildPipeline(VkRenderPass render_pass, VkFormat color_f
     ImGui_ImplVulkan_Data* bd = ImGui_ImplVulkan_GetBackendData();
     IM_ASSERT(bd != nullptr && "Context or backend not initialized! Did you call ImGui_ImplVulkan_Init()?");
     ImGui_ImplVulkan_InitInfo* v = &bd->VulkanInitInfo;
-    VkResult err = vkDeviceWaitIdle(v->Device);
-    check_vk_result(err);
+    // Caller must ensure the device/queue is idle before rebuilding (imgui_glue.cpp calls vk_device_wait_idle_safe).
 
     if (bd->Pipeline)
     {

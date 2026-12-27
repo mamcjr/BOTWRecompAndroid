@@ -38,7 +38,7 @@ static void weight_y(float dx, float dy, float c, float std, float *ax, float *a
     *ay += w * c;
 }
 
-// Reference implementation matching optimized scalar-PQ sgsr1.frag (commit B4).
+// Reference implementation matching optimized scalar-PQ sgsr1.frag.
 static void ref_sgsr1_pixel(const float img[6][6][3], int w, int h, float fx, float fy, float sharp_cfg,
                             float pq_scale, bool enable_guard, float out[3], bool *edge_hit, float *eff_sharp) {
     int i0 = (int)floorf(fx), j0 = (int)floorf(fy);
@@ -264,6 +264,19 @@ int main(void) {
 
     // 7. Highlight-safe 0-pow quartic-root perceptual curve: exact round-trip & zero asymptote/FP16 overflow across y in [0.0001 .. 100.0].
     {
+        assert(vk_hdr_sgsr_luma_fwd(0.0f, pq_scale) == 0.0f);
+        assert(vk_hdr_sgsr_luma_fwd(-1.0f, pq_scale) == 0.0f);
+        assert(vk_hdr_sgsr_luma_fwd(NAN, pq_scale) == 0.0f);
+        assert(vk_hdr_sgsr_luma_fwd(1.0f, 0.0f) == 0.0f);
+        assert(vk_hdr_sgsr_luma_fwd(1.0f, -0.01f) == 0.0f);
+        assert(vk_hdr_sgsr_luma_inv(0.0f, pq_scale) == 0.0f);
+        assert(vk_hdr_sgsr_luma_inv(-0.5f, pq_scale) == 0.0f);
+        assert(vk_hdr_sgsr_luma_inv(0.5f, 0.0f) == 0.0f);
+        // 1000-nit anchor (~0.750 perceptual code at 0.1 of 10000 nits) and ProXDR 234-nit scale
+        float u_1000 = vk_hdr_sgsr_luma_fwd(1000.0f / 140.0f, 140.0f / 10000.0f);
+        assert(fabsf(u_1000 - 0.750f) < 0.01f);
+        float pq_proxdr = 234.0f / 10000.0f;
+        assert(fabsf(vk_hdr_sgsr_luma_inv(vk_hdr_sgsr_luma_fwd(4.27f, pq_proxdr), pq_proxdr) - 4.27f) < 1e-4f);
         const float ys[] = {0.0001f, 0.001f, 0.01f, 0.18f, 1.0f, 3.5f, 10.0f, 25.0f, 60.0f, 100.0f};
         for (size_t i = 0; i < sizeof(ys) / sizeof(ys[0]); i++) {
             float y = ys[i];

@@ -55,12 +55,18 @@ extern "C" bool vk_imgui_backend_init(void) {
     VkShaderModule frag_mod = select_imgui_frag_shader();
     if (ImGui::GetIO().BackendRendererUserData) {
         int slot = find_ctx_slot(ctx);
-        if (slot >= 0 && g_ctx_state[slot].gen == g_imgui_vk_gen && g_ctx_state[slot].fmt == g_vk.sc_format &&
+        if (slot >= 0 && g_ctx_state[slot].fmt == g_vk.sc_format &&
             g_ctx_state[slot].hdr_kind == g_vk.hdr_swapchain_kind &&
-            fabsf(g_ctx_state[slot].paper_white - pw) < 0.1f) {
+            (g_vk.hdr_swapchain_kind == VK_HDR_SC_NONE || fabsf(g_ctx_state[slot].paper_white - pw) < 0.5f)) {
             return true;
         }
+        extern void vk_frame_suspend(void);
+        extern void vk_frame_resume(void);
+        bool was_rendering = vk_rendering_active();
+        if (was_rendering) vk_frame_suspend();
+        vk_device_wait_idle_safe();
         ImGui_ImplVulkan_RebuildPipeline(rp, g_vk.sc_format, frag_mod, pw);
+        if (was_rendering) vk_frame_resume();
         if (slot >= 0) {
             g_ctx_state[slot].ctx = ctx;
             g_ctx_state[slot].gen = g_imgui_vk_gen;
@@ -118,7 +124,7 @@ extern "C" void vk_imgui_backend_shutdown(void) {
     for (int i = 0; i < 4; i++) {
         if (g_ctx_state[i].ctx == ctx) g_ctx_state[i] = {};
     }
-    vkDeviceWaitIdle(g_vk.dev);
+    vk_device_wait_idle_safe();
     ImGui_ImplVulkan_Shutdown();
 }
 

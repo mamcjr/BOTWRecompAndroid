@@ -159,7 +159,7 @@ typedef struct TexBackend {
     struct BcShadow *bc_shadow;  // (bc_vf) drawn into through a view of the block's size: the blocks (textures.c)
     VkFormat view_alt;  // (a render target made without MUTABLE_FORMAT: textures.c rt_formats) the one other format its
     bool fixed_fmt;     // views may have - its sRGB / UNORM twin, or none
-    bool hdr_fp16_rt, promoted_linear_rt, linear_srgb;
+    bool hdr_fp16_rt, promoted_linear_rt, linear_srgb, hdr_fp16_failed;
     int tp;              // runtime/nvn/texpatch.c: 0 not checked yet, -1 none, else known UI texture + 1
     uint32_t tp_gen;     // texpatch_generation() it was last uploaded with
     int reg;  // slot in textures.c's live list + 1 (a reboot destroys them all)
@@ -201,10 +201,13 @@ VkSampler vk_sampler_nearest(NvnSamplerDesc *d, bool compare);
 VkSampler vk_default_sampler(bool linear);
 VkSampler vk_sampler_for_tex(NvnSamplerDesc *d, bool compare, bool force_nearest, bool world3d_ok);
 void vk_present_rotate(VkCommandBuffer cb, VkImageView src, int mode);
+#ifdef __ANDROID__
 void audio_on_background(bool on);
 void audio_on_resume(void);
 void audio_on_device_removed(void);
+#endif
 void vk_imgui_backend_refresh(void);
+void vk_device_wait_idle_safe(void);
 void renderer_set_shadow_scale(float s);
 void renderer_set_ssao_scale(float half_sx, float half_sy, float q_sx, float q_sy);
 void vk_image_init_layout(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect);

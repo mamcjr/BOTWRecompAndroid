@@ -15,7 +15,7 @@ enum {
 };
 
 static inline float vk_hdr_pq_oetf(float L) {
-    if (L <= 0.0f) return 0.0f;
+    if (!(L > 0.0f)) return 0.0f;
     if (L > 1.0f) L = 1.0f;
     const float m1 = 0.1593017578125f;
     const float m2 = 78.84375f;
@@ -29,7 +29,7 @@ static inline float vk_hdr_pq_oetf(float L) {
 }
 
 static inline float vk_hdr_pq_eotf(float N) {
-    if (N <= 0.0f) return 0.0f;
+    if (!(N > 0.0f)) return 0.0f;
     if (N > 1.0f) N = 1.0f;
     const float m1 = 0.1593017578125f;
     const float m2 = 78.84375f;
@@ -103,9 +103,9 @@ static inline float vk_hdr_curve(float x, float peak) {
 static inline void vk_hdr_botw_tonemap_rgb(const float t0[3], const float t1[3], float cb1_g, float cb1_b,
                                            float cb1_sat_w, float cb3_base, float cb3_curve, float peak,
                                            const float ltint0[4], const float ltint1[4], float out[3]) {
-    float r = fminf(fmaxf(t0[0], 0.0f), 10000.0f) + fmaxf(t1[0], 0.0f);
-    float g = fminf(fmaxf(t0[1], 0.0f), 10000.0f) + fmaxf(t1[1], 0.0f);
-    float b = fminf(fmaxf(t0[2], 0.0f), 10000.0f) + fmaxf(t1[2], 0.0f);
+    float r = fminf(fmaxf(t0[0], 0.0f), 10000.0f) + fminf(fmaxf(t1[0], 0.0f), 10000.0f);
+    float g = fminf(fmaxf(t0[1], 0.0f), 10000.0f) + fminf(fmaxf(t1[1], 0.0f), 10000.0f);
+    float b = fminf(fmaxf(t0[2], 0.0f), 10000.0f) + fminf(fmaxf(t1[2], 0.0f), 10000.0f);
     float L = 0.2989f * r + cb1_g * g + cb1_b * b;
     float L_sdr = L > 0.0f ? (1.0f - expf(-L)) : 0.0f;
     float sdr_scale = L > 1e-6f ? (L_sdr / L) : 0.0f;
@@ -217,7 +217,7 @@ typedef struct {
     bool initialized;
 } VkHdrAutoPwState;
 
-// Nonlinear OLED brightness-slider -> estimated physical SDR nits for ColorOS ProXDR panels (40.1% -> ~107 nits, 100% -> 800 nits).
+// Nonlinear OLED brightness-slider -> estimated physical SDR nits for ColorOS ProXDR panels (40.1% -> ~108 nits, 100% -> 800 nits).
 static inline float vk_hdr_proxdr_est_sdr_nits(float norm_brightness) {
     float b = norm_brightness;
     if (!(b > 0.0f)) b = 0.0f;
@@ -229,7 +229,7 @@ static inline float vk_hdr_proxdr_est_sdr_nits(float norm_brightness) {
 // HWC/MiraVision EETF over-compression on ProXDR when active displayBrightnessNits < shader_peak.
 static inline float vk_hdr_metadata_peak(float pw, float shader_peak, float sdr_ratio,
                                          float norm_brightness, int profile) {
-    if (profile != VK_HDR_PW_PROFILE_PROXDR || !(sdr_ratio > 1.05f) || norm_brightness < 0.0f)
+    if (profile != VK_HDR_PW_PROFILE_PROXDR || !(sdr_ratio > 1.05f) || !(norm_brightness >= 0.0f))
         return shader_peak;
     float active_panel_nits = vk_hdr_proxdr_est_sdr_nits(norm_brightness) * sdr_ratio;
     float floor_nits = fmaxf(pw * 2.0f, 350.0f);

@@ -60,7 +60,7 @@ typedef struct {
     float color_saturation, color_contrast, color_brightness;  // Video > Color: a last post pass (1 / 1 / 1: off)
     int hdr_mode;        // HDR_*: swapchain and post-tonemap display mode (Off / Auto / HDR10 PQ / scRGB)
     int hdr_paper_white; // 80..400 nits reference white level for HUD and SDR diffuse
-    bool hdr_paper_white_auto; // ambient-linked Auto Paper White (140..225 nits from display brightness)
+    bool hdr_paper_white_auto; // ambient-linked Auto Paper White from display brightness
     int hdr_peak_nits;   // 600..1600 nits target peak display luminance
     bool no_game_fxaa;   // bypass BOTW's blurry built-in FXAA pass cleanly (sharper SGSR1 + GPU savings)
     bool sgsr_edge_aa;   // AFBC-safe morphological silhouette edge AA before SGSR1 (when game FXAA skipped)
@@ -233,6 +233,4 @@ int settings_eff_aniso_override(void);
 int settings_eff_shadow_scale(void);
 float settings_eff_ssao_scale(void);
 bool settings_eff_lod_bias_ultra(void);
-#ifdef __ANDROID__
-#endif
 bool settings_eff_audio_51(void);
