@@ -7,7 +7,19 @@
 #include <vulkan/vulkan_core.h>
 #endif
 
-#define VK_BACKEND_PIPELINE_CACHE_MAX (64u * 1024u * 1024u)
+// The largest pipeline cache file read. Long games pass 64 MB, the limit until 0.9.2: nothing was saved from then on, and
+// each start compiled again what came after it (logs of Mali-G615 and Adreno 650 players, 12-2026).
+#define VK_BACKEND_PIPELINE_CACHE_MAX (192u * 1024u * 1024u)
+// The largest one written: the save takes a buffer of the cache's size, and the driver keeps all of it in RAM once read,
+// so less on phones with less of it. env (LARECOMP_PCACHE_MAX_MB) over it, 1 to the largest read.
+static inline size_t vk_backend_cache_save_limit(const char *env, bool low_ram, long total_mb) {
+    unsigned mb = low_ram ? 64 : total_mb > 0 && total_mb < 6500 ? 128 : 192;  // (6500: phones sold with 6 GB and less)
+    unsigned set = 0;
+    for (; env && *env >= '0' && *env <= '9' && set < 100000; env++) set = set * 10 + (unsigned)(*env - '0');
+    if (set) mb = set;
+    size_t limit = (size_t)mb * 1024u * 1024u;
+    return limit < VK_BACKEND_PIPELINE_CACHE_MAX ? limit : VK_BACKEND_PIPELINE_CACHE_MAX;
+}
 static inline uint32_t vk_backend_read_le32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
