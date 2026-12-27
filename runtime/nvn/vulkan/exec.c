@@ -3308,6 +3308,15 @@ static void begin_pass(void) {
             ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
             ca[i].clearValue.color.float32[3] = fresh ? 0.0f : 1.0f;
         }
+        if (b->promoted_linear_rt) {
+            bool cv = st.rt.has_cview[i] && (st.rt.cview[i].setmask & 4);
+            VkFormat req_f = cv ? vk_format(st.rt.cview[i].format) : vk_format(t->format);
+            bool att_srgb = req_f == VK_FORMAT_R8G8B8A8_SRGB || req_f == VK_FORMAT_B8G8R8A8_SRGB ||
+                            req_f == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
+            bool whole_write = ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+                               (!(st.color_state[i] & 1) && ((st.channel_mask >> (i * 4)) & 7u) == 7u);
+            if (whole_write) b->linear_srgb = att_srgb;
+        }
         pass_color[i] = vf;
         if (wb_eligible(t, b, lv)) {
             if (!(st.rt.has_cview[i] && ((st.rt.cview[i].setmask & ~3u) || st.rt.cview[i].min_layer)))
@@ -11266,9 +11275,12 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst, uint64_t 
     vk_full_barrier(cb);
     VkImage srcimg = b->image;
     VmaAllocation small_mem = NULL;
-    if ((tsx != 1 || tsy != 1) && level == 0 && !renderer_format_is_depth(t->format)) {
-        // the CPU expects guest-sized texels: filter the scaled allocation down first
-        VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = b->format,
+    bool need_conv_copy = ((tsx != 1 || tsy != 1) || (b->promoted_linear_rt && t->format == 0x25u)) &&
+                          level == 0 && !renderer_format_is_depth(t->format);
+    if (need_conv_copy) {
+        // the CPU expects guest-sized RGBA8 texels: filter/convert the scaled or promoted FP16 allocation first
+        VkFormat tmp_fmt = (b->promoted_linear_rt && t->format == 0x25u) ? VK_FORMAT_R8G8B8A8_UNORM : b->format;
+        VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = tmp_fmt,
                                 .extent = {t->width, t->height, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
                                 .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
@@ -11393,13 +11405,20 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
             (void *)st_, st_->width, st_->height, st_->format, slv, sr[0], sr[1], sr[3], sr[4], s->width, s->height, (void *)dt, dt->width,
             dt->height, dt->format, dlv, dr[0], dr[1], dr[3], dr[4], d->width, d->height, sx0, sy0, sw, sh, dx0, dy0, dw, dh,
             (unsigned long long)flags);
+    bool dst_whole = dx0 == 0 && dy0 == 0 && dw == (int)d->width && dh == (int)d->height && dlv == 0 && dly == 0;
+    VkFormat src_req_f = (src->has_view && (src->view.setmask & 4)) ? vk_format(src->view.format) : vk_format(st_->format);
+    bool src_lin = s->promoted_linear_rt ? s->linear_srgb
+                 : (src_req_f == VK_FORMAT_R8G8B8A8_SRGB || src_req_f == VK_FORMAT_B8G8R8A8_SRGB ||
+                    src_req_f == VK_FORMAT_A8B8G8R8_SRGB_PACK32);
     if (copy_opt() && sx0 == 0 && sy0 == 0 && dx0 == 0 && dy0 == 0 && sw == (int)s->width && sh == (int)s->height && dw == (int)d->width &&
         dh == (int)d->height && slv == 0 && dlv == 0 && sly == 0 && dly == 0 && alias_make(st_, dt, s, d)) {
+        if (d->promoted_linear_rt) d->linear_srgb = src_lin;
         if (ct_on()) LOG("[ct] alias made %p -> %p\n", (void *)st_, (void *)dt);
         return;
     }
     alias_before_write(dt, 0, "copy dst");
     if (naliases) s = alias_read(st_)->backend;
+    if (d->promoted_linear_rt && dst_whole) d->linear_srgb = s->promoted_linear_rt ? s->linear_srgb : src_lin;
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);
     VkImageAspectFlags sa = s->aspect, da = d->aspect;
@@ -11901,7 +11920,26 @@ static bool hdr_tonemap_intercept(Prog *pr, CmdRec *r) {
     };
     gp_mark(cb, "hdr tonemap %ux%u (peak=%.2fx)", rt_b->width, rt_b->height, peak);
     post_pass_ex_smp(cb, "hdr_tonemap.frag", views, samplers, 2, rt_b, rt_b->format, pc, 64, false, false, rt_wmask);
-    vk_full_barrier(cb);
+    if (g_vk.props.vendorID == 0x13B5) {
+        VkMemoryBarrier2 mb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT,
+        };
+        VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &mb,
+        };
+        vkCmdPipelineBarrier2(cb, &dep);
+    } else {
+        vk_full_barrier(cb);
+    }
     snapshots_invalidate_for(rt, "hdr-tonemap");
     snapshots_invalidate(rt);
     rt_b->rt_frame = renderer_present_count() + 1;
@@ -12302,7 +12340,9 @@ void renderer_save_texture_tex(TexBackend *b, const char *path) {
         vkCmdSetViewport(cb, 0, 1, &vp);
         vkCmdSetScissor(cb, 0, 1, &sc);
         float pv[8] = {renderer_origin_lower_left() && !strstr(path, "window") ? 1.0f : 0.0f, 0, 0, 0, crop[0], crop[1], crop[2], crop[3]};
-        vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32, pv);
+        float pc[16];
+        vk_present_fill_pc(pc, pv, VK_HDR_SC_NONE, b->promoted_linear_rt && b->linear_srgb, 140.0f, 1000.0f, 0.0f);
+        vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, VK_PRESENT_PC_BYTES, pc);
         ss_forget();  // (static-VI pipeline and another layout: draws re-bind state)
         vkCmdDraw(cb, 3, 1, 0, 0);
         vk_end_rendering(cb);
@@ -12508,6 +12548,17 @@ static void exec_list(uint64_t handle, int depth) {
                     (unsigned long long)renderer_present_count(), index, st.rt.color[index]->width, st.rt.color[index]->height,
                     st.rt.color[index]->format, (unsigned long long)st.rt.color[index]->addr, (uint32_t)r->x[2], c[0], c[1], c[2], c[3]);
             }
+            if (index < st.rt.ncolor && st.rt.color[index]) {
+                NvnTexture *ct_t = st.rt.color[index];
+                TexBackend *ct_b = (TexBackend *)ct_t->backend;
+                if (ct_b && ct_b->promoted_linear_rt && (((uint32_t)r->x[2] ? (uint32_t)r->x[2] : 0xFu) & 7u) == 7u &&
+                    st.scissor[0][0] <= 0 && st.scissor[0][1] <= 0 &&
+                    (int64_t)st.scissor[0][0] + (int64_t)st.scissor[0][2] >= (int64_t)ct_t->width &&
+                    (int64_t)st.scissor[0][1] + (int64_t)st.scissor[0][3] >= (int64_t)ct_t->height) {
+                    bool cv = st.rt.has_cview[index] && (st.rt.cview[index].setmask & 4);
+                    ct_b->linear_srgb = vk_format_is_srgb(cv ? vk_format(st.rt.cview[index].format) : vk_format(ct_t->format));
+                }
+            }
             if (ct_on() && index < st.rt.ncolor && st.rt.color[index])
                 LOG("[ct] clear-color %p mask %#x sc %d %d %d %d\n", (void *)st.rt.color[index], (uint32_t)r->x[2], st.scissor[0][0], st.scissor[0][1],
                     st.scissor[0][2], st.scissor[0][3]);
@@ -12520,6 +12571,18 @@ static void exec_list(uint64_t handle, int depth) {
             const struct { uint64_t tex; NvnTextureView view; uint8_t has_view; int32_t region[6]; float color[4]; } *ct = x;
             NvnTexture *t = (NvnTexture *)(uintptr_t)ct->tex;
             if (!t) break;
+            {
+                uint32_t m = (uint32_t)r->x[4] ? (uint32_t)r->x[4] : 0xFu;
+                TexBackend *ct_b = (TexBackend *)t->backend;
+                if (ct_b && ct_b->promoted_linear_rt && (m & 7u) == 7u &&
+                    ((ct->region[3] <= 0 || ct->region[4] <= 0) ||
+                     (ct->region[0] <= 0 && ct->region[1] <= 0 &&
+                      (int64_t)ct->region[0] + ct->region[3] >= (int64_t)t->width &&
+                      (int64_t)ct->region[1] + ct->region[4] >= (int64_t)t->height))) {
+                    bool cv = ct->has_view && (ct->view.setmask & 4);
+                    ct_b->linear_srgb = vk_format_is_srgb(cv ? vk_format(ct->view.format) : vk_format(t->format));
+                }
+            }
             snap_reason = "clear-texture"; snapshots_invalidate(NULL);
             alias_before_write(t, 0, "clear");
             RtState saved = st.rt;

@@ -571,7 +571,7 @@ void settings_load(void) {
     g_settings.effects_volume = g_settings.effects_volume < 0 ? 0 : g_settings.effects_volume > 100 ? 100 : g_settings.effects_volume;
     if (g_settings.hdr_mode < HDR_OFF || g_settings.hdr_mode > HDR_SCRGB) g_settings.hdr_mode = d_hdr_default();
     if (g_settings.hdr_paper_white < 80) g_settings.hdr_paper_white = 80;
-    if (g_settings.hdr_paper_white > 300) g_settings.hdr_paper_white = 300;
+    if (g_settings.hdr_paper_white > 400) g_settings.hdr_paper_white = 400;
     if (g_settings.hdr_peak_nits < 600) g_settings.hdr_peak_nits = 600;
     if (g_settings.hdr_peak_nits > 1600) g_settings.hdr_peak_nits = 1600;
     if (g_settings.sgsr_sharpness < 50) g_settings.sgsr_sharpness = 50;
@@ -816,7 +816,7 @@ float settings_eff_hdr_paper_white(void) {
 #endif
     float v = env > 0.0f ? env : (float)__atomic_load_n(&g_settings.hdr_paper_white, __ATOMIC_RELAXED);
     if (v < 80.0f) v = 80.0f;
-    if (v > 300.0f) v = 300.0f;
+    if (v > 400.0f) v = 400.0f;
     return v;
 }
 

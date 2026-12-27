@@ -922,6 +922,9 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, ci.pNext = NULL, b->fixed_fmt = false;
         VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, NULL));
         depthfmt = false;
+        b->hdr_fp16_rt = false;
+        b->promoted_linear_rt = false;
+        b->linear_srgb = false;
         b->astc_bw = b->astc_bh = 0;
         b->astc_srgb = false;
 #ifdef __ANDROID__
@@ -1081,6 +1084,9 @@ static void destroy_image(TexBackend *b) {
     b->sample_hash = 0;
     b->wgen = 0;
     b->full_wgen = 0;
+    b->hdr_fp16_rt = false;
+    b->promoted_linear_rt = false;
+    b->linear_srgb = false;
 }
 
 // Live game textures: an in-place reboot (vk_textures_reset) destroys them all.
@@ -1293,8 +1299,9 @@ static pthread_mutex_t pending_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // Guest texels for a scaled image (the CPU filled a render target: the title screen's save pictures): they go into a
 // guest-size image of their own, then a filtered blit brings them to the allocation's size (SavageWindRecomp's).
-static void upload_scaled(VkCommandBuffer cb, TexBackend *b, VkSpan s, VkBufferImageCopy rg, uint32_t gw, uint32_t gh) {
-    VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = b->format,
+static void upload_scaled_fmt(VkCommandBuffer cb, TexBackend *b, VkSpan s, VkBufferImageCopy rg, uint32_t gw, uint32_t gh,
+                              VkFormat src_fmt) {
+    VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = src_fmt,
                             .extent = {gw, gh, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
                             .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
@@ -1311,10 +1318,18 @@ static void upload_scaled(VkCommandBuffer cb, TexBackend *b, VkSpan s, VkBufferI
     VkImageBlit bl = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffsets = {{0, 0, 0}, {(int32_t)gw, (int32_t)gh, 1}},
                       .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lv, layer, 1},
                       .dstOffsets = {{0, 0, 0}, {(int32_t)level_w(b, lv), (int32_t)level_h(b, lv), 1}}};
-    bool lin = format_supports(b->format, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
+    bool lin = format_supports(src_fmt, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) &&
+               format_supports(b->format, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
     vkCmdBlitImage(cb, img, VK_IMAGE_LAYOUT_GENERAL, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, lin ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     vk_full_barrier(cb);
     vk_defer_image(img, mem);
+}
+
+static void upload_scaled(VkCommandBuffer cb, TexBackend *b, VkSpan s, VkBufferImageCopy rg, uint32_t gw, uint32_t gh) {
+    VkFormat src_fmt = (b->promoted_linear_rt && b->format != VK_FORMAT_R8G8B8A8_UNORM)
+                           ? VK_FORMAT_R8G8B8A8_UNORM : b->format;
+    upload_scaled_fmt(cb, b, s, rg, gw, gh, src_fmt);
+    if (b->promoted_linear_rt) b->linear_srgb = false;
 }
 
 static void upload_pending(TexBackend *b) {
@@ -1333,6 +1348,11 @@ static void upload_pending(TexBackend *b) {
                             .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {w, h, 1}};
     VkCommandBuffer cb = vk_upload_cmd();
     if (scaled) { upload_scaled(cb, b, s, rg, w, h); return; }
+    if (b->promoted_linear_rt && b->format != VK_FORMAT_R8G8B8A8_UNORM) {
+        upload_scaled_fmt(cb, b, s, rg, w, h, VK_FORMAT_R8G8B8A8_UNORM);
+        b->linear_srgb = false;
+        return;
+    }
     vk_dl_note_upload((void *)b->image, rg.imageExtent.width, rg.imageExtent.height, rg.imageSubresource.mipLevel);
                 vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
 }
@@ -1640,9 +1660,9 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
     if (tracked) b->full_wgen = now;
     undiscard(b);
 #ifdef __ANDROID__
-    if (b->format != mf.vf && !b->astc_bw && !b->bc_vf) return false;  // unsupported format: nothing sensible to copy
+    if (b->format != mf.vf && !b->astc_bw && !b->bc_vf && !b->hdr_fp16_rt) return false;  // unsupported format: nothing sensible to copy
 #else
-    if (b->format != mf.vf && !b->astc_bw) return false;  // unsupported format: nothing sensible to copy
+    if (b->format != mf.vf && !b->astc_bw && !b->hdr_fp16_rt) return false;  // unsupported format: nothing sensible to copy
 #endif
     uint64_t bench_upload_start = bench_clock();
     VkCommandBuffer cb;
@@ -1770,6 +1790,11 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
                                                          b->depth > 1 ? 0 : layer, 1},
                                     .imageExtent = {w, b->base_type == VK_IMAGE_VIEW_TYPE_1D || b->base_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY ? 1 : hh,
                                                     b->depth > 1 ? d : 1}};
+            if (b->hdr_fp16_rt && b->aspect == VK_IMAGE_ASPECT_COLOR_BIT && b->depth == 1) {
+                upload_scaled_fmt(cb, b, s, rg, l.w, l.h, mf.vf);
+                if (b->promoted_linear_rt) b->linear_srgb = false;
+                continue;
+            }
             if (b->aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) continue;  // packed D/S: no CPU layout
             if (b->scalable && b->aspect == VK_IMAGE_ASPECT_COLOR_BIT && b->depth == 1 &&
                 (l.w != level_w(b, il) || l.h != level_h(b, il))) {  // (guest-size texels into a scaled allocation)

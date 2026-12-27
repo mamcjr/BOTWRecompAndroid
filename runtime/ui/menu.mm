@@ -1094,7 +1094,7 @@ static void tab_display(void) {
             opt_toggle("Auto HDR paper white", &g_settings.hdr_paper_white_auto, false,
                        "Adapts HDR paper white smoothly (140-225 nits) to screen brightness across dark rooms and bright rooms.");
             if (!g_settings.hdr_paper_white_auto)
-                opt_int("HDR paper white", &g_settings.hdr_paper_white, 80, 300, 5, 140, "%d nits",
+                opt_int("HDR paper white", &g_settings.hdr_paper_white, 80, 400, 5, 140, "%d nits",
                         "Brightness of UI menus and diffuse white in HDR mode. Higher makes the HUD brighter against highlights.");
             opt_int("HDR peak brightness", &g_settings.hdr_peak_nits, 600, 1600, 50, 1000, "%d nits",
                     "Maximum display luminance for bright highlights like fire, lightning, and sunlight. Applies at once.");

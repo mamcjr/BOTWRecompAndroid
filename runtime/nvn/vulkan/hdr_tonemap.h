@@ -172,9 +172,39 @@ static inline float vk_hdr_pq_deband_tpdf(float pq, float ign1, float ign2) {
     return ((ign1 + ign2 - 1.0f) / 1023.0f) * mask;
 }
 
+// Fast exp2/log2 PQ OETF parity reference matching present.frag / present_bicubic.frag (zero generic powf guard overhead).
+static inline float vk_hdr_pq_oetf_fast(float L) {
+    if (!(L > 0.0f)) return 0.0f;
+    if (L > 1.0f) L = 1.0f;
+    const float m1 = 0.1593017578125f;
+    const float m2 = 78.84375f;
+    const float c1 = 0.8359375f;
+    const float c2 = 18.8515625f;
+    const float c3 = 18.6875f;
+    float lm = exp2f(m1 * log2f(L));
+    float frac = (c1 + c2 * lm) / (1.0f + c3 * lm);
+    return frac > 0.0f ? exp2f(m2 * log2f(frac)) : 0.0f;
+}
+
+// Highlight-safe 0-pow perceptual luma pair for HDR SGSR1 (asymptote-free quartic root, matches sgsr1.frag).
+// Maps 1000 nits (0.10) -> ~0.750 (matching ST.2084 0.752) with zero pow/exp/log/division and finite behavior for all y >= 0.
+static inline float vk_hdr_sgsr_luma_fwd(float lin_luma, float pq_scale) {
+    float x = lin_luma * pq_scale;
+    if (!(x > 0.0f)) return 0.0f;
+    return 1.3333333f * sqrtf(sqrtf(x));
+}
+
+static inline float vk_hdr_sgsr_luma_inv(float u, float pq_scale) {
+    if (!(u > 0.0f) || !(pq_scale > 0.0f)) return 0.0f;
+    float q = u * 0.75f;
+    float q2 = q * q;
+    return (q2 * q2) / pq_scale;
+}
+
 // Ambient-linked Auto HDR Paper White profiles:
 // - DEFAULT (One UI / Tab S11): [140, 225] nits over normalized brightness [0.08, 0.85].
-// - PROXDR  (OPPO / OnePlus ProXDR): [135, 230] nits over normalized brightness [0.06, 0.85].
+// - PROXDR  (OPPO / OnePlus ProXDR): [203, 275] nits over normalized brightness [0.06, 0.85]
+//   (ColorOS 17 ProXDR anchors SDR slider white around 203 PQ nits with 4.926x = 1000/203 EDR headroom).
 enum {
     VK_HDR_PW_PROFILE_DEFAULT = 0,
     VK_HDR_PW_PROFILE_PROXDR = 1,
@@ -187,6 +217,26 @@ typedef struct {
     bool initialized;
 } VkHdrAutoPwState;
 
+// Nonlinear OLED brightness-slider -> estimated physical SDR nits for ColorOS ProXDR panels (40.1% -> ~107 nits, 100% -> 800 nits).
+static inline float vk_hdr_proxdr_est_sdr_nits(float norm_brightness) {
+    float b = norm_brightness;
+    if (!(b > 0.0f)) b = 0.0f;
+    else if (b > 1.0f) b = 1.0f;
+    return 9.8f + 790.2f * powf(b, 2.28f);
+}
+
+// Panel-aware VkHdrMetadataEXT peak luminance: preserves full shader highlight roll-off while avoiding
+// HWC/MiraVision EETF over-compression on ProXDR when active displayBrightnessNits < shader_peak.
+static inline float vk_hdr_metadata_peak(float pw, float shader_peak, float sdr_ratio,
+                                         float norm_brightness, int profile) {
+    if (profile != VK_HDR_PW_PROFILE_PROXDR || !(sdr_ratio > 1.05f) || norm_brightness < 0.0f)
+        return shader_peak;
+    float active_panel_nits = vk_hdr_proxdr_est_sdr_nits(norm_brightness) * sdr_ratio;
+    float floor_nits = fmaxf(pw * 2.0f, 350.0f);
+    if (active_panel_nits < floor_nits) active_panel_nits = floor_nits;
+    return active_panel_nits < shader_peak ? active_panel_nits : shader_peak;
+}
+
 // Maps normalized Android system brightness (0..1) into profile nits, clamping against OEM overdrive (>1.0).
 static inline float vk_hdr_ambient_target_pw_profile(float norm_brightness, int profile) {
     float b = norm_brightness;
@@ -197,8 +247,8 @@ static inline float vk_hdr_ambient_target_pw_profile(float norm_brightness, int 
     if (profile == VK_HDR_PW_PROFILE_PROXDR) {
         lo_b = 0.06f;
         hi_b = 0.85f;
-        lo_nits = 135.0f;
-        span_nits = 95.0f;
+        lo_nits = 203.0f;
+        span_nits = 72.0f;
     }
     float t = (b - lo_b) / (hi_b - lo_b);
     if (t < 0.0f) t = 0.0f;

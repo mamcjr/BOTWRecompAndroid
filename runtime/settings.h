@@ -59,7 +59,7 @@ typedef struct {
     int antialias;       // AA_*: anti-aliasing of the game image before it is scaled to the window
     float color_saturation, color_contrast, color_brightness;  // Video > Color: a last post pass (1 / 1 / 1: off)
     int hdr_mode;        // HDR_*: swapchain and post-tonemap display mode (Off / Auto / HDR10 PQ / scRGB)
-    int hdr_paper_white; // 80..300 nits reference white level for HUD and SDR diffuse
+    int hdr_paper_white; // 80..400 nits reference white level for HUD and SDR diffuse
     bool hdr_paper_white_auto; // ambient-linked Auto Paper White (140..225 nits from display brightness)
     int hdr_peak_nits;   // 600..1600 nits target peak display luminance
     bool no_game_fxaa;   // bypass BOTW's blurry built-in FXAA pass cleanly (sharper SGSR1 + GPU savings)
