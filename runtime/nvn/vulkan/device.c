@@ -64,6 +64,7 @@ static const char *pcache_file(void) {
     }
     return pcache_path;
 }
+static size_t pcache_save_limit(void);
 const char *vk_pipeline_cache_file(void) { return pcache_file(); }
 #define PCACHE_FILE pcache_file()
 #else
@@ -1258,7 +1259,7 @@ static void create_device(void) {
     if (fp) {
 #ifdef __ANDROID__  // (a size cap and the public header checked: a file from another driver or a cut-off write)
         long length = -1;
-        size_t cache_limit = vk_backend_pipeline_cache_limit();
+        size_t cache_limit = vk_backend_cache_read_limit(pcache_save_limit());
         if (!fseek(fp, 0, SEEK_END)) length = ftell(fp);
         if (length >= 32 && (unsigned long)length <= cache_limit && !fseek(fp, 0, SEEK_SET)) {
             data = malloc((size_t)length);
@@ -1307,100 +1308,86 @@ bool vk_pr1_packs_bg_watch(void *user, SDL_Event *e) {
 }
 #endif
 
-void vk_pipeline_cache_save(void) {
-    bool vk_pipeline_cache_save_checked(size_t *out_written);
-    vk_pipeline_cache_save_checked(NULL);
+static size_t pcache_save_limit(void) {
+    static size_t limit;
+    if (!limit) {
+#ifdef __ANDROID__
+        extern bool vk_low_ram(void), vk_low_ram_auto(long *total_mb);
+        long total_mb = 0;
+        vk_low_ram_auto(&total_mb);
+        limit = vk_backend_cache_save_limit(getenv("LARECOMP_PCACHE_MAX_MB"), vk_low_ram(), total_mb);
+#else
+        limit = vk_backend_cache_save_limit(getenv("LARECOMP_PCACHE_MAX_MB"), false, 0);
+#endif
+    }
+    return limit;
 }
 
-bool vk_pipeline_cache_save_checked(size_t *out_written) {
-    if (out_written) *out_written = 0;
-    if (!g_vk.pcache) return false;
-#ifndef _WIN32
-    static pthread_mutex_t s_save_lock = PTHREAD_MUTEX_INITIALIZER;
-    pthread_mutex_lock(&s_save_lock);
-#endif
-    static _Atomic uint64_t s_tmp_seq;
-    size_t sz = 0;
-    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS || !sz) {
-#ifndef _WIN32
-        pthread_mutex_unlock(&s_save_lock);
-#endif
-        return false;
+// The bytes written, 0: nothing (over the limit, no memory, no room on the storage, or the cache grew meanwhile)
+static size_t pcache_save(void) {
+    if (!g_vk.pcache) return 0;
+    size_t sz = 0, wrote = 0;
+    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS || !sz) return 0;
+    // Avoid a large temporary allocation under memory pressure.
+    if (sz > pcache_save_limit()) {
+        static bool told;
+        if (!told) { told = true; LOG("[vk-cache] save skipped: %zu bytes exceeds the cache file limit (%zu MB)\n", sz, pcache_save_limit() >> 20); }
+        return 0;
     }
-    size_t limit = vk_backend_pipeline_cache_limit();
-    // Avoid a huge allocation under memory pressure or an uncapped cache blob.
-    if (sz > limit) {
-        static _Atomic bool told;
-        if (!atomic_exchange_explicit(&told, true, memory_order_relaxed))
-            LOG("[vk-cache] save skipped: %zu bytes exceeds the cache file limit (%zu)\n", sz, limit);
-#ifndef _WIN32
-        pthread_mutex_unlock(&s_save_lock);
-#endif
-        return false;
-    }
+    // (room for the pipelines made between the two calls: with sz bytes the driver answers VK_INCOMPLETE, no save)
+    sz += sz >> 4;
+    size_t most = vk_backend_cache_read_limit(pcache_save_limit());
+    if (sz > most) sz = most;
     void *data = malloc(sz);
     if (!data) {
         LOG("[vk-cache] save skipped: cannot allocate %zu bytes\n", sz);
-#ifndef _WIN32
-        pthread_mutex_unlock(&s_save_lock);
-#endif
-        return false;
+        return 0;
     }
-    bool saved_ok = false;
-    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data) == VK_SUCCESS && sz > 0 && sz <= limit) {
+    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data) == VK_SUCCESS && sz) {
         mkdir("cache", 0755);
         const char *dst = PCACHE_FILE;
-        uint64_t seq = atomic_fetch_add_explicit(&s_tmp_seq, 1, memory_order_relaxed);
         char tmp[320];
-        if (snprintf(tmp, sizeof tmp, "%s.tmp.%llu", dst, (unsigned long long)seq) < (int)sizeof tmp) {
-            FILE *f = fopen(tmp, "wb");
-            if (!f) {
-                LOG("[vk-cache] save skipped: fopen tmp failed (%s)\n", strerror(errno));
-            } else {
-                errno = 0;
-                size_t wrote = fwrite(data, 1, sz, f);
-                int ferr = ferror(f);
-                int saved_errno = (wrote != sz || ferr) ? errno : 0;
-                int ffl = fflush(f);
-                if (ffl && !saved_errno) saved_errno = errno;
-                int fs = 0;
+        snprintf(tmp, sizeof tmp, "%s.tmp", dst);
+        // (all of it on the storage before it takes the old file's place, and the old one stays until then)
+        errno = 0;
+        FILE *f = fopen(tmp, "wb");
+        bool ok = f && fwrite(data, 1, sz, f) == sz && !fflush(f);
 #ifndef _WIN32
-                if (wrote == sz && !ferr && !ffl) {
-                    fs = fsync(fileno(f));
-                    if (fs && !saved_errno) saved_errno = errno;
-                }
+        ok = ok && !fsync(fileno(f));
 #endif
-                int fcl = fclose(f);
-                if (fcl && !saved_errno) saved_errno = errno;
-                if (wrote == sz && !ferr && !ffl && fs == 0 && fcl == 0) {
+        int err = errno;
+        if (f && fclose(f) && ok) ok = false, err = errno;  // (a full storage may only show here)
 #ifdef _WIN32
-                    remove(dst);
+        if (ok) remove(dst);
 #endif
-                    if (rename(tmp, dst) == 0) {
+        if (ok && rename(tmp, dst)) ok = false, err = errno;
+        if (ok) {
+            wrote = sz;
 #ifdef __ANDROID__
-                        if (strcmp(dst, "cache/vk_pipelines.bin") != 0)
-                            remove("cache/vk_pipelines.bin");  // (the old single file: this driver's own is written now)
+            if (strcmp(dst, "cache/vk_pipelines.bin")) remove("cache/vk_pipelines.bin");  // (the old single file: this driver's own is written now)
 #endif
-                        saved_ok = true;
-                        if (out_written) *out_written = sz;
-                    } else {
-                        saved_errno = errno;
-                        LOG("[vk-cache] save skipped: rename tmp failed (%s)\n", strerror(saved_errno));
-                        remove(tmp);
-                    }
-                } else {
-                    LOG("[vk-cache] save incomplete: wrote %zu/%zu ferr=%d ffl=%d fsync=%d fclose=%d (%s)\n",
-                        wrote, sz, ferr, ffl, fs, fcl, strerror(saved_errno));
-                    remove(tmp);
-                }
-            }
+        } else {
+            LOG("[vk-cache] save failed: could not write %zu bytes (%s)\n", sz, strerror(err));
+            if (f) remove(tmp);
         }
     }
     free(data);
-#ifndef _WIN32
-    pthread_mutex_unlock(&s_save_lock);
-#endif
-    return saved_ok;
+    return wrote;
+}
+
+// (one save at a time: the autosave's thread and quick_exit_handler write the same .tmp)
+static size_t pcache_save_locked(void) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    size_t wrote = pcache_save();
+    pthread_mutex_unlock(&lock);
+    return wrote;
+}
+void vk_pipeline_cache_save(void) { pcache_save_locked(); }
+bool vk_pipeline_cache_save_checked(size_t *out_written) {
+    size_t wrote = pcache_save_locked();
+    if (out_written) *out_written = wrote;
+    return wrote != 0;
 }
 
 // ================================================================== swapchain
@@ -2901,9 +2888,10 @@ void nvn_background(bool on);
 // before the game goes on, so the time away is never one of its frames)
 static _Atomic unsigned g_background_count;
 unsigned vk_background_count(void) { return g_background_count; }
+static void pcache_save_background(void);
 static bool SDLCALL background_watch(void *user, SDL_Event *e) {
     (void)user;
-    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) g_background_count++, nvn_background(true);
+    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) g_background_count++, nvn_background(true), pcache_save_background();
     else if (e->type == SDL_EVENT_WILL_ENTER_FOREGROUND) g_background_count++, nvn_background(false);
     return true;
 }
@@ -3267,6 +3255,7 @@ void vk_wait_ready(void) {
 static pthread_mutex_t pcs_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t pcs_cond = PTHREAD_COND_INITIALIZER;
 static bool pcs_req, pcs_up;
+static bool pcs_now;          // (this request: whatever is new, without the waits below)
 static size_t pcs_saved;      // (the cache's size at the last read or save)
 static uint64_t pcs_saved_ms;
 static unsigned pcs_big_mb(void) {
@@ -3277,25 +3266,25 @@ static uint64_t pcs_big_wait_ms(void) {
     const char *e = getenv("LARECOMP_PCACHE_SAVE_BIG_S");
     return (e && *e ? (uint64_t)strtoull(e, NULL, 10) : 150ull) * 1000ull;
 }
-static void pcs_save_if_grown(void) {
+static void pcs_save_if_grown(bool now) {
     if (!g_vk.dev || !g_vk.pcache) return;
     uint64_t t0 = SDL_GetTicks();
     size_t sz = 0;
     if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS) return;
     if (!pcs_saved) pcs_saved = g_pcache_loaded_bytes;
     size_t grown = sz > pcs_saved ? sz - pcs_saved : 0;
-    if (grown <= 65536) return;
-    // (a large cache with little new in it: later, a rewrite is all of it)
-    if (pcs_saved_ms && sz >> 20 >= pcs_big_mb() && grown < (1u << 20) && t0 - pcs_saved_ms < pcs_big_wait_ms()) return;
-    size_t wrote = 0;
-    if (vk_pipeline_cache_save_checked(&wrote)) {
-        pcs_saved = wrote;
-        pcs_saved_ms = SDL_GetTicks();
-        LOG("[vk-cache] saved %zu KB (+%zu KB) in %llu ms (thread %d)\n", wrote >> 10, grown >> 10,
+    if (now ? !grown : grown <= 65536) return;
+    // (a large cache with little new in it - under 1 MB, past 64 MB under 1/64 of it: later, a rewrite is all of it)
+    size_t little = sz >> 6 > 1u << 20 ? sz >> 6 : 1u << 20;
+    if (!now && pcs_saved_ms && sz >> 20 >= pcs_big_mb() && grown < little && t0 - pcs_saved_ms < pcs_big_wait_ms()) return;
+    size_t wrote = pcache_save_locked();
+    if (!wrote && sz <= pcache_save_limit()) return;  // (failed: again at the next poll)
+    if (wrote > sz) grown += wrote - sz, sz = wrote;  // (what was made meanwhile went along)
+    pcs_saved = sz;
+    pcs_saved_ms = SDL_GetTicks();
+    if (wrote)
+        LOG("[vk-cache] saved %zu KB (+%zu KB) in %llu ms (thread %d)\n", sz >> 10, grown >> 10,
             (unsigned long long)(pcs_saved_ms - t0), (int)pcs_up);
-    } else if (sz > vk_backend_pipeline_cache_limit()) {
-        pcs_saved = sz;
-    }
 }
 static void *pcache_saver(void *a) {
     (void)a;
@@ -3303,17 +3292,14 @@ static void *pcache_saver(void *a) {
     for (;;) {
         pthread_mutex_lock(&pcs_lock);
         while (!pcs_req) pthread_cond_wait(&pcs_cond, &pcs_lock);
-        pcs_req = false;
+        bool save_now = pcs_now;
+        pcs_req = pcs_now = false;
         pthread_mutex_unlock(&pcs_lock);
-        pcs_save_if_grown();
+        pcs_save_if_grown(save_now);
     }
     return NULL;
 }
-static void pcache_autosave_poll(void) {
-    static uint64_t last;
-    uint64_t now = SDL_GetTicks();
-    if (!g_vk.dev || !g_vk.pcache || now - last <= 30000) return;
-    last = now;
+static void pcs_request(bool now) {
     static int thread_ok = -1;
     if (thread_ok < 0) {
         const char *e = getenv("LARECOMP_PCACHE_SAVE_THREAD");
@@ -3327,14 +3313,26 @@ static void pcache_autosave_poll(void) {
     if (pcs_up) {
         pthread_mutex_lock(&pcs_lock);
         pcs_req = true;
+        pcs_now |= now;
         pthread_cond_signal(&pcs_cond);
         pthread_mutex_unlock(&pcs_lock);
     } else {
-        pcs_save_if_grown();
+        pcs_save_if_grown(now);
     }
 }
-
-void vk_pcache_flush_if_grown(void) { pcs_save_if_grown(); }
+// (background_watch, on this same thread: the app may not come back. The save this asked for in the event loop never ran:
+// SDL gives the background's events to watches only)
+static void pcache_save_background(void) {
+    if (g_vk.dev && g_vk.pcache) pcs_request(true);
+}
+static void pcache_autosave_poll(void) {
+    static uint64_t last;
+    uint64_t now = SDL_GetTicks();
+    if (!g_vk.dev || !g_vk.pcache || now - last <= 30000) return;
+    last = now;
+    pcs_request(false);
+}
+void vk_pcache_flush_if_grown(void) { pcs_save_if_grown(false); }
 #endif
 
 int ui_run(void) {
@@ -3357,7 +3355,6 @@ int ui_run(void) {
             if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND && g_vk.dev) {
                 extern void vk_prewarm_flush_now(void);  // (exec.c, pipeline_prewarm.inc: the learned pipeline list, if it grew)
                 vk_prewarm_flush_now();
-                vk_pipeline_cache_save();  // (may not come back)
             }
 #endif
             if (e.type == SDL_EVENT_QUIT) {
