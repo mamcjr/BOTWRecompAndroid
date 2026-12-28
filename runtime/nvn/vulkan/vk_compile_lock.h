@@ -7,8 +7,9 @@
 //
 // With one at a time the order counts. Whoever came first, BOTW's first minute in the world on that phone had 22 s of waits
 // instead of 7, one frame of 6.4 s, and a scene that filled in 40 s instead of 15: eight compute shaders of 2-3 s each stood
-// between its pipelines. So the ranks below (with them: 7 s of waits, a scene in 21 s, but its light at 46 s instead of 20 and
-// a frame of up to 2.9 s, a draw's build behind a compute shader's): the best one in line goes next, and
+// between its pipelines. So the ranks below (with them: 7 s of waits, a scene in 21 s, but its effects' particles at 46 s
+// instead of 20 and a frame of up to 2.9 s, a draw's build behind a compute shader's; those compute shaders are compiled on the
+// start screen now, romfs_precompile.c effect_compute_fn): the best one in line goes next, and
 // - a worse one doesn't start for a moment after a better one's end (`grace_ns`, 10 of them for a compute shader): the next of
 //   those is often milliseconds away;
 // - a compute shader that has stood for `patience_ns` goes with the scene's pipelines, or it could wait for ever;
@@ -32,7 +33,7 @@ enum {
     VK_COMPILE_WAITED,   // a draw waits for it
     VK_COMPILE_BODY,     // Link's and the enemies' damage variants (hit_warm.inc): some 50, 60 ms each, and a hit can come soon
     VK_COMPILE_QUEUED,   // a pipeline of the scene: its draws are skipped meanwhile
-    VK_COMPILE_COMPUTE,  // a compute shader: without the scene's own its light is too bright
+    VK_COMPILE_COMPUTE,  // a compute shader: an effect's particles
     VK_COMPILE_AHEAD,    // the rest made ahead, on the warm lane
     VK_COMPILE_RANKS
 };

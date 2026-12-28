@@ -703,20 +703,25 @@ na GPU só com 7 GB ou mais de RAM, #83), 05cb1b6 (giroscópio do celular com co
   comum (1280) não deixava nenhuma ser feita. No driver da Arm até o r32 também ficou ligado (Mali-G68 r32p1), junto
   com a trava que veio do TOTKDroid #258: um pipeline por vez no driver, porque o compilador dele pode cair com vários
   ao mesmo tempo (`runtime/nvn/vulkan/vk_compile_lock.h`, `LARECOMP_COMPILE_LOCK`). Com um por vez a ordem importa: o
-  que um draw espera, as variantes do Link e dos inimigos, os pipelines da cena, os shaders de computação (a
-  iluminação), o resto. Com o cache de pipelines vazio, no mesmo save: 15 partidas com a mudança, 15 golpes, 13 com
-  ele inteiro; nos outros 2, aos 18 e 19 s de mundo, com a cena ainda enchendo, faltaram até 3 e 5 das 21 malhas. Sem
-  a mudança, 12 partidas, 6 golpes, as 21 malhas sumiram em todos (28 quadros, uns 2,5 s, nos 2 que a partida mostrou
-  até o fim). Nenhuma queda nos dois casos, então a trava em si não tem ganho medido aqui. O custo, enquanto os
-  shaders são novos: a cena se completa em 21 s em vez de 14 s, a iluminação em 46 s em vez de 20 s, e o jogo para por
-  até 2,9 s quando um draw espera atrás de um shader de computação (2 a 3 s cada); a média cai de 13,2 para 12,6 fps.
-  Com o cache já cheio (2 partidas de cada) o custo some: a cena enche em 1 s e a maior parada é de 0,1 s; o Link
-  ficou inteiro nos 2 golpes com a mudança e sumiu nos 2 sem ela (21 e 28 quadros). Falta: preparar os shaders da
-  iluminação na tela inicial, que deve tirar boa parte desse custo; o driver da Arm mais novo que o r32 (desligado:
-  não temos aparelho, e um shader que trava o compilador, como na Mali-G925 r49p1, prenderia a fila;
-  `LARECOMP_COMPILE_LOCK=1` liga os dois para testar); a Xclipse (não testada), e as variantes transparentes do Link
-  quando a câmera encosta nele, com ou sem golpe (outros alvos e outro estado: 13 a 34 quadros sem ele na primeira
-  vez). `LARECOMP_LOG_SKIPS=1` mostra cada draw pulado.
+  que um draw espera, as variantes do Link e dos inimigos, os pipelines da cena, os shaders de computação (as
+  partículas dos efeitos), o resto. Com o cache de pipelines vazio, no mesmo save: 28 partidas com a mudança, 28
+  golpes, 24 com ele inteiro; nos outros 4, aos 16 a 19 s de mundo, com a cena ainda enchendo, faltaram 3, 5, 21 e 21
+  das 21 malhas, por até 28 quadros (1,6 s). Sem a mudança, 16 partidas, 6 golpes, as 21 malhas sumiram em todos (28
+  quadros, uns 2,5 s, nos 2 que a partida mostrou até o fim). Nenhuma queda nos dois casos, então a trava em si não tem
+  ganho medido aqui. O custo, enquanto os shaders são novos: a cena se completa em 21 s em vez de 14 s. Havia outro:
+  os efeitos só ficavam prontos em 46 s em vez de 20 s, e o jogo parava por até 2,9 s (mediana 1,9 s) quando um draw
+  esperava atrás de um shader de computação, de 2 a 4 s cada. Os arquivos `Effect/*.sesetlist` da 1.9.0 só têm 39
+  diferentes, e onde a trava está ligada a tela inicial agora compila todos (`effect_compute_fn` em
+  `runtime/nvn/vulkan/romfs_precompile.c`, `LARECOMP_EFFECT_COMPUTE`), ao lado da tradução dos outros shaders: o
+  preparo do zero passou de 117 s para 181 e 218 s (dois preparos), uma vez. Quem pula o preparo faz o resto na
+  abertura seguinte. Nas 10 partidas depois dele os efeitos ficaram prontos com a cena (23 s), a maior parada depois
+  dos primeiros 25 s foi de 0,3 s (mediana 0,16; sem a trava, 0,13) e a média, de 12,9 fps (12,6 sem o preparo, 13,2
+  sem a trava). Com o cache já cheio (2 partidas de cada) o custo some: a cena enche em 1 s e a maior parada é de 0,1
+  s; o Link ficou inteiro nos 2 golpes com a mudança e sumiu nos 2 sem ela (21 e 28 quadros). Falta: o driver da Arm
+  mais novo que o r32 (desligado: não temos aparelho, e um shader que trava o compilador, como na Mali-G925 r49p1,
+  prenderia a fila; `LARECOMP_COMPILE_LOCK=1` liga os dois para testar); a Xclipse (não testada), e as variantes
+  transparentes do Link quando a câmera encosta nele, com ou sem golpe (outros alvos e outro estado: 13 a 34 quadros
+  sem ele na primeira vez). `LARECOMP_LOG_SKIPS=1` mostra cada draw pulado.
 - A grama que só carrega de perto: devolver as máscaras de densidade (512x512 e 256x256) à CPU.
 
 **Issues novas (2026-10-28):**

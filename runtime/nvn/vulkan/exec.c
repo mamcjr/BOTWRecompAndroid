@@ -11356,6 +11356,25 @@ static CsProg *compute_program_ex(NvnProgram *np, const ShaderKey *slk, bool war
 
 static CsProg *compute_program(NvnProgram *np, const ShaderKey *slk) { return compute_program_ex(np, slk, false); }
 
+#ifdef __ANDROID__
+// (romfs_precompile.c, on the start screen) a compute shader from the game's files translated and built as its first dispatch
+// will ask for it (compute_program_ex without a variant), for the pipeline cache only. The translator's switches are those
+// vk_exec_prepare_maxwell_globals set.
+bool vk_exec_precompile_compute(const uint8_t *code, uint32_t const_off, const uint32_t local[3]) {
+    extern bool vk_driver_is_qualcomm(void);
+    if (!g_vk.dev || !g_vk.pcache) return false;
+    vk_compile_job = code;
+    ShaderKey k = {.glsl = 1, .gmem_linear_lookup = vk_driver_is_qualcomm()};
+    CsProg *cp = calloc(1, sizeof *cp);
+    cp->si = cp->p.vi = maxwell_translate(code, const_off, STAGE_COMPUTE, &k);
+    memcpy(cp->local, local, sizeof cp->local);
+    if (cp->si->msl) build_compute(cp);
+    bool ok = cp->pipe != VK_NULL_HANDLE;
+    cs_free(cp);
+    return ok;
+}
+#endif
+
 // (vk_exec_reset) every compute program not still building freed, the index emptied
 static int compute_reset(void) {
     int n = 0;

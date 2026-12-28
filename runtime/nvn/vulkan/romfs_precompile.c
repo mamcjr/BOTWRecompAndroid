@@ -456,6 +456,76 @@ uint32_t romfs_scan_blob(const uint8_t *data, size_t size, int max_depth, RomfsP
 
 /* [prepare-id end] */
 
+/* ================================================================== The effects' compute shaders */
+
+void romfs_scan_compute(const uint8_t *data, size_t size, RomfsComputeSet *s) {
+    if (!data || !s || size < 16u) return;
+    uint8_t *dec = NULL;
+    if (memcmp(data, "Yaz0", 4) == 0) {
+        size_t dn = 0;
+        dec = yaz0_decompress(data, size, &dn);
+        if (!dec) return;
+        data = dec;
+        size = dn;
+    }
+    for (size_t b = 0; b + 0xA0u <= size; b += 4u) {
+        if (memcmp(data + b, "BNSH", 4) != 0 || memcmp(data + b + 0x60u, "grsc", 4) != 0) continue;
+        uint64_t rem = size - b;
+        uint32_t n_var = rd_le32(data + b + 0x7Cu);
+        uint64_t var_off = rd_le64(data + b + 0x80u);
+        if (n_var > 250000u || var_off > rem) continue;
+        for (uint32_t v = 0; v < n_var && ((uint64_t)v + 1u) * 0x40u <= rem - var_off; v++) {
+            uint64_t bin = rd_le64(data + b + var_off + (uint64_t)v * 0x40u + 0x10u);
+            if (!bin || bin > rem || rem - bin < 0x40u) continue;
+            uint64_t st = rd_le64(data + b + bin + 0x08u + 5u * 8u);  /* (the stages: romfs_scan_bnsh) */
+            if (!st || st > rem || rem - st < 0x20u) continue;
+            uint64_t ctrl = rd_le64(data + b + st + 0x08u), code = rd_le64(data + b + st + 0x10u);
+            uint32_t csz = rd_le32(data + b + st + 0x18u);
+            if (!ctrl || ctrl > rem || rem - ctrl < 0x754u || rd_le32(data + b + ctrl) != 0x98761234u) continue;
+            if (!code || code > rem || rem - code < csz) continue;
+            RomfsComputeShader c = {.size = csz, .const_off = rd_le32(data + b + ctrl + 0x700u), .uses = 1};
+            if (c.const_off <= 0x80u || c.const_off > csz) continue;
+            for (int i = 0; i < 3; i++) {
+                c.local[i] = rd_le32(data + b + ctrl + 0x748u + 4u * (uint32_t)i);
+                if (!c.local[i]) c.local[i] = 1;  /* (as exec.c compute_program_ex) */
+            }
+            const uint8_t *src = data + b + code;
+            uint64_t h2;
+            pc_hash128(src, csz, c.const_off, 0, &c.h1, &h2);
+            uint32_t i = 0;
+            while (i < s->n && !(s->v[i].h1 == c.h1 && s->v[i].size == csz && s->v[i].const_off == c.const_off &&
+                                 !memcmp(s->v[i].local, c.local, sizeof c.local) && !memcmp(s->v[i].code, src, csz))) i++;
+            if (i < s->n) { s->v[i].uses++; continue; }
+            if (s->n == s->cap) {
+                uint32_t nc = s->cap ? s->cap * 2u : 64u;
+                RomfsComputeShader *nv = (RomfsComputeShader *)realloc(s->v, (size_t)nc * sizeof *nv);
+                if (!nv) break;
+                s->v = nv;
+                s->cap = nc;
+            }
+            c.code = (uint8_t *)malloc(csz);
+            if (!c.code) break;
+            memcpy(c.code, src, csz);
+            s->v[s->n++] = c;
+        }
+    }
+    free(dec);
+}
+
+static int compute_by_uses(const void *a, const void *b) {
+    const RomfsComputeShader *x = (const RomfsComputeShader *)a, *y = (const RomfsComputeShader *)b;
+    if (x->uses != y->uses) return x->uses > y->uses ? -1 : 1;
+    return x->h1 < y->h1 ? -1 : x->h1 > y->h1;
+}
+void romfs_compute_set_sort(RomfsComputeSet *s) {
+    if (s->n) qsort(s->v, s->n, sizeof *s->v, compute_by_uses);
+}
+void romfs_compute_set_free(RomfsComputeSet *s) {
+    for (uint32_t i = 0; i < s->n; i++) free(s->v[i].code);
+    free(s->v);
+    memset(s, 0, sizeof *s);
+}
+
 /* ================================================================== PrecompileState (<50 ms fast-skip) */
 
 int precompile_state_load_all(const char *path, PrecompileState *out, int max) {
@@ -548,6 +618,7 @@ extern void vk_exec_prepare_maxwell_globals(void);
 extern uint32_t vk_exec_precompile_pipe_batch(const PipeManifestRec *recs, uint32_t n,
                                               uint32_t *out_ok_mask, uint32_t *out_failed);
 extern bool vk_pipeline_cache_save_checked(size_t *out_written);
+extern bool vk_compile_lock_on(void);
 extern const char *fs_aoc_image(void);
 extern const char *g_romfs_link;
 
@@ -886,6 +957,11 @@ static struct {
     _Atomic uint32_t pipes_done;
     _Atomic uint32_t pipes_total;
     _Atomic uint32_t pipes_cached;
+    bool need_cs;          /* the effects' compute shaders: effect_compute_fn */
+    uint32_t cs_epoch;     /* (PrecompileState's; its thread's while that runs) */
+    uint64_t cs_fp;        /* the romfs_fp they were all made for since the app started: the cache loaded then hasn't them */
+    _Atomic uint32_t cs_done;
+    _Atomic uint32_t cs_total;
     _Atomic uint32_t peak_rss_mb;
     _Atomic int bg_mode;
     _Atomic int abort_flag;
@@ -1315,6 +1391,74 @@ static void run_pipeline_stage(void) {
     free(indices);
 }
 
+/* ---- The effects' compute shaders (they move the particles), beside stage 1, which doesn't use the driver. The game asks for
+ * one when its effect first shows, and on a Mali-G68 (r32p1) each takes 2-4 s in the driver: with one compile at a time
+ * (vk_compile_lock.h) a draw's own build could wait behind it. Version 1.9.0 has 39 in its 866 effect archives: compiled here,
+ * the most used first, they come out of the pipeline cache in 10 ms. Only where the lock is on (LARECOMP_EFFECT_COMPUTE=0 / 1:
+ * off / on on any driver). Once the game runs (Run in background) the rest is left for the next start. */
+extern bool vk_exec_precompile_compute(const uint8_t *code, uint32_t const_off, const uint32_t local[3]);
+
+static bool pc_effect_compute_on(void) {
+    const char *e = getenv("LARECOMP_EFFECT_COMPUTE");
+    return (e && *e) ? atoi(e) != 0 : vk_compile_lock_on();
+}
+static bool effect_compute_stop(void) {
+    return atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire) || atomic_load_explicit(&g_pc.bg_mode, memory_order_acquire);
+}
+
+static void *effect_compute_fn(void *arg) {
+    (void)arg;
+    pthread_setname_np(pthread_self(), "pc-compute");
+    uint64_t t0 = pc_now_ns();
+    ModInfo mods[MODS_MAX];
+    int nmods = mods_list(mods, MODS_MAX);
+    char rom_path[512], why[128];
+    bool is_dir = false;
+    bool have_rom = resolve_romfs_path(g_pc.root, rom_path, sizeof rom_path, &is_dir);
+    int rom_fd = (have_rom && !is_dir) ? open(rom_path, O_RDONLY) : -1;
+    const char *aoc_path = fs_aoc_image();
+    int aoc_fd = (aoc_path && *aoc_path) ? open(aoc_path, O_RDONLY) : -1;
+    RomScanList list = {0};
+    if (rom_fd >= 0) romfs_image_files(rom_fd, rom_target_cb, &list, why, sizeof why);
+    list.scan_aoc = true;
+    if (aoc_fd >= 0) romfs_image_files(aoc_fd, rom_target_cb, &list, why, sizeof why);
+
+    RomfsComputeSet set = {0};
+    for (uint32_t i = 0; i < list.neffects && !effect_compute_stop(); i++) {
+        const RomTargetLoc *e = &list.effects[i];
+        size_t sz = 0;
+        uint8_t *d = read_layered_override(e->path, mods, nmods, &sz);
+        if (!d) {
+            d = pread_alloc_range(e->from_aoc ? aoc_fd : rom_fd, e->off, e->size);
+            sz = d ? (size_t)e->size : 0;
+        }
+        romfs_scan_compute(d, sz, &set);
+        free(d);
+    }
+    free(list.effects);
+    if (rom_fd >= 0) close(rom_fd);
+    if (aoc_fd >= 0) close(aoc_fd);
+    romfs_compute_set_sort(&set);
+    double scan_s = (pc_now_ns() - t0) / 1e9;
+
+    atomic_store_explicit(&g_pc.cs_total, set.n, memory_order_release);
+    uint32_t i = 0, built = 0;
+    for (; i < set.n && !effect_compute_stop(); i++) {
+        if (vk_exec_precompile_compute(set.v[i].code, set.v[i].const_off, set.v[i].local)) built++;
+        atomic_fetch_add_explicit(&g_pc.cs_done, 1u, memory_order_relaxed);
+        pc_update_rss();
+    }
+    if (i == set.n && (set.n || is_dir) && !effect_compute_stop()) {  /* (one try each, as the pipelines) */
+        g_pc.cs_epoch = g_pc.env.driver_epoch;
+        g_pc.cs_fp = g_pc.romfs_fp;
+    }
+    PC_LOG("[precompile] effects' compute shaders: %u/%u built in %.2f s (%.2f s looking for them, rss=%u MiB)%s\n",
+           built, set.n, (pc_now_ns() - t0) / 1e9, scan_s, atomic_load_explicit(&g_pc.peak_rss_mb, memory_order_relaxed),
+           g_pc.cs_epoch ? "" : ": the rest at the next start");
+    romfs_compute_set_free(&set);
+    return NULL;
+}
+
 /* The pack's housekeeping, after the player has gone on: at low priority, stopped by abort_flag, goes on next time. */
 static void pc_maintain(void) {
     uint32_t tags[2];  /* this configuration and the one before (another driver): the rest of the pack goes */
@@ -1335,6 +1479,9 @@ static void *precompile_coord_fn(void *arg) {
     pthread_setname_np(pthread_self(), "pc-coord");
     vk_exec_prepare_maxwell_globals();
     pc_update_rss();
+    pthread_t cs_th;
+    bool cs_on = g_pc.need_cs && pthread_create(&cs_th, NULL, effect_compute_fn, NULL) == 0;
+    if (cs_on && !g_pc.need_shaders) atomic_store_explicit(&g_pc.stage, PRECOMPILE_STAGE_EFFECT_SHADERS, memory_order_release);
 
     /* [prepare-id begin] */
     if (g_pc.need_shaders && !atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) {
@@ -1455,6 +1602,11 @@ static void *precompile_coord_fn(void *arg) {
         PC_LOG("[precompile] a graphics setting changed: the shaders for it are prepared at the next start\n");
     }
 
+    if (cs_on) {  /* (stage 2 asks the driver too, which takes one at a time) */
+        pthread_join(cs_th, NULL);
+        if (atomic_load_explicit(&g_pc.cs_done, memory_order_relaxed)) vk_pipeline_cache_save_checked(NULL);
+    }
+
     /* ---- Stage 2: Batched PipeKey Prewarm ---- */
     if (g_pc.need_pipes && !atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) {
         run_pipeline_stage();
@@ -1467,6 +1619,7 @@ static void *precompile_coord_fn(void *arg) {
         st.pack_smeta = shader_pack_count_smeta_tag(vk_shader_pack_global(), st.pack_tag);
         st.romfs_fp = g_pc.romfs_fp;
         st.driver_epoch = g_pc.env.driver_epoch;
+        st.cs_epoch = g_pc.cs_epoch;
         st.shaders_done = atomic_load_explicit(&g_pc.shaders_done, memory_order_relaxed);
         st.pipelines_done = atomic_load_explicit(&g_pc.pipes_done, memory_order_relaxed);
         mkdir("cache", 0755);
@@ -1540,8 +1693,11 @@ bool vk_precompile_begin(const char *root) {
         need_shaders = false;
     }
     bool need_pipes = (uncompiled_pipes > 0);
+    uint32_t cs_epoch = have_state && !force && (!env.pcache_empty || g_pc.cs_fp == romfs_fp) ? saved.cs_epoch : 0u;
+    bool need_cs = effects_on && cs_epoch != env.driver_epoch && (need_shaders || shaders_up_to_date) &&
+                   avail >= pc_space_floor() && pc_effect_compute_on();
 
-    if (!force && have_state &&
+    if (!force && have_state && !need_cs &&
         precompile_state_matches(&saved, romfs_fp, env.driver_epoch, env.pcache_empty, uncompiled_pipes) &&
         pack_populated) {
         double ms = (pc_now_ns() - t0) / 1e6;
@@ -1551,7 +1707,7 @@ bool vk_precompile_begin(const char *root) {
         pthread_mutex_unlock(&g_pc.lock);
         return false;
     }
-    if (!need_shaders && !need_pipes) {
+    if (!need_shaders && !need_pipes && !need_cs) {
         /* Update state file cleanly if driver_epoch changed with 0 uncompiled pipes (e.g. empty manifest). */
         if (shaders_up_to_date) {
             saved.driver_epoch = env.driver_epoch;
@@ -1571,6 +1727,8 @@ bool vk_precompile_begin(const char *root) {
     g_pc.force_run = force;
     g_pc.need_shaders = need_shaders;
     g_pc.need_pipes = need_pipes;
+    g_pc.need_cs = need_cs;
+    g_pc.cs_epoch = need_cs ? 0u : cs_epoch;
     g_pc.shaders_current = need_shaders || shaders_up_to_date;
     atomic_store_explicit(&g_pc.low_space, 0, memory_order_relaxed);
     atomic_store_explicit(&g_pc.stale, 0, memory_order_relaxed);
@@ -1580,6 +1738,8 @@ bool vk_precompile_begin(const char *root) {
     atomic_store_explicit(&g_pc.shaders_done, 0, memory_order_relaxed);
     atomic_store_explicit(&g_pc.shaders_total, 0, memory_order_relaxed);
     atomic_store_explicit(&g_pc.shaders_cached, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_pc.cs_done, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_pc.cs_total, 0, memory_order_relaxed);
     atomic_store_explicit(&g_pc.pipes_done, 0, memory_order_relaxed);
     atomic_store_explicit(&g_pc.pipes_total, uncompiled_pipes, memory_order_relaxed);
     atomic_store_explicit(&g_pc.pipes_cached, 0, memory_order_relaxed);
@@ -1594,8 +1754,8 @@ bool vk_precompile_begin(const char *root) {
     }
     g_pc.coord_running = true;
     pthread_mutex_unlock(&g_pc.lock);
-    PC_LOG("[precompile] started (need_shaders=%d need_pipes=%u force=%d effects=%d fp=%016llx epoch=%08x)\n",
-           need_shaders ? 1 : 0, uncompiled_pipes, force ? 1 : 0, effects_on ? 1 : 0,
+    PC_LOG("[precompile] started (need_shaders=%d need_pipes=%u need_compute=%d force=%d effects=%d fp=%016llx epoch=%08x)\n",
+           need_shaders ? 1 : 0, uncompiled_pipes, need_cs ? 1 : 0, force ? 1 : 0, effects_on ? 1 : 0,
            (unsigned long long)romfs_fp, env.driver_epoch);
     return true;
 }
@@ -1604,8 +1764,10 @@ void vk_precompile_get_progress(PrecompileProgress *out) {
     if (!out) return;
     memset(out, 0, sizeof *out);
     out->stage = (PrecompileStage)atomic_load_explicit(&g_pc.stage, memory_order_acquire);
-    out->shaders_done = atomic_load_explicit(&g_pc.shaders_done, memory_order_relaxed);
-    out->shaders_total = atomic_load_explicit(&g_pc.shaders_total, memory_order_relaxed);
+    out->shaders_done = atomic_load_explicit(&g_pc.shaders_done, memory_order_relaxed) +
+                        atomic_load_explicit(&g_pc.cs_done, memory_order_relaxed);
+    out->shaders_total = atomic_load_explicit(&g_pc.shaders_total, memory_order_relaxed) +
+                         atomic_load_explicit(&g_pc.cs_total, memory_order_relaxed);
     out->shaders_cached = atomic_load_explicit(&g_pc.shaders_cached, memory_order_relaxed);
     out->pipes_done = atomic_load_explicit(&g_pc.pipes_done, memory_order_relaxed);
     out->pipes_total = atomic_load_explicit(&g_pc.pipes_total, memory_order_relaxed);

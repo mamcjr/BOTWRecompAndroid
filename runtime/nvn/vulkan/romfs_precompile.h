@@ -2,6 +2,7 @@
 // Scans LayeredFS archives (mods > coop/overlay > DLC > romfs.bin) in strict stage order:
 //   Stage 1a: Core world shaders (Pack/Bootup_Graphics.pack + Pack/TitleBG.pack/tera_resource)
 //   Stage 1b: Effect shaders (Effect/*.sesetlist, gated by LARECOMP_PRECOMPILE_EFFECTS=1)
+//   Beside stage 1, where pipelines are compiled one at a time (vk_compile_lock.h): the effects' compute shaders
 //   Stage 2:  Batched (64-128) PipeKey prewarm -> immediate vkDestroyPipeline + atomic checkpoints
 // Supports epoch-smart <50 ms fast-skip via cache/precompile_state.bin and non-blocking UI / background detach.
 // The state remembers the last few configurations (driver, mods, game version): going back to one skips too. Afterwards,
@@ -41,7 +42,8 @@ typedef struct {
     uint32_t pipelines_done;
     uint32_t pack_tag;     /* the shader pack's records of this configuration */
     uint32_t pack_smeta;   /* and how many there were at least */
-    uint32_t reserved[4];
+    uint32_t cs_epoch;     /* the driver_epoch the effects' compute shaders were compiled for (0: not yet) */
+    uint32_t reserved[3];
     uint32_t crc32c;
 } PrecompileState;
 _Static_assert(sizeof(PrecompileState) == 64, "PrecompileState must stay 64 bytes");
@@ -124,6 +126,23 @@ void romfs_pair_set_free(RomfsPairSet *s);
 uint32_t romfs_scan_bnsh(const uint8_t *data, size_t size, RomfsPairSet *s);
 uint32_t romfs_scan_bahs(const uint8_t *data, size_t size, RomfsPairSet *s);
 uint32_t romfs_scan_blob(const uint8_t *data, size_t size, int max_depth, RomfsPairSet *s);
+
+/* The compute shaders of an effect archive (a BNSH's sixth stage: they move its particles), each kept once. */
+typedef struct {
+    uint8_t *code;
+    uint32_t size;
+    uint32_t const_off;
+    uint32_t local[3];
+    uint32_t uses;
+    uint64_t h1;
+} RomfsComputeShader;
+typedef struct {
+    RomfsComputeShader *v;
+    uint32_t n, cap;
+} RomfsComputeSet;
+void romfs_scan_compute(const uint8_t *data, size_t size, RomfsComputeSet *s);
+void romfs_compute_set_sort(RomfsComputeSet *s);  /* the most used first */
+void romfs_compute_set_free(RomfsComputeSet *s);
 
 int precompile_state_load_all(const char *path, PrecompileState *out, int max);
 bool precompile_state_load(const char *path, PrecompileState *out);  /* the last used */
