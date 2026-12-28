@@ -191,11 +191,11 @@ Windows, Linux or macOS may still be used as development hosts with the Android 
   shader cache is saved past 64 MB too: before, long games compiled the same shaders at every start (#858). Cheats that
   change the game's code work in Native mode (#846). On 1.6.0, no more half-screen shadow when looking down at 16:10
   (#839). At 20 and 30 fps the GPU clock floor no longer spends extra power (#860). Menus in Indonesian (#843).
-  On Adreno, parts of Link no longer vanish when he takes a hit.
+  On Adreno and PanVK, parts of Link no longer vanish when he takes a hit.
   **In Recompiled mode the app asks to build the game code again once**; Native mode doesn't need it.
 - **Known issues:** short grass appears only up close; water reflections can move with the camera; the pause menu
-  background can be black on Qualcomm's stock driver; on GPUs other than Adreno, parts of Link may vanish for a moment
-  the first time he takes a hit.
+  background can be black on Qualcomm's stock driver; on Arm's own Mali driver and Xclipse, parts of Link may vanish
+  for a few seconds the first time he takes a hit.
 
 > [!IMPORTANT]
 > Like LAS Recomp, this project is made almost entirely with AI (Claude, by Anthropic, through Claude Code), directed,

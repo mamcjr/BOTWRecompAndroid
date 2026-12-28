@@ -6,7 +6,8 @@
 // can be told then (../hit_variant.h); it is drawn with the same state. So once a mesh of the 3D scene is drawn with a ready
 // pipeline, that variant's program and pipeline are made too, one at a time, on the warm lane (nice 10, the memory guard).
 // Not covered: the see-through variants Link is drawn with when the camera is right behind him (other targets and state).
-// On for Adreno (Qualcomm's driver and Turnip), as the compute warm-up; LARECOMP_HIT_WARM=0 / 1: off / on, on any GPU.
+// On for Adreno (Qualcomm's driver and Turnip) and PanVK; LARECOMP_HIT_WARM=0 / 1: off / on, on any GPU. Off on Arm's own
+// driver: up to r32 its compiler can crash with several shaders at once (TOTKDroid #258), and this is one more at a time.
 // Included from runtime/nvn/vulkan/exec.c (#ifdef __ANDROID__). Render thread only, but for the builds on the lane.
 #include "../hit_variant.h"
 
@@ -29,12 +30,26 @@ static bool hit_warm_on(void) {
     if (on < 0) {
         extern bool vk_driver_is_qualcomm(void);
         extern bool vk_driver_is_turnip(void);
+        extern bool vk_driver_is_panvk(void);
         const char *e = getenv("LARECOMP_HIT_WARM");
-        on = e && *e ? atoi(e) != 0 : (vk_driver_is_qualcomm() || vk_driver_is_turnip());
+        on = e && *e ? atoi(e) != 0 : (vk_driver_is_qualcomm() || vk_driver_is_turnip() || vk_driver_is_panvk());
         if (g_vk.exec_stats || sync_shaders()) on = 0;
         LOG("[hit-warm] %s (LARECOMP_HIT_WARM)\n", on ? "on" : "off");
     }
     return on > 0;
+}
+
+// They wait for less memory than the other things made ahead (warm_mem_floor_mb: 1280 MB free): they are few, needed at the
+// first hit anyway, and our 8 GB phone (Mali-G68, PanVK) has about 1.0 GB free in the world - with that floor none was made.
+// With the 177 of them made, the process was no larger.
+static bool hit_warm_mem_ok(void) {
+    static uint32_t floor_mb;
+    if (!floor_mb) {
+        const char *e = getenv("LARECOMP_WARM_MEM_MB");
+        floor_mb = e && *e ? warm_mem_floor_mb() : 640u;
+        if (!floor_mb) floor_mb = 1;
+    }
+    return warm_mem_avail_mb() >= floor_mb;
 }
 
 // A mesh drawn with np's program and pp, ready: np's damage variant is noted, once for each pipeline (pp->hit_fs).
@@ -146,7 +161,7 @@ static void hit_warm_tick(void) {
     }
     int keep = pipe_keep();
     if (keep > 0 && atomic_load(&live_gpipes) + 256 >= keep) return;  // (near the limit: the ones in use come first)
-    if (warm_mem_avail_mb() < warm_mem_floor_mb() || !prewarm_workers_idle()) return;
+    if (!hit_warm_mem_ok() || !prewarm_workers_idle()) return;
     if (stuck_shader(e->s[1].code_addr) || nvn_hit_check(e->s) != e->check) {
         hit_warm_pop(&hw_dropped);  // (its build ran past the ceiling, or the model was unloaded: other bytes there now)
         return;
