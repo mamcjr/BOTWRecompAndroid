@@ -40,7 +40,9 @@ bool opt_int(const char *label, int *v, int lo, int hi, int step, int def, const
 bool opt_button(const char *label, const char *desc, const char *button = NULL, int sheikah = -1);
 // one of a set of choices (a check on the right when it is the one); true when chosen
 bool opt_radio(const char *label, bool selected, const char *desc, bool focus = false);
-// an action / item row with a value on the right and an arrow (upper: unused, kept for the callers); true when activated
+// an action / item row with a value on the right and an arrow (upper: unused, kept for the callers); true when activated.
+// The value is shown as given - tr() a menu word first: key names, addresses and codes stay as they are (in Portuguese,
+// the Enter key, SDL's "Return", came out as the Quit page's button "Voltar")
 bool opt_action(const char *label, const char *value, const char *desc, bool upper = true);
 // A row that only shows something: its name and a value / state on the right (no arrow, no tap)
 void opt_info(const char *label, const char *value, const char *desc = NULL);

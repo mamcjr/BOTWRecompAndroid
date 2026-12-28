@@ -215,7 +215,7 @@ static void key_rows_draw(void) {
     const char *msg = capture_message(fam);
     static bool open;
     opt_section("Keyboard bindings (for controllers in keyboard mode)");
-    if (opt_action("Keyboard", open ? "Hide" : "Show",
+    if (opt_action("Keyboard", tr(open ? "Hide" : "Show"),
                    "Some controllers pair with the phone as a keyboard (Search for controller then names a keyboard): "
                    "their buttons send keys. Bind those keys to the game's buttons and stick directions here.", false)) {
         open = !open;
