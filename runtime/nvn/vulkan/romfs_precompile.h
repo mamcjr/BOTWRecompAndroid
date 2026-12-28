@@ -4,6 +4,8 @@
 //   Stage 1b: Effect shaders (Effect/*.sesetlist, gated by LARECOMP_PRECOMPILE_EFFECTS=1)
 //   Stage 2:  Batched (64-128) PipeKey prewarm -> immediate vkDestroyPipeline + atomic checkpoints
 // Supports epoch-smart <50 ms fast-skip via cache/precompile_state.bin and non-blocking UI / background detach.
+// The state remembers the last few configurations (driver, mods, game version): going back to one skips too. Afterwards,
+// in the background, the pack is tidied: loose files of the older cache moved in, unused configurations dropped.
 #ifndef VK_ROMFS_PRECOMPILE_H
 #define VK_ROMFS_PRECOMPILE_H
 
@@ -16,7 +18,8 @@ extern "C" {
 #endif
 
 #define PRECOMPILE_STATE_MAGIC   "BOTWPC01"
-#define PRECOMPILE_STATE_VERSION 1u
+#define PRECOMPILE_STATE_VERSION 2u  /* 2: up to PRECOMPILE_STATE_MAX records, the last used first */
+#define PRECOMPILE_STATE_MAX     4
 #define PRECOMPILE_STATE_PATH    "cache/precompile_state.bin"
 
 typedef enum {
@@ -36,7 +39,9 @@ typedef struct {
     uint32_t driver_epoch;
     uint32_t shaders_done;
     uint32_t pipelines_done;
-    uint32_t reserved[6];
+    uint32_t pack_tag;     /* the shader pack's records of this configuration */
+    uint32_t pack_smeta;   /* and how many there were at least */
+    uint32_t reserved[4];
     uint32_t crc32c;
 } PrecompileState;
 _Static_assert(sizeof(PrecompileState) == 64, "PrecompileState must stay 64 bytes");
@@ -70,6 +75,7 @@ typedef struct {
     uint32_t baked_size;
     int32_t game_version;
     uint32_t driver_epoch;
+    uint32_t pack_tag;
     bool pcache_empty;
     bool pipe_cache_ctrl;
 } VkPrecompileEnv;
@@ -119,8 +125,13 @@ uint32_t romfs_scan_bnsh(const uint8_t *data, size_t size, RomfsPairSet *s);
 uint32_t romfs_scan_bahs(const uint8_t *data, size_t size, RomfsPairSet *s);
 uint32_t romfs_scan_blob(const uint8_t *data, size_t size, int max_depth, RomfsPairSet *s);
 
-bool precompile_state_load(const char *path, PrecompileState *out);
+int precompile_state_load_all(const char *path, PrecompileState *out, int max);
+bool precompile_state_load(const char *path, PrecompileState *out);  /* the last used */
+/* Puts st first; the others stay (not one of the same romfs_fp), up to PRECOMPILE_STATE_MAX. */
 bool precompile_state_save(const char *path, const PrecompileState *st);
+/* current, then the last used configurations' other pack tags, at most max in all; the records with another tag are
+ * removed. 0: they couldn't be. */
+int precompile_state_live_tags(const char *path, uint32_t current, uint32_t *tags, int max);
 bool precompile_state_matches(const PrecompileState *st, uint64_t romfs_fp, uint32_t driver_epoch,
                               bool pcache_empty, uint32_t uncompiled_pipes);
 
@@ -131,6 +142,8 @@ void vk_precompile_get_progress(PrecompileProgress *out);
 void vk_precompile_detach_to_background(void);
 void vk_precompile_stop_and_drain(void);
 void vk_precompile_run_headless(const char *root);
+void vk_exec_get_precompile_env(VkPrecompileEnv *out);  /* exec.c: the current configuration */
+bool vk_exec_precompile_flags_current(uint32_t vs_tf, uint32_t fs_tf);  /* (false: a setting changed since) */
 
 #ifdef __cplusplus
 }

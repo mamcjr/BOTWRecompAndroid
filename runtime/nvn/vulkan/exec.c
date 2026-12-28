@@ -63,7 +63,7 @@ typedef VkSpan CbwinSpan;
 #ifndef MW_TRANSLATOR_ID
 #define MW_TRANSLATOR_ID "unknown"
 #endif
-#define MW_META_BUILD_ID BENCHMARK_COMMIT ":" MW_TRANSLATOR_ID
+#define MW_META_BUILD_ID MW_TRANSLATOR_ID  // (not the commit: every update would translate every shader again)
 #include "buffer_copy.h"
 #ifdef __ANDROID__
 #include "device_compat.h"
@@ -2689,6 +2689,7 @@ static void init_mali_tile_split(void) {
     }
 }
 
+static _Atomic bool heap_place_done;  // vk_heap_place has answered: gcopy_mode and gwin_mode are the game's
 static bool gmem_miss_log_on(void) {
     static _Atomic int off = -1;
     int v = atomic_load_explicit(&off, memory_order_relaxed);
@@ -2724,7 +2725,11 @@ void vk_exec_init(void) {
     cbwin_wanted();
     gmem_miss_log_on();
 #ifdef __ANDROID__
-    vk_shader_pack_init();
+    if (vk_shader_pack_init()) {
+        VkPrecompileEnv env;
+        vk_exec_get_precompile_env(&env);
+        shader_pack_set_tag(vk_shader_pack_global(), env.pack_tag);
+    }
     init_pipe_manifest_from_exec();
 #endif
 #endif
@@ -5375,6 +5380,9 @@ static bool qcom_no_switch(void) {
 static bool cbwin_wanted(void);  // (below gmem_placed)
 #endif
 
+// [translator-id begin] What decides a translation's result besides the translator itself (benchmark_commit.cmake hashes
+// it): a change up to the end mark makes every player's shaders be translated again. Set a new maxwell_* switch here too,
+// not only in vk_exec_prepare_maxwell_globals.
 static void translate_program(void *arg) {
     Prog *p = arg;
     if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) {
@@ -5521,6 +5529,7 @@ static void translate_program(void *arg) {
     }
     run_job_ex(compile_program, p, atomic_load_explicit(&p->urgent, memory_order_relaxed) != 0);
 }
+// [translator-id end]
 
 static bool prog_load_from_meta_cache(Prog *p, bool have_fs_key, uint32_t expected_vs_out_mask, uint64_t opt_fs_h1,
                                       uint64_t opt_fs_h2) {
@@ -6702,18 +6711,32 @@ static void init_pipe_manifest_from_exec(void) {
     vk_pipe_manifest_init(&env);
 }
 
+// [translator-id begin]
+// The game's flags as they'll be in play: on the start screen its heap isn't placed yet (vk_heap_place), and what is
+// translated then has to match what the game asks for later.
+static bool heap_place_asked(uint64_t size, bool say);
+static uint32_t game_trans_flags(int stage) {
+    uint32_t tf = current_trans_flags(stage);
+    if (atomic_load_explicit(&heap_place_done, memory_order_acquire) || !heap_place_asked(HEAP_MAX, false)) return tf;
+    tf &= ~(uint32_t)(MW_TF_GMEM_MAP_ALL | MW_TF_GMEM_MISS_LOG | MW_TF_CB_WINDOW);
+    if (HEAP_MAX > g_vk.props.limits.maxStorageBufferRange && !getenv("LARECOMP_VK_NO_GWIN")) tf |= MW_TF_GMEM_MAP_ALL;
+    const char *cw = getenv("LARECOMP_CB_WINDOW");  // (cbwin_wanted with the heap placed)
+    if (cw && atoi(cw)) tf |= MW_TF_CB_WINDOW;
+    return tf;
+}
+
+bool vk_exec_precompile_flags_current(uint32_t vs_tf, uint32_t fs_tf) {
+    return game_trans_flags(STAGE_VERTEX) == vs_tf && game_trans_flags(STAGE_FRAGMENT) == fs_tf;
+}
+
 void vk_exec_prepare_maxwell_globals(void) {
     pthread_mutex_lock(&translate_lock);
-    uint32_t vs_tf = current_trans_flags(STAGE_VERTEX);
+    uint32_t vs_tf = game_trans_flags(STAGE_VERTEX);
     maxwell_gmem_base = HEAP_BASE;
     maxwell_gmem_size = HEAP_MAX;
     maxwell_no_int64 = (vs_tf & MW_TF_NO_INT64) != 0;
-    extern bool vk_heap_file_asked(void);
-    bool will_map_all = gcopy_mode || gwin_mode;
-    if ((g_vk.map_placed || vk_heap_file_asked()) && !getenv("LARECOMP_VK_NO_GWIN"))
-        will_map_all = HEAP_MAX > g_vk.props.limits.maxStorageBufferRange;
-    maxwell_gmem_map_all = will_map_all;
-    maxwell_gmem_miss_log = gmem_miss_log_on();
+    maxwell_gmem_map_all = (vs_tf & MW_TF_GMEM_MAP_ALL) != 0;
+    maxwell_gmem_miss_log = (vs_tf & MW_TF_GMEM_MISS_LOG) != 0;
     if (getenv("LARECOMP_GMISS_STAGES"))
         maxwell_gmem_miss_stages = (unsigned)strtoul(getenv("LARECOMP_GMISS_STAGES"), NULL, 0);
     maxwell_brx_window = !getenv("LARECOMP_BRX_ALL_LABELS");
@@ -6724,34 +6747,27 @@ void vk_exec_prepare_maxwell_globals(void) {
     maxwell_no_local_struct = qcom_no_switch() && !getenv("LARECOMP_QCOM_LOCAL");
     maxwell_native_half = !getenv("LARECOMP_BITWISE_HALF");
     maxwell_fast_minmax = !getenv("LARECOMP_SAFE_MATH");
-    maxwell_cb_window = cbwin_wanted();
+    maxwell_cb_window = (vs_tf & MW_TF_CB_WINDOW) != 0;
     maxwell_cb1_opaque = cb1_opaque_on();
     maxwell_finite_position = finite_position_on();
     pthread_mutex_unlock(&translate_lock);
 }
+// [translator-id end]
 
 void vk_exec_get_precompile_env(VkPrecompileEnv *out) {
     if (!out) return;
     memset(out, 0, sizeof *out);
     PipeManifestEnv pme;
     fill_pipe_manifest_env(&pme);
-    extern bool vk_heap_file_asked(void);
     extern size_t vk_pipeline_cache_loaded_bytes(void);
-    uint32_t vs_tf = current_trans_flags(STAGE_VERTEX);
-    uint32_t fs_tf = current_trans_flags(STAGE_FRAGMENT);
-    if ((g_vk.map_placed || vk_heap_file_asked()) && !getenv("LARECOMP_VK_NO_GWIN")) {
-        if (HEAP_MAX > g_vk.props.limits.maxStorageBufferRange) {
-            vs_tf |= MW_TF_GMEM_MAP_ALL;
-            fs_tf |= MW_TF_GMEM_MAP_ALL;
-        } else {
-            vs_tf &= ~MW_TF_GMEM_MAP_ALL;
-            fs_tf &= ~MW_TF_GMEM_MAP_ALL;
-        }
-    }
+    uint32_t vs_tf = game_trans_flags(STAGE_VERTEX);
+    uint32_t fs_tf = game_trans_flags(STAGE_FRAGMENT);
     out->vs_tf = vs_tf;
     out->fs_tf = fs_tf;
     out->trsw_perf = (uint8_t)pme.trsw_perf;
     out->meta_build_id = MW_META_BUILD_ID;
+    uint32_t cfg[3] = {vs_tf, fs_tf, pme.trsw_perf};
+    out->pack_tag = shader_pack_make_tag(MW_META_BUILD_ID, cfg, 3);
     out->gmem_base = HEAP_BASE;
     out->gmem_size = HEAP_MAX;
     out->vk_flags = pme.vk_flags;
@@ -8621,6 +8637,54 @@ bool vk_heap_file_asked(void) {
     return g_vk.mem_fd && (e ? atoi(e) != 0 : g_settings.heap_file);
 }
 
+extern bool vk_heap_file_asked(void);
+// Whether vk_heap_place tries to place a heap of size bytes (the translations made before it, game_trans_flags, ask too).
+static bool heap_place_asked(uint64_t size, bool say) {
+    bool memfd = vk_heap_file_asked();
+    if (say && g_settings.heap_file && !g_vk.mem_fd)  // (the setting on where it can't be: said, not silent - #249)
+        LOG("[vk] game memory through a shared file: on in the settings, but this driver can't export its memory (no "
+            "VK_KHR_external_memory_fd) - shader global memory through CPU copies\n");
+    if ((!g_vk.map_placed && !memfd) || getenv("LARECOMP_VK_NO_PLACED")) return false;
+    extern bool vk_turnip_heap_on(int setting);
+    if (memfd ? g_settings.gpu_heap == 0 : !vk_turnip_heap_on(g_settings.gpu_heap)) {
+        // (the start screen's Driver compatibility: Automatic is on wherever Turnip places it - vulkan/device.c)
+        extern bool vk_adreno_8xx(const char *name), vk_driver_is_turnip(void);
+        if (say)
+            LOG("[vk] guest heap as GPU memory: off (%s) - shader global memory through CPU copies\n",
+                g_settings.gpu_heap >= 0 ? "settings" : !vk_driver_is_turnip() ? "automatic: not Turnip"
+                : vk_adreno_8xx(g_vk.props.deviceName) ? "automatic" : "automatic: an Adreno 6xx with 8 GB of RAM or less, #520");
+        return false;
+    }
+    {   // The placed heap is committed at once (~3.1 GB for BOTW), where CPU copies commit only the pages the game
+        // touches: on a 6 GB phone with it turned on by hand, Android killed the app as the world loaded (issue #83,
+        // Adreno 640, 3.6 GB in use). Below ~7 GB of RAM (6 GB phones report ~5.5, 8 GB ones ~7.4): CPU copies whatever
+        // the setting says. LARECOMP_HEAP_ANY_RAM=1: placed anyway.
+        static _Atomic long ram_kb;  // (-1: not known)
+        long total_kb = atomic_load_explicit(&ram_kb, memory_order_relaxed);
+        FILE *f = total_kb ? NULL : fopen("/proc/meminfo", "r");
+        if (f) {
+            if (fscanf(f, "MemTotal: %ld kB", &total_kb) != 1) total_kb = -1;
+            fclose(f);
+            atomic_store_explicit(&ram_kb, total_kb, memory_order_relaxed);
+        }
+        if (total_kb > 0 && total_kb < 7L * 1024 * 1024 && !getenv("LARECOMP_HEAP_ANY_RAM")) {
+            if (say)
+                LOG("[vk] guest heap as GPU memory: off (%ld MB of RAM: it would take %llu MB at once) - shader global memory "
+                    "through CPU copies\n", total_kb >> 10, (unsigned long long)(size >> 20));
+            return false;
+        }
+    }
+    uint64_t align = g_vk.placed_align > 65536 ? g_vk.placed_align : 65536;
+    size = (size + align - 1) & ~(align - 1);
+    if ((HEAP_BASE & (align - 1)) || size > HEAP_MAX) {
+        if (say)
+            LOG("[vk] heap placement: %llx / %llu MB doesn't fit (alignment %llu)\n", (unsigned long long)HEAP_BASE,
+                (unsigned long long)(size >> 20), (unsigned long long)align);
+        return false;
+    }
+    return true;
+}
+
 bool vk_heap_place(uint64_t size) {
 #ifdef __ANDROID__
     extern void vk_async_drain(void);
@@ -8633,7 +8697,7 @@ bool vk_heap_place(uint64_t size) {
     // OS's write tracking - vk_exec_init turns it on only without placed memory at all, so a Turnip that has it but
     // isn't an Adreno 8xx (Automatic) had neither: every vertex and index buffer copied each frame, ~150 MB, 7-9 fps
     // on an Adreno 730 (issue #31). A page not tracked yet counts as written, so turning it on late is safe.
-#define NOT_PLACED() (gcopy_mode ? plat_write_tracking_enable(HEAP_BASE, HEAP_BASE + HEAP_MAX) : (void)0, false)
+#define NOT_PLACED() (atomic_store_explicit(&heap_place_done, true, memory_order_release), gcopy_mode ? plat_write_tracking_enable(HEAP_BASE, HEAP_BASE + HEAP_MAX) : (void)0, false)
     // Without placed maps, the same through an exported file (VK_KHR_external_memory_fd, a dma-buf) mapped at the heap's
     // address by mmap (after legendszaonandroid's VULKAN_BACKEND.md, MIT; memfd_probe.c tests it): Mali and Xclipse
     // have neither the placed map nor the import, and their CPU copies with write tracking were slow and ran the
@@ -8641,44 +8705,10 @@ bool vk_heap_place(uint64_t size) {
     // (g_settings.heap_file) - untried on a Mali yet (the import there lost the menus' text and ran out of memory, #44
     // #118); on the POCO's Turnip, forced in place of the placed map, the world played as with it (2026-11-03).
     // LARECOMP_VK_MEMFD=1 / 0: on / off whatever the setting.
-    extern bool vk_heap_file_asked(void);
+    if (!heap_place_asked(size, true)) return NOT_PLACED();
     bool memfd = vk_heap_file_asked();
-    if (g_settings.heap_file && !g_vk.mem_fd)  // (the setting on where it can't be: said, not silent - #249)
-        LOG("[vk] game memory through a shared file: on in the settings, but this driver can't export its memory (no "
-            "VK_KHR_external_memory_fd) - shader global memory through CPU copies\n");
-    if ((!g_vk.map_placed && !memfd) || getenv("LARECOMP_VK_NO_PLACED")) return NOT_PLACED();
-    extern bool vk_turnip_heap_on(int setting);
-    if (memfd ? g_settings.gpu_heap == 0 : !vk_turnip_heap_on(g_settings.gpu_heap)) {
-        // (the start screen's Driver compatibility: Automatic is on wherever Turnip places it - vulkan/device.c)
-        extern bool vk_adreno_8xx(const char *name), vk_driver_is_turnip(void);
-        LOG("[vk] guest heap as GPU memory: off (%s) - shader global memory through CPU copies\n",
-            g_settings.gpu_heap >= 0 ? "settings" : !vk_driver_is_turnip() ? "automatic: not Turnip"
-            : vk_adreno_8xx(g_vk.props.deviceName) ? "automatic" : "automatic: an Adreno 6xx with 8 GB of RAM or less, #520");
-        return NOT_PLACED();
-    }
-    {   // The placed heap is committed at once (~3.1 GB for BOTW), where CPU copies commit only the pages the game
-        // touches: on a 6 GB phone with it turned on by hand, Android killed the app as the world loaded (issue #83,
-        // Adreno 640, 3.6 GB in use). Below ~7 GB of RAM (6 GB phones report ~5.5, 8 GB ones ~7.4): CPU copies whatever
-        // the setting says. LARECOMP_HEAP_ANY_RAM=1: placed anyway.
-        long total_kb = 0;
-        FILE *f = fopen("/proc/meminfo", "r");
-        if (f) {
-            if (fscanf(f, "MemTotal: %ld kB", &total_kb) != 1) total_kb = 0;
-            fclose(f);
-        }
-        if (total_kb && total_kb < 7L * 1024 * 1024 && !getenv("LARECOMP_HEAP_ANY_RAM")) {
-            LOG("[vk] guest heap as GPU memory: off (%ld MB of RAM: it would take %llu MB at once) - shader global memory "
-                "through CPU copies\n", total_kb >> 10, (unsigned long long)(size >> 20));
-            return NOT_PLACED();
-        }
-    }
     uint64_t align = g_vk.placed_align > 65536 ? g_vk.placed_align : 65536;
     size = (size + align - 1) & ~(align - 1);
-    if ((HEAP_BASE & (align - 1)) || size > HEAP_MAX) {
-        LOG("[vk] heap placement: %llx / %llu MB doesn't fit (alignment %llu)\n", (unsigned long long)HEAP_BASE,
-            (unsigned long long)(size >> 20), (unsigned long long)align);
-        return NOT_PLACED();
-    }
     VkExternalMemoryBufferCreateInfo ebi = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
                                             .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = memfd ? &ebi : NULL, .size = size,
@@ -8773,6 +8803,7 @@ bool vk_heap_place(uint64_t size) {
     gmem_placed = true;
     gcopy_mode = false;
     gwin_mode = size > g_vk.props.limits.maxStorageBufferRange && !getenv("LARECOMP_VK_NO_GWIN");
+    atomic_store_explicit(&heap_place_done, true, memory_order_release);
     LOG("[vk] guest heap %llu MB is GPU memory (%s at %llx, memory type %d, flags 0x%x, storage range %llu MB)%s\n",
         (unsigned long long)(size >> 20), !memfd ? "placed" : ht == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT ? "a dma-buf mapped" : "an exported file mapped", (unsigned long long)HEAP_BASE, type,
         (unsigned)mp.memoryTypes[type].propertyFlags,
@@ -10486,6 +10517,7 @@ void vk_exec_reset(void) {
     atomic_store_explicit(&cbwin_retire_armed, false, memory_order_release);
     gmem_placed = false;
     gcopy_mode = !g_vk.host_import && !getenv("LARECOMP_VK_NO_GCOPY");  // (until the next heap is placed: vk_heap_place)
+    atomic_store_explicit(&heap_place_done, false, memory_order_release);
     gres_reset();  // (the arena's resident ranges: keyed by the old heap's addresses)
 #endif
     pthread_mutex_lock(&wb_lock);

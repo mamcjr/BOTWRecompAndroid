@@ -342,7 +342,10 @@ static void test_mt_translate_determinism(void) {
 static void test_pipe_manifest_and_fast_skip(void) {
     char dir[128];
     snprintf(dir, sizeof dir, "/data/local/tmp/test_pc_%d", (int)getpid());
-    mkdir(dir, 0755);
+    if (mkdir(dir, 0755) != 0) {  /* (on the host) */
+        snprintf(dir, sizeof dir, "/tmp/test_pc_%d", (int)getpid());
+        mkdir(dir, 0755);
+    }
     char mpath[256], spath[256];
     snprintf(mpath, sizeof mpath, "%s/pipe_manifest.bin", dir);
     snprintf(spath, sizeof spath, "%s/precompile_state.bin", dir);
@@ -390,6 +393,29 @@ static void test_pipe_manifest_and_fast_skip(void) {
     assert(!precompile_state_matches(&st2, st.romfs_fp, ep1, false, 1u));  /* uncompiled pipes invalidate */
     assert(!precompile_state_matches(&st2, st.romfs_fp ^ 1u, ep1, false, 0u)); /* mod/romfs change invalidates */
     double skip_ms = (now_ns() - t0) / 1e6;
+
+    /* Another driver, and back: both remembered, the last used first; a mod keeps the driver's pack tag. */
+    PrecompileState all[PRECOMPILE_STATE_MAX];
+    uint32_t tags[2] = {0, 0};
+    st.pack_tag = 11;
+    assert(precompile_state_save(spath, &st) && precompile_state_load_all(spath, all, PRECOMPILE_STATE_MAX) == 1);
+    PrecompileState other = st, mod = st;
+    other.romfs_fp = 0x22; other.pack_tag = 22;
+    mod.romfs_fp = 0x33;
+    assert(precompile_state_save(spath, &other) && precompile_state_save(spath, &mod) && precompile_state_save(spath, &st));
+    assert(precompile_state_load_all(spath, all, PRECOMPILE_STATE_MAX) == 3);
+    assert(all[0].romfs_fp == st.romfs_fp && all[1].romfs_fp == 0x33 && all[2].romfs_fp == 0x22);
+    assert(precompile_state_live_tags(spath, 11, tags, 2) == 2 && tags[0] == 11 && tags[1] == 22);
+    /* A third configuration: what the pack is about to drop is no longer promised. */
+    other.romfs_fp = 0x44; other.pack_tag = 44;
+    assert(precompile_state_save(spath, &other) && precompile_state_live_tags(spath, 44, tags, 2) == 2 && tags[0] == 44 && tags[1] == 11);
+    assert(precompile_state_load_all(spath, all, PRECOMPILE_STATE_MAX) == 3);
+    for (int i = 0; i < 3; i++) assert(all[i].pack_tag != 22);
+    /* One that isn't prepared yet (no room for it) comes first all the same, and the last prepared one stays. */
+    assert(precompile_state_live_tags(spath, 55, tags, 2) == 2 && tags[0] == 55 && tags[1] == 44);
+    assert(precompile_state_load_all(spath, all, PRECOMPILE_STATE_MAX) == 1 && all[0].pack_tag == 44);
+    for (uint64_t k = 0; k < 9; k++) { other.romfs_fp = 0x100 + k; assert(precompile_state_save(spath, &other)); }
+    assert(precompile_state_load_all(spath, all, PRECOMPILE_STATE_MAX) == PRECOMPILE_STATE_MAX && all[0].romfs_fp == 0x108);
     assert(skip_ms < 50.0);
     pipe_manifest_close(&m);
 

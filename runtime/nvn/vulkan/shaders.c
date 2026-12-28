@@ -42,8 +42,8 @@ uint64_t vk_spirv_misses(void) { return atomic_load_explicit(&spirv_misses, memo
 uint64_t vk_spirv_hits(void) { return atomic_load_explicit(&spirv_hits, memory_order_relaxed); }
 
 static uint32_t *cache_load_loose(uint64_t h, size_t *nwords) {
-    char path[64];
-    snprintf(path, sizeof path, "cache/spirv/%016llx.spv", (unsigned long long)h);
+    char path[320];
+    snprintf(path, sizeof path, "%s/%016llx.spv", vk_shader_pack_loose_dir(), (unsigned long long)h);
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
@@ -94,8 +94,8 @@ bool vk_spirv_has_cached(uint64_t h) {
         if (shader_pack_has(pk, SHADER_PACK_KIND_SPV, h, 0)) return true;
         if (!vk_shader_pack_allow_loose_fallback()) return false;
     }
-    char path[64];
-    snprintf(path, sizeof path, "cache/spirv/%016llx.spv", (unsigned long long)h);
+    char path[320];
+    snprintf(path, sizeof path, "%s/%016llx.spv", vk_shader_pack_loose_dir(), (unsigned long long)h);
 #ifdef _WIN32
     return _access(path, 4) == 0;
 #else

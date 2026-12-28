@@ -1,4 +1,6 @@
 // Crash-safe single-fd indexed pack container for SPIR-V (.spv / .fp16.spv) and Maxwell .smeta v6 caches.
+// SPIR-V is stored compressed (spv_codec.h + zlib, ~5x). Every record carries the tag of the translator configuration
+// (translator, driver's shader flags) it was written under: shader_pack_compact drops what no recent one uses.
 // Eliminates Android FUSE per-file lookup overhead across tens of thousands of loose shader cache files
 // without live mmap resizing across concurrent render and compiler threads.
 #ifndef VK_SHADER_PACK_H
@@ -17,13 +19,9 @@ extern "C" {
 #define SHADER_PACK_FILE_MAGIC   "BOTWSPK1"
 #define SHADER_PACK_TABLE_MAGIC  "SHPKTBL1"
 #define SHADER_PACK_FOOTER_MAGIC "SHPKIDX1"
-#define SHADER_PACK_VERSION      1u
+#define SHADER_PACK_VERSION      2u  /* 2: compressed SPIR-V, configuration tags */
 #define SHADER_PACK_REC_MAGIC    0x524B5053u  /* "SPKR" */
 #define SHADER_PACK_MAX_PAYLOAD  (16u * 1024u * 1024u)
-
-enum {
-    SHADER_PACK_FLAG_IMPORTED_LOOSE = 1u << 0,
-};
 
 enum {
     SHADER_PACK_KIND_SPV      = 1u,
@@ -43,12 +41,12 @@ _Static_assert(sizeof(ShaderPackFileHdr) == 64, "ShaderPackFileHdr must stay 64 
 
 typedef struct {
     uint32_t magic;        /* SHADER_PACK_REC_MAGIC */
-    uint32_t kind_stage;   /* bits[0..7]=kind, bits[8..15]=stage, bit 16=committed */
+    uint32_t kind_stage;   /* bits[0..7]=kind, bits[8..15]=stage, bit 16=committed, bit 17=compressed, bits[18..31]=tag */
     uint64_t key_h1;       /* spv_hash (SPV/FP16) or meta_h1 (SMETA_V6) */
     uint64_t key_h2;       /* 0 (SPV/FP16) or meta_h2 (SMETA_V6) */
     uint64_t aux_u64;      /* SMETA_V6: spv_hash; SPV/FP16: 0 */
     uint32_t aux_u32;      /* SMETA_V6: out_mask; SPV/FP16: nwords */
-    uint32_t payload_size; /* payload bytes (1..16 MiB) */
+    uint32_t payload_size; /* payload bytes as stored (1..16 MiB) */
     uint32_t payload_crc;  /* Castagnoli CRC32C of payload */
     uint32_t header_crc;   /* Castagnoli CRC32C of bytes [0..44) */
 } ShaderPackRecHdr;
@@ -65,9 +63,12 @@ typedef struct {
     uint8_t kind;
     uint8_t stage;
     uint8_t occupied;
-    uint8_t pad;
+    uint8_t packed;       /* payload compressed: aux_u32 * 4 bytes once read */
+    uint16_t tag;
+    uint8_t used;         /* asked for since this process opened the pack (never on disk) */
+    uint8_t pad[5];
 } ShaderPackSlot;
-_Static_assert(sizeof(ShaderPackSlot) == 48, "ShaderPackSlot must stay 48 bytes");
+_Static_assert(sizeof(ShaderPackSlot) == 56, "ShaderPackSlot must stay 56 bytes");
 
 typedef struct {
     char magic[8];        /* SHADER_PACK_FOOTER_MAGIC ("SHPKIDX1") */
@@ -100,22 +101,32 @@ typedef struct {
 } ShaderPackStats;
 
 typedef struct {
-    uint32_t imported_spv;
-    uint32_t imported_fp16;
-    uint32_t imported_smeta_v6;
-    uint32_t skipped_stale_smeta;
-    uint32_t skipped_invalid;
+    uint32_t moved;       /* loose shaders now in the pack */
+    uint32_t dropped;     /* malformed ones, translation metadata, unfinished files: only deleted */
+    uint32_t left;        /* still there (stopped, no space) */
+    uint64_t bytes_freed;
     uint64_t elapsed_ns;
-    uint64_t output_bytes;
-} ShaderPackImportStats;
+} ShaderPackMigrateStats;
+
+typedef struct {
+    uint32_t kept;
+    uint32_t dropped;
+    uint64_t bytes_before;
+    uint64_t bytes_after;
+    uint64_t elapsed_ns;
+    bool rewritten;       /* false: too little to gain */
+} ShaderPackCompactStats;
 
 typedef struct {
     int fd;
     uint64_t write_end;
-    uint32_t file_flags;
     char path[256];
+    pthread_rwlock_t swap_lock;  /* read: slots and fd belong together; written only when compaction changes the file */
     pthread_rwlock_t idx_lock;
     pthread_mutex_t write_lock;
+    uint64_t space_checked_to;   /* (write_lock) free space was enough up to this file size */
+    uint64_t reserve_bytes;      /* stores leave this much of the storage free */
+    _Atomic uint32_t tag;        /* written into new records */
     ShaderPackSlot *slots;
     size_t cap;
     size_t count;
@@ -153,11 +164,23 @@ bool shader_pack_store(ShaderPack *p, uint8_t kind, uint8_t stage, uint64_t key_
                        uint32_t aux_u32, uint64_t aux_u64, const void *payload, size_t payload_size,
                        bool overwrite);
 
-/* Non-destructive one-time importer: streams loose cache/spirv into pack_path.tmp -> fsync -> rename. */
-bool shader_pack_import_loose_dir(const char *loose_dir, const char *pack_path, ShaderPackImportStats *out_stats);
+/* Tag of a translator configuration (never 0), and the one new records get. */
+uint32_t shader_pack_make_tag(const char *build_id, const uint32_t *flags, size_t nflags);
+void shader_pack_set_tag(ShaderPack *p, uint32_t tag);
+uint32_t shader_pack_count_smeta_tag(ShaderPack *p, uint32_t tag);
 
-/* Opt-in cold cleanup of loose .spv/.smeta files (only call when explicitly requested after verification). */
-uint32_t shader_pack_cleanup_loose_dir(const char *loose_dir);
+/* Free bytes of the storage the pack is on (UINT64_MAX: not known). */
+uint64_t shader_pack_free_bytes(ShaderPack *p);
+
+/* Moves loose_dir's shaders (the cache before the pack) into the pack: a file is deleted only once its shader is on the
+ * storage, so it can stop anywhere (*abort) and go on later. true: nothing is left there. */
+bool shader_pack_migrate_loose_dir(ShaderPack *p, const char *loose_dir, const _Atomic int *abort,
+                                   ShaderPackMigrateStats *out);
+
+/* Rewrites the pack with the records of live_tags, the SPIR-V those use and what this process asked for (which takes
+ * live_tags[0]). Other threads may load and store meanwhile. false: stopped or failed, the pack is as it was. */
+bool shader_pack_compact(ShaderPack *p, const uint32_t *live_tags, int ntags, uint64_t min_gain, const _Atomic int *abort,
+                         ShaderPackCompactStats *out);
 
 void shader_pack_get_stats(ShaderPack *p, ShaderPackStats *out);
 
@@ -168,6 +191,11 @@ void vk_shader_pack_flush(void);
 ShaderPack *vk_shader_pack_global(void);
 bool vk_shader_pack_allow_loose_fallback(void);
 bool vk_shader_pack_counts(int *out_spv, int *out_fp16, int *out_smeta);
+const char *vk_shader_pack_loose_dir(void);
+/* Loose files wait to be moved into the pack (vk_shader_pack_maintain: in the background, romfs_precompile.c).
+ * LARECOMP_SHADER_PACK_KEEP_LOOSE=1: they stay, and are read when the pack hasn't the shader. */
+bool vk_shader_pack_loose_pending(void);
+void vk_shader_pack_maintain(const uint32_t *live_tags, int ntags, const _Atomic int *abort);
 
 #ifdef __cplusplus
 }
