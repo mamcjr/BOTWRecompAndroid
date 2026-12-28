@@ -1395,6 +1395,8 @@
  "Минимальная частота GPU"},
 {"Keeps the GPU's clock up so a frame doesn't cost more GPU time because the clock had dropped while the GPU idled between frames. Auto: only while frames miss their deadline. On: always while the game runs. Off (default): the GPU's own governor - the clock is what heats the phone and drains the battery, so On and Auto cost both. Applies at once. Adreno GPUs with the Turnip driver.",
  "Удерживает частоту GPU высокой, чтобы кадр не требовал больше времени GPU из-за того, что частота упала, пока GPU простаивал между кадрами. Авто: только пока кадры не укладываются в срок. Вкл.: всегда, пока идёт игра. Выкл. (по умолчанию): собственный регулятор GPU - именно частота греет телефон и разряжает батарею, поэтому и Вкл., и Авто обходятся ими. Применяется сразу. GPU Adreno с драйвером Turnip."},
+{"With Frame rate at 20 or 30 fps, On works as Auto: the GPU has time to spare there, and keeping its clock up only drained the battery faster.",
+ "При частоте кадров 20 или 30 fps «Вкл.» работает как «Авто»: у GPU там есть запас времени, и высокая частота лишь быстрее разряжала батарею."},
 {"The game files folder was moved or can't be read",
  "Папка с файлами игры перемещена или не читается"},
 {"Android doesn't let the app read your game files folder any more: allow access to all files on the page that opened (Settings > Apps > BOTWRecompAndroid), then come back",

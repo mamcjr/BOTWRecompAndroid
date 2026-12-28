@@ -1554,8 +1554,8 @@ double vk_display_hz(void) {
 }
 
 // ... and while it's set the window says so (40 or 45 fps content): a system that can switch to a rate where it's even
-// may (a 120 Hz screen that offers 90 for 45); otherwise the system's own choice again. Asked again for a new window
-// (from the background).
+// may (a 120 Hz screen that offers 90 for 45). Frame rate 20 or 30: 60 Hz. Otherwise the system's own choice again.
+// Asked again for a new window (from the background).
 static void android_frame_rate(struct ANativeWindow *aw) {
     static struct ANativeWindow *asked_aw;
     static float asked = -1;
@@ -1563,6 +1563,17 @@ static void android_frame_rate(struct ANativeWindow *aw) {
     // (Frame rate 120: the screen's 120 Hz - HyperOS keeps a game at 60 Hz until it asks, and FIFO then held the frames
     // to 60; hle/framepace.c framepace_120_ok offers 120 only where the screen has it)
     if (fps_mode_now() == 5) want = 120.0f;
+    // (Frame rate 30 or 20, fixed: 60 Hz, which shows both evenly. The POCO F7 Ultra drew 3.64 W with its screen at 120 Hz
+    // against 3.47 at 60, off the charger, Hateno at 30 fps, 2026-12-27. The system decides: HyperOS takes the request and
+    // stays at 120 - 60 and 120 both show 60 evenly - on that phone (HyperOS 4) and on a Redmi Note 12 Pro+ (HyperOS 2);
+    // no other brand tried. 60, not 30: a screen that goes down to 30 Hz would show the touches late. LARECOMP_HZ30=0: not
+    // asked, as before; LARECOMP_AB=<n>:hz30: not asked on side B)
+    if (fps_mode_now() == 1 || fps_mode_now() == 3) {
+        extern int vk_ab(const char *what);
+        static int hz30 = -1;
+        if (hz30 < 0) hz30 = !getenv("LARECOMP_HZ30") || atoi(getenv("LARECOMP_HZ30")) != 0;
+        if (hz30 && vk_ab("hz30") != 1) want = 60.0f;
+    }
     bool fg = false;
     {   // Frame generation on: room on the screen for the frames it makes - the chosen frame rate times its multiplier
         // (60 fps x 2: 120 Hz). Android leaves a game at 60 Hz unless asked, and then a 40-50 fps game left no refresh
