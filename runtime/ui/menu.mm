@@ -355,6 +355,9 @@ static ImFont *g_font, *g_font_big;
 ImFont *g_overlay_font;  // the performance overlay's (Android's Roboto, as Swap2-Native's): ui/perf_overlay.mm
 static ImFont *g_menu_font, *g_menu_font_big;  // the menu window (Baloo 2); everything else keeps g_font
 static int g_tab, g_tab_request = -2;  // (-2: no request; -1 is the Prelaunch tab)
+// ids (test hooks: LARECOMP_MENU_TAB) as in LAS Recomp, whose game-specific tabs (2-7) are gone
+static const char *const tab_names[] = {"Video", "Audio", "", "", "", "", "", "", "Controls", "Quit", "Mods", "Multiplayer",
+                                        "Cheats"};
 static int g_focus_tab = -99;  // put the nav cursor on this tab next frame (-100: the selected one; -99: none)
 static int g_focus_frames;
 
@@ -1477,9 +1480,6 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
     Tab tabs[10];
     int ntabs = 0;
     if (prelaunch) tabs[ntabs++] = {"Prelaunch", -1, true};
-    // ids (test hooks: LARECOMP_MENU_TAB) as in LAS Recomp, whose game-specific tabs (2-7) are gone
-    static const char *names[] = {"Video", "Audio", "", "", "", "", "", "", "Controls", "Quit", "Mods", "Multiplayer",
-                                  "Cheats"};
 #ifdef __ANDROID__
     static const int order[] = {0, 1, 8, 10, 11, 12, 9};  // Video, Audio, Controls, Mods (runtime/mods.c), Multiplayer, Cheats, Quit
 #else
@@ -1491,7 +1491,7 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
 #ifdef __ANDROID__
             if (i == 11 && !coop_menu_available()) continue;  // (co-op: 1.9.0 only)
 #endif
-            tabs[ntabs++] = {names[i], i, true};
+            tabs[ntabs++] = {tab_names[i], i, true};
         }
 #ifdef __ANDROID__
     // The BOTW Mobile UI v2.1 frame (design/mobile-menu-v2, ui/ui_theme.h): the Great Plateau art under its gradient
@@ -1787,6 +1787,64 @@ void menu_tabs_draw(float scale, ImFont *font, ImFont *font_big, bool in_game, v
     g_font = f0, g_font_big = f1;
 }
 
+// The open menu in the log (#822: "slow while the menu is open", and the log told neither when it was open nor what it cost).
+// Render thread. A line when it opens; then one per page, when the page changes or the menu closes, with the game's frames
+// in it (not the generated ones), the longest gap between two and the CPU time menu_render took.
+#ifndef __APPLE__
+extern "C" bool vk_present_generated(void);  // runtime/nvn/vulkan/device.c
+#endif
+static struct {
+    int page;  // tab_names' index; -1: closed
+    uint64_t from, last, gap, draw, worst;  // (ns)
+    int frames, draws;
+    uint64_t iv_draw, iv_worst;  // since menu_time_take
+    int iv_draws, iv_page;  // (the page last drawn: the menu may have closed since)
+} mt = {-1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+
+static const char *mt_name(int page) { return page >= 0 && page < IM_ARRAYSIZE(tab_names) ? tab_names[page] : "?"; }
+
+static void menu_time_frame(bool open, uint64_t start) {
+    if (!open && mt.page < 0) return;
+    bool generated = false;
+#ifndef __APPLE__
+    generated = vk_present_generated();
+#endif
+    if (!generated && mt.page >= 0) {  // (this frame ends the gap since the one before, also the first one with the menu closed)
+        if (start - mt.last > mt.gap) mt.gap = start - mt.last;
+        mt.last = start;
+        mt.frames++;
+    }
+    int page = open ? g_tab : -1;
+    if (page != mt.page && !generated) {
+        if (mt.page >= 0) {
+            double s = (double)(start - mt.from) / 1e9;
+            LOG("[menu] %s: %.1f s, %d frames, %.1f fps, max %.0fms, its CPU time %.2fms a frame, max %.1fms%s\n", mt_name(mt.page), s,
+                mt.frames, s > 0 ? mt.frames / s : 0, (double)mt.gap / 1e6, mt.draws ? (double)mt.draw / 1e6 / mt.draws : 0,
+                (double)mt.worst / 1e6, open ? "" : "; closed");
+        } else LOG("[menu] open\n");
+        mt.page = page, mt.from = mt.last = start, mt.gap = mt.draw = mt.worst = 0, mt.frames = mt.draws = 0;
+    }
+    if (!open) return;
+    uint64_t t = SDL_GetTicksNS() - start;
+    mt.draw += t, mt.iv_draw += t, mt.draws++, mt.iv_draws++, mt.iv_page = page;
+    if (t > mt.worst) mt.worst = t;
+    if (t > mt.iv_worst) mt.iv_worst = t;
+}
+
+// Render thread: ", menu ..." for the renderer's line every 2 s ("" when the menu wasn't open since the last call)
+extern "C" void menu_time_take(char *out, size_t cap) {
+    out[0] = 0;
+    if (mt.iv_draws) snprintf(out, cap, ", menu %s %.2fms max %.1fms", mt_name(mt.iv_page),
+                               (double)mt.iv_draw / 1e6 / mt.iv_draws, (double)mt.iv_worst / 1e6);
+    mt.iv_draw = mt.iv_worst = 0, mt.iv_draws = 0;
+}
+
+struct MenuTime {  // (menu_render has several ways out)
+    bool open;
+    uint64_t start;
+    ~MenuTime() { menu_time_frame(open, start); }
+};
+
 #ifdef __APPLE__
 void menu_render(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> target) {
     const double tw = target.width, th = target.height;
@@ -1795,6 +1853,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     const double tw = target_w, th = target_h;
 #endif
     bool open = g_open.load();
+    MenuTime timed = {open, SDL_GetTicksNS()};
     // (the game looks for an amiibo - the amiibo rune out: the menu isn't opened by itself, it covered the rune's aiming;
     // a second tap on the power - ui/touch_controls.mm - opens it on the amiibo picker)
     bool kbd = g_kbd.load() == 1;

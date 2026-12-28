@@ -2614,11 +2614,23 @@ void backend_present(NvnTexture *t) {
     if (fps_iv < 0) fps_iv = getenv("LARECOMP_FPS_INTERVAL") ? atof(getenv("LARECOMP_FPS_INTERVAL")) : 2.0;
     if (prev_present > 0 && now - prev_present > max_gap) max_gap = now - prev_present;
     prev_present = now;
+    static double gpu_sum;  // (Android: the GPU's busy time of the frames; 0 frames elsewhere)
+    static int gpu_n;
+    {
+        extern double vk_frame_gpu_ms(void);
+        double gpu = vk_frame_gpu_ms();
+        if (gpu > 0) gpu_sum += gpu, gpu_n++;
+    }
     if (now - last_fps_time >= fps_iv) {
         extern const char *game_level_name(void);
+        extern void menu_time_take(char *out, size_t cap);  // (ui/menu.mm)
+        char menu[96], gpu[32] = "";
+        menu_time_take(menu, sizeof menu);
+        if (gpu_n) snprintf(gpu, sizeof gpu, ", gpu %.1fms a frame", gpu_sum / gpu_n);
+        gpu_sum = 0, gpu_n = 0;
         if (last_fps_time > 0)
-            LOG("[vk] t=%.1f frame %llu %.1f fps max %.0fms level %s (%s)\n", now, (unsigned long long)total_frames,
-                frames / (now - last_fps_time), max_gap * 1000.0, game_level_name(), renderer_stats());
+            LOG("[vk] t=%.1f frame %llu %.1f fps max %.0fms level %s (%s%s%s)\n", now, (unsigned long long)total_frames,
+                frames / (now - last_fps_time), max_gap * 1000.0, game_level_name(), renderer_stats(), gpu, menu);
         max_gap = 0;
         frames = 0;
         last_fps_time = now;
