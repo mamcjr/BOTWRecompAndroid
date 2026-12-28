@@ -200,8 +200,8 @@ Windows, Linux e macOS podem continuar sendo usados como ambientes de desenvolvi
 - **0.9.3:** a tela inicial prepara os shaders do jogo antes de você jogar, e eles ocupam menos espaço (#852, #861). O
   cache de shaders também é salvo depois dos 64 MB: antes, quem jogava por muito tempo compilava os mesmos shaders a
   cada abertura (#858). Cheats que mudam o código do jogo funcionam no modo Nativo (#846). Na 1.6.0, acabou a sombra em
-  metade da tela ao olhar para baixo em 16:10 (#839). A 20 e 30 fps, o piso do clock da GPU não gasta mais energia à
-  toa (#860). Menus em indonésio (#843). **No modo Recompilado, o app pede para compilar o código do jogo de novo uma
+  metade da tela ao olhar para baixo em 16:10 (#839). A 20 e 30 fps, o **Clock mínimo da GPU** não gasta mais
+  energia à toa (#860). Menus em indonésio (#843). **No modo Recompilado, o app pede para compilar o código do jogo de novo uma
   vez**; o modo Nativo não precisa.
 - **Problemas conhecidos:** a grama baixa só aparece de perto; reflexos da água podem acompanhar a câmera; o fundo
   do menu de pausa pode ficar preto no driver padrão da Qualcomm; Link pode piscar no primeiro golpe no modo nativo.
