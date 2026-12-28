@@ -1,5 +1,6 @@
 // Standalone Bionic/host unit tests for Gate 3:
 //   - BNSH/grsc + 0x98761234 control const_offset/const_size extraction + deduplication
+//   - the compute stage of a BNSH (romfs_scan_compute): local size, counted uses, order, bad offsets
 //   - BAHS v9 (.sharcb) parser with shared signed ctrlrel + consecutive (VS, FS) pairing
 //   - Yaz0 + SARC recursive romfs_scan_blob extraction
 //   - maxwell_precheck_supported filtering (SULD/SUST, TLDS.2D.MS, TEXS>13, TLD.MS, bad SPH/magic)
@@ -188,6 +189,54 @@ static void test_bnsh_and_sarc_yaz0(void) {
     free(yz);
     free(buf);
     printf("[OK] BNSH + Yaz0/SARC extraction, const_offset/const_size & dedup/filter\n");
+}
+
+/* Six variations: 0, 1 and 3 the same compute shader, 2 the same code with another local size, 4 with none, 5 with its code
+ * past the end. */
+static void test_compute_stage(void) {
+    size_t sz = 0x4000u;
+    uint8_t *buf = (uint8_t *)calloc(1, sz);
+    assert(buf);
+    memcpy(buf + 0x00, "BNSH", 4);
+    memcpy(buf + 0x60, "grsc", 4);
+    wr_le32(buf + 0x7C, 6u);
+    wr_le64(buf + 0x80, 0x0100u);
+    memset(buf + 0x1000, 0x5A, 0x140u);
+    for (uint32_t c = 0; c < 2; c++) {
+        uint8_t *ctrl = buf + 0x2000 + c * 0x800;
+        wr_le32(ctrl, 0x98761234u);
+        wr_le32(ctrl + 0x6FC, 0x40u);
+        wr_le32(ctrl + 0x700, 0x100u);
+        wr_le32(ctrl + 0x748, c ? 64u : 32u);  /* (y and z 0: taken as 1) */
+    }
+    for (uint32_t v = 0; v < 6; v++) {
+        wr_le64(buf + 0x100 + v * 0x40 + 0x10, 0x300 + v * 0x40);
+        if (v == 4) continue;
+        uint8_t *st = buf + 0x500 + v * 0x40;
+        wr_le64(buf + 0x300 + v * 0x40 + 0x08 + 5 * 8, 0x500 + v * 0x40);
+        wr_le64(st + 0x08, v == 2 ? 0x2800u : 0x2000u);
+        wr_le64(st + 0x10, v == 5 ? 0x3FF0u : 0x1000u);
+        wr_le32(st + 0x18, 0x140u);
+        wr_le32(st + 0x1C, 0x7F0u);
+    }
+    size_t yz_n = 0;
+    uint8_t *yz = yaz0_store(buf, sz, &yz_n);
+    RomfsComputeSet set = {0};
+    romfs_scan_compute(buf, 0x2900u, &set);  /* (cut in the second control section: only the first shader is whole) */
+    assert(set.n == 1u && set.v[0].uses == 3u);
+    romfs_compute_set_free(&set);
+    assert(!set.v && !set.n);
+    romfs_scan_compute(yz, yz_n, &set);
+    romfs_scan_compute(NULL, 0, &set);
+    romfs_compute_set_sort(&set);
+    assert(set.n == 2u);
+    assert(set.v[0].uses == 3u && set.v[0].local[0] == 32u && set.v[0].local[1] == 1u && set.v[0].local[2] == 1u);
+    assert(set.v[1].uses == 1u && set.v[1].local[0] == 64u);
+    assert(set.v[0].size == 0x140u && set.v[0].const_off == 0x100u && !memcmp(set.v[0].code, buf + 0x1000, 0x140u));
+    romfs_compute_set_free(&set);
+    free(yz);
+    free(buf);
+    printf("[OK] BNSH compute stage: local size, uses, order, bad offsets\n");
 }
 
 static void test_bahs_parser(void) {
@@ -451,6 +500,7 @@ static void test_pipe_manifest_and_fast_skip(void) {
 int main(void) {
     test_precheck_filters();
     test_bnsh_and_sarc_yaz0();
+    test_compute_stage();
     test_bahs_parser();
     test_mt_translate_determinism();
     test_pipe_manifest_and_fast_skip();

@@ -38,6 +38,7 @@
 #include "mali_barriers.h"
 #ifdef __ANDROID__
 #include "mali_rp_opt.h"
+#include "vk_compile_lock.h"
 #include "shader_pack.h"
 #include "pipe_manifest.h"
 #include "romfs_precompile.h"
@@ -1808,15 +1809,12 @@ static void build_pipeline(void *arg);
 static _Atomic int helper_tid;  // (the last one started)
 static uint64_t helper_all_cores;  // (a bit for each core)
 static void set_cores(int tid, uint64_t mask) { syscall(__NR_sched_setaffinity, tid, sizeof mask, &mask); }
-static uint64_t helper_fast_cores(void) {  // (render thread first; 0: nothing to pick)
-    static uint64_t fast;
-    static bool init;
-    if (init) return fast;
-    init = true;
+static uint64_t helper_fast_set;
+static void helper_cores_read(void) {
     const char *e = getenv("LARECOMP_BUILD_HELPER_BIG");
     long cap[64] = {0}, best = 0;
     int n = 0, m = 0;
-    if ((e && !atoi(e)) || syscall(__NR_sched_getaffinity, 0, sizeof helper_all_cores, &helper_all_cores) <= 0) return 0;
+    if ((e && !atoi(e)) || syscall(__NR_sched_getaffinity, 0, sizeof helper_all_cores, &helper_all_cores) <= 0) return;
     for (int c = 0; c < 64; c++) {
         char path[96];
         snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", c);
@@ -1830,9 +1828,19 @@ static uint64_t helper_fast_cores(void) {  // (render thread first; 0: nothing t
     uint64_t set = 0;
     for (int c = 0; c < 64; c++)
         if (cap[c] && cap[c] * 2 >= best && (helper_all_cores >> c & 1)) set |= 1ull << c, m++;
-    if (m && m < n) fast = set;
-    LOG("[vk] waited-on builds: helper threads on %d of %d cores\n", fast ? m : n, n);
-    return fast;
+    if (m && m < n) helper_fast_set = set;
+    LOG("[vk] waited-on builds: helper threads on %d of %d cores\n", helper_fast_set ? m : n, n);
+}
+static uint64_t helper_fast_cores(void) {  // (0: nothing to pick)
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, helper_cores_read);
+    return helper_fast_set;
+}
+void vk_compile_hurry(int tid, bool on) {  // (vk_compile_lock.h, under its lock: one thread at a time)
+    static uint64_t before;  // (its own set: the background preparation keeps to the slow cores, romfs_precompile.c)
+    if (!helper_fast_cores()) return;
+    if (on && syscall(__NR_sched_getaffinity, tid, sizeof before, &before) <= 0) before = helper_all_cores;
+    set_cores(tid, on ? helper_fast_cores() : before);
 }
 static void helper_release(void) {
     int tid = atomic_load(&helper_tid);
@@ -1862,7 +1870,7 @@ static bool build_helper_start(void (*fn)(void *), void *arg) {
     if (!h) return false;
     h->fn = fn, h->arg = arg;
 #ifdef __ANDROID__
-    helper_fast_cores();  // (read here once, before a helper asks)
+    helper_fast_cores();  // (read here, with the render thread's own set of cores, before a helper asks)
 #endif
     atomic_fetch_add(&g_helpers_active, 1);
     if (fn == build_pipeline) atomic_fetch_add(&g_helpers_pipe, 1);
@@ -1940,7 +1948,11 @@ extern int vk_wd_job_slot(const char *name);
 extern void vk_wd_job_begin(int s, void *fn);
 extern void vk_wd_job_end(int s);
 extern void vk_wd_job_note(int s, uint64_t what);
+extern void vk_wd_job_resume(int s);
 static _Thread_local int t_wd_slot = -1;  // (this shader thread's watchdog slot)
+#endif
+#ifdef __ANDROID__
+void vk_compile_standing(bool in_line) { if (in_line) vk_wd_job_end(t_wd_slot); else vk_wd_job_resume(t_wd_slot); }
 #endif
 static void *worker(void *a) {
     (void)a;
@@ -1952,6 +1964,7 @@ static void *worker(void *a) {
     for (;;) {
         Job *j = mw_job_pop_active(&jobs_lock, &jobs_cond, &jobs_head, &jobs_tail, &jobs_active);
 #ifdef __ANDROID__
+        vk_compile_job = j->arg;  // (vk_compile_lock.h)
         vk_wd_job_begin(wd_slot, (void *)j->fn);
 #endif
         j->fn(j->arg);
@@ -2022,9 +2035,13 @@ static void *warm_lane(void *a) {
 #endif
     pthread_setname_np(pthread_self(), "vk-warm");
     setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
+#ifdef __ANDROID__
+    vk_compile_rank = VK_COMPILE_AHEAD;
+#endif
     for (;;) {
         Job *j = mw_job_pop_active(&wjobs_lock, &wjobs_cond, &wjobs_head, &wjobs_tail, &wjobs_active);
 #ifdef __ANDROID__
+        vk_compile_job = j->arg;  // (vk_compile_lock.h)
         vk_wd_job_begin(wd_slot, (void *)j->fn);
 #endif
         j->fn(j->arg);
@@ -2203,6 +2220,7 @@ static void start_workers(void) {
 #ifdef __ANDROID__
     n = cores / 2;
     if (n > 4) n = 4;  // leave CPU capacity for the game and Vulkan translation
+    if (vk_compile_lock_on()) n += 3;  // (those that stand in line for the driver: vk_compile_lock.h)
 #endif
     const char *workers = getenv("LARECOMP_SHADER_WORKERS");
     if (workers) n = atoi(workers);
@@ -2230,8 +2248,13 @@ static void run_translate_ex(void (*fn)(void *), void *arg, bool urgent) {
     enqueue_job_ex(&tjobs_lock, &tjobs_cond, &tjobs_head, &tjobs_tail, fn, arg, urgent);
 }
 
+static void compile_program(void *arg);
 static void run_job_ex(void (*fn)(void *), void *arg, bool urgent) {
     if (sync_shaders() || g_inline_steal) { fn(arg); return; }
+#ifdef __ANDROID__
+    // (one pipeline at a time: a hundred of them were in the queue before the programs, and the ground's came 10 s late)
+    if (fn == compile_program && vk_compile_lock_on()) urgent = true;
+#endif
     pthread_once(&workers_once, start_workers);
     if (!workers_ok) { fn(arg); return; }
     enqueue_job_ex(&jobs_lock, &jobs_cond, &jobs_head, &jobs_tail, fn, arg, urgent);
@@ -2359,6 +2382,9 @@ static void wait_built_job(_Atomic int *state, _Atomic int *urgent_flag, void *s
     bool urg = urgent_shaders_on();
     if (urg && urgent_flag) atomic_store_explicit(urgent_flag, 1, memory_order_relaxed);
     bool helped = false;  // (a helper runs the job taken over, and what it starts: nothing more to take here)
+#ifdef __ANDROID__
+    vk_compile_wait_for(steal_arg);  // (one a worker or the lane is at already)
+#endif
     while (!atomic_load_explicit(state, memory_order_acquire)) {
         if (urg && steal_arg && !helped) {
             Job *j = steal_job(&jobs_lock, &jobs_head, &jobs_tail, steal_arg);
@@ -2405,6 +2431,7 @@ static void wait_built_job(_Atomic int *state, _Atomic int *urgent_flag, void *s
     }
     account_build_wait(plat_now_ns() - t0);
 #ifdef __ANDROID__
+    vk_compile_wait_for(NULL);
     vk_wd_leave(wm);
 #endif
 }
@@ -5712,6 +5739,7 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
                     return p;
                 }
             }
+            urgent |= vk_compile_lock_on();  // (before the pipelines: run_job_ex)
 #endif
             render_dispatch_program(prog_fast_or_translate, p, urgent, false, p->code[1]);
             return p;
@@ -6040,6 +6068,8 @@ typedef struct {
 #ifdef __ANDROID__
     bool prewarmed;
     bool from_lookahead;
+    uint64_t hit_fs[2];  // (hit_warm_note) the damage variants noted for it, by their fragment shader
+    bool body;           // Link's or an enemy's damage variant (hit_warm_pipeline): VK_COMPILE_BODY
 #endif
 } Pipe;
 // A pipeline that failed for lack of memory (build_pipeline): pipe_evict frees the unused ones at once, whatever
@@ -6512,6 +6542,15 @@ static bool build_pipeline_ex(Pipe *pp, bool cache_only) {
 }
 
 static void build_pipeline(void *arg) {
+#ifdef __ANDROID__
+    if (((Pipe *)arg)->body) {
+        int rank = vk_compile_rank;
+        vk_compile_rank = VK_COMPILE_BODY;
+        (void)build_pipeline_ex((Pipe *)arg, false);  // (from here vk_exec_reset may free it)
+        vk_compile_rank = rank;
+        return;
+    }
+#endif
     (void)build_pipeline_ex((Pipe *)arg, false);
 }
 
@@ -6537,9 +6576,15 @@ static bool bump_queue(pthread_mutex_t *lock, pthread_cond_t *cond, Job **head, 
     Job *j = mw_job_steal(lock, head, tail, arg);
     if (!j) return false;
     pthread_mutex_lock(lock);
-    j->next = *head;
-    *head = j;
-    if (!*tail) *tail = j;
+    Job **at = head;
+#ifdef __ANDROID__
+    // (after Link's damage variants, hit_warm.inc: no draw lacks them yet, and a hundred bumped ones kept them waiting 6 s)
+    for (Job *b = *head; b && vk_compile_lock_on(); b = b->next)
+        if (b->fn == build_pipeline && ((Pipe *)b->arg)->body) at = &b->next;
+#endif
+    j->next = *at;
+    *at = j;
+    if (!j->next) *tail = j;
     pthread_cond_signal(cond);
     pthread_mutex_unlock(lock);
     return true;
@@ -7031,6 +7076,7 @@ uint32_t vk_exec_precompile_pipe_batch(const PipeManifestRec *recs, uint32_t n,
     }
 
     uint32_t built = 0;
+    vk_compile_job = recs, vk_compile_rank = VK_COMPILE_AHEAD;  // (the preparation's own threads, some while the game is played)
     if (nvalid > 0) {
         VkResult r = vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, nvalid, cis, NULL, pipes);
         if (r == VK_SUCCESS) {
@@ -10434,6 +10480,7 @@ static int compute_reset(void);  // (below compute_program)
 // heap import.
 static int g_present_scaled;
 #ifdef __ANDROID__
+static void hit_warm_reset(void);  // (hit_warm.inc)
 #endif
 void vk_exec_reset(void) {
     jobs_drain();
@@ -10445,6 +10492,7 @@ void vk_exec_reset(void) {
     vk_precompile_stop_and_drain();
     prewarm_reset();
     cw_reset();
+    hit_warm_reset();
     vk_warm_budget_reset(&warm_budget);
     warm_budget_fps_frame = ~0ull;
 #ifdef __ANDROID__
@@ -11031,7 +11079,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
 }
 
 // ================================================================== compute
-typedef struct { Prog p; ShaderInfo *si; VkPipeline pipe; uint32_t local[3]; uint64_t code_addr; bool warmed, warm_seen; } CsProg;
+typedef struct { Prog p; ShaderInfo *si; VkPipeline pipe; uint32_t local[3]; uint64_t code_addr; bool warmed, warm_seen; void *next; } CsProg;
 
 #ifdef __ANDROID__
 // PanVK (faux123 v1.1.8, Mesa 26.3, Mali-G68, 2026-12-12): Bifrost's compiler never returns for some of the game's
@@ -11176,6 +11224,43 @@ static void cs_free(CsProg *cp) {
     free(cp);
 }
 
+// Where pipelines are compiled one at a time (vk_compile_lock.h) one worker at most is at the compute shaders: 2-3 s each on
+// a Mali-G68, eight in the first seconds of a game, they kept all four from the scene's pipelines.
+#ifdef __ANDROID__
+static pthread_mutex_t compute_line_lock = PTHREAD_MUTEX_INITIALIZER;
+static CsProg *compute_line, *compute_line_last;
+static _Atomic bool compute_line_on;  // (written under the lock; hit_warm.inc reads it)
+static void build_compute_line(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&compute_line_lock);
+        CsProg *cp = compute_line;
+        if (cp) compute_line = cp->next;
+        else compute_line_on = false;
+        pthread_mutex_unlock(&compute_line_lock);
+        if (!cp) return;
+        vk_wd_job_begin(t_wd_slot, (void *)build_compute);  // (its 10 s are for each)
+        build_compute(cp);
+    }
+}
+#endif
+static void compute_queue(CsProg *cp) {
+#ifdef __ANDROID__
+    if (vk_compile_lock_on() && !sync_shaders() && !g_inline_steal) {
+        pthread_mutex_lock(&compute_line_lock);
+        if (compute_line) compute_line_last->next = cp;
+        else compute_line = cp;
+        compute_line_last = cp;
+        bool start = !compute_line_on;
+        compute_line_on = true;
+        pthread_mutex_unlock(&compute_line_lock);
+        if (start) run_job(build_compute_line, &compute_line);
+        return;
+    }
+#endif
+    run_job(build_compute, cp);
+}
+
 // The compute index is read by the render thread and by the warm lane (compute_warm_job): its lock covers the slot only,
 // not the translation that follows (the entry is in the index with state 0 meanwhile, as for any program being made).
 static pthread_mutex_t compute_cache_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -11265,11 +11350,30 @@ static CsProg *compute_program_ex(NvnProgram *np, const ShaderKey *slk, bool war
         build_compute(cp);
         return cp;
     }
-    run_job(build_compute, cp);
+    compute_queue(cp);
     return cp;
 }
 
 static CsProg *compute_program(NvnProgram *np, const ShaderKey *slk) { return compute_program_ex(np, slk, false); }
+
+#ifdef __ANDROID__
+// (romfs_precompile.c, on the start screen) a compute shader from the game's files translated and built as its first dispatch
+// will ask for it (compute_program_ex without a variant), for the pipeline cache only. The translator's switches are those
+// vk_exec_prepare_maxwell_globals set.
+bool vk_exec_precompile_compute(const uint8_t *code, uint32_t const_off, const uint32_t local[3]) {
+    extern bool vk_driver_is_qualcomm(void);
+    if (!g_vk.dev || !g_vk.pcache) return false;
+    vk_compile_job = code;
+    ShaderKey k = {.glsl = 1, .gmem_linear_lookup = vk_driver_is_qualcomm()};
+    CsProg *cp = calloc(1, sizeof *cp);
+    cp->si = cp->p.vi = maxwell_translate(code, const_off, STAGE_COMPUTE, &k);
+    memcpy(cp->local, local, sizeof cp->local);
+    if (cp->si->msl) build_compute(cp);
+    bool ok = cp->pipe != VK_NULL_HANDLE;
+    cs_free(cp);
+    return ok;
+}
+#endif
 
 // (vk_exec_reset) every compute program not still building freed, the index emptied
 static int compute_reset(void) {
@@ -11685,10 +11789,23 @@ static bool topology(uint32_t mode, VkPrimitiveTopology *t, uint8_t *cls) {
     }
 }
 
+#ifdef __ANDROID__
+#include "hit_warm.inc"
+#endif
+
 static void draw_(CmdRec *r, bool indexed);
 // (diagnosis: dark frames) the first skipped draws into a large target - which passes still skip while their shaders
 // build: their target's size and whether it has depth
+static bool log_skips(void) {  // LARECOMP_LOG_SKIPS=1: every one, with its shaders (which parts are missing, for how many frames)
+    static int all = -1;
+    if (all < 0) all = getenv("LARECOMP_LOG_SKIPS") != NULL;
+    return all != 0;
+}
 static void skip_note(const char *what) {
+    if (log_skips() && st.program)
+        LOG("[skip] frame %llu vs %llx fs %llx %s, target %u%s\n", (unsigned long long)renderer_present_count(),
+            (unsigned long long)st.program->stages[0].code_addr, (unsigned long long)st.program->stages[1].code_addr, what,
+            st.rt.ncolor && st.rt.color[0] ? st.rt.color[0]->width : 0, st.rt.depth ? " with depth" : "");
     static int n;
     NvnTexture *t = st.rt.ncolor ? st.rt.color[0] : st.rt.depth;
     if (!t || t->width < 640 || n >= 40) return;
@@ -13344,6 +13461,17 @@ static void draw_(CmdRec *r, bool indexed) {
         skip_note("pipeline");
         return;
     }
+#ifdef __ANDROID__
+    if (__atomic_load_n(&st.program->hit_known, __ATOMIC_ACQUIRE) && st.rt.depth && st.rt.ncolor) {
+        uint64_t hf = st.program->hit[1].code_addr;
+        if (pp->hit_fs[0] != hf && pp->hit_fs[1] != hf && !pr->fetch_n && !memcmp(&vkey, &vbase, sizeof vkey) &&
+            !memcmp(&fkey, &fbase, sizeof fkey))
+            hit_warm_note(st.program, pp, &vkey, &fkey);
+    }
+#endif
+    if (st.program->is_hit && log_skips())  // (a damage variant drawn: when a hit shows, and with which parts)
+        LOG("[hit] frame %llu vs %llx fs %llx drawn\n", (unsigned long long)renderer_present_count(),
+            (unsigned long long)st.program->stages[0].code_addr, (unsigned long long)st.program->stages[1].code_addr);
     ss_enabled();
     if (ss_need(SS_PIPE, ss.pipe == pp->pipe)) {
         ss.pipe = pp->pipe; stat_pipe_binds++; vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pipe);
@@ -15251,6 +15379,7 @@ void backend_execute(uint64_t handle) {
 #ifdef __ANDROID__
     if (prewarm_enabled()) prewarm_tick();
     compute_warm_tick();
+    hit_warm_tick();
 #endif
     PROF_T0();
 #ifdef __ANDROID__
@@ -15274,6 +15403,7 @@ void backend_execute(uint64_t handle) {
     game_pending = false;
     if (prewarm_enabled()) prewarm_tick();
     compute_warm_tick();
+    hit_warm_tick();
 #endif
 }
 

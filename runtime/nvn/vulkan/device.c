@@ -35,6 +35,7 @@
 #include "mali_barriers.h"
 #ifdef __ANDROID__
 #include "mali_rp_opt.h"
+#include "vk_compile_lock.h"
 #include "shader_pack.h"
 #include "pipe_manifest.h"
 #include "romfs_precompile.h"
@@ -365,11 +366,45 @@ void vk_fp_thread(const char *name) { (void)vk_fp_host(name); }
 static PFN_vkCreateGraphicsPipelines real_create_graphics;
 static PFN_vkCreateComputePipelines real_create_compute;
 static PFN_vkCreateShaderModule real_create_module;
+
+// ---- one compile at a time (vk_compile_lock.h)
+_Thread_local const void *vk_compile_job;
+_Thread_local int vk_compile_rank = VK_COMPILE_QUEUED;
+static VkCompileLock compile_lock = VK_COMPILE_LOCK_INIT(8000000000ull, 50000000ull, 30000000000ull, vk_compile_hurry);
+bool vk_compile_lock_on(void) {
+    static _Atomic int on = -1;
+    int v = atomic_load_explicit(&on, memory_order_relaxed);
+    if (v < 0) {
+        const char *e = getenv("LARECOMP_COMPILE_LOCK");
+        v = e && atoi(e) != 0;
+        if (atomic_exchange(&on, v) < 0 && v) LOG("[vk] pipelines compiled one at a time (LARECOMP_COMPILE_LOCK)\n");
+    }
+    return v != 0;
+}
+void vk_compile_wait_for(const void *job) { if (vk_compile_lock_on()) vk_compile_want(&compile_lock, job); }
+
+static uint64_t compile_enter(int rank) {
+    vk_compile_standing(true);
+    uint64_t t = vk_compile_enter(&compile_lock, vk_compile_job, rank, gettid());
+    vk_compile_standing(false);
+    return t;
+}
+static void compile_leave(uint64_t t, int rank) { vk_compile_leave(&compile_lock, t, vk_compile_job, rank, gettid()); }
+
 static VKAPI_ATTR VkResult VKAPI_CALL fp_create_graphics(VkDevice d, VkPipelineCache c, uint32_t n,
                                                           const VkGraphicsPipelineCreateInfo *ci,
                                                           const VkAllocationCallbacks *a, VkPipeline *p) {
     uint64_t f = vk_fp_host("a pipeline");
-    VkResult r = real_create_graphics(d, c, n, ci, a, p);
+    VkResult r = VK_SUCCESS;
+    // (asked only of the cache: nothing is compiled, and the render thread asks)
+    if (!vk_compile_lock_on() || (n == 1 && (ci->flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)))
+        r = real_create_graphics(d, c, n, ci, a, p);
+    else for (uint32_t i = 0; i < n; i++) {  // (a batch made ahead lets a draw's build in between two of its own)
+        uint64_t t = compile_enter(vk_compile_rank);
+        VkResult one = real_create_graphics(d, c, 1, &ci[i], a, &p[i]);
+        compile_leave(t, vk_compile_rank);
+        if (one != VK_SUCCESS) r = one;
+    }
     vk_fp_put(f);
     return r;
 }
@@ -377,7 +412,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL fp_create_compute(VkDevice d, VkPipelineCa
                                                          const VkComputePipelineCreateInfo *ci,
                                                          const VkAllocationCallbacks *a, VkPipeline *p) {
     uint64_t f = vk_fp_host("a pipeline");
+    bool lock = vk_compile_lock_on();
+    uint64_t t = lock ? compile_enter(VK_COMPILE_COMPUTE) : 0;
     VkResult r = real_create_compute(d, c, n, ci, a, p);
+    if (lock) compile_leave(t, VK_COMPILE_COMPUTE);
     vk_fp_put(f);
     return r;
 }

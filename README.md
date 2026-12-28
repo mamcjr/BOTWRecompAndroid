@@ -14,7 +14,7 @@ It is built on the engine of **[LAS Recomp](https://github.com/peiikai/LASRecomp
 > [!WARNING]
 > **Beta.** Tested primarily on one phone (POCO F7 Ultra, Adreno 830, Mesa Turnip driver). Performance and compatibility
 > vary by device; expect bugs, especially on GPUs that have not been tested on physical hardware. See the
-> [0.9.2-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.9.2-beta) and the
+> [0.9.3-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.9.3-beta) and the
 > [development notes](docs/BOTW-PORT.md) (in Portuguese).
 
 ## Supported platform
@@ -187,8 +187,15 @@ Windows, Linux or macOS may still be used as development hosts with the Android 
   half of the screen turns the rune wheel. Updating from 0.8.x or 0.9.0-beta does not rebuild the game code.
 - **0.9.2:** Fixes a crash that came with 0.9.0-beta on some phones, mostly when the inventory or the arrow picker opened
   (#831). Updating from 0.8.x or 0.9.x does not rebuild the game code.
+- **0.9.3:** The start screen prepares the game's shaders before you play, and they take less storage (#852, #861). The
+  shader cache is saved past 64 MB too: before, long games compiled the same shaders at every start (#858). Cheats that
+  change the game's code work in Native mode (#846). On 1.6.0, no more half-screen shadow when looking down at 16:10
+  (#839). At 20 and 30 fps the GPU clock floor no longer spends extra power (#860). Menus in Indonesian (#843).
+  On Adreno, PanVK and Arm's own Mali driver up to r32, parts of Link no longer vanish when he takes a hit.
+  **In Recompiled mode the app asks to build the game code again once**; Native mode doesn't need it.
 - **Known issues:** short grass appears only up close; water reflections can move with the camera; the pause menu
-  background can be black on Qualcomm's stock driver; Link may flicker on the first hit in Native Mode.
+  background can be black on Qualcomm's stock driver; on Arm's own Mali driver newer than r32 and on Xclipse, parts of
+  Link may vanish for a few seconds the first time he takes a hit.
 
 > [!IMPORTANT]
 > Like LAS Recomp, this project is made almost entirely with AI (Claude, by Anthropic, through Claude Code), directed,
@@ -245,8 +252,8 @@ icons read from your game files. The game's menus keep the classic buttons.
    and choose **Choose driver** before launching the game.
 
 If you update from a version before 0.6.0-beta, the start screen asks you to build the game code again once.
-Updating to 0.8.0-beta in Recompiled mode asks to build the game code again once (new game-logic fixes); updating from
-0.8.x or 0.9.x to 0.9.2-beta does not rebuild it. Native mode doesn't need it. Coming from 0.6.5-beta, shaders compile again once (the cache is now one per driver), so the first minutes may stutter. To report a problem, open an [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) with
+Updating to 0.8.0-beta or to 0.9.3-beta in Recompiled mode asks to build the game code again once (new game-logic
+fixes). Native mode doesn't need it. Coming from 0.6.5-beta, shaders compile again once (the cache is now one per driver), so the first minutes may stutter. To report a problem, open an [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) with
 your phone, GPU, driver, game version and a log from **Settings > Files > Save a log file**.
 
 ## Co-op (experimental)

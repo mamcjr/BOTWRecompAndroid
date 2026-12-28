@@ -149,7 +149,8 @@ certa, sem crash), sem usar o `botwgame.so`.
   como foi feito:
 - **Defeitos só do nativo** (no recompilado, na mesma sessão, nada disso):
   - Num golpe, a nuvem da Montanha da Morte (e a névoa do horizonte) se estica de lado em pontas por **um quadro**
-    (gravação 19:30, ~1:11, junto da faísca do acerto). O Link pisca às vezes ao levar ou dar o primeiro golpe.
+    (gravação 19:30, ~1:11, junto da faísca do acerto). O Link pisca às vezes ao levar ou dar o primeiro golpe
+    (2026-12-28: os shaders do golpe ainda não estavam feitos, a causa é do renderizador; BOTW-PORT.md).
   - As **cortinas** do terreno ([[botw-stretched-vertices]]) aparecem com frequência: na conversa com o velho logo
     depois da torre e ao longe no Grande Platô. Para esse bug antigo o modo nativo é quase uma reprodução garantida.
 - Descartados: o Sync lag (desligado, continua), o caminho dos 64 KB (desligado), o FPCR (o jogo liga o FZ, bit 24,
