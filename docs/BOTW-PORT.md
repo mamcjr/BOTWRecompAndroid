@@ -692,7 +692,15 @@ na GPU só com 7 GB ou mais de RAM, #83), 05cb1b6 (giroscópio do celular com co
   a página vizinha nas laterais. Ferramentas: `LARECOMP_LOG_MENUCLIP`, `LARECOMP_LOG_PANEFIX`.
 - Tela preta com o driver padrão da Qualcomm.
 - Menus a 60 fps, como as cutscenes.
-- Só no nativo: o Link pisca ao levar o primeiro golpe.
+- ~~O Link pisca ao levar o primeiro golpe~~ (2026-12-28, Adreno; a causa é do renderizador, não do nativo): no golpe
+  o jogo troca os programas de todas as malhas dele pelos do clarão vermelho, nunca desenhados até ali. São 21, de 10
+  a 230 ms cada um no driver, e os draws são pulados enquanto isso: partes do corpo sumiam por 22 quadros na primeira
+  vez, e ele inteiro por 2 quadros com tudo já no cache. O jogo entrega essas variantes ao carregar o modelo, e a do
+  golpe é a segunda depois da normal, com o mesmo vertex shader (`runtime/nvn/hit_variant.h`): agora são feitas logo
+  que a malha aparece, na fila de prioridade baixa (`runtime/nvn/vulkan/hit_warm.inc`, `LARECOMP_HIT_WARM`). Falta:
+  Mali e Xclipse (desligado, não testado), e as variantes transparentes do Link quando a câmera encosta nele, com ou
+  sem golpe (outros alvos e outro estado: 13 a 34 quadros sem ele na primeira vez). `LARECOMP_LOG_SKIPS=1` mostra cada
+  draw pulado.
 - A grama que só carrega de perto: devolver as máscaras de densidade (512x512 e 256x256) à CPU.
 
 **Issues novas (2026-10-28):**

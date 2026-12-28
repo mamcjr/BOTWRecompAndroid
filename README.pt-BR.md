@@ -201,10 +201,12 @@ Windows, Linux e macOS podem continuar sendo usados como ambientes de desenvolvi
   cache de shaders também é salvo depois dos 64 MB: antes, quem jogava por muito tempo compilava os mesmos shaders a
   cada abertura (#858). Cheats que mudam o código do jogo funcionam no modo Nativo (#846). Na 1.6.0, acabou a sombra em
   metade da tela ao olhar para baixo em 16:10 (#839). A 20 e 30 fps, o **Clock mínimo da GPU** não gasta mais
-  energia à toa (#860). Menus em indonésio (#843). **No modo Recompilado, o app pede para compilar o código do jogo de novo uma
+  energia à toa (#860). Menus em indonésio (#843). Nas Adreno, partes do Link não somem mais quando ele leva um
+  golpe. **No modo Recompilado, o app pede para compilar o código do jogo de novo uma
   vez**; o modo Nativo não precisa.
 - **Problemas conhecidos:** a grama baixa só aparece de perto; reflexos da água podem acompanhar a câmera; o fundo
-  do menu de pausa pode ficar preto no driver padrão da Qualcomm; Link pode piscar no primeiro golpe no modo nativo.
+  do menu de pausa pode ficar preto no driver padrão da Qualcomm; em GPUs que não são Adreno, partes do Link podem sumir
+  por um instante no primeiro golpe que ele leva.
 
 > [!IMPORTANT]
 > Como o LAS Recomp, este projeto é feito quase todo com IA (Claude, da Anthropic, pelo Claude Code), dirigido,

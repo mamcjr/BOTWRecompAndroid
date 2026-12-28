@@ -81,6 +81,9 @@ typedef struct NvnProgram {
     NvnShaderStage stages[6];
     uint32_t stage_mask;
     void *backend;
+    NvnShaderStage hit[2];  // its damage variant's vertex and fragment shaders (hit_variant.h, vulkan/hit_warm.inc)
+    uint64_t hit_check;     // nvn_hit_check of them
+    uint32_t hit_known;     // (written last)
 } NvnProgram;
 
 typedef struct NvnWindow {

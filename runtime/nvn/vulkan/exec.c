@@ -6040,6 +6040,7 @@ typedef struct {
 #ifdef __ANDROID__
     bool prewarmed;
     bool from_lookahead;
+    uint64_t hit_fs[2];  // (hit_warm_note) the damage variants noted for it, by their fragment shader
 #endif
 } Pipe;
 // A pipeline that failed for lack of memory (build_pipeline): pipe_evict frees the unused ones at once, whatever
@@ -10434,6 +10435,7 @@ static int compute_reset(void);  // (below compute_program)
 // heap import.
 static int g_present_scaled;
 #ifdef __ANDROID__
+static void hit_warm_reset(void);  // (hit_warm.inc)
 #endif
 void vk_exec_reset(void) {
     jobs_drain();
@@ -10445,6 +10447,7 @@ void vk_exec_reset(void) {
     vk_precompile_stop_and_drain();
     prewarm_reset();
     cw_reset();
+    hit_warm_reset();
     vk_warm_budget_reset(&warm_budget);
     warm_budget_fps_frame = ~0ull;
 #ifdef __ANDROID__
@@ -11685,10 +11688,20 @@ static bool topology(uint32_t mode, VkPrimitiveTopology *t, uint8_t *cls) {
     }
 }
 
+#ifdef __ANDROID__
+#include "hit_warm.inc"
+#endif
+
 static void draw_(CmdRec *r, bool indexed);
 // (diagnosis: dark frames) the first skipped draws into a large target - which passes still skip while their shaders
 // build: their target's size and whether it has depth
 static void skip_note(const char *what) {
+    static int all = -1;  // LARECOMP_LOG_SKIPS=1: every one, with its shaders (which parts are missing, for how many frames)
+    if (all < 0) all = getenv("LARECOMP_LOG_SKIPS") != NULL;
+    if (all && st.program)
+        LOG("[skip] frame %llu vs %llx fs %llx %s, target %u%s\n", (unsigned long long)renderer_present_count(),
+            (unsigned long long)st.program->stages[0].code_addr, (unsigned long long)st.program->stages[1].code_addr, what,
+            st.rt.ncolor && st.rt.color[0] ? st.rt.color[0]->width : 0, st.rt.depth ? " with depth" : "");
     static int n;
     NvnTexture *t = st.rt.ncolor ? st.rt.color[0] : st.rt.depth;
     if (!t || t->width < 640 || n >= 40) return;
@@ -13344,6 +13357,14 @@ static void draw_(CmdRec *r, bool indexed) {
         skip_note("pipeline");
         return;
     }
+#ifdef __ANDROID__
+    if (__atomic_load_n(&st.program->hit_known, __ATOMIC_ACQUIRE) && st.rt.depth && st.rt.ncolor) {
+        uint64_t hf = st.program->hit[1].code_addr;
+        if (pp->hit_fs[0] != hf && pp->hit_fs[1] != hf && !pr->fetch_n && !memcmp(&vkey, &vbase, sizeof vkey) &&
+            !memcmp(&fkey, &fbase, sizeof fkey))
+            hit_warm_note(st.program, pp, &vkey, &fkey);
+    }
+#endif
     ss_enabled();
     if (ss_need(SS_PIPE, ss.pipe == pp->pipe)) {
         ss.pipe = pp->pipe; stat_pipe_binds++; vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pipe);
@@ -15251,6 +15272,7 @@ void backend_execute(uint64_t handle) {
 #ifdef __ANDROID__
     if (prewarm_enabled()) prewarm_tick();
     compute_warm_tick();
+    hit_warm_tick();
 #endif
     PROF_T0();
 #ifdef __ANDROID__
@@ -15274,6 +15296,7 @@ void backend_execute(uint64_t handle) {
     game_pending = false;
     if (prewarm_enabled()) prewarm_tick();
     compute_warm_tick();
+    hit_warm_tick();
 #endif
 }
 
