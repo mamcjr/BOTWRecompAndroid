@@ -13949,12 +13949,15 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst, uint64_t 
     if (!t || !src) return;
     alias_before_write(t, 0, "upload");
     vk_end_pass();
+#ifdef __ANDROID__
+    vk_bc_shadows_resolve(NULL, NULL, NULL, 0);
+#endif
     const FormatInfo *fi;
     int32_t rg[6];
     int level;
     uint64_t row, img;
     copy_region_dims(t, dst, row_stride, img_stride, &fi, rg, &level, &row, &img);
-    if (!fi || !fi->bpb) return;
+    if (!fi || !fi->bpb || rg[3] <= 0 || rg[4] <= 0 || rg[5] <= 0) return;
     TexBackend *b = vk_tex(t, false);  // prior CPU contents uploaded first
     if (b->aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) return;
     if (b->astc_bw) {  // (blocks would need the CPU decode: not seen in the game yet)
@@ -13962,14 +13965,6 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst, uint64_t 
         if (nlog++ < 5) LOG("[vk] buffer -> ASTC texture copy skipped (%ux%u)\n", t->width, t->height);
         return;
     }
-#ifdef __ANDROID__
-    if (b->bc_astc_mode != VK_BC_ASTC_NONE) {
-        static int nlog;
-        if (nlog++ < 5) LOG("[vk] buffer -> BC-transcoded ASTC texture copy skipped (%ux%u nvn %#x)\n",
-                            t->width, t->height, t->format);
-        return;
-    }
-#endif
     renderer_mark_gpu_owned(t);
 #ifdef __ANDROID__
     vk_mali_rp_flush_clears_for(b->image);
@@ -13982,21 +13977,30 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst, uint64_t 
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);
     uint64_t out_row = (uint64_t)wb * out_bpb;
-    VkSpan s = vk_transient(out_row * hb * nz, 16);
-    for (uint32_t z = 0; z < nz; z++)
-        for (uint32_t y = 0; y < hb; y++) {
-            const uint8_t *sr = (const uint8_t *)(uintptr_t)(src + (uint64_t)z * img + (uint64_t)y * row);
-            uint8_t *dr = (uint8_t *)s.ptr + ((uint64_t)z * hb + y) * out_row;
-            if (out_bpb == fi->bpb) memcpy(dr, sr, out_row);
-            else if (depth16_expand) {
-                for (uint32_t x = 0; x < wb; x++) {
-                    uint16_t value;
-                    memcpy(&value, sr + x * 2, sizeof value);
-                    uint32_t wide = vk_depth16_out(value, b->format);
-                    memcpy(dr + x * 4, &wide, sizeof wide);
-                }
-            } else for (uint32_t x = 0; x < wb; x++) { memcpy(dr + x * 4, sr + x * 3, 3); dr[x * 4 + 3] = 255; }
-        }
+    VkSpan s;
+#ifdef __ANDROID__
+    if (b->bc_vf) {
+        s = vk_bc_decode_copy(b, (const uint8_t *)(uintptr_t)src, row, img, wb, hb, nz, fi->bpb);
+        if (!s.ptr) return;
+    } else
+#endif
+    {
+        s = vk_transient(out_row * hb * nz, 16);
+        for (uint32_t z = 0; z < nz; z++)
+            for (uint32_t y = 0; y < hb; y++) {
+                const uint8_t *sr = (const uint8_t *)(uintptr_t)(src + (uint64_t)z * img + (uint64_t)y * row);
+                uint8_t *dr = (uint8_t *)s.ptr + ((uint64_t)z * hb + y) * out_row;
+                if (out_bpb == fi->bpb) memcpy(dr, sr, out_row);
+                else if (depth16_expand) {
+                    for (uint32_t x = 0; x < wb; x++) {
+                        uint16_t value;
+                        memcpy(&value, sr + x * 2, sizeof value);
+                        uint32_t wide = vk_depth16_out(value, b->format);
+                        memcpy(dr + x * 4, &wide, sizeof wide);
+                    }
+                } else for (uint32_t x = 0; x < wb; x++) { memcpy(dr + x * 4, sr + x * 3, 3); dr[x * 4 + 3] = 255; }
+            }
+    }
     VkBufferImageCopy c = {.bufferOffset = s.off, .bufferRowLength = wb * fi->bw, .bufferImageHeight = hb * fi->bh,
                            .imageSubresource = {b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : b->aspect,
                                                 (uint32_t)level, array ? (uint32_t)rg[2] : 0, array ? nz : 1},

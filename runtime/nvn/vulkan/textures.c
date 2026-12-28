@@ -541,6 +541,55 @@ static void bc_decode(VkFormat bc, const uint8_t *blocks, uint32_t wb, uint32_t 
     }
     bc_decode_rows(bc, blocks, wb, 0, hb, bsize, out, bpp);
 }
+
+static uint8_t *texture_scratch(size_t size);
+// Buffer -> texture copies into a BC texture emulated on the CPU (no native BC on the GPU): decode/transcode the
+// guest BC blocks into the target image's actual Vulkan format so vkCmdCopyBufferToImage reads matching texels/blocks.
+VkSpan vk_bc_decode_copy(const TexBackend *b, const uint8_t *src, uint64_t row, uint64_t img, uint32_t wb, uint32_t hb, uint32_t nz,
+                         uint32_t bsize) {
+    if (!b || !src || !wb || !hb || !nz || !bsize) return (VkSpan){0};
+    bool dst_eac = is_eac(b->format);
+    uint8_t astc_mode = b->bc_astc_mode;
+    uint32_t bpp = 0;
+    if (!dst_eac && astc_mode == VK_BC_ASTC_NONE) bc_target_ex(b->bc_vf, false, false, &bpp, NULL);
+    uint64_t nblocks = (uint64_t)wb * hb;
+    uint64_t row_bytes = (uint64_t)wb * bsize;
+    uint64_t slice_in = 0, slice_out = 0, total_out = 0;
+    if (__builtin_mul_overflow(nblocks, (uint64_t)bsize, &slice_in)) return (VkSpan){0};
+    uint64_t out_unit = bpp ? 16ull * bpp : (dst_eac ? (uint64_t)bc_out_block(b->bc_vf) : 16ull);
+    if (__builtin_mul_overflow(nblocks, out_unit, &slice_out) ||
+        __builtin_mul_overflow(slice_out, (uint64_t)nz, &total_out))
+        return (VkSpan){0};
+    VkSpan s = vk_transient(total_out, 16);
+    if (!s.ptr) return s;
+    bool tight_rows = (row == row_bytes);
+    uint8_t *scratch = tight_rows ? NULL : texture_scratch((size_t)slice_in);
+    for (uint32_t z = 0; z < nz; z++) {
+        const uint8_t *src_slice = src + (uint64_t)z * img;
+        if (!tight_rows) {
+            for (uint32_t y = 0; y < hb; y++)
+                memcpy(scratch + (uint64_t)y * row_bytes, src_slice + (uint64_t)y * row, (size_t)row_bytes);
+            src_slice = scratch;
+        }
+        uint8_t *dst_slice = (uint8_t *)s.ptr + (uint64_t)z * slice_out;
+        if (bpp) bc_decode(b->bc_vf, src_slice, wb, hb, bsize, dst_slice, bpp);
+        else if (dst_eac) {
+            switch (b->bc_vf) {
+            case VK_FORMAT_BC4_UNORM_BLOCK: bc4_to_eac(src_slice, dst_slice, nblocks, 0); break;
+            case VK_FORMAT_BC4_SNORM_BLOCK: bc4_to_eac(src_slice, dst_slice, nblocks, 1); break;
+            case VK_FORMAT_BC5_UNORM_BLOCK: bc5_to_eac(src_slice, dst_slice, nblocks, 0); break;
+            case VK_FORMAT_BC5_SNORM_BLOCK: bc5_to_eac(src_slice, dst_slice, nblocks, 1); break;
+            default: break;
+            }
+        } else if (astc_mode == VK_BC_ASTC_LA)
+            bc5_unorm_to_astc_la(src_slice, dst_slice, nblocks);
+        else if (b->bc_vf == VK_FORMAT_BC3_UNORM_BLOCK || b->bc_vf == VK_FORMAT_BC3_SRGB_BLOCK)
+            bc3_to_astc(src_slice, dst_slice, nblocks);
+        else
+            bc1_to_astc(src_slice, dst_slice, nblocks);
+    }
+    return s;
+}
 #endif
 
 // ================================================================== output resolution / per-frame clears
