@@ -34,6 +34,14 @@ static int s_begin_dr_calls;
 static int s_end_dr_calls;
 static int s_begin_rp_calls;
 static int s_end_rp_calls;
+static int s_create_rp2_calls;
+static int s_next_subpass_calls;
+static uint32_t s_last_rp2_subpasses;
+static VkSubpassDescriptionFlags s_last_rp2_sp_flags[2];
+static bool s_last_rp2_sp_has_ds[2];
+static bool s_last_rp2_dep_by_region;
+static VkAccessFlags s_last_rp2_dep_dst_access;
+static bool s_last_rp2_has_feedback;
 
 uint64_t vk_pending_seq(void) { return s_pend_seq; }
 
@@ -80,24 +88,50 @@ static void VKAPI_CALL mock_end_rp(VkCommandBuffer cb) {
     (void)cb;
     s_end_rp_calls++;
 }
+static VkResult VKAPI_CALL mock_create_rp2(VkDevice dev, const VkRenderPassCreateInfo2 *ci,
+                                            const VkAllocationCallbacks *alloc, VkRenderPass *out) {
+    (void)dev, (void)alloc;
+    s_create_rp2_calls++;
+    if (s_fail_create_rp) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    s_last_rp2_subpasses = ci->subpassCount;
+    s_last_rp2_has_feedback = false;
+    for (uint32_t i = 0; i < 2 && i < ci->subpassCount; i++) {
+        s_last_rp2_sp_flags[i] = ci->pSubpasses[i].flags;
+        s_last_rp2_sp_has_ds[i] = ci->pSubpasses[i].pDepthStencilAttachment != NULL;
+        if (ci->pSubpasses[i].pNext) s_last_rp2_has_feedback = true;
+    }
+    s_last_rp2_dep_by_region = ci->dependencyCount > 0 &&
+                               (ci->pDependencies[0].dependencyFlags & VK_DEPENDENCY_BY_REGION_BIT) != 0;
+    s_last_rp2_dep_dst_access = ci->dependencyCount > 0 ? ci->pDependencies[0].dstAccessMask : 0;
+    *out = (VkRenderPass)s_next_rp++;
+    return VK_SUCCESS;
+}
+static void VKAPI_CALL mock_next_subpass(VkCommandBuffer cb, VkSubpassContents contents) {
+    (void)cb, (void)contents;
+    s_next_subpass_calls++;
+}
 
 #define calloc mock_calloc
 #define vkCreateRenderPass mock_create_rp
+#define vkCreateRenderPass2 mock_create_rp2
 #define vkCreateFramebuffer mock_create_fb
 #define vkDestroyFramebuffer mock_destroy_fb
 #define vkCmdBeginRendering mock_begin_dr
 #define vkCmdEndRendering mock_end_dr
 #define vkCmdBeginRenderPass mock_begin_rp
 #define vkCmdEndRenderPass mock_end_rp
+#define vkCmdNextSubpass mock_next_subpass
 #include "../runtime/nvn/vulkan/rpcompat.c"
 #undef calloc
 #undef vkCreateRenderPass
+#undef vkCreateRenderPass2
 #undef vkCreateFramebuffer
 #undef vkDestroyFramebuffer
 #undef vkCmdBeginRendering
 #undef vkCmdEndRendering
 #undef vkCmdBeginRenderPass
 #undef vkCmdEndRenderPass
+#undef vkCmdNextSubpass
 
 static void test_rpcompat_cache(void) {
     // 1. Initial table allocation OOM must return VK_NULL_HANDLE without calling make_rp or leaking handles.
@@ -319,6 +353,61 @@ int main(void) {
 
 #if defined(__ANDROID__) || (defined(__clang__) && (__has_include(<vma/vk_mem_alloc.h>) || __has_include(<vk_mem_alloc.h>)))
     test_rpcompat_cache();
+
+    // S2.2 Mode 1 & Mode 2 classic VkRenderPass checks (ROAA subpass, consistent ZS refs, BY_REGION, auto-advance)
+    g_vk.classic_roaa = true;
+    g_vk.roaa_color = true;
+    g_vk.subpass_merge_fb = true;
+    VkFormat roaa_c[2] = {VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_B10G11R11_UFLOAT_PACK32};
+    VkRenderPass rp0 = vk_rp_compat_ex(2, roaa_c, VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_UNDEFINED,
+                                       VK_SAMPLE_COUNT_1_BIT, VK_RP_ROAA_NONE);
+    VkRenderPass rp1 = vk_rp_compat_ex(2, roaa_c, VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_UNDEFINED,
+                                       VK_SAMPLE_COUNT_1_BIT, VK_RP_ROAA_SINGLE);
+    assert(rp0 && rp1 && rp0 != rp1);
+    assert(s_last_rp2_subpasses == 1);
+    assert(s_last_rp2_sp_flags[0] == VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT);
+    assert(s_last_rp2_sp_has_ds[0]);
+
+    VkRenderPass rp2 = vk_rp_compat_ex(2, roaa_c, VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_UNDEFINED,
+                                       VK_SAMPLE_COUNT_1_BIT, VK_RP_ROAA_SPLIT2);
+    assert(rp2 && rp2 != rp0 && rp2 != rp1);
+    assert(s_last_rp2_subpasses == 2);
+    assert(s_last_rp2_sp_flags[0] == 0);
+    assert(s_last_rp2_sp_flags[1] == VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT);
+    assert(s_last_rp2_sp_has_ds[0] && s_last_rp2_sp_has_ds[1]);
+    assert(s_last_rp2_dep_by_region);
+    assert((s_last_rp2_dep_dst_access & VK_ACCESS_INPUT_ATTACHMENT_READ_BIT) != 0);
+    assert(s_last_rp2_has_feedback);
+
+    VkRenderingAttachmentInfo ca[2] = {
+        {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = (VkImageView)(uintptr_t)0x9001,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE},
+        {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = (VkImageView)(uintptr_t)0x9002,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE},
+    };
+    VkRenderingAttachmentInfo da = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = (VkImageView)(uintptr_t)0x9003,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+    };
+    VkRenderingInfo ri = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {64, 64}}, .layerCount = 1,
+        .colorAttachmentCount = 2, .pColorAttachments = ca, .pDepthAttachment = &da,
+    };
+    s_next_subpass_calls = 0;
+    assert(vk_begin_rendering_ex((VkCommandBuffer)(uintptr_t)1, &ri, roaa_c, VK_FORMAT_D24_UNORM_S8_UINT,
+                                 VK_SAMPLE_COUNT_1_BIT, VK_RP_ROAA_SPLIT2));
+    assert(s_next_subpass_calls == 0);
+    vk_next_subpass((VkCommandBuffer)(uintptr_t)1);
+    vk_next_subpass((VkCommandBuffer)(uintptr_t)1);  // idempotent
+    assert(s_next_subpass_calls == 1);
+    vk_end_rendering((VkCommandBuffer)(uintptr_t)1);
+    assert(s_next_subpass_calls == 1);
+
+    // If Mode 2 pass ends without entering Subpass 1, vk_end_rendering auto-advances once
+    assert(vk_begin_rendering_ex((VkCommandBuffer)(uintptr_t)1, &ri, roaa_c, VK_FORMAT_D24_UNORM_S8_UINT,
+                                 VK_SAMPLE_COUNT_1_BIT, VK_RP_ROAA_SPLIT2));
+    vk_end_rendering((VkCommandBuffer)(uintptr_t)1);
+    assert(s_next_subpass_calls == 2);
 #endif
 
     printf("test_mali_rp_default: all checks passed\n");

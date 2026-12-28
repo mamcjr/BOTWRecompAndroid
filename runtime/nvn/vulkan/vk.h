@@ -60,6 +60,14 @@ typedef struct {
                                   // pipeline state (exec.c PipeKey.prim_restart)
     bool dyn_vi;                  // VK_EXT_vertex_input_dynamic_state in use: vertex attributes/bindings set dynamically
     bool vb_compact;              // (not dyn_vi) vertex bindings numbered without gaps (exec.c vb_slot): Huawei Maleoon, and drivers with 16 bindings (no ZERO_BINDING)
+    bool classic_roaa;            // classic VkRenderPass multi-subpass + EXT_rasterization_order_attachment_access
+    bool roaa_color;              // VK_EXT_rasterization_order_attachment_access color feature enabled
+    bool subpass_merge_fb;        // VK_EXT_subpass_merge_feedback enabled
+    bool mali_narrow_barriers;    // ARM Mali CSF: narrow pass-entry barriers and coalesce write-back barriers
+#ifdef __ANDROID__
+    bool mali_rp_merge_opt;       // !BC && ASTC: defer clears + suppress 3ms mid-pass split (LARECOMP_MALI_RP_MERGE_OPT)
+    bool mali_rp_store_opt;       // !BC && ASTC && VK 1.3+: lookahead STORE_OP_NONE / DONT_CARE (LARECOMP_MALI_RP_STORE_OPT)
+#endif
 #ifdef __ANDROID__
     bool pipe_cache_ctrl;         // Vulkan 1.3 pipelineCreationCacheControl enabled for inline warm pipeline hits
     bool map_placed;              // VK_EXT_map_memory_placed: the guest heap mapped as GPU memory (exec.c vk_heap_place)
@@ -87,7 +95,10 @@ void vk_shader_build_report(const char *where);
 bool vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkFormat *colors, VkFormat ds_format,
                         VkSampleCountFlagBits samples);
 bool vk_begin_rendering_ex(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkFormat *colors, VkFormat ds_format,
-                           VkSampleCountFlagBits samples, bool inputs);
+                           VkSampleCountFlagBits samples, uint8_t roaa_mode);
+bool vk_begin_rendering_ex2(VkCommandBuffer cb, const VkRenderingInfo *ri, const VkFormat *colors, VkFormat ds_format,
+                            VkSampleCountFlagBits samples, uint8_t roaa_mode, bool inputs);
+void vk_next_subpass(VkCommandBuffer cb);
 void vk_end_rendering(VkCommandBuffer cb);
 bool vk_rendering_active(void);
 // The last passes this thread began, printed in a crash report (a crash in the driver's begin: #240, #301): on by
@@ -97,10 +108,16 @@ void vk_pass_ring_dump(void);
 // A render pass a pipeline is made against (VK_NULL_HANDLE with dynamic rendering: VkPipelineRenderingCreateInfo then)
 VkRenderPass vk_rp_compat(uint32_t ncolor, const VkFormat *colors, VkFormat depth, VkFormat stencil, VkSampleCountFlagBits samples);
 VkRenderPass vk_rp_compat_ex(uint32_t ncolor, const VkFormat *colors, VkFormat depth, VkFormat stencil, VkSampleCountFlagBits samples,
-                             bool inputs);
+                             uint8_t roaa_mode);
+VkRenderPass vk_rp_compat_ex2(uint32_t ncolor, const VkFormat *colors, VkFormat depth, VkFormat stencil, VkSampleCountFlagBits samples,
+                              uint8_t roaa_mode, bool inputs);
+void vk_rp_roaa_merge_stats(uint64_t *mode1_rps, uint64_t *mode2_merged, uint64_t *mode2_unmerged);
 bool vk_feedback_input_att(void);  // (LARECOMP_FEEDBACK_INPUT_ATT=1, classic render passes only: rpcompat.c)
 void vk_rp_forget_view(VkImageView v);  // (a view destroyed: the framebuffers holding it go)
 void vk_rp_collect(uint64_t done_seq);
+bool vk_pipeline_cache_save_checked(size_t *out_written);
+void vk_pcache_flush_if_grown(void);
+size_t vk_pipeline_cache_loaded_bytes(void);
 
 // ---- submissions (exec.c)
 // Work is recorded into the current command buffer; uploads go into a separate one that runs first.
@@ -114,6 +131,17 @@ void vk_wait_seq(uint64_t seq);
 void vk_full_barrier(VkCommandBuffer cb);
 void vk_end_pass(void);
 void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra);  // submit + one more cb (present)
+#ifdef __ANDROID__
+void vk_mali_rp_forget_image(VkImage img);
+void vk_mali_rp_flush_clears_for(VkImage img);
+bool vk_mali_rp_pop_color_clear_sub(VkImage img, uint32_t mip, uint32_t layer, VkClearColorValue *out_color);
+#else
+static inline void vk_mali_rp_forget_image(VkImage img) { (void)img; }
+static inline void vk_mali_rp_flush_clears_for(VkImage img) { (void)img; }
+static inline bool vk_mali_rp_pop_color_clear_sub(VkImage img, uint32_t mip, uint32_t layer, VkClearColorValue *out_color) {
+    (void)img; (void)mip; (void)layer; (void)out_color; return false;
+}
+#endif
 
 // Transient GPU-visible memory that lives until the submission it was allocated for completes.
 typedef struct { VkBuffer buf; uint64_t off; void *ptr; } VkSpan;
@@ -132,6 +160,7 @@ typedef struct TexBackend {
     VkImageViewType base_type;
     uint32_t width, height, depth, layers, levels, samples;
     VkImageAspectFlags aspect;
+    bool can_input_att; // created with VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT (valid for subpassInput reads)
     bool gpu_owned, uploaded, dynamic;
     uint64_t data_hash, sample_hash, checked_frame, full_frame;
     uint32_t wgen, full_wgen;  // page write tracking generations (sampled/periodic and last full-hash check)
@@ -174,6 +203,7 @@ void renderer_get_scene_scale(float *sx, float *sy);
 void renderer_set_scene_scale(float sx, float sy);
 // View of t (optionally through an NVN texture view) for rendering or sampling.
 VkImageView vk_view(NvnTexture *t, const NvnTextureView *v, bool has_view, bool render, int want_textype);
+VkFormat vk_view_format(const NvnTexture *t, const TexBackend *b, const NvnTextureView *v);
 VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uint32_t lv0, uint32_t nlv, uint32_t ly0,
                           uint32_t nly, VkComponentMapping sw, VkImageAspectFlags aspect);
 VkImageView vk_dummy_view(int textype);
@@ -186,6 +216,8 @@ VkImageView vk_bc_shadow_view(NvnTexture *t, const NvnTextureView *v, VkFormat *
 void vk_bc_shadows_resolve(NvnTexture *const *targets, const NvnTextureView *views, const uint8_t *has_view, int ntargets);
 #endif
 VkFormat vk_sampled_format(NvnTexture *t, const NvnTextureView *v, bool has_view);
+bool vk_view_is_identity_swizzle(const NvnTexture *t, const NvnTextureView *v, bool has_view);
+bool vk_tex_can_input_att(const NvnTexture *t);
 bool vk_format_filters_linear(VkFormat f);
 bool vk_format_is_int(VkFormat f);
 bool vk_any_format_no_linear(void);
@@ -196,6 +228,7 @@ VkSampler vk_default_sampler(bool linear);
 void vk_image_init_layout(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect);
 // Destruction once every submission that may use the object has completed.
 void vk_defer_image(VkImage img, VmaAllocation mem);
+VkImageView vk_create_temp_view(VkImage img, VkFormat fmt, uint32_t lv, uint32_t ly, VkImageAspectFlags aspect);
 void vk_defer_view(VkImageView v);
 void vk_views_forget(TexBackend *b);  // drop (deferred) the cached views of an image being replaced
 uint64_t vk_frame_counter(void);

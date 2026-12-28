@@ -7,17 +7,37 @@
 #include <vulkan/vulkan_core.h>
 #endif
 
-#define VK_BACKEND_PIPELINE_CACHE_MAX (64u * 1024u * 1024u)
+// The largest pipeline cache file read. Long games pass 64 MB, the limit until 0.9.2: nothing was saved from then on, and
+// each start compiled again what came after it (logs of Mali-G615 and Adreno 650 players, 12-2026).
+#define VK_BACKEND_PIPELINE_CACHE_MAX (192u * 1024u * 1024u)
+// The largest one written: the save takes a buffer of the cache's size, and the driver keeps all of it in RAM once read,
+// so less on phones with less of it. env (LARECOMP_PCACHE_MAX_MB) over it, 1 to 512.
+static inline size_t vk_backend_cache_save_limit(const char *env, bool low_ram, long total_mb) {
+    unsigned mb = low_ram ? 64 : total_mb > 0 && total_mb < 6500 ? 128 : 192;  // (6500: phones sold with 6 GB and less)
+    unsigned set = 0;
+    for (; env && *env >= '0' && *env <= '9' && set < 100000; env++) set = set * 10 + (unsigned)(*env - '0');
+    if (set) mb = set < 512 ? set : 512;
+    return (size_t)mb * 1024u * 1024u;
+}
+// (a smaller limit to write doesn't drop a file already there; a larger one set by env is read back too)
+static inline size_t vk_backend_cache_read_limit(size_t save_limit) {
+    return save_limit > VK_BACKEND_PIPELINE_CACHE_MAX ? save_limit : VK_BACKEND_PIPELINE_CACHE_MAX;
+}
 static inline uint32_t vk_backend_read_le32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 // Only the public header is checked; opaque driver payload integrity is not established here.
-static inline VkBool32 vk_backend_cache_compatible(const uint8_t *p, size_t size, const VkPhysicalDeviceProperties *gpu) {
-    if (!p || size < 32 || size > VK_BACKEND_PIPELINE_CACHE_MAX) return VK_FALSE;
+static inline VkBool32 vk_backend_cache_compatible_ex(const uint8_t *p, size_t size, size_t max_size,
+                                                      const VkPhysicalDeviceProperties *gpu) {
+    if (!p || size < 32 || size > max_size) return VK_FALSE;
     if (vk_backend_read_le32(p) != 32 || vk_backend_read_le32(p + 4) != VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
         vk_backend_read_le32(p + 8) != gpu->vendorID || vk_backend_read_le32(p + 12) != gpu->deviceID) return VK_FALSE;
     for (unsigned i = 0; i < VK_UUID_SIZE; i++) if (p[16 + i] != gpu->pipelineCacheUUID[i]) return VK_FALSE;
     return VK_TRUE;
+}
+
+static inline VkBool32 vk_backend_cache_compatible(const uint8_t *p, size_t size, const VkPhysicalDeviceProperties *gpu) {
+    return vk_backend_cache_compatible_ex(p, size, VK_BACKEND_PIPELINE_CACHE_MAX, gpu);
 }
 
 static inline VkCompositeAlphaFlagBitsKHR vk_backend_composite_alpha(VkCompositeAlphaFlagsKHR supported) {
