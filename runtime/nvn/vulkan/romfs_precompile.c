@@ -1394,8 +1394,9 @@ static void run_pipeline_stage(void) {
 /* ---- The effects' compute shaders (they move the particles), beside stage 1, which doesn't use the driver. The game asks for
  * one when its effect first shows, and on a Mali-G68 (r32p1) each takes 2-4 s in the driver: with one compile at a time
  * (vk_compile_lock.h) a draw's own build could wait behind it. Version 1.9.0 has 39 in its 866 effect archives: compiled here,
- * the most used first, they come out of the pipeline cache in 10 ms. Only where the lock is on (LARECOMP_EFFECT_COMPUTE=0 / 1:
- * off / on on any driver). Once the game runs (Run in background) the rest is left for the next start. */
+ * the most used first, they come out of the pipeline cache in 10 ms. Only with that lock, off by default
+ * (LARECOMP_EFFECT_COMPUTE=0 / 1: off / on without it too). Once the game runs (Run in background) the rest is left for the
+ * next start. */
 extern bool vk_exec_precompile_compute(const uint8_t *code, uint32_t const_off, const uint32_t local[3]);
 
 static bool pc_effect_compute_on(void) {

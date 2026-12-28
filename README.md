@@ -191,11 +191,7 @@ Windows, Linux or macOS may still be used as development hosts with the Android 
   shader cache is saved past 64 MB too: before, long games compiled the same shaders at every start (#858). Cheats that
   change the game's code work in Native mode (#846). On 1.6.0, no more half-screen shadow when looking down at 16:10
   (#839). At 20 and 30 fps the GPU clock floor no longer spends extra power (#860). Menus in Indonesian (#843).
-  On Adreno, PanVK and Arm's own Mali driver up to r32, parts of Link no longer vanish when he takes a hit. On that Arm
-  driver shaders are now compiled one at a time, because its compiler can crash with several at once: while they are new,
-  a place takes longer to fill in (about 21 s instead of 14 s on a Mali-G68), and a hit in those first 20 s can still make
-  him vanish for a second or so. There the start screen also prepares the effects' shaders (fire, smoke, sparks): 1 to 1.5
-  minutes more, once.
+  On Adreno, PanVK and Arm's own Mali driver up to r32, parts of Link no longer vanish when he takes a hit.
   **In Recompiled mode the app asks to build the game code again once**; Native mode doesn't need it.
 - **Known issues:** short grass appears only up close; water reflections can move with the camera; the pause menu
   background can be black on Qualcomm's stock driver; on Arm's own Mali driver newer than r32 and on Xclipse, parts of

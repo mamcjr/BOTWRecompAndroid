@@ -1,4 +1,6 @@
-// One pipeline compile at a time on Arm's older drivers (from TOTKDroid #258; taken in device.c, around vkCreate*Pipelines).
+// One pipeline compile at a time, for Arm's older drivers (from TOTKDroid #258; taken in device.c, around vkCreate*Pipelines).
+// Off unless LARECOMP_COMPILE_LOCK=1, on any driver: BOTW never crashed in that compiler in our runs, and with the lock its
+// first entry with an empty cache showed black and white silhouettes for 13 s after the fade-in (2026-12-28).
 //
 // Arm's shader compiler (libGLES_mali.so, cmpbe_v2_compile_multiple_shaders) holds a lock of its own while it compiles
 // a pipeline's stages, but frees what they left after it lets go of it, and compiles a single stage (every compute
@@ -21,8 +23,7 @@
 // exec.c build_wait_max_ns: past that its shader counts as stuck): then the next one starts beside it. The compute shaders
 // behind a hung one of theirs stay unmade, though (exec.c build_compute_line).
 //
-// By default on Arm's own driver up to r32. Not on newer ones: not seen there. LARECOMP_COMPILE_LOCK=1 / 0: on / off on
-// any driver. The queue itself is here for tools/test_compile_lock.c.
+// The queue itself is here for tools/test_compile_lock.c.
 #pragma once
 #include <pthread.h>
 #include <stdbool.h>

@@ -199,15 +199,11 @@ Windows, Linux e macOS podem continuar sendo usados como ambientes de desenvolvi
   ou a troca de flechas (#831). Atualizar da 0.8.x ou da 0.9.x não precisa recompilar o código do jogo.
 - **0.9.3:** a tela inicial prepara os shaders do jogo antes de você jogar, e eles ocupam menos espaço (#852, #861). O
   cache de shaders também é salvo depois dos 64 MB: antes, quem jogava por muito tempo compilava os mesmos shaders a
-  cada abertura (#858). Cheats que mudam o código do jogo funcionam no modo Nativo (#846). Na 1.6.0, acabou a sombra em
-  metade da tela ao olhar para baixo em 16:10 (#839). A 20 e 30 fps, o **Clock mínimo da GPU** não gasta mais
-  energia à toa (#860). Menus em indonésio (#843). Nas Adreno, no PanVK e no driver da Arm para Mali até o r32,
-  partes do Link não somem mais quando ele leva um golpe. Nesse driver da Arm, os shaders agora são compilados um por
-  vez, porque o compilador dele pode cair com vários ao mesmo tempo: enquanto eles são novos, um lugar demora mais para
-  se completar (uns 21 s em vez de 14 s numa Mali-G68), e um golpe nesses primeiros 20 s ainda pode fazer o Link sumir
-  por um segundo ou pouco mais. Ali a tela inicial também prepara os shaders dos efeitos (fogo, fumaça, faíscas): de 1 a
-  1,5 minuto a mais, uma vez. **No modo Recompilado, o app pede para compilar o código do jogo de novo uma vez**; o modo
-  Nativo não precisa.
+  cada abertura (#858). Cheats que mudam o código do jogo funcionam no modo Nativo (#846). Na 1.6.0, acabou a sombra
+  em metade da tela ao olhar para baixo em 16:10 (#839). A 20 e 30 fps, o **Clock mínimo da GPU** não gasta mais
+  energia à toa (#860). Menus em indonésio (#843). Nas Adreno, no PanVK e no driver da Arm para Mali até o r32, partes
+  do Link não somem mais quando ele leva um golpe. **No modo Recompilado, o app pede para compilar o código do jogo de
+  novo uma vez**; o modo Nativo não precisa.
 - **Problemas conhecidos:** a grama baixa só aparece de perto; reflexos da água podem acompanhar a câmera; o fundo
   do menu de pausa pode ficar preto no driver padrão da Qualcomm; no driver da Arm para Mali mais novo que o r32 e nas
   Xclipse, partes do Link podem sumir por alguns segundos no primeiro golpe que ele leva.

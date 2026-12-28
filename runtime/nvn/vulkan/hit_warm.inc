@@ -6,10 +6,9 @@
 // can be told then (../hit_variant.h); it is drawn with the same state. So once a mesh of the 3D scene is drawn with a ready
 // pipeline, that variant's program and pipeline are made too, one at a time, on the warm lane (nice 10, the memory guard).
 // Not covered: the see-through variants Link is drawn with when the camera is right behind him (other targets and state).
-// On for Adreno (Qualcomm's driver and Turnip), PanVK, and Arm's own driver where pipelines are compiled one at a time (up to
-// r32, vk_compile_lock.h: its compiler can crash with several at once). LARECOMP_HIT_WARM=0 / 1: off / on, on any GPU. Off on
-// Arm's newer drivers: none of ours to test on, and a compile that hangs (Mali-G925 r49p1) would hold the lane for good - one
-// at a hit holds only the draws that need it. There LARECOMP_COMPILE_LOCK=1 turns on both, to try.
+// On for Adreno (Qualcomm's driver and Turnip), PanVK, and Arm's own driver up to r32. LARECOMP_HIT_WARM=0 / 1: off / on, on
+// any GPU. Off on Arm's newer drivers: none of ours to test on, and a compile that hangs (Mali-G925 r49p1) would hold the lane
+// for good - one at a hit holds only the draws that need it.
 // Included from runtime/nvn/vulkan/exec.c (#ifdef __ANDROID__). Render thread only, but for the builds on the lane.
 #include "../hit_variant.h"
 
@@ -21,13 +20,19 @@ typedef struct {
     PipeKey k;            // the drawn pipeline's: prog and write_mask are the variant's own
     uint32_t chmask;
     Prog *pr;             // the variant's program, once asked for
-    bool body;            // (vk_compile_lock.h on: a part of Link or of an enemy, first in line)
+    bool body;            // (hit_warm_first: a part of Link or of an enemy, first in line)
 } HwEnt;
 static HwEnt *hw_ent[HW_MAX];  // (a ring)
 static unsigned hw_head, hw_n;
 static unsigned hw_made, hw_had, hw_dropped, hw_logged;
 static uint64_t hw_t0;
 static bool log_skips(void);  // (exec.c, LARECOMP_LOG_SKIPS)
+
+static bool hit_warm_arm(void) {  // (Arm's own driver, up to r32)
+    extern int vk_driver_arm_major(void);
+    int r = vk_driver_is_mali() ? vk_driver_arm_major() : -1;
+    return r > 0 && r <= 32;
+}
 
 static bool hit_warm_on(void) {
     static int on = -1;
@@ -37,7 +42,7 @@ static bool hit_warm_on(void) {
         extern bool vk_driver_is_panvk(void);
         const char *e = getenv("LARECOMP_HIT_WARM");
         on = e && *e ? atoi(e) != 0 : (vk_driver_is_qualcomm() || vk_driver_is_turnip() || vk_driver_is_panvk() ||
-                                       (vk_driver_is_mali() && vk_compile_lock_on()));
+                                       hit_warm_arm());
         if (g_vk.exec_stats || sync_shaders()) on = 0;
         LOG("[hit-warm] %s (LARECOMP_HIT_WARM)\n", on ? "on" : "off");
     }
@@ -57,9 +62,16 @@ static bool hit_warm_mem_ok(void) {
     return warm_mem_avail_mb() >= floor_mb;
 }
 
-// Where one pipeline is compiled at a time (vk_compile_lock.h) a scene takes 20-30 s to fill, and a hit came 2 s after Link was
-// first drawn: the variants of his meshes don't wait for the workers to be idle. They are made by the translator and the
-// workers, eight at once, each compile before the scene's (VK_COMPILE_BODY: some 50 of 60 ms on that Mali-G68).
+// Arm's own driver compiles slowly: on a Mali-G68 (r32p1), one at a time once the workers were idle, his were made 22 to 43 s
+// into the world, and a third of the hits came before that. So there the variants of his meshes don't wait for the workers to
+// be idle: they are made by the translator and the workers, eight at once, some 50 of 60 ms. They take their turn in the queue
+// (what a draw lacks is moved to its head: build_bump): put first, the scene was still filling in for up to 6 s after the
+// fade-in. Where pipelines are compiled one at a time (vk_compile_lock.h) they do go first, or a hit came before them.
+static bool hit_warm_first(void) {
+    static int on = -1;
+    if (on < 0) on = hit_warm_on() && (hit_warm_arm() || vk_compile_lock_on());
+    return on > 0;
+}
 static bool hit_warm_now(const HwEnt *e) { return e->body; }
 
 // A mesh drawn with np's program and pp, ready: np's damage variant is noted, once for each pipeline (pp->hit_fs).
@@ -79,11 +91,10 @@ static void hit_warm_note(const NvnProgram *np, Pipe *pp, const ShaderKey *vkey,
     for (int i = 0; i < 8; i++)
         if (i >= st.rt.ncolor || !st.rt.color[i]) e->chmask &= ~(0xFu << (i * 4));
     if (!hw_n) hw_t0 = plat_now_ns();
-    // Where they are compiled one at a time, Link's and the enemies' go before the scenery's, three times as many: on a Mali-G68
-    // his were asked for 37 s into the world, 7 of 21 by the hit at 44 s. Theirs have bone indices (an integer attribute); the
-    // rigid parts don't, but no vertex colour either (attribute 12), and nearly all of the scenery has that. Not before the one
-    // being made.
-    if (vk_compile_lock_on()) {
+    // There Link's and the enemies' go before the scenery's, three times as many. Theirs have bone indices (an integer attribute);
+    // the rigid parts don't, but no vertex colour either (attribute 12), and nearly all of the scenery has that. Not before the
+    // one being made.
+    if (hit_warm_first()) {
         const uint32_t attrs = pp->k.prog->vi->attr_mask;
         e->body = !(attrs >> 12 & 1);
         for (int i = 0; i < 16; i++)
@@ -132,8 +143,9 @@ static bool hit_warm_program(HwEnt *e) {
     }
     // (translated before: read on the lane; else translated by the translator, which is idle - hit_warm_step)
     if (hit_warm_now(e)) {
-        atomic_store(&p->urgent, 1);
-        run_translate_ex(stored ? prog_fast_or_translate : translate_program, p, true);
+        const bool first = vk_compile_lock_on();
+        if (first) atomic_store(&p->urgent, 1);
+        run_translate_ex(stored ? prog_fast_or_translate : translate_program, p, first);
     } else if (stored) {
         if (!warm_lane_enqueue(prog_fast_or_translate, p)) { free(p); return false; }
     } else {
@@ -163,7 +175,7 @@ static int hit_warm_pipeline(HwEnt *e) {
     pp->k = *k;
     pp->used_s = g_exec_s;
     pp->seq = vk_pending_seq();
-    if ((pp->body = hit_warm_now(e))) run_job_ex(build_pipeline, pp, true);
+    if ((pp->body = hit_warm_now(e))) run_job_ex(build_pipeline, pp, vk_compile_lock_on());
     else if (!warm_lane_enqueue(build_pipeline, pp)) { free(pp); return -1; }
     vk_object_slot(&pipe_cache, ph)->object = pp;
     atomic_store(&pipeline_keys, pipe_cache.count);
@@ -176,7 +188,7 @@ static bool hit_warm_step(unsigned i) {
     HwEnt *e = hw_ent[(hw_head + i) % HW_MAX];
     if (e->pr) {
         if (!atomic_load(&e->pr->state)) {
-            if (hit_warm_now(e)) prog_bump(e->pr);  // (as a draw that lacks it would)
+            if (hit_warm_now(e) && vk_compile_lock_on()) prog_bump(e->pr);  // (as a draw that lacks it would)
             return false;
         }
         int r = hit_warm_pipeline(e);

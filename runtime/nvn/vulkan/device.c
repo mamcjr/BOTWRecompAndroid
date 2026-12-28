@@ -375,12 +375,9 @@ bool vk_compile_lock_on(void) {
     static _Atomic int on = -1;
     int v = atomic_load_explicit(&on, memory_order_relaxed);
     if (v < 0) {
-        extern int vk_driver_arm_major(void);
-        extern bool vk_driver_is_mali(void);
         const char *e = getenv("LARECOMP_COMPILE_LOCK");
-        int r = vk_driver_is_mali() ? vk_driver_arm_major() : -1;
-        v = e && *e ? atoi(e) != 0 : r > 0 && r <= 32;
-        if (atomic_exchange(&on, v) < 0 && v) LOG("[vk] pipelines compiled one at a time (Arm driver r%d)\n", r);
+        v = e && atoi(e) != 0;
+        if (atomic_exchange(&on, v) < 0 && v) LOG("[vk] pipelines compiled one at a time (LARECOMP_COMPILE_LOCK)\n");
     }
     return v != 0;
 }
