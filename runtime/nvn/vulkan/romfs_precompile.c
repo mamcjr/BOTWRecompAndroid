@@ -36,6 +36,14 @@
 #include "shader_pack.h"
 #include "shaders.h"
 #include "vk.h"
+#if defined(__has_include)
+#if __has_include("benchmark_commit.h")
+#include "benchmark_commit.h"
+#endif
+#endif
+#ifndef MW_PREPARE_ID
+#define MW_PREPARE_ID "unknown"
+#endif
 #define PC_LOG(...) LOG(__VA_ARGS__)
 #define PC_RUNTIME 1
 #else
@@ -43,6 +51,8 @@
 #define PC_RUNTIME 0
 #endif
 
+/* [prepare-id begin] Which shaders the game's files have (benchmark_commit.cmake hashes it, MW_PREPARE_ID): after a change
+ * here the players' files are looked through again, and what is new is prepared. */
 static inline uint16_t rd_le16(const uint8_t *p) {
     uint16_t v;
     memcpy(&v, p, 2);
@@ -444,36 +454,44 @@ uint32_t romfs_scan_blob(const uint8_t *data, size_t size, int max_depth, RomfsP
     return added;
 }
 
+/* [prepare-id end] */
+
 /* ================================================================== PrecompileState (<50 ms fast-skip) */
 
-bool precompile_state_load(const char *path, PrecompileState *out) {
-    if (!path || !*path || !out) return false;
-    memset(out, 0, sizeof *out);
+int precompile_state_load_all(const char *path, PrecompileState *out, int max) {
+    if (!path || !*path || !out || max <= 0) return 0;
     FILE *f = fopen(path, "rb");
-    if (!f) return false;
+    if (!f) return 0;
+    int n = 0;
     PrecompileState st;
-    bool ok = fread(&st, sizeof st, 1, f) == 1;
+    while (n < max && fread(&st, sizeof st, 1, f) == 1) {
+        if (memcmp(st.magic, PRECOMPILE_STATE_MAGIC, 8) != 0 || st.version != PRECOMPILE_STATE_VERSION ||
+            vk_pack_crc32c(&st, offsetof(PrecompileState, crc32c)) != st.crc32c)
+            break;
+        out[n++] = st;
+    }
     fclose(f);
-    if (!ok) return false;
-    if (memcmp(st.magic, PRECOMPILE_STATE_MAGIC, 8) != 0 || st.version != PRECOMPILE_STATE_VERSION)
-        return false;
-    if (vk_pack_crc32c(&st, offsetof(PrecompileState, crc32c)) != st.crc32c) return false;
-    *out = st;
-    return true;
+    return n;
 }
 
-bool precompile_state_save(const char *path, const PrecompileState *st_in) {
-    if (!path || !*path || !st_in) return false;
-    PrecompileState st = *st_in;
-    memcpy(st.magic, PRECOMPILE_STATE_MAGIC, 8);
-    st.version = PRECOMPILE_STATE_VERSION;
-    st.crc32c = vk_pack_crc32c(&st, offsetof(PrecompileState, crc32c));
+bool precompile_state_load(const char *path, PrecompileState *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof *out);
+    return precompile_state_load_all(path, out, 1) == 1;
+}
+
+static bool precompile_state_write(const char *path, PrecompileState *st, int n) {
+    for (int i = 0; i < n; i++) {
+        memcpy(st[i].magic, PRECOMPILE_STATE_MAGIC, 8);
+        st[i].version = PRECOMPILE_STATE_VERSION;
+        st[i].crc32c = vk_pack_crc32c(&st[i], offsetof(PrecompileState, crc32c));
+    }
     char tmp[320];
     if (snprintf(tmp, sizeof tmp, "%s.tmp.%u", path, (unsigned)getpid()) >= (int)sizeof tmp)
         return false;
     FILE *f = fopen(tmp, "wb");
     if (!f) return false;
-    bool ok = fwrite(&st, sizeof st, 1, f) == 1 && fflush(f) == 0;
+    bool ok = fwrite(st, sizeof *st, (size_t)n, f) == (size_t)n && fflush(f) == 0;
 #ifndef _WIN32
     if (ok && fsync(fileno(f)) != 0) ok = false;
 #endif
@@ -483,6 +501,34 @@ bool precompile_state_save(const char *path, const PrecompileState *st_in) {
         return false;
     }
     return true;
+}
+
+bool precompile_state_save(const char *path, const PrecompileState *st_in) {
+    if (!path || !*path || !st_in) return false;
+    PrecompileState all[PRECOMPILE_STATE_MAX + 1], old[PRECOMPILE_STATE_MAX];
+    int nold = precompile_state_load_all(path, old, PRECOMPILE_STATE_MAX), n = 1;
+    all[0] = *st_in;
+    for (int i = 0; i < nold && n < PRECOMPILE_STATE_MAX; i++)
+        if (old[i].romfs_fp != st_in->romfs_fp) all[n++] = old[i];
+    return precompile_state_write(path, all, n);
+}
+
+int precompile_state_live_tags(const char *path, uint32_t current, uint32_t *tags, int max) {
+    if (!current || max <= 0) return 0;
+    PrecompileState st[PRECOMPILE_STATE_MAX];
+    int n = precompile_state_load_all(path, st, PRECOMPILE_STATE_MAX), nt = 0, kept = 0;
+    tags[nt++] = current;
+    for (int i = 0; i < n; i++) {
+        int t = 0;
+        while (t < nt && tags[t] != st[i].pack_tag) t++;
+        if (t == nt) {
+            if (nt == max || !st[i].pack_tag) continue;
+            tags[nt++] = st[i].pack_tag;
+        }
+        st[kept++] = st[i];
+    }
+    if (kept < n && !precompile_state_write(path, st, kept)) return 0;  /* (it would promise shaders about to go) */
+    return nt;
 }
 
 bool precompile_state_matches(const PrecompileState *st, uint64_t romfs_fp, uint32_t driver_epoch,
@@ -498,7 +544,6 @@ bool precompile_state_matches(const PrecompileState *st, uint64_t romfs_fp, uint
 
 #if PC_RUNTIME
 
-extern void vk_exec_get_precompile_env(VkPrecompileEnv *out);
 extern void vk_exec_prepare_maxwell_globals(void);
 extern uint32_t vk_exec_precompile_pipe_batch(const PipeManifestRec *recs, uint32_t n,
                                               uint32_t *out_ok_mask, uint32_t *out_failed);
@@ -554,6 +599,12 @@ static bool pc_force_enabled(void) {
 static const char *pc_state_path(void) {
     const char *e = getenv("LARECOMP_PRECOMPILE_STATE_PATH");
     return (e && *e) ? e : PRECOMPILE_STATE_PATH;
+}
+
+/* The shader stage leaves this much of the storage free: with less it stops, and the shaders come while playing. */
+static uint64_t pc_space_floor(void) {
+    const char *e = getenv("LARECOMP_PRECOMPILE_SPACE_MB");
+    return (uint64_t)((e && *e) ? strtoul(e, NULL, 10) : 512u) << 20;
 }
 
 static uint32_t pc_batch_size(void) {
@@ -804,6 +855,9 @@ static uint64_t compute_romfs_fingerprint(const char *root, const VkPrecompileEn
         pc_hash128(env->meta_build_id, strlen(env->meta_build_id), 0x4444u, 0, &b1, &b2);
         h1 ^= b1; h2 ^= b2;
     }
+    uint64_t p1, p2;
+    pc_hash128(MW_PREPARE_ID, strlen(MW_PREPARE_ID), 0x5555u, 0, &p1, &p2);
+    h1 ^= p1; h2 ^= p2;
     uint64_t fp = h1 ^ (h2 * 0xBF58476D1CE4E5B9ull);
     return fp ? fp : 1ull;
 }
@@ -820,6 +874,9 @@ static struct {
     bool force_run;
     bool need_shaders;
     bool need_pipes;
+    bool shaders_current;  /* (or made current by this run: the state may say so) */
+    _Atomic int low_space;
+    _Atomic int stale;  /* the shader settings aren't env's any more */
     _Atomic uint64_t start_ns;
 
     _Atomic int stage;
@@ -878,6 +935,22 @@ typedef struct {
     uint32_t worker_id;
 } ShaderWorkerArg;
 
+static bool pc_low_space(ShaderPack *pk, uint32_t i) {
+    if (pk && (i & 63u) == 0u && shader_pack_free_bytes(pk) < pc_space_floor() &&
+        !atomic_exchange_explicit(&g_pc.low_space, 1, memory_order_acq_rel))
+        PC_LOG("[precompile] storage nearly full: the shader stage stops here\n");
+    return atomic_load_explicit(&g_pc.low_space, memory_order_acquire) != 0;
+}
+
+/* The game may run meanwhile (Run in background) with a setting changed since the start: its translations then set the
+ * translator's switches (exec.c translate_program), and what is translated here no longer fits env's keys. */
+static bool pc_stale(void) {
+    if (!vk_exec_precompile_flags_current(g_pc.env.vs_tf, g_pc.env.fs_tf))
+        atomic_store_explicit(&g_pc.stale, 1, memory_order_release);
+    return atomic_load_explicit(&g_pc.stale, memory_order_acquire) != 0;
+}
+
+/* [translator-id begin] As exec.c translate_program (benchmark_commit.cmake hashes it too). */
 static bool pc_store_smeta_pack(ShaderPack *pk, uint64_t h1, uint64_t h2, int stage,
                                 const ShaderInfo *si, uint64_t spv_hash, bool vs_uses_vid, uint8_t fs_gather) {
     enum { MW_BUF_CAP = sizeof(MwMetaHdr) + 64 * sizeof(MwMetaTex) };
@@ -919,7 +992,7 @@ static void *shader_worker_fn(void *arg_p) {
         }
 
         uint32_t i = atomic_fetch_add_explicit(&ctx->next_idx, 1u, memory_order_relaxed);
-        if (i >= ctx->set->npairs) break;
+        if (i >= ctx->set->npairs || pc_low_space(pk, i) || pc_stale()) break;
 
         const RomfsShaderPair *pr = &ctx->set->pairs[i];
         const RomfsCodeBlob *vb = &ctx->set->blobs[pr->vs_idx];
@@ -1003,31 +1076,53 @@ static void *shader_worker_fn(void *arg_p) {
                                      : vk_glsl_to_spirv_ex(fi->msl, STAGE_FRAGMENT, "fs", &nf, &fs_spv_h))
                           : NULL;
 
+        /* With the misses of global memory logged (CPU copies of the heap: exec.c), the game's key tells the draws that write
+         * no depth or stencil from the others. Only a fragment shader that logs them and discards is another one then. */
+        const bool ds_keys = (g_pc.env.fs_tf & MW_TF_GMEM_MISS_LOG) != 0;
+        ShaderInfo *fi_nds = NULL;
+        uint64_t nds_spv_h = fs_spv_h;
+        bool nds_ok = ds_keys && sf;
+        if (nds_ok && fi->uses_discard && fi->uses_gmem_map) {
+            ShaderKey k = fk_cur;
+            k.no_ds_write = true;
+            size_t n = 0;
+            nds_spv_h = 0;
+            fi_nds = maxwell_translate_bounded(fb->code, fcmax, fcb, STAGE_FRAGMENT, &k);
+            if (fi_nds && fi_nds->msl)
+                free(sc_comp ? vk_glsl_to_spirv_worker(sc_comp, sc_opts, fi_nds->msl, STAGE_FRAGMENT, "fs", &n, &nds_spv_h)
+                             : vk_glsl_to_spirv_ex(fi_nds->msl, STAGE_FRAGMENT, "fs", &n, &nds_spv_h));
+            nds_ok = n && nds_spv_h;
+        }
+
+        if (pc_stale()) {  /* (asked again after the translation: nothing of it is stored) */
+            free(sv);
+            free(sf);
+            maxwell_free(vi);
+            maxwell_free(fi);
+            maxwell_free(fi_nds);
+            break;
+        }
         if (sv && sf && pk && vs_spv_h && fs_spv_h) {
-            /* Recompute final VS key if linear_output_mask was updated, matching exec.c:5939. */
-            uint64_t final_vh1 = pair_h1, final_vh2 = pair_h2;
-            bool final_vok = vkey_ok;
-            if (vk_cur.linear_output_mask) {
-                uint64_t lv1 = 0, lv2 = 0, fp1 = 0, fp2 = 0;
-                final_vok = mw_stage_key(vb->code, vcmax, vcb, STAGE_VERTEX, &vk_cur,
-                                         g_pc.env.vs_tf, g_pc.env.gmem_base, g_pc.env.gmem_size,
-                                         g_pc.env.meta_build_id, &lv1, &lv2);
-                if (final_vok && (vk_cur.perf & MW_PERF_VSTRIM)) {
-                    final_vok = mw_stage_key(fb->code, fcmax, fcb, STAGE_FRAGMENT, &fbase,
-                                             g_pc.env.fs_tf, g_pc.env.gmem_base, g_pc.env.gmem_size,
-                                             g_pc.env.meta_build_id, &fp1, &fp2) &&
-                                mw_vstrim_pair_key(lv1, lv2, fp1, fp2, &final_vh1, &final_vh2);
-                } else {
-                    final_vh1 = lv1; final_vh2 = lv2;
-                }
+            /* The keys the game asks with: the vertex shader's with linear_output_mask as found (exec.c translate_program), and
+             * with MW_PERF_VSTRIM the pair's. The plain ones last: the check above takes them for all of it. */
+            uint64_t v1 = 0, v2 = 0;
+            const bool vok = mw_stage_key(vb->code, vcmax, vcb, STAGE_VERTEX, &vk_cur, g_pc.env.vs_tf, g_pc.env.gmem_base,
+                                          g_pc.env.gmem_size, g_pc.env.meta_build_id, &v1, &v2);
+            for (int nds = nds_ok ? 1 : 0; nds >= 0; nds--) {
+                ShaderKey fpre = fbase, fkey = fk_cur;
+                fpre.no_ds_write = fkey.no_ds_write = nds != 0;
+                uint64_t fp1 = 0, fp2 = 0, p1 = v1, p2 = v2, fh1 = 0, fh2 = 0;
+                const bool pair = (vk_cur.perf & MW_PERF_VSTRIM) != 0;
+                if (vok && (pair ? mw_stage_key(fb->code, fcmax, fcb, STAGE_FRAGMENT, &fpre, g_pc.env.fs_tf, g_pc.env.gmem_base,
+                                                g_pc.env.gmem_size, g_pc.env.meta_build_id, &fp1, &fp2) &&
+                                       mw_vstrim_pair_key(v1, v2, fp1, fp2, &p1, &p2)
+                                 : !nds))
+                    pc_store_smeta_pack(pk, p1, p2, STAGE_VERTEX, vi, vs_spv_h, vs_uses_vid, 0);
+                if (mw_stage_key(fb->code, fcmax, fcb, STAGE_FRAGMENT, &fkey, g_pc.env.fs_tf, g_pc.env.gmem_base,
+                                 g_pc.env.gmem_size, g_pc.env.meta_build_id, &fh1, &fh2))
+                    pc_store_smeta_pack(pk, fh1, fh2, STAGE_FRAGMENT, nds && fi_nds ? fi_nds : fi, nds ? nds_spv_h : fs_spv_h,
+                                        false, fs_gather);
             }
-            if (final_vok)
-                pc_store_smeta_pack(pk, final_vh1, final_vh2, STAGE_VERTEX, vi, vs_spv_h, vs_uses_vid, 0);
-            uint64_t fh1 = 0, fh2 = 0;
-            if (mw_stage_key(fb->code, fcmax, fcb, STAGE_FRAGMENT, &fk_cur,
-                             g_pc.env.fs_tf, g_pc.env.gmem_base, g_pc.env.gmem_size,
-                             g_pc.env.meta_build_id, &fh1, &fh2))
-                pc_store_smeta_pack(pk, fh1, fh2, STAGE_FRAGMENT, fi, fs_spv_h, false, fs_gather);
             atomic_fetch_add_explicit(&ctx->translated, 1u, memory_order_relaxed);
         } else {
             atomic_fetch_add_explicit(&ctx->failed, 1u, memory_order_relaxed);
@@ -1037,6 +1132,7 @@ static void *shader_worker_fn(void *arg_p) {
         free(sf);
         maxwell_free(vi);
         maxwell_free(fi);
+        maxwell_free(fi_nds);
         atomic_fetch_add_explicit(&g_pc.shaders_done, 1u, memory_order_relaxed);
         if ((i & 63u) == 0u) pc_update_rss();
     }
@@ -1044,6 +1140,7 @@ static void *shader_worker_fn(void *arg_p) {
     vk_shaderc_worker_destroy(sc_comp, sc_opts);
     return NULL;
 }
+/* [translator-id end] */
 
 static void run_shader_stage(const RomfsPairSet *set, const char *label) {
     if (!set || set->npairs == 0 || atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire))
@@ -1110,7 +1207,7 @@ static void *pipe_worker_fn(void *arg_p) {
 
     bool bg_pinned = false;
     PipeManifest *pm = vk_pipe_manifest_global();
-    uint32_t ok_indices[128];
+    uint32_t tried[128];
 
     while (!atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) {
         uint32_t step = ctx->batch_sz;
@@ -1126,16 +1223,14 @@ static void *pipe_worker_fn(void *arg_p) {
         uint32_t n = ctx->total - start;
         if (n > step) n = step;
 
-        uint32_t ok_mask_words[4] = {0};
         uint32_t failed = 0;
-        uint32_t built = vk_exec_precompile_pipe_batch(&ctx->recs[start], n, ok_mask_words, &failed);
+        uint32_t built = vk_exec_precompile_pipe_batch(&ctx->recs[start], n, NULL, &failed);
 
-        uint32_t nok = 0;
-        for (uint32_t j = 0; j < n; j++) {
-            if ((ok_mask_words[j >> 5] >> (j & 31u)) & 1u)
-                ok_indices[nok++] = ctx->indices[start + j];
-        }
-        if (pm && nok > 0) pipe_manifest_mark_compiled(pm, ok_indices, nok);
+        /* One try for each driver, those not built too (their shaders gone from the pack with an older configuration, or
+         * refused by the driver): the game builds them if it asks. Else they'd be tried again, and the player would wait
+         * for them, at every start. */
+        for (uint32_t j = 0; j < n; j++) tried[j] = ctx->indices[start + j];
+        if (pm) pipe_manifest_mark_compiled(pm, tried, n);
 
         atomic_fetch_add_explicit(&ctx->total_ok, built, memory_order_relaxed);
         atomic_fetch_add_explicit(&ctx->total_fail, failed, memory_order_relaxed);
@@ -1210,10 +1305,8 @@ static void run_pipeline_stage(void) {
     uint32_t ok_n = atomic_load_explicit(&ctx.total_ok, memory_order_relaxed);
     uint32_t fail_n = atomic_load_explicit(&ctx.total_fail, memory_order_relaxed);
     size_t wrote = 0;
-    if (ok_n > 0) {
-        vk_pipeline_cache_save_checked(&wrote);
-        vk_pipe_manifest_flush();
-    }
+    if (ok_n > 0) vk_pipeline_cache_save_checked(&wrote);
+    vk_pipe_manifest_flush();
     PC_LOG("[precompile] Stage 2 pipelines: %u/%u built (%u failed), vk_pipelines=%.2f MiB in %.2f s (batch=%u, peak_rss=%u MiB)\n",
            ok_n, got, fail_n, wrote / 1048576.0, (pc_now_ns() - t0) / 1e9,
            ctx.batch_sz, atomic_load_explicit(&g_pc.peak_rss_mb, memory_order_relaxed));
@@ -1222,12 +1315,28 @@ static void run_pipeline_stage(void) {
     free(indices);
 }
 
+/* The pack's housekeeping, after the player has gone on: at low priority, stopped by abort_flag, goes on next time. */
+static void pc_maintain(void) {
+    uint32_t tags[2];  /* this configuration and the one before (another driver): the rest of the pack goes */
+    int nt = precompile_state_live_tags(pc_state_path(), g_pc.env.pack_tag, tags, 2);
+    pc_bg_configure_thread();
+    vk_shader_pack_maintain(tags, nt, &g_pc.abort_flag);
+}
+
+static void *maintain_fn(void *arg) {
+    (void)arg;
+    pthread_setname_np(pthread_self(), "pc-tidy");
+    pc_maintain();
+    return NULL;
+}
+
 static void *precompile_coord_fn(void *arg) {
     (void)arg;
     pthread_setname_np(pthread_self(), "pc-coord");
     vk_exec_prepare_maxwell_globals();
     pc_update_rss();
 
+    /* [prepare-id begin] */
     if (g_pc.need_shaders && !atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) {
         atomic_store_explicit(&g_pc.stage, PRECOMPILE_STAGE_SCANNING, memory_order_release);
 
@@ -1338,14 +1447,24 @@ static void *precompile_coord_fn(void *arg) {
         if (rom_fd >= 0) close(rom_fd);
         if (aoc_fd >= 0) close(aoc_fd);
     }
+    /* [prepare-id end] */
+    if (atomic_load_explicit(&g_pc.stale, memory_order_acquire)) {
+        VkPrecompileEnv now;
+        vk_exec_get_precompile_env(&now);
+        shader_pack_set_tag(vk_shader_pack_global(), now.pack_tag);
+        PC_LOG("[precompile] a graphics setting changed: the shaders for it are prepared at the next start\n");
+    }
 
     /* ---- Stage 2: Batched PipeKey Prewarm ---- */
     if (g_pc.need_pipes && !atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) {
         run_pipeline_stage();
     }
 
-    if (!atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire)) {
+    if (!atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire) && g_pc.shaders_current &&
+        !atomic_load_explicit(&g_pc.low_space, memory_order_acquire) && !atomic_load_explicit(&g_pc.stale, memory_order_acquire)) {
         PrecompileState st = {0};
+        st.pack_tag = g_pc.env.pack_tag;
+        st.pack_smeta = shader_pack_count_smeta_tag(vk_shader_pack_global(), st.pack_tag);
         st.romfs_fp = g_pc.romfs_fp;
         st.driver_epoch = g_pc.env.driver_epoch;
         st.shaders_done = atomic_load_explicit(&g_pc.shaders_done, memory_order_relaxed);
@@ -1362,7 +1481,18 @@ static void *precompile_coord_fn(void *arg) {
 
     atomic_store_explicit(&g_pc.stage, PRECOMPILE_STAGE_DONE, memory_order_release);
     atomic_store_explicit(&g_pc.done_flag, 1, memory_order_release);
+    if (!atomic_load_explicit(&g_pc.abort_flag, memory_order_acquire) && !atomic_load_explicit(&g_pc.stale, memory_order_acquire))
+        pc_maintain();
     return NULL;
+}
+
+/* Nothing to prepare, but files of the older cache to move: the same thread slot, already done for the launcher. */
+static void pc_start_maintenance_locked(const VkPrecompileEnv *env) {
+    if (!vk_shader_pack_global()) return;
+    g_pc.env = *env;
+    atomic_store_explicit(&g_pc.abort_flag, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_pc.done_flag, 1, memory_order_release);
+    g_pc.coord_running = pthread_create(&g_pc.coord_th, NULL, maintain_fn, NULL) == 0;
 }
 
 bool vk_precompile_begin(const char *root) {
@@ -1370,6 +1500,7 @@ bool vk_precompile_begin(const char *root) {
     pthread_mutex_lock(&g_pc.lock);
     if (g_pc.coord_running) {
         if (atomic_load_explicit(&g_pc.done_flag, memory_order_acquire)) {
+            atomic_store_explicit(&g_pc.abort_flag, 1, memory_order_release);  /* (its housekeeping) */
             pthread_join(g_pc.coord_th, NULL);
             g_pc.coord_running = false;
         } else {
@@ -1389,13 +1520,25 @@ bool vk_precompile_begin(const char *root) {
 
     int spv_n = 0, fp16_n = 0, smeta_n = 0;
     vk_shader_pack_counts(&spv_n, &fp16_n, &smeta_n);
-    bool pack_populated = (spv_n > 0 && smeta_n > 0);
+    ShaderPack *pk = vk_shader_pack_global();
+    shader_pack_set_tag(pk, env.pack_tag);
 
-    PrecompileState saved;
-    bool have_state = precompile_state_load(pc_state_path(), &saved);
-    bool shaders_up_to_date = have_state && saved.romfs_fp == romfs_fp && pack_populated;
+    PrecompileState states[PRECOMPILE_STATE_MAX], saved = {0};
+    int nstates = precompile_state_load_all(pc_state_path(), states, PRECOMPILE_STATE_MAX), at = 0;
+    while (at < nstates && states[at].romfs_fp != romfs_fp) at++;
+    bool have_state = at < nstates;
+    if (have_state) saved = states[at];
+    uint32_t tagged = shader_pack_count_smeta_tag(pk, env.pack_tag);
+    bool pack_populated = spv_n > 0 && tagged > 0 && tagged >= saved.pack_smeta;
+    bool shaders_up_to_date = have_state && pack_populated;
+    if (shaders_up_to_date && at > 0) precompile_state_save(pc_state_path(), &saved);  /* (back to it: the last used again) */
 
     bool need_shaders = force || !shaders_up_to_date;
+    uint64_t avail = shader_pack_free_bytes(pk);
+    if (need_shaders && !force && avail < pc_space_floor() + (256ull << 20)) {
+        PC_LOG("[precompile] only %llu MiB of storage free: the shaders come while playing\n", (unsigned long long)(avail >> 20));
+        need_shaders = false;
+    }
     bool need_pipes = (uncompiled_pipes > 0);
 
     if (!force && have_state &&
@@ -1404,20 +1547,19 @@ bool vk_precompile_begin(const char *root) {
         double ms = (pc_now_ns() - t0) / 1e6;
         PC_LOG("[precompile] fast-skip in %.2f ms (fp=%016llx epoch=%08x spv=%d smeta=%d uncompiled_pipes=0)\n",
                ms, (unsigned long long)romfs_fp, env.driver_epoch, spv_n, smeta_n);
+        pc_start_maintenance_locked(&env);
         pthread_mutex_unlock(&g_pc.lock);
         return false;
     }
     if (!need_shaders && !need_pipes) {
         /* Update state file cleanly if driver_epoch changed with 0 uncompiled pipes (e.g. empty manifest). */
-        PrecompileState st = {0};
-        st.romfs_fp = romfs_fp;
-        st.driver_epoch = env.driver_epoch;
-        st.shaders_done = saved.shaders_done;
-        st.pipelines_done = saved.pipelines_done;
-        mkdir("cache", 0755);
-        precompile_state_save(pc_state_path(), &st);
+        if (shaders_up_to_date) {
+            saved.driver_epoch = env.driver_epoch;
+            precompile_state_save(pc_state_path(), &saved);
+        }
         double ms = (pc_now_ns() - t0) / 1e6;
-        PC_LOG("[precompile] fast-skip in %.2f ms (shaders current, 0 pending pipes)\n", ms);
+        PC_LOG("[precompile] fast-skip in %.2f ms (shaders %s, 0 pending pipes)\n", ms, shaders_up_to_date ? "current" : "not prepared");
+        pc_start_maintenance_locked(&env);
         pthread_mutex_unlock(&g_pc.lock);
         return false;
     }
@@ -1429,6 +1571,9 @@ bool vk_precompile_begin(const char *root) {
     g_pc.force_run = force;
     g_pc.need_shaders = need_shaders;
     g_pc.need_pipes = need_pipes;
+    g_pc.shaders_current = need_shaders || shaders_up_to_date;
+    atomic_store_explicit(&g_pc.low_space, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_pc.stale, 0, memory_order_relaxed);
     atomic_store_explicit(&g_pc.start_ns, t0, memory_order_release);
 
     atomic_store_explicit(&g_pc.stage, PRECOMPILE_STAGE_SCANNING, memory_order_relaxed);

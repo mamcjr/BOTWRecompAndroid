@@ -7,13 +7,24 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <sys/statvfs.h>
+#endif
 #include <time.h>
 #include <unistd.h>
+
+#if defined(__ANDROID__) || defined(SHADER_PACK_ZLIB)
+#include <zlib.h>
+#define SPK_CODEC 1
+#else
+#define SPK_CODEC 0
+#endif
 
 #include "pack_crc32c.h"
 #include "shader_cache.h"
 #include "shader_meta_cache.h"
 #include "shader_pack.h"
+#include "spv_codec.h"
 
 #if defined(__ANDROID__) && !defined(LARECOMP_STANDALONE_TEST)
 #include "../../rt.h"
@@ -30,6 +41,10 @@
 #define SHADER_PACK_DEFAULT_PATH "cache/shader_cache.pack"
 #define SHADER_PACK_LOOSE_DIR    "cache/spirv"
 #define SHADER_PACK_COMMITTED    (1u << 16)
+#define SHADER_PACK_COMPRESSED   (1u << 17)
+#define SHADER_PACK_TAG_SHIFT    18
+#define SHADER_PACK_TAG_MASK     0x3FFFu
+#define SHADER_PACK_RESERVE      (64ull << 20)
 
 static inline uint64_t spk_now_ns(void) {
     struct timespec ts;
@@ -164,7 +179,50 @@ static bool spk_validate_rec_hdr(const ShaderPackRecHdr *rh, uint64_t rec_off, u
     return expect == rh->header_crc;
 }
 
-static bool spk_append_raw_fd(int fd, uint64_t *write_end, uint8_t kind, uint8_t stage,
+static bool spk_is_spv(uint8_t kind) { return kind == SHADER_PACK_KIND_SPV || kind == SHADER_PACK_KIND_SPV_FP16; }
+
+/* The record's stored form of nwords of SPIR-V (malloc'd), or NULL: store the words themselves. */
+static uint8_t *spk_compress(const void *payload, size_t size, size_t *out_size) {
+#if SPK_CODEC
+    size_t n = size / 4;
+    uint8_t *tmp = (uint8_t *)malloc(spv_codec_bound(n)), *out = NULL;
+    size_t tn = tmp ? spv_codec_encode((const uint32_t *)payload, n, tmp) : 0;
+    uLongf on = tn ? compressBound((uLong)tn) : 0;
+    if (on) out = (uint8_t *)malloc(on);
+    if (out && (compress2(out, &on, tmp, (uLong)tn, 1) != Z_OK || on >= size)) { free(out); out = NULL; }
+    free(tmp);
+    *out_size = out ? (size_t)on : 0;
+    return out;
+#else
+    (void)payload; (void)size;
+    *out_size = 0;
+    return NULL;
+#endif
+}
+
+/* The words back (malloc'd), NULL: damaged. */
+static uint8_t *spk_decompress(const uint8_t *payload, size_t size, uint32_t nwords) {
+#if SPK_CODEC
+    if (!nwords || nwords > SHADER_PACK_MAX_PAYLOAD / 4) return NULL;
+    uLongf tn = (uLongf)spv_codec_bound(nwords);
+    uint8_t *tmp = (uint8_t *)malloc(tn), *out = (uint8_t *)malloc((size_t)nwords * 4);
+    bool ok = tmp && out && uncompress(tmp, &tn, payload, (uLong)size) == Z_OK &&
+              spv_codec_decode(tmp, (size_t)tn, (uint32_t *)out, nwords);
+    free(tmp);
+    if (!ok) { free(out); return NULL; }
+    return out;
+#else
+    (void)payload; (void)size; (void)nwords;
+    return NULL;
+#endif
+}
+
+static uint32_t spk_kind_stage(uint8_t kind, uint8_t stage, bool packed, uint32_t tag) {
+    return (uint32_t)kind | ((uint32_t)stage << 8) | SHADER_PACK_COMMITTED | (packed ? SHADER_PACK_COMPRESSED : 0u) |
+           (tag & SHADER_PACK_TAG_MASK) << SHADER_PACK_TAG_SHIFT;
+}
+
+static bool spk_append_raw_fd(int fd, uint64_t *write_end, uint8_t kind, uint8_t stage, bool packed, uint32_t tag,
                               uint64_t key_h1, uint64_t key_h2, uint32_t aux_u32, uint64_t aux_u64,
                               const void *payload, size_t payload_size, ShaderPackSlot *out_slot) {
     if (!payload || !payload_size || payload_size > SHADER_PACK_MAX_PAYLOAD) return false;
@@ -176,7 +234,7 @@ static bool spk_append_raw_fd(int fd, uint64_t *write_end, uint8_t kind, uint8_t
     ShaderPackRecHdr rh;
     memset(&rh, 0, sizeof rh);
     rh.magic = SHADER_PACK_REC_MAGIC;
-    rh.kind_stage = (uint32_t)kind | ((uint32_t)stage << 8) | SHADER_PACK_COMMITTED;
+    rh.kind_stage = spk_kind_stage(kind, stage, packed, tag);
     rh.key_h1 = key_h1;
     rh.key_h2 = key_h2;
     rh.aux_u64 = aux_u64;
@@ -207,6 +265,8 @@ static bool spk_append_raw_fd(int fd, uint64_t *write_end, uint8_t kind, uint8_t
         out_slot->kind = kind;
         out_slot->stage = stage;
         out_slot->occupied = 1;
+        out_slot->packed = packed;
+        out_slot->tag = (uint16_t)(tag & SHADER_PACK_TAG_MASK);
     }
     return true;
 }
@@ -264,7 +324,8 @@ static bool spk_write_footer_locked(ShaderPack *p) {
     uint32_t n = 0, n_spv = 0, n_fp16 = 0, n_smeta = 0;
     for (size_t i = 0; i < cap && n < live; i++) {
         if (!p->slots[i].occupied || !p->slots[i].payload_size) continue;
-        arr[n++] = p->slots[i];
+        arr[n] = p->slots[i];
+        arr[n++].used = 0;
         if (p->slots[i].kind == SHADER_PACK_KIND_SPV) n_spv++;
         else if (p->slots[i].kind == SHADER_PACK_KIND_SPV_FP16) n_fp16++;
         else if (p->slots[i].kind == SHADER_PACK_KIND_SMETA_V6) n_smeta++;
@@ -333,29 +394,53 @@ static bool spk_try_load_footer(ShaderPack *p, int fd, uint64_t fsz, uint64_t *o
     return true;
 }
 
+static void spk_destroy_locks(ShaderPack *p) {
+    pthread_rwlock_destroy(&p->swap_lock);
+    pthread_rwlock_destroy(&p->idx_lock);
+    pthread_mutex_destroy(&p->write_lock);
+}
+
+static void spk_slot_from_rec(ShaderPackSlot *slot, const ShaderPackRecHdr *rh, uint64_t payload_off) {
+    memset(slot, 0, sizeof *slot);
+    slot->key_h1 = rh->key_h1;
+    slot->key_h2 = rh->key_h2;
+    slot->payload_off = payload_off;
+    slot->aux_u64 = rh->aux_u64;
+    slot->aux_u32 = rh->aux_u32;
+    slot->payload_size = rh->payload_size;
+    slot->payload_crc = rh->payload_crc;
+    slot->kind = (uint8_t)(rh->kind_stage & 0xFFu);
+    slot->stage = (uint8_t)((rh->kind_stage >> 8) & 0xFFu);
+    slot->occupied = 1;
+    slot->packed = (rh->kind_stage & SHADER_PACK_COMPRESSED) != 0;
+    slot->tag = (uint16_t)(rh->kind_stage >> SHADER_PACK_TAG_SHIFT);
+}
+
 bool shader_pack_open(ShaderPack *p, const char *path, bool create_if_missing) {
     if (!p || !path || !*path) return false;
     memset(p, 0, sizeof *p);
     p->fd = -1;
+    pthread_rwlock_init(&p->swap_lock, NULL);
     pthread_rwlock_init(&p->idx_lock, NULL);
     pthread_mutex_init(&p->write_lock, NULL);
+    p->reserve_bytes = SHADER_PACK_RESERVE;
     snprintf(p->path, sizeof p->path, "%s", path);
+    char stale[320];  /* (a compaction the process didn't live to finish) */
+    if (snprintf(stale, sizeof stale, "%s.tmp.gc", path) < (int)sizeof stale) unlink(stale);
 
     uint64_t t0 = spk_now_ns();
     (void)t0;
     int flags = O_RDWR | O_CLOEXEC | (create_if_missing ? O_CREAT : 0);
     int fd = open(path, flags, 0644);
     if (fd < 0) {
-        pthread_rwlock_destroy(&p->idx_lock);
-        pthread_mutex_destroy(&p->write_lock);
+        spk_destroy_locks(p);
         return false;
     }
 
     struct stat sb;
     if (fstat(fd, &sb) != 0) {
         close(fd);
-        pthread_rwlock_destroy(&p->idx_lock);
-        pthread_mutex_destroy(&p->write_lock);
+        spk_destroy_locks(p);
         return false;
     }
     uint64_t fsz = sb.st_size > 0 ? (uint64_t)sb.st_size : 0ull;
@@ -368,28 +453,23 @@ bool shader_pack_open(ShaderPack *p, const char *path, bool create_if_missing) {
             vk_pack_crc32c(&fh, offsetof(ShaderPackFileHdr, header_crc)) != fh.header_crc) {
             if (!create_if_missing) {
                 close(fd);
-                pthread_rwlock_destroy(&p->idx_lock);
-                pthread_mutex_destroy(&p->write_lock);
+                spk_destroy_locks(p);
                 return false;
             }
             if (ftruncate(fd, 0) != 0) {
                 close(fd);
-                pthread_rwlock_destroy(&p->idx_lock);
-                pthread_mutex_destroy(&p->write_lock);
+                spk_destroy_locks(p);
                 return false;
             }
             p->truncated_bytes += fsz;
             fsz = 0;
             fresh = true;
-        } else {
-            p->file_flags = fh.flags;
         }
     }
     if (fresh) {
         if (!spk_write_file_header(fd, 0)) {
             close(fd);
-            pthread_rwlock_destroy(&p->idx_lock);
-            pthread_mutex_destroy(&p->write_lock);
+            spk_destroy_locks(p);
             return false;
         }
         fsz = sizeof(ShaderPackFileHdr);
@@ -409,17 +489,7 @@ bool shader_pack_open(ShaderPack *p, const char *path, bool create_if_missing) {
             uint64_t payload_off = off + sizeof(ShaderPackRecHdr);
             uint64_t next_off = spk_align16(payload_off + rh.payload_size);
             ShaderPackSlot slot;
-            memset(&slot, 0, sizeof slot);
-            slot.key_h1 = rh.key_h1;
-            slot.key_h2 = rh.key_h2;
-            slot.payload_off = payload_off;
-            slot.aux_u64 = rh.aux_u64;
-            slot.aux_u32 = rh.aux_u32;
-            slot.payload_size = rh.payload_size;
-            slot.payload_crc = rh.payload_crc;
-            slot.kind = (uint8_t)(rh.kind_stage & 0xFFu);
-            slot.stage = (uint8_t)((rh.kind_stage >> 8) & 0xFFu);
-            slot.occupied = 1;
+            spk_slot_from_rec(&slot, &rh, payload_off);
             if (!spk_upsert_locked(p, &slot, NULL)) {
                 shader_pack_close(p);
                 return false;
@@ -439,12 +509,12 @@ bool shader_pack_open(ShaderPack *p, const char *path, bool create_if_missing) {
     }
     p->write_end = valid_end;
     atomic_store_explicit(&p->open_ok, true, memory_order_release);
-    SPK_LOG("[shader-pack] opened %s in %.1f ms (%s): spv=%u fp16=%u smeta=%u size=%.2f MiB flags=0x%x\n",
+    SPK_LOG("[shader-pack] opened %s in %.1f ms (%s): spv=%u fp16=%u smeta=%u size=%.2f MiB\n",
             path, (spk_now_ns() - t0) / 1e6, p->opened_via_footer ? "footer" : "scan",
             atomic_load_explicit(&p->count_spv, memory_order_relaxed),
             atomic_load_explicit(&p->count_fp16, memory_order_relaxed),
             atomic_load_explicit(&p->count_smeta, memory_order_relaxed),
-            p->write_end / 1048576.0, p->file_flags);
+            p->write_end / 1048576.0);
     return true;
 }
 
@@ -465,12 +535,11 @@ void shader_pack_close(ShaderPack *p) {
     p->slots = NULL;
     p->cap = 0;
     p->count = 0;
-    pthread_rwlock_destroy(&p->idx_lock);
-    pthread_mutex_destroy(&p->write_lock);
+    spk_destroy_locks(p);
 }
 
 bool shader_pack_flush(ShaderPack *p) {
-    if (!p || !atomic_load_explicit(&p->open_ok, memory_order_acquire) || p->fd < 0) return false;
+    if (!p || !atomic_load_explicit(&p->open_ok, memory_order_acquire)) return false;
     pthread_mutex_lock(&p->write_lock);
     bool ft_ok = !atomic_load_explicit(&p->footer_dirty, memory_order_acquire) || spk_write_footer_locked(p);
     int rc = fsync(p->fd);
@@ -478,21 +547,35 @@ bool shader_pack_flush(ShaderPack *p) {
     return ft_ok && rc == 0;
 }
 
+/* (idx_lock held for reading by several threads.) SPIR-V belongs to the last configuration that asked for it: the compute
+ * and the runtime's own shaders have no metadata to name them, only their tag keeps them (shader_pack_compact). */
+static void spk_mark_used(ShaderPack *p, ShaderPackSlot *s) {
+    if (__atomic_load_n(&s->used, __ATOMIC_RELAXED)) return;
+    uint32_t tag = atomic_load_explicit(&p->tag, memory_order_relaxed);
+    if (tag && spk_is_spv(s->kind) && __atomic_load_n(&s->tag, __ATOMIC_RELAXED) != tag) {
+        __atomic_store_n(&s->tag, tag, __ATOMIC_RELAXED);
+        atomic_store_explicit(&p->footer_dirty, true, memory_order_release);
+    }
+    __atomic_store_n(&s->used, 1, __ATOMIC_RELAXED);
+}
+
 bool shader_pack_has(ShaderPack *p, uint8_t kind, uint64_t key_h1, uint64_t key_h2) {
     if (!p || !atomic_load_explicit(&p->open_ok, memory_order_acquire) || !key_h1) return false;
     pthread_rwlock_rdlock(&p->idx_lock);
-    bool found = spk_find_locked(p, kind, key_h1, key_h2) != NULL;
+    ShaderPackSlot *s = spk_find_locked(p, kind, key_h1, key_h2);
+    if (s) spk_mark_used(p, s);
     pthread_rwlock_unlock(&p->idx_lock);
-    return found;
+    return s != NULL;
 }
 
 bool shader_pack_peek_smeta(ShaderPack *p, uint64_t h1, uint64_t h2, uint8_t want_stage,
                             uint32_t *out_mask, uint64_t *out_spv_hash) {
     if (!p || !atomic_load_explicit(&p->open_ok, memory_order_acquire) || !h1 || !h2) return false;
     pthread_rwlock_rdlock(&p->idx_lock);
-    const ShaderPackSlot *s = spk_find_locked(p, SHADER_PACK_KIND_SMETA_V6, h1, h2);
+    ShaderPackSlot *s = spk_find_locked(p, SHADER_PACK_KIND_SMETA_V6, h1, h2);
     bool ok = s && s->stage == want_stage && s->aux_u64 != 0;
     if (ok) {
+        spk_mark_used(p, s);
         if (out_mask) *out_mask = s->aux_u32;
         if (out_spv_hash) *out_spv_hash = s->aux_u64;
     }
@@ -503,31 +586,49 @@ bool shader_pack_peek_smeta(ShaderPack *p, uint64_t h1, uint64_t h2, uint8_t wan
 uint8_t *shader_pack_load(ShaderPack *p, uint8_t kind, uint64_t key_h1, uint64_t key_h2,
                           size_t *out_size, uint32_t *out_aux32, uint64_t *out_aux64) {
     if (out_size) *out_size = 0;
-    if (!p || !atomic_load_explicit(&p->open_ok, memory_order_acquire) || p->fd < 0 || !key_h1) return NULL;
+    if (!p || !atomic_load_explicit(&p->open_ok, memory_order_acquire) || !key_h1) return NULL;
 
     ShaderPackSlot copy;
     bool found = false;
+    pthread_rwlock_rdlock(&p->swap_lock);
     pthread_rwlock_rdlock(&p->idx_lock);
-    const ShaderPackSlot *s = spk_find_locked(p, kind, key_h1, key_h2);
+    ShaderPackSlot *s = spk_find_locked(p, kind, key_h1, key_h2);
     if (s) {
+        spk_mark_used(p, s);
         copy = *s;
         found = true;
     }
     pthread_rwlock_unlock(&p->idx_lock);
 
     if (!found || !copy.payload_size || copy.payload_size > SHADER_PACK_MAX_PAYLOAD) {
+        pthread_rwlock_unlock(&p->swap_lock);
         atomic_fetch_add_explicit(&p->misses, 1, memory_order_relaxed);
         return NULL;
     }
 
     uint8_t *buf = (uint8_t *)malloc(copy.payload_size);
-    if (!buf) return NULL;
+    if (!buf) {
+        pthread_rwlock_unlock(&p->swap_lock);
+        return NULL;
+    }
 
     SPK_WD_ENTER(key_h1);
     bool read_ok = spk_pread_all(p->fd, buf, copy.payload_size, copy.payload_off);
     SPK_WD_LEAVE();
+    pthread_rwlock_unlock(&p->swap_lock);
 
-    if (!read_ok || vk_pack_crc32c(buf, copy.payload_size) != copy.payload_crc) {
+    if (read_ok) read_ok = vk_pack_crc32c(buf, copy.payload_size) == copy.payload_crc;
+    size_t got = copy.payload_size;
+    if (read_ok && copy.packed) {
+        uint8_t *words = spk_decompress(buf, copy.payload_size, copy.aux_u32);
+        read_ok = words != NULL;
+        got = (size_t)copy.aux_u32 * 4;
+        if (words) {
+            free(buf);
+            buf = words;
+        }
+    }
+    if (!read_ok) {
         free(buf);
         atomic_fetch_add_explicit(&p->crc_errors, 1, memory_order_relaxed);
         atomic_fetch_add_explicit(&p->misses, 1, memory_order_relaxed);
@@ -535,7 +636,7 @@ uint8_t *shader_pack_load(ShaderPack *p, uint8_t kind, uint64_t key_h1, uint64_t
          * so the next store transparently heals this key. */
         pthread_rwlock_wrlock(&p->idx_lock);
         ShaderPackSlot *corrupt = spk_find_locked(p, kind, key_h1, key_h2);
-        if (corrupt && corrupt->payload_off == copy.payload_off) {
+        if (corrupt && corrupt->payload_off == copy.payload_off && corrupt->payload_crc == copy.payload_crc) {
             corrupt->payload_size = 0;
             atomic_store_explicit(&p->footer_dirty, true, memory_order_release);
         }
@@ -543,7 +644,7 @@ uint8_t *shader_pack_load(ShaderPack *p, uint8_t kind, uint64_t key_h1, uint64_t
         return NULL;
     }
 
-    if (out_size) *out_size = copy.payload_size;
+    if (out_size) *out_size = got;
     if (out_aux32) *out_aux32 = copy.aux_u32;
     if (out_aux64) *out_aux64 = copy.aux_u64;
     if (kind == SHADER_PACK_KIND_SPV)
@@ -555,10 +656,67 @@ uint8_t *shader_pack_load(ShaderPack *p, uint8_t kind, uint64_t key_h1, uint64_t
     return buf;
 }
 
+static uint64_t spk_free_bytes(int fd) {
+#ifndef _WIN32
+    struct statvfs v;
+    if (fd >= 0 && fstatvfs(fd, &v) == 0) return (uint64_t)v.f_bavail * (uint64_t)(v.f_frsize ? v.f_frsize : v.f_bsize);
+#else
+    (void)fd;
+#endif
+    return UINT64_MAX;
+}
+
+uint64_t shader_pack_free_bytes(ShaderPack *p) {
+    if (!p || !atomic_load_explicit(&p->open_ok, memory_order_acquire)) return UINT64_MAX;
+    pthread_rwlock_rdlock(&p->swap_lock);
+    uint64_t n = spk_free_bytes(p->fd);
+    pthread_rwlock_unlock(&p->swap_lock);
+    return n;
+}
+
+/* Caller must hold write_lock. Room for need more bytes with reserve_bytes left over (asked again every 8 MiB). */
+static bool spk_space_ok_locked(ShaderPack *p, uint64_t need) {
+    if (p->write_end + need <= p->space_checked_to) return true;
+    const uint64_t step = 8ull << 20;
+    uint64_t avail = spk_free_bytes(p->fd);
+    if (avail < p->reserve_bytes + need) {
+        static _Atomic bool said;
+        if (!atomic_exchange_explicit(&said, true, memory_order_relaxed))
+            SPK_LOG("[shader-pack] storage nearly full (%llu MiB free): shaders are not saved\n", (unsigned long long)(avail >> 20));
+        return false;
+    }
+    uint64_t room = avail - p->reserve_bytes;
+    p->space_checked_to = p->write_end + (room < step + need ? need : step + need);
+    return true;
+}
+
+uint32_t shader_pack_make_tag(const char *build_id, const uint32_t *flags, size_t nflags) {
+    uint32_t c = vk_pack_crc32c(build_id ? build_id : "", build_id ? strlen(build_id) : 0);
+    uint64_t h = (((uint64_t)c << 32) | vk_pack_crc32c(flags, nflags * sizeof *flags)) * 0x9E3779B97F4A7C15ull;
+    uint32_t t = (uint32_t)(h >> 40) & SHADER_PACK_TAG_MASK;
+    return t ? t : 1u;
+}
+
+void shader_pack_set_tag(ShaderPack *p, uint32_t tag) {
+    if (p) atomic_store_explicit(&p->tag, tag & SHADER_PACK_TAG_MASK, memory_order_relaxed);
+}
+
+uint32_t shader_pack_count_smeta_tag(ShaderPack *p, uint32_t tag) {
+    if (!p || !atomic_load_explicit(&p->open_ok, memory_order_acquire)) return 0;
+    uint32_t n = 0;
+    pthread_rwlock_rdlock(&p->idx_lock);
+    for (size_t i = 0; i < p->cap; i++) {
+        const ShaderPackSlot *s = &p->slots[i];
+        if (s->occupied && s->payload_size && s->kind == SHADER_PACK_KIND_SMETA_V6 && s->tag == tag) n++;
+    }
+    pthread_rwlock_unlock(&p->idx_lock);
+    return n;
+}
+
 bool shader_pack_store(ShaderPack *p, uint8_t kind, uint8_t stage, uint64_t key_h1, uint64_t key_h2,
                        uint32_t aux_u32, uint64_t aux_u64, const void *payload, size_t payload_size,
                        bool overwrite) {
-    if (!p || !atomic_load_explicit(&p->open_ok, memory_order_acquire) || p->fd < 0 || !key_h1 || !payload || !payload_size ||
+    if (!p || !atomic_load_explicit(&p->open_ok, memory_order_acquire) || !key_h1 || !payload || !payload_size ||
         payload_size > SHADER_PACK_MAX_PAYLOAD)
         return false;
 
@@ -572,6 +730,10 @@ bool shader_pack_store(ShaderPack *p, uint8_t kind, uint8_t stage, uint64_t key_
         }
     }
 
+    size_t csize = 0;  /* (compressed here, outside the lock: the precompiler's workers all store) */
+    bool words = spk_is_spv(kind) && !(payload_size & 3u) && aux_u32 == payload_size / 4;
+    uint8_t *cbuf = words ? spk_compress(payload, payload_size, &csize) : NULL;
+
     pthread_mutex_lock(&p->write_lock);
     /* Guardrail #3: re-check under write_lock so racing worker threads never append duplicates. */
     if (!overwrite) {
@@ -580,15 +742,20 @@ bool shader_pack_store(ShaderPack *p, uint8_t kind, uint8_t stage, uint64_t key_
         pthread_rwlock_unlock(&p->idx_lock);
         if (exists) {
             pthread_mutex_unlock(&p->write_lock);
+            free(cbuf);
             atomic_fetch_add_explicit(&p->dedup_skips, 1, memory_order_relaxed);
             return true;
         }
     }
 
     ShaderPackSlot slot;
-    bool ok = spk_append_raw_fd(p->fd, &p->write_end, kind, stage, key_h1, key_h2,
-                                aux_u32, aux_u64, payload, payload_size, &slot);
+    uint32_t tag = atomic_load_explicit(&p->tag, memory_order_relaxed);
+    bool ok = spk_space_ok_locked(p, cbuf ? csize : payload_size) &&
+              spk_append_raw_fd(p->fd, &p->write_end, kind, stage, cbuf != NULL, tag, key_h1, key_h2,
+                                aux_u32, aux_u64, cbuf ? cbuf : payload, cbuf ? csize : payload_size, &slot);
+    free(cbuf);
     if (ok) {
+        slot.used = 1;
         atomic_store_explicit(&p->footer_dirty, true, memory_order_release);
         pthread_rwlock_wrlock(&p->idx_lock);
         ok = spk_upsert_locked(p, &slot, NULL);
@@ -614,13 +781,20 @@ static bool spk_parse_hex16(const char *s, uint64_t *out) {
     return v != 0;
 }
 
-static uint8_t *spk_read_file(const char *path, size_t max_bytes, size_t *out_size) {
+/* NULL: *bad says whether the file itself is no good (empty, too large) or it only couldn't be read now. */
+static uint8_t *spk_read_file(const char *path, size_t max_bytes, size_t *out_size, bool *bad) {
     *out_size = 0;
+    *bad = false;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return NULL;
     struct stat sb;
-    if (fstat(fd, &sb) != 0 || sb.st_size <= 0 || (uint64_t)sb.st_size > max_bytes) {
+    if (fstat(fd, &sb) != 0) {
         close(fd);
+        return NULL;
+    }
+    if (sb.st_size <= 0 || (uint64_t)sb.st_size > max_bytes) {
+        close(fd);
+        *bad = true;
         return NULL;
     }
     size_t sz = (size_t)sb.st_size;
@@ -639,166 +813,314 @@ static uint8_t *spk_read_file(const char *path, size_t max_bytes, size_t *out_si
     return buf;
 }
 
-bool shader_pack_import_loose_dir(const char *loose_dir, const char *pack_path, ShaderPackImportStats *out_stats) {
-    ShaderPackImportStats st;
-    memset(&st, 0, sizeof st);
-    uint64_t t0 = spk_now_ns();
-    (void)t0;
-    if (!loose_dir || !*loose_dir || !pack_path || !*pack_path) return false;
+static bool spk_aborted(const _Atomic int *abort) {
+    return abort && atomic_load_explicit(abort, memory_order_acquire);
+}
 
-    DIR *d = opendir(loose_dir);
-    if (!d) return false;
+static void spk_pause_us(long us) {
+    struct timespec ts = {us / 1000000, (us % 1000000) * 1000};
+    nanosleep(&ts, NULL);
+}
 
-    char tmp_path[320];
-    if (snprintf(tmp_path, sizeof tmp_path, "%s.tmp.import", pack_path) >= (int)sizeof tmp_path) {
-        closedir(d);
-        return false;
-    }
-    int fd = open(tmp_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) {
-        closedir(d);
-        return false;
-    }
-    if (!spk_write_file_header(fd, 0)) {
-        close(fd);
-        unlink(tmp_path);
-        closedir(d);
-        return false;
-    }
+enum { LOOSE_SPV = 0, LOOSE_FP16 = 1, LOOSE_JUNK = 2, LOOSE_LEFT = 3 };  /* (junk: metadata of an older layout, unfinished files; left: not read now) */
+typedef struct {
+    char name[40];
+    uint8_t what;
+} LooseFile;
 
-    uint64_t write_end = sizeof(ShaderPackFileHdr);
-    ShaderPackSlot *imp_slots = NULL;
-    uint32_t imp_n = 0, imp_cap = 0;
-    struct dirent *de;
-    char fpath[512];
-    bool io_ok = true;
-    while (io_ok && (de = readdir(d)) != NULL) {
-        const char *name = de->d_name;
-        size_t nl = strlen(name);
-        uint64_t key_h = 0;
-        ShaderPackSlot rec_slot;
-        bool wrote_rec = false;
-
-        if (nl == 20 && strcmp(name + 16, ".spv") == 0 && spk_parse_hex16(name, &key_h)) {
-            if (snprintf(fpath, sizeof fpath, "%s/%s", loose_dir, name) >= (int)sizeof fpath) continue;
-            size_t sz = 0;
-            uint8_t *buf = spk_read_file(fpath, SHADER_PACK_MAX_PAYLOAD, &sz);
-            if (buf && (sz & 3u) == 0 && vk_shader_cache_framed((const uint32_t *)buf, sz / 4)) {
-                io_ok = spk_append_raw_fd(fd, &write_end, SHADER_PACK_KIND_SPV, 0, key_h, 0,
-                                          (uint32_t)(sz / 4), 0, buf, sz, &rec_slot);
-                if (io_ok) { st.imported_spv++; wrote_rec = true; }
-            } else {
-                st.skipped_invalid++;
-            }
-            free(buf);
-        } else if (nl == 25 && strcmp(name + 16, ".fp16.spv") == 0 && spk_parse_hex16(name, &key_h)) {
-            if (snprintf(fpath, sizeof fpath, "%s/%s", loose_dir, name) >= (int)sizeof fpath) continue;
-            size_t sz = 0;
-            uint8_t *buf = spk_read_file(fpath, SHADER_PACK_MAX_PAYLOAD, &sz);
-            if (buf && (sz & 3u) == 0 && vk_shader_cache_framed((const uint32_t *)buf, sz / 4)) {
-                io_ok = spk_append_raw_fd(fd, &write_end, SHADER_PACK_KIND_SPV_FP16, 0, key_h, 0,
-                                          (uint32_t)(sz / 4), 0, buf, sz, &rec_slot);
-                if (io_ok) { st.imported_fp16++; wrote_rec = true; }
-            } else {
-                st.skipped_invalid++;
-            }
-            free(buf);
-        } else if (nl == 22 && strcmp(name + 16, ".smeta") == 0 && spk_parse_hex16(name, &key_h)) {
-            if (snprintf(fpath, sizeof fpath, "%s/%s", loose_dir, name) >= (int)sizeof fpath) continue;
-            size_t max_smeta = sizeof(MwMetaHdr) + 64u * sizeof(MwMetaTex);
-            size_t sz = 0;
-            uint8_t *buf = spk_read_file(fpath, max_smeta, &sz);
-            if (!buf || sz < sizeof(MwMetaHdr)) {
-                st.skipped_stale_smeta++;
-                free(buf);
-                continue;
-            }
-            MwMetaHdr hdr;
-            memcpy(&hdr, buf, sizeof hdr);
-            if (memcmp(hdr.magic, MW_META_MAGIC, 8) != 0 || hdr.version != MW_META_VERSION) {
-                st.skipped_stale_smeta++;
-                free(buf);
-                continue;
-            }
-            if ((hdr.stage != STAGE_VERTEX && hdr.stage != STAGE_FRAGMENT) ||
-                hdr.h1 != key_h || !hdr.h2 || !hdr.spv_hash || hdr.ntex > 64u ||
-                sz != sizeof(MwMetaHdr) + (size_t)hdr.ntex * sizeof(MwMetaTex)) {
-                st.skipped_invalid++;
-                free(buf);
-                continue;
-            }
-            const MwMetaTex *tex = hdr.ntex ? (const MwMetaTex *)(buf + sizeof(MwMetaHdr)) : NULL;
-            bool tex_ok = (mw_meta_payload_hash(&hdr, tex, hdr.ntex) == hdr.payload_hash);
-            for (uint32_t i = 0; tex_ok && i < hdr.ntex; i++) {
-                if (tex[i].local_read_var > 32u) tex_ok = false;
-            }
-            if (!tex_ok) {
-                st.skipped_invalid++;
-                free(buf);
-                continue;
-            }
-            io_ok = spk_append_raw_fd(fd, &write_end, SHADER_PACK_KIND_SMETA_V6, (uint8_t)hdr.stage,
-                                      hdr.h1, hdr.h2, hdr.out_mask, hdr.spv_hash, buf, sz, &rec_slot);
-            if (io_ok) { st.imported_smeta_v6++; wrote_rec = true; }
-            free(buf);
-        }
-        if (wrote_rec) {
-            if (imp_n == imp_cap) {
-                uint32_t nc = imp_cap ? imp_cap * 2u : 4096u;
-                ShaderPackSlot *ns = (ShaderPackSlot *)realloc(imp_slots, (size_t)nc * sizeof *ns);
-                if (ns) { imp_slots = ns; imp_cap = nc; }
-                else io_ok = false;
-            }
-            if (io_ok) imp_slots[imp_n++] = rec_slot;
-        }
-    }
-    closedir(d);
-
-    if (io_ok && imp_n > 0) {
-        io_ok = spk_write_file_header(fd, SHADER_PACK_FLAG_IMPORTED_LOOSE) &&
-                spk_write_footer_raw(fd, write_end, imp_slots, imp_n,
-                                     st.imported_spv, st.imported_fp16, st.imported_smeta_v6);
-    }
-    free(imp_slots);
-
-    if (io_ok && fsync(fd) != 0) io_ok = false;
-    if (close(fd) != 0) io_ok = false;
-    if (!io_ok || rename(tmp_path, pack_path) != 0) {
-        unlink(tmp_path);
-        return false;
-    }
-
-    st.elapsed_ns = spk_now_ns() - t0;
-    st.output_bytes = write_end;
-    SPK_LOG("[shader-pack] non-destructive import of %s -> %s in %.1f ms: spv=%u fp16=%u smeta_v6=%u "
-            "skipped_stale_smeta=%u skipped_invalid=%u size=%.2f MiB (loose dir preserved)\n",
-            loose_dir, pack_path, st.elapsed_ns / 1e6, st.imported_spv, st.imported_fp16,
-            st.imported_smeta_v6, st.skipped_stale_smeta, st.skipped_invalid, st.output_bytes / 1048576.0);
-    if (out_stats) *out_stats = st;
+/* Only names this runtime wrote: <16 hex digits>.spv / .fp16.spv / .smeta, each with .<anything> while being written. */
+static bool spk_loose_name(const char *name, uint64_t *h, uint8_t *what) {
+    if (strlen(name) < 20 || strlen(name) >= sizeof ((LooseFile *)0)->name || !spk_parse_hex16(name, h)) return false;
+    const char *ext = name + 16;
+    if (strcmp(ext, ".spv") == 0) *what = LOOSE_SPV;
+    else if (strcmp(ext, ".fp16.spv") == 0) *what = LOOSE_FP16;
+    else if (strncmp(ext, ".spv.", 5) == 0 || strncmp(ext, ".smeta", 6) == 0) *what = LOOSE_JUNK;
+    else return false;
     return true;
 }
 
-uint32_t shader_pack_cleanup_loose_dir(const char *loose_dir) {
-    if (!loose_dir || !*loose_dir) return 0;
+static bool spk_unlink_in(const char *dir, const char *name) {
+    char path[512];
+    return snprintf(path, sizeof path, "%s/%s", dir, name) < (int)sizeof path && unlink(path) == 0;
+}
+
+bool shader_pack_migrate_loose_dir(ShaderPack *p, const char *loose_dir, const _Atomic int *abort,
+                                   ShaderPackMigrateStats *out) {
+    ShaderPackMigrateStats st;
+    memset(&st, 0, sizeof st);
+    if (out) *out = st;
+    if (!p || !loose_dir || !*loose_dir || !atomic_load_explicit(&p->open_ok, memory_order_acquire)) return false;
+    uint64_t t0 = spk_now_ns();
+
+    /* The names first: deleting while reading a folder can skip entries. */
     DIR *d = opendir(loose_dir);
-    if (!d) return 0;
-    uint32_t removed = 0;
+    if (!d) return errno == ENOENT;
+    LooseFile *files = NULL;
+    size_t n = 0, cap = 0;
+    bool listed = true, others = false;
     struct dirent *de;
-    char fpath[512];
     while ((de = readdir(d)) != NULL) {
-        const char *name = de->d_name;
-        size_t nl = strlen(name);
-        uint64_t h = 0;
-        bool match = (nl == 20 && strcmp(name + 16, ".spv") == 0 && spk_parse_hex16(name, &h)) ||
-                     (nl == 25 && strcmp(name + 16, ".fp16.spv") == 0 && spk_parse_hex16(name, &h)) ||
-                     (nl == 22 && strcmp(name + 16, ".smeta") == 0 && spk_parse_hex16(name, &h));
-        if (!match) continue;
-        if (snprintf(fpath, sizeof fpath, "%s/%s", loose_dir, name) < (int)sizeof fpath && unlink(fpath) == 0)
-            removed++;
+        uint64_t h;
+        uint8_t what;
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        if (!spk_loose_name(de->d_name, &h, &what)) { others = true; continue; }
+        if (n == cap) {
+            size_t nc = cap ? cap * 2 : 4096;
+            LooseFile *nf = (LooseFile *)realloc(files, nc * sizeof *nf);
+            if (!nf) { listed = false; break; }
+            files = nf;
+            cap = nc;
+        }
+        snprintf(files[n].name, sizeof files[n].name, "%s", de->d_name);
+        files[n++].what = what;
     }
     closedir(d);
-    SPK_LOG("[shader-pack] opt-in cleanup removed %u loose files from %s\n", removed, loose_dir);
-    return removed;
+    for (size_t i = 0, k = 0; i < n; i++)  /* (what is only deleted goes first: room for the rest on a full storage) */
+        if (files[i].what == LOOSE_JUNK) {
+            LooseFile f = files[k];
+            files[k++] = files[i];
+            files[i] = f;
+        }
+
+    enum { BATCH = 256 };
+    size_t done = 0;
+    bool ok = true;
+    while (ok && done < n && !spk_aborted(abort)) {
+        size_t end = done + BATCH < n ? done + BATCH : n, stored = 0;
+        size_t at = done;
+        for (; at < end && !spk_aborted(abort); at++) {
+            if (files[at].what == LOOSE_JUNK) continue;
+            uint64_t h = 0;
+            spk_parse_hex16(files[at].name, &h);
+            uint8_t kind = files[at].what == LOOSE_SPV ? SHADER_PACK_KIND_SPV : SHADER_PACK_KIND_SPV_FP16;
+            pthread_rwlock_rdlock(&p->idx_lock);
+            bool have = spk_find_locked(p, kind, h, 0) != NULL;
+            pthread_rwlock_unlock(&p->idx_lock);
+            if (have) { stored++; continue; }
+            char path[512];
+            size_t sz = 0;
+            if (snprintf(path, sizeof path, "%s/%s", loose_dir, files[at].name) >= (int)sizeof path) { ok = false; break; }
+            bool bad = false;
+            uint8_t *buf = spk_read_file(path, SHADER_PACK_MAX_PAYLOAD, &sz, &bad);
+            if (buf && !(sz & 3u) && vk_shader_cache_framed((const uint32_t *)buf, sz / 4)) {
+                if (shader_pack_store(p, kind, 0, h, 0, (uint32_t)(sz / 4), 0, buf, sz, false)) stored++;
+                else ok = false;  /* (no space: the file stays) */
+            } else {
+                files[at].what = buf || bad ? LOOSE_JUNK : LOOSE_LEFT;
+            }
+            free(buf);
+            if (!ok) break;
+        }
+        /* On the storage before the first of them goes. */
+        /* (no lock for p->fd: only compaction changes it, on this same thread) */
+        if (stored && fsync(p->fd) != 0) { ok = false; break; }
+        for (size_t i = done; i < at; i++) {
+            if (files[i].what == LOOSE_LEFT) { st.left++; continue; }
+            char path[512];
+            struct stat sb;
+            bool sized = snprintf(path, sizeof path, "%s/%s", loose_dir, files[i].name) < (int)sizeof path && stat(path, &sb) == 0;
+            if (!spk_unlink_in(loose_dir, files[i].name)) continue;
+            if (sized) st.bytes_freed += (uint64_t)sb.st_blocks * 512u;
+            if (files[i].what == LOOSE_JUNK) st.dropped++;
+            else st.moved++;
+        }
+        done = at;
+        spk_pause_us(4000);  /* (the game may be running) */
+    }
+    free(files);
+    st.left += (uint32_t)(n - done);
+    bool all = ok && listed && st.left == 0;
+    if (all && !others) rmdir(loose_dir);
+    st.elapsed_ns = spk_now_ns() - t0;
+    if (n)
+        SPK_LOG("[shader-pack] %s: %u shaders moved into the pack, %u old files deleted, %u left, %.1f MiB freed in %.1f s\n",
+                loose_dir, st.moved, st.dropped, st.left, st.bytes_freed / 1048576.0, st.elapsed_ns / 1e9);
+    if (out) *out = st;
+    return all;
+}
+
+/* ---- compaction ---- */
+typedef struct {
+    uint64_t *key;  /* 0: free */
+    size_t cap;
+} HashSet;
+
+static bool hs_init(HashSet *s, size_t n) {
+    s->cap = 1024;
+    while (s->cap < n * 2) s->cap *= 2;
+    s->key = (uint64_t *)calloc(s->cap, sizeof *s->key);
+    return s->key != NULL;
+}
+static bool hs_add(HashSet *s, uint64_t k) {  /* false: already there */
+    if (!k) return false;
+    for (size_t i = (size_t)(k * 0x9E3779B97F4A7C15ull >> 17) & (s->cap - 1);; i = (i + 1) & (s->cap - 1)) {
+        if (s->key[i] == k) return false;
+        if (!s->key[i]) { s->key[i] = k; return true; }
+    }
+}
+static bool hs_has(const HashSet *s, uint64_t k) {
+    for (size_t i = (size_t)(k * 0x9E3779B97F4A7C15ull >> 17) & (s->cap - 1); s->key[i]; i = (i + 1) & (s->cap - 1))
+        if (s->key[i] == k) return true;
+    return false;
+}
+
+static int spk_by_offset(const void *a, const void *b) {
+    uint64_t x = ((const ShaderPackSlot *)a)->payload_off, y = ((const ShaderPackSlot *)b)->payload_off;
+    return x < y ? -1 : x > y;
+}
+
+static bool spk_tag_live(uint32_t tag, const uint32_t *live, int n) {
+    for (int i = 0; i < n; i++)
+        if (live[i] == tag) return true;
+    return false;
+}
+
+/* Live slots of the index with their payload at from or later (malloc'd, by offset), *n of them. Lock: idx_lock. */
+static ShaderPackSlot *spk_snapshot_locked(const ShaderPack *p, uint64_t from, size_t *n) {
+    size_t k = 0;
+    for (size_t i = 0; i < p->cap; i++)
+        if (p->slots[i].occupied && p->slots[i].payload_size && p->slots[i].payload_off >= from) k++;
+    ShaderPackSlot *a = (ShaderPackSlot *)malloc((k + 1) * sizeof *a);
+    *n = 0;
+    if (!a) return NULL;
+    for (size_t i = 0; i < p->cap; i++)
+        if (p->slots[i].occupied && p->slots[i].payload_size && p->slots[i].payload_off >= from) a[(*n)++] = p->slots[i];
+    qsort(a, *n, sizeof *a, spk_by_offset);
+    return a;
+}
+
+/* Appends slot's record to fd and gives slot its new place there. A damaged payload is left out: *n unchanged. */
+static bool spk_copy_record(int from, int to, uint64_t *end, const ShaderPackSlot *s, uint32_t tag, ShaderPackSlot *arr, uint32_t *n) {
+    uint8_t *buf = (uint8_t *)malloc(s->payload_size);
+    if (!buf) return false;
+    bool ok = true;
+    if (spk_pread_all(from, buf, s->payload_size, s->payload_off) && vk_pack_crc32c(buf, s->payload_size) == s->payload_crc) {
+        ok = spk_append_raw_fd(to, end, s->kind, s->stage, s->packed != 0, tag, s->key_h1, s->key_h2, s->aux_u32,
+                               s->aux_u64, buf, s->payload_size, &arr[*n]);
+        if (ok) arr[(*n)++].used = s->used;
+    }
+    free(buf);
+    return ok;
+}
+
+bool shader_pack_compact(ShaderPack *p, const uint32_t *live, int nlive, uint64_t min_gain, const _Atomic int *abort,
+                         ShaderPackCompactStats *out) {
+    ShaderPackCompactStats st;
+    memset(&st, 0, sizeof st);
+    if (out) *out = st;
+    if (!p || !live || nlive <= 0 || !atomic_load_explicit(&p->open_ok, memory_order_acquire)) return false;
+    uint64_t t0 = spk_now_ns();
+
+    pthread_mutex_lock(&p->write_lock);
+    pthread_rwlock_rdlock(&p->idx_lock);
+    uint64_t snap_end = p->write_end;
+    size_t n = 0;
+    ShaderPackSlot *snap = spk_snapshot_locked(p, 0, &n);
+    pthread_rwlock_unlock(&p->idx_lock);
+    pthread_mutex_unlock(&p->write_lock);
+    HashSet refs = {0};
+    if (!snap || !hs_init(&refs, n)) { free(snap); return false; }
+
+    /* Metadata of a live configuration, and the SPIR-V it names; SPIR-V without metadata (compute, the runtime's own
+     * shaders, the input attachment variants) by its own tag, or because this process asked for it. */
+    for (size_t i = 0; i < n; i++)
+        if (snap[i].kind == SHADER_PACK_KIND_SMETA_V6 && (snap[i].used || spk_tag_live(snap[i].tag, live, nlive)))
+            hs_add(&refs, snap[i].aux_u64);
+    uint64_t need = sizeof(ShaderPackFileHdr);
+    size_t kept = 0;
+    for (size_t i = 0; i < n; i++) {
+        bool keep = snap[i].used || spk_tag_live(snap[i].tag, live, nlive) ||
+                    (spk_is_spv(snap[i].kind) && hs_has(&refs, snap[i].key_h1));
+        if (!keep) continue;
+        need += spk_align16(sizeof(ShaderPackRecHdr) + snap[i].payload_size);
+        snap[kept++] = snap[i];
+    }
+    free(refs.key);
+    st.kept = (uint32_t)kept;
+    st.dropped = (uint32_t)(n - kept);
+    st.bytes_before = snap_end;
+    st.bytes_after = need;
+    if (need + min_gain > snap_end) {
+        free(snap);
+        if (out) *out = st;
+        return true;
+    }
+
+    char tmp[320];
+    int fd = snprintf(tmp, sizeof tmp, "%s.tmp.gc", p->path) < (int)sizeof tmp && shader_pack_free_bytes(p) > need + p->reserve_bytes
+                 ? open(tmp, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644) : -1;
+    ShaderPackSlot *arr = (ShaderPackSlot *)calloc(kept + 1, sizeof *arr), *late = NULL;
+    uint64_t end = sizeof(ShaderPackFileHdr);
+    uint32_t m = 0;
+    bool ok = fd >= 0 && arr && spk_write_file_header(fd, 0);
+    for (size_t i = 0; ok && i < kept; i++) {
+        if (spk_aborted(abort)) { ok = false; break; }
+        /* (only compaction changes p->fd, one at a time: no lock to read it) */
+        ok = spk_copy_record(p->fd, fd, &end, &snap[i], snap[i].used ? live[0] : snap[i].tag, arr, &m);
+        if ((i & 63) == 63) spk_pause_us(1000);
+    }
+    free(snap);
+    if (ok && fsync(fd) != 0) ok = false;
+
+    /* What was stored meanwhile, then the new file takes the old one's place. */
+    if (ok) {
+        pthread_mutex_lock(&p->write_lock);
+        size_t nlate = 0;
+        pthread_rwlock_rdlock(&p->idx_lock);
+        late = spk_snapshot_locked(p, snap_end, &nlate);
+        pthread_rwlock_unlock(&p->idx_lock);
+        ShaderPackSlot *na = late ? (ShaderPackSlot *)realloc(arr, (m + nlate + 1) * sizeof *arr) : NULL;
+        ok = na != NULL;
+        if (na) arr = na;
+        for (size_t i = 0; ok && i < nlate; i++) ok = spk_copy_record(p->fd, fd, &end, &late[i], late[i].tag, arr, &m);
+        ShaderPack nw;  /* (its index only) */
+        memset(&nw, 0, sizeof nw);
+        for (uint32_t i = 0; ok && i < m; i++) ok = spk_upsert_locked(&nw, &arr[i], NULL);
+        for (uint32_t i = 0; ok && i < m; i++) arr[i].used = 0;
+        ok = ok && spk_write_footer_raw(fd, end, arr, m, atomic_load(&nw.count_spv), atomic_load(&nw.count_fp16),
+                                        atomic_load(&nw.count_smeta)) &&
+             fsync(fd) == 0 && rename(tmp, p->path) == 0;
+        int old_fd = -1;
+        if (ok) {
+            pthread_rwlock_wrlock(&p->swap_lock);
+            pthread_rwlock_wrlock(&p->idx_lock);
+            old_fd = p->fd;
+            free(p->slots);
+            p->fd = fd;
+            p->slots = nw.slots;
+            p->cap = nw.cap;
+            p->count = nw.count;
+            p->write_end = end;
+            p->space_checked_to = 0;
+            atomic_store(&p->count_spv, atomic_load(&nw.count_spv));
+            atomic_store(&p->count_fp16, atomic_load(&nw.count_fp16));
+            atomic_store(&p->count_smeta, atomic_load(&nw.count_smeta));
+            atomic_store_explicit(&p->footer_dirty, false, memory_order_release);
+            pthread_rwlock_unlock(&p->idx_lock);
+            pthread_rwlock_unlock(&p->swap_lock);
+        } else {
+            free(nw.slots);
+        }
+        pthread_mutex_unlock(&p->write_lock);
+        if (old_fd >= 0) close(old_fd);  /* (the old file's space is freed here: not while the others wait) */
+    }
+    free(arr);
+    free(late);
+    if (!ok) {
+        if (fd >= 0) {
+            close(fd);
+            unlink(tmp);
+        }
+        SPK_LOG("[shader-pack] not compacted (%s)\n", spk_aborted(abort) ? "stopped" : "no space or an I/O error");
+        return false;
+    }
+    st.rewritten = true;
+    st.bytes_after = end;
+    st.elapsed_ns = spk_now_ns() - t0;
+    SPK_LOG("[shader-pack] compacted: %u records kept, %u dropped, %.1f -> %.1f MiB in %.1f s\n", st.kept, st.dropped,
+            st.bytes_before / 1048576.0, st.bytes_after / 1048576.0, st.elapsed_ns / 1e9);
+    if (out) *out = st;
+    return true;
 }
 
 void shader_pack_get_stats(ShaderPack *p, ShaderPackStats *out) {
@@ -825,8 +1147,8 @@ void shader_pack_get_stats(ShaderPack *p, ShaderPackStats *out) {
 static ShaderPack g_shader_pack;
 static pthread_once_t g_shader_pack_once = PTHREAD_ONCE_INIT;
 static _Atomic int g_shader_pack_env = -1;
-static bool g_shader_pack_loose_dir_present;
-static int g_shader_pack_fallback_mode = -1; /* 0=never, 1=auto (only if not fully imported), 2=always */
+static _Atomic bool g_shader_pack_loose_pending;  /* cache/spirv has files the pack may not have */
+static int g_shader_pack_fallback_mode = -1; /* 0=never, 1=auto (while there are loose files), 2=always */
 
 bool vk_shader_pack_enabled(void) {
     int v = atomic_load_explicit(&g_shader_pack_env, memory_order_relaxed);
@@ -853,30 +1175,13 @@ static void vk_shader_pack_init_once(void) {
     const char *p_env = getenv("LARECOMP_SHADER_PACK_PATH");
     const char *pack_path = (p_env && *p_env) ? p_env : SHADER_PACK_DEFAULT_PATH;
 
-    struct stat pack_sb, dir_sb;
-    bool pack_exists = (stat(pack_path, &pack_sb) == 0 && S_ISREG(pack_sb.st_mode) && pack_sb.st_size >= 64);
-    bool loose_exists = (stat(SHADER_PACK_LOOSE_DIR, &dir_sb) == 0 && S_ISDIR(dir_sb.st_mode));
-    g_shader_pack_loose_dir_present = loose_exists;
-
-    if (!pack_exists && loose_exists) {
-        const char *no_imp = getenv("LARECOMP_SHADER_PACK_NO_IMPORT");
-        if (!no_imp || atoi(no_imp) == 0) {
-            shader_pack_import_loose_dir(SHADER_PACK_LOOSE_DIR, pack_path, NULL);
-        }
-    }
+    struct stat dir_sb;
+    const char *loose = vk_shader_pack_loose_dir();
+    atomic_store_explicit(&g_shader_pack_loose_pending, stat(loose, &dir_sb) == 0 && S_ISDIR(dir_sb.st_mode), memory_order_release);
 
     if (shader_pack_open(&g_shader_pack, pack_path, true)) {
         const char *fb = getenv("LARECOMP_SHADER_PACK_FALLBACK");
-        if (fb && *fb) g_shader_pack_fallback_mode = atoi(fb);
-        else g_shader_pack_fallback_mode = 1;
-
-        const char *clean = getenv("LARECOMP_SHADER_PACK_CLEANUP");
-        if (clean && atoi(clean) != 0 && loose_exists &&
-            (g_shader_pack.file_flags & SHADER_PACK_FLAG_IMPORTED_LOOSE) &&
-            atomic_load_explicit(&g_shader_pack.count_spv, memory_order_relaxed) > 0) {
-            shader_pack_cleanup_loose_dir(SHADER_PACK_LOOSE_DIR);
-            g_shader_pack_loose_dir_present = false;
-        }
+        g_shader_pack_fallback_mode = fb && *fb ? atoi(fb) : 1;
     }
 }
 
@@ -898,17 +1203,34 @@ ShaderPack *vk_shader_pack_global(void) {
 bool vk_shader_pack_allow_loose_fallback(void) {
     if (!atomic_load_explicit(&g_shader_pack.open_ok, memory_order_acquire)) return true;
     if (g_shader_pack_fallback_mode <= 0) return false;
-#ifdef LARECOMP_STANDALONE_TEST
-    if (!g_shader_pack_loose_dir_present) {
-        struct stat st;
-        if (stat("cache/spirv", &st) == 0 && S_ISDIR(st.st_mode)) return true;
-    }
-#endif
-    if (!g_shader_pack_loose_dir_present) return false;
     if (g_shader_pack_fallback_mode >= 2) return true;
-    /* Once loose cache/spirv has been fully imported into shader_cache.pack, skip redundant FUSE misses
-     * while preserving the untouched loose directory for instant LARECOMP_SHADER_PACK=0 rollback. */
-    return (g_shader_pack.file_flags & SHADER_PACK_FLAG_IMPORTED_LOOSE) == 0;
+    return atomic_load_explicit(&g_shader_pack_loose_pending, memory_order_acquire);
+}
+
+const char *vk_shader_pack_loose_dir(void) {
+    const char *e = getenv("LARECOMP_SPIRV_DIR");  /* (tests: another folder than the player's) */
+    return e && *e ? e : SHADER_PACK_LOOSE_DIR;
+}
+
+bool vk_shader_pack_loose_pending(void) {
+    const char *keep = getenv("LARECOMP_SHADER_PACK_KEEP_LOOSE");
+    if (keep && atoi(keep) != 0) return false;
+    return atomic_load_explicit(&g_shader_pack.open_ok, memory_order_acquire) &&
+           atomic_load_explicit(&g_shader_pack_loose_pending, memory_order_acquire);
+}
+
+void vk_shader_pack_maintain(const uint32_t *live_tags, int ntags, const _Atomic int *abort) {
+    if (!atomic_load_explicit(&g_shader_pack.open_ok, memory_order_acquire)) return;
+    if (vk_shader_pack_loose_pending() &&
+        shader_pack_migrate_loose_dir(&g_shader_pack, vk_shader_pack_loose_dir(), abort, NULL))
+        atomic_store_explicit(&g_shader_pack_loose_pending, false, memory_order_release);
+    if (live_tags && ntags > 0) {
+        /* Worth a rewrite from 1/8 of the file on, 16 MiB at least. */
+        ShaderPackStats st;
+        shader_pack_get_stats(&g_shader_pack, &st);
+        uint64_t gain = st.file_bytes / 8;
+        shader_pack_compact(&g_shader_pack, live_tags, ntags, gain < (16ull << 20) ? 16ull << 20 : gain, abort, NULL);
+    }
 }
 
 bool vk_shader_pack_counts(int *out_spv, int *out_fp16, int *out_smeta) {

@@ -4,7 +4,10 @@
 // - CRC32C payload bit-flip detection, tombstoning, and transparent re-store healing
 // - Torn tail crash/truncation recovery on reopen
 // - Multi-threaded concurrent readers (4T) + writers (4T) with write-lock deduplication
-// - Non-destructive loose cache/spirv importer filtering dead v3/v4/v5 .smeta zombies and malformed .spv
+// - SPIR-V codec round trip, damaged streams refused
+// - Loose cache/spirv moved into the pack (stopped half way, full storage, malformed files)
+// - Compaction: what stays, readers and writers meanwhile, stopped, a crash before the new file takes the place
+// Host: cc -std=gnu11 -DLARECOMP_STANDALONE_TEST -DSHADER_PACK_ZLIB -Iruntime tools/test_shader_pack.c runtime/nvn/vulkan/shader_pack.c -lz -lpthread
 #include <assert.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -18,6 +21,7 @@
 #include "nvn/vulkan/shader_cache.h"
 #include "nvn/vulkan/shader_meta_cache.h"
 #include "nvn/vulkan/shader_pack.h"
+#include "nvn/vulkan/spv_codec.h"
 #ifdef __ANDROID__
 #include "nvn/vulkan/watchdog.h"
 WdMark vk_wd_enter(uint32_t stage, uint64_t arg) { (void)stage; (void)arg; return (WdMark){0}; }
@@ -279,68 +283,283 @@ static void test_concurrent_rw(const char *dir) {
     unlink(ppath);
 }
 
-static void test_nondestructive_importer(const char *dir) {
-    char ldir[256], ppath[256], fpath[320];
+/* A module with real opcodes, ids and long operands (the codec's classes all come up). */
+static size_t make_code_spv(uint32_t *w, uint32_t seed) {
+    static const struct { uint16_t op, wc; } shape[] = {
+        {17, 2}, {14, 3}, {71, 4}, {72, 5}, {19, 2}, {21, 4}, {43, 4}, {59, 4}, {54, 5}, {248, 2}, {61, 4}, {65, 6},
+        {129, 5}, {133, 5}, {12, 8}, {62, 3}, {247, 3}, {250, 4}, {248, 2}, {80, 7}, {99, 4}, {249, 2}, {253, 1}, {56, 1},
+    };
+    uint32_t id = 1, x = seed * 2654435761u + 1;
+    size_t n = 5;
+    w[0] = 0x07230203u; w[1] = 0x00010600u; w[2] = 0x000D000Bu; w[4] = 0;
+    for (int r = 0; r < 12; r++)
+        for (size_t k = 0; k < sizeof shape / sizeof *shape; k++) {
+            uint32_t wc = shape[k].wc, op = shape[k].op;
+            w[n] = wc << 16 | op;
+            for (uint32_t a = 1; a < wc; a++) {
+                x = x * 1664525u + 1013904223u;
+                w[n + a] = (a == 2 && op >= 54) ? id++ : (x >> 28) == 0 ? x : 1 + (x >> 8) % (id + 1);  /* (now and then a literal of 32 bits) */
+            }
+            n += wc;
+        }
+    w[3] = id + 1;
+    assert(vk_shader_cache_framed(w, n));
+    return n;
+}
+
+static void test_spv_codec(void) {
+    uint32_t w[4096], back[4096];
+    uint8_t *enc = malloc(spv_codec_bound(4096));
+    for (uint32_t seed = 0; seed < 200; seed++) {
+        size_t n = make_code_spv(w, seed), len = spv_codec_encode(w, n, enc);
+        assert(len && len <= spv_codec_bound(n) && spv_codec_decode(enc, len, back, n) && !memcmp(w, back, n * 4));
+        assert(!spv_codec_decode(enc, len - 1, back, n) && !spv_codec_decode(enc, len, back, n - 1));
+        for (uint32_t k = 0; k < 40; k++) {  /* (damaged: any answer but a write or read outside) */
+            size_t at = 20 + (seed * 131u + k * 977u) % (len - 20);
+            uint8_t old = enc[at];
+            enc[at] ^= (uint8_t)(1u + k);
+            spv_codec_decode(enc, len, back, n);
+            enc[at] = old;
+        }
+    }
+    w[5] = 0;  /* (an instruction of no words) */
+    assert(!spv_codec_encode(w, 64, enc));
+    free(enc);
+}
+
+static void loose_path(char *out, size_t cap, const char *dir, uint64_t h, const char *ext) {
+    snprintf(out, cap, "%s/%016llx%s", dir, (unsigned long long)h, ext);
+}
+static void write_file(const char *path, const void *d, size_t n) {
+    FILE *f = fopen(path, "wb");
+    assert(f && fwrite(d, 1, n, f) == n);
+    fclose(f);
+}
+
+static void test_migrate_loose(const char *dir) {
+    char ldir[256], ppath[256], f[320];
     snprintf(ldir, sizeof ldir, "%s/loose", dir);
-    snprintf(ppath, sizeof ppath, "%s/imported.pack", dir);
+    snprintf(ppath, sizeof ppath, "%s/moved.pack", dir);
     mkdir(ldir, 0755);
     unlink(ppath);
-
-    /* 1. Valid SPV + valid FP16 sidecar + invalid SPV */
-    uint32_t spv[32];
-    make_valid_spv(spv, 32, 77);
-    uint64_t spv_h = 0x123456789ABCDEF0ull;
-    snprintf(fpath, sizeof fpath, "%s/%016llx.spv", ldir, (unsigned long long)spv_h);
-    FILE *f = fopen(fpath, "wb"); assert(f && fwrite(spv, 1, sizeof spv, f) == sizeof spv); fclose(f);
-
-    snprintf(fpath, sizeof fpath, "%s/%016llx.fp16.spv", ldir, (unsigned long long)spv_h);
-    f = fopen(fpath, "wb"); assert(f && fwrite(spv, 1, sizeof spv, f) == sizeof spv); fclose(f);
-
-    snprintf(fpath, sizeof fpath, "%s/0000000000000bad.spv", ldir);
-    f = fopen(fpath, "wb"); assert(f && fwrite("BAD!", 1, 4, f) == 4); fclose(f);
-
-    /* 2. Valid v6 .smeta */
+    uint32_t w[4096];
+    enum { N = 700 };
+    for (uint32_t i = 1; i <= N; i++) {
+        loose_path(f, sizeof f, ldir, 0xAB00000000000000ull | i, ".spv");
+        write_file(f, w, make_code_spv(w, i) * 4);
+    }
+    size_t n1 = make_code_spv(w, 1);
+    loose_path(f, sizeof f, ldir, 0xAB00000000000001ull, ".fp16.spv"); write_file(f, w, n1 * 4);
+    loose_path(f, sizeof f, ldir, 0xBAD0000000000001ull, ".spv"); write_file(f, "BAD!", 4);
+    loose_path(f, sizeof f, ldir, 0xBAD0000000000002ull, ".spv.7f00aa"); write_file(f, "half", 4);
     ShaderInfo si;
     make_dummy_si(&si, STAGE_FRAGMENT, 0x0Fu, 5);
-    assert(mw_meta_store(ldir, 0xAABBCCDD11223344ull, 0x9988776655443322ull, STAGE_FRAGMENT, &si, spv_h, false, 3));
-
-    /* 3. Stale zombie v3, v4, v5 .smeta files (must be skipped!) */
-    for (uint32_t old_v = 3; old_v <= 5; old_v++) {
-        MwMetaHdr zh;
-        memset(&zh, 0, sizeof zh);
-        memcpy(zh.magic, MW_META_MAGIC, 8);
-        zh.version = old_v;
-        zh.h1 = 0xDEADBEEF00000000ull | old_v;
-        snprintf(fpath, sizeof fpath, "%s/%016llx.smeta", ldir, (unsigned long long)zh.h1);
-        f = fopen(fpath, "wb"); assert(f && fwrite(&zh, 1, sizeof zh, f) == sizeof zh); fclose(f);
-    }
-
-    ShaderPackImportStats ist;
-    assert(shader_pack_import_loose_dir(ldir, ppath, &ist));
-    assert(ist.imported_spv == 1);
-    assert(ist.imported_fp16 == 1);
-    assert(ist.imported_smeta_v6 == 1);
-    assert(ist.skipped_stale_smeta == 3);
-    assert(ist.skipped_invalid == 1);
-
-    /* Loose directory files MUST remain untouched (non-destructive!). */
-    snprintf(fpath, sizeof fpath, "%s/%016llx.spv", ldir, (unsigned long long)spv_h);
-    assert(access(fpath, R_OK) == 0);
+    assert(mw_meta_store(ldir, 0xAABBCCDD11223344ull, 0x9988776655443322ull, STAGE_FRAGMENT, &si, 1, false, 3));
 
     ShaderPack pk;
+    ShaderPackMigrateStats st;
+    assert(shader_pack_open(&pk, ppath, true));
+    shader_pack_set_tag(&pk, 7);
+
+    /* Stopped before the first file, and a storage without room: nothing is lost, only the rubbish may go. */
+    _Atomic int stop = 1;
+    assert(!shader_pack_migrate_loose_dir(&pk, ldir, &stop, &st) && st.moved == 0 && st.dropped == 0 && st.left == N + 4);
+    uint64_t reserve = pk.reserve_bytes;
+    pk.reserve_bytes = UINT64_MAX / 2;
+    assert(!shader_pack_migrate_loose_dir(&pk, ldir, NULL, &st) && st.moved == 0 && st.dropped == 2 && st.left == N + 2);
+    loose_path(f, sizeof f, ldir, 0xAB00000000000001ull, ".spv");
+    assert(access(f, R_OK) == 0);
+    pk.reserve_bytes = reserve;
+
+    /* One that the pack has already, then all of them; a file of somebody else keeps the folder. */
+    assert(shader_pack_store(&pk, SHADER_PACK_KIND_SPV, 0, 0xAB00000000000001ull, 0, (uint32_t)n1, 0, w, n1 * 4, false));
+    snprintf(f, sizeof f, "%s/notes.txt", ldir);
+    write_file(f, "mine", 4);
+    /* One that can't be read now stays where it is, and goes another time. */
+    char nr[320];
+    uint32_t left = geteuid() != 0;  /* (root reads it all the same) */
+    loose_path(nr, sizeof nr, ldir, 0xAB00000000000002ull, ".spv");
+    assert(chmod(nr, 0) == 0);
+    assert(shader_pack_migrate_loose_dir(&pk, ldir, NULL, &st) == !left);
+    assert(st.moved == N + 1 - left && st.dropped == 1 && st.left == left && st.bytes_freed > 0);
+    if (left) {
+        assert(access(nr, F_OK) == 0 && !shader_pack_has(&pk, SHADER_PACK_KIND_SPV, 0xAB00000000000002ull, 0));
+        assert(chmod(nr, 0644) == 0 && shader_pack_migrate_loose_dir(&pk, ldir, NULL, &st) && st.moved == 1 && st.left == 0);
+    }
+    assert(access(f, R_OK) == 0 && unlink(f) == 0);
+    loose_path(f, sizeof f, ldir, 0xAB00000000000001ull, ".spv");
+    assert(access(f, R_OK) != 0);
+    assert(shader_pack_migrate_loose_dir(&pk, ldir, NULL, &st) && access(ldir, R_OK) != 0);  /* (empty: the folder goes too) */
+    assert(shader_pack_migrate_loose_dir(&pk, ldir, NULL, &st));                                /* (no folder: nothing to do) */
+
+    shader_pack_close(&pk);
     assert(shader_pack_open(&pk, ppath, false));
-    assert((pk.file_flags & SHADER_PACK_FLAG_IMPORTED_LOOSE) != 0);
-    assert(shader_pack_has(&pk, SHADER_PACK_KIND_SPV, spv_h, 0));
-    assert(shader_pack_has(&pk, SHADER_PACK_KIND_SPV_FP16, spv_h, 0));
-    uint32_t om = 0; uint64_t sh = 0;
-    assert(shader_pack_peek_smeta(&pk, 0xAABBCCDD11223344ull, 0x9988776655443322ull, STAGE_FRAGMENT, &om, &sh));
-    assert(om == 0x0Fu && sh == spv_h);
+    assert(!shader_pack_has(&pk, SHADER_PACK_KIND_SPV, 0xBAD0000000000001ull, 0));
+    uint64_t raw = 0;
+    for (uint32_t i = 1; i <= N; i++) {
+        size_t n = make_code_spv(w, i), sz = 0;
+        uint8_t *got = shader_pack_load(&pk, SHADER_PACK_KIND_SPV, 0xAB00000000000000ull | i, 0, &sz, NULL, NULL);
+        assert(got && sz == n * 4 && !memcmp(got, w, sz));
+        free(got);
+        raw += sz;
+    }
+#ifdef SHADER_PACK_ZLIB
+    assert(pk.write_end * 2 < raw);
+#endif
+    shader_pack_close(&pk);
+    unlink(ppath);
+}
+
+static void put_program(ShaderPack *pk, uint32_t tag, uint32_t i) {  /* (one metadata record and the SPIR-V it names) */
+    uint32_t w[4096];
+    uint64_t h = (uint64_t)tag << 32 | i;
+    size_t n = make_code_spv(w, i * 31u + tag);
+    shader_pack_set_tag(pk, tag);
+    assert(shader_pack_store(pk, SHADER_PACK_KIND_SPV, 0, h, 0, (uint32_t)n, 0, w, n * 4, false));
+    ShaderInfo si;
+    make_dummy_si(&si, STAGE_VERTEX, i, i);
+    uint8_t m[sizeof(MwMetaHdr) + 64 * sizeof(MwMetaTex)];
+    size_t mn = mw_meta_encode(h ^ 0xFFull << 56, 5, STAGE_VERTEX, &si, h, false, 0, m, sizeof m);
+    assert(mn && shader_pack_store(pk, SHADER_PACK_KIND_SMETA_V6, STAGE_VERTEX, h ^ 0xFFull << 56, 5, i, h, m, mn, false));
+}
+static bool has_program(ShaderPack *pk, uint32_t tag, uint32_t i) {
+    uint32_t w[4096], om = 0;
+    uint64_t h = (uint64_t)tag << 32 | i, sh = 0;
+    size_t n = make_code_spv(w, i * 31u + tag), sz = 0;
+    uint8_t *got = shader_pack_load(pk, SHADER_PACK_KIND_SPV, h, 0, &sz, NULL, NULL);
+    bool ok = got && sz == n * 4 && !memcmp(got, w, sz) &&
+              shader_pack_peek_smeta(pk, h ^ 0xFFull << 56, 5, STAGE_VERTEX, &om, &sh) && om == i && sh == h;
+    free(got);
+    return ok;
+}
+
+typedef struct {
+    ShaderPack *pk;
+    _Atomic int stop, bad;
+    _Atomic uint32_t next;
+} Traffic;
+static void *traffic_reader(void *arg) {
+    Traffic *t = arg;
+    for (uint32_t i = 1; !atomic_load(&t->stop); i = i % 200 + 1)
+        if (!has_program(t->pk, 3, i)) atomic_store(&t->bad, 1);
+    return NULL;
+}
+static void *traffic_writer(void *arg) {
+    Traffic *t = arg;
+    while (!atomic_load(&t->stop) && atomic_load(&t->next) < 1500) put_program(t->pk, 3, atomic_fetch_add(&t->next, 1));
+    return NULL;
+}
+
+static void test_compaction(const char *dir) {
+    char ppath[256], tmp[300];
+    snprintf(ppath, sizeof ppath, "%s/gc.pack", dir);
+    snprintf(tmp, sizeof tmp, "%s.tmp.gc", ppath);
+    unlink(ppath);
+    ShaderPack pk;
+    ShaderPackCompactStats st;
+    assert(shader_pack_open(&pk, ppath, true));
+    for (uint32_t tag = 1; tag <= 3; tag++)
+        for (uint32_t i = 1; i <= 200; i++) put_program(&pk, tag, i);
+    uint32_t w[4096];
+    size_t n = make_code_spv(w, 9);
+    shader_pack_set_tag(&pk, 1);  /* two of the runtime's own, without metadata: one is asked for later, one never */
+    assert(shader_pack_store(&pk, SHADER_PACK_KIND_SPV, 0, 0x51ull, 0, (uint32_t)n, 0, w, n * 4, false));
+    assert(shader_pack_store(&pk, SHADER_PACK_KIND_SPV, 0, 0x52ull, 0, (uint32_t)n, 0, w, n * 4, false));
+    /* A live program naming SPIR-V an old configuration stored. */
+    ShaderInfo si;
+    make_dummy_si(&si, STAGE_VERTEX, 1, 1);
+    uint8_t m[sizeof(MwMetaHdr) + 64 * sizeof(MwMetaTex)];
+    uint64_t shared = 1ull << 32 | 77;
+    size_t mn = mw_meta_encode(0x777ull, 5, STAGE_VERTEX, &si, shared, false, 0, m, sizeof m);
+    shader_pack_set_tag(&pk, 3);
+    assert(shader_pack_store(&pk, SHADER_PACK_KIND_SMETA_V6, STAGE_VERTEX, 0x777ull, 5, 1, shared, m, mn, false));
+    assert(shader_pack_count_smeta_tag(&pk, 3) == 201 && shader_pack_count_smeta_tag(&pk, 1) == 200);
+    shader_pack_close(&pk);
+    assert(shader_pack_open(&pk, ppath, false) && pk.opened_via_footer);  /* (tags come back from the footer) */
+    assert(shader_pack_count_smeta_tag(&pk, 3) == 201);
+    shader_pack_set_tag(&pk, 3);
+    assert(shader_pack_has(&pk, SHADER_PACK_KIND_SPV, 0x51ull, 0));
+
+    const uint32_t live[2] = {3, 2};
+    uint64_t before = pk.write_end;
+    _Atomic int stop = 1;
+    assert(!shader_pack_compact(&pk, live, 2, 0, &stop, &st) && access(tmp, F_OK) != 0 && pk.write_end == before);  /* stopped */
+    assert(shader_pack_compact(&pk, live, 2, before, NULL, &st) && !st.rewritten && pk.write_end == before);       /* no gain */
+
+    Traffic t = {.pk = &pk, .next = 1000};
+    pthread_t th[4];
+    for (int i = 0; i < 4; i++) pthread_create(&th[i], NULL, i ? traffic_reader : traffic_writer, &t);
+    assert(shader_pack_compact(&pk, live, 2, 0, NULL, &st) && st.rewritten && st.dropped >= 399);
+    atomic_store(&t.stop, 1);
+    for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
+    assert(!atomic_load(&t.bad));
+
+    for (int round = 0; round < 3; round++) {
+        for (uint32_t i = 1; i <= 200; i++) {
+            assert(has_program(&pk, 3, i) && has_program(&pk, 2, i));
+            assert(!shader_pack_has(&pk, SHADER_PACK_KIND_SMETA_V6, (1ull << 32 | i) ^ 0xFFull << 56, 5));
+            assert(shader_pack_has(&pk, SHADER_PACK_KIND_SPV, 1ull << 32 | i, 0) == (i == 77));
+        }
+        for (uint32_t i = 1000; i < atomic_load(&t.next); i++) assert(has_program(&pk, 3, i));
+        assert(shader_pack_has(&pk, SHADER_PACK_KIND_SPV, 0x51ull, 0) && !shader_pack_has(&pk, SHADER_PACK_KIND_SPV, 0x52ull, 0));
+        if (round == 0) {  /* the new file by its footer */
+            shader_pack_close(&pk);
+            assert(shader_pack_open(&pk, ppath, false) && pk.opened_via_footer);
+        } else if (round == 1) {  /* and record by record: a crash with a store after the footer, and one in a compaction */
+            put_program(&pk, 3, 5000);
+            int fd = pk.fd;
+            pk.fd = -1;
+            shader_pack_close(&pk);
+            close(fd);
+            write_file(tmp, "half a pack", 11);
+            assert(shader_pack_open(&pk, ppath, false) && !pk.opened_via_footer && access(tmp, F_OK) != 0);
+            assert(has_program(&pk, 3, 5000) && shader_pack_count_smeta_tag(&pk, 2) == 200);
+        }
+    }
     shader_pack_close(&pk);
 
-    /* Opt-in cleanup deletes all loose shader files cleanly. */
-    uint32_t removed = shader_pack_cleanup_loose_dir(ldir);
-    assert(removed == 7);
-    rmdir(ldir);
+    /* The next configuration: 3 is the one before now, 2 goes; the runtime's own shader took 3's tag when it was used. */
+    assert(shader_pack_open(&pk, ppath, false));
+    const uint32_t live2[2] = {4, 3};
+    assert(shader_pack_compact(&pk, live2, 2, 0, NULL, &st) && st.rewritten);
+    assert(has_program(&pk, 3, 1) && !has_program(&pk, 2, 1) && shader_pack_has(&pk, SHADER_PACK_KIND_SPV, 0x51ull, 0));
+    shader_pack_close(&pk);
+
+    /* Asked for in 4's session, then compacted for 5 before 5 asks for it: 4's now, it stays. */
+    assert(shader_pack_open(&pk, ppath, false));
+    shader_pack_set_tag(&pk, 4);
+    assert(shader_pack_has(&pk, SHADER_PACK_KIND_SPV, 0x51ull, 0));
+    shader_pack_close(&pk);
+    assert(shader_pack_open(&pk, ppath, false) && pk.opened_via_footer);
+    const uint32_t live3[2] = {5, 4};
+    assert(shader_pack_compact(&pk, live3, 2, 0, NULL, &st) && st.rewritten && st.kept == 1);
+    assert(shader_pack_has(&pk, SHADER_PACK_KIND_SPV, 0x51ull, 0) && !has_program(&pk, 3, 1));
+    shader_pack_close(&pk);
+    unlink(ppath);
+}
+
+static void test_old_version_and_full_storage(const char *dir) {
+    char ppath[256];
+    snprintf(ppath, sizeof ppath, "%s/v1.pack", dir);
+    ShaderPack pk;
+    ShaderPackFileHdr fh = {.version = 1};
+    memcpy(fh.magic, SHADER_PACK_FILE_MAGIC, 8);
+    fh.header_crc = vk_pack_crc32c(&fh, offsetof(ShaderPackFileHdr, header_crc));
+    uint8_t old[4096] = {0};
+    memcpy(old, &fh, sizeof fh);
+    write_file(ppath, old, sizeof old);
+    assert(shader_pack_open(&pk, ppath, true) && pk.count == 0 && pk.write_end == sizeof fh);  /* (starts again, the old one's room is free) */
+    uint32_t w[4096];
+    size_t n = make_code_spv(w, 3);
+    pk.reserve_bytes = UINT64_MAX / 2;
+    assert(!shader_pack_store(&pk, SHADER_PACK_KIND_SPV, 0, 9, 0, (uint32_t)n, 0, w, n * 4, false) && pk.write_end == sizeof fh);
+    pk.reserve_bytes = 0;
+    assert(shader_pack_store(&pk, SHADER_PACK_KIND_SPV, 0, 9, 0, (uint32_t)n, 0, w, n * 4, false));
+    assert(shader_pack_free_bytes(&pk) != UINT64_MAX);
+    const uint32_t a[3] = {1, 2, 3}, b[3] = {1, 2, 4};
+    uint32_t ta = shader_pack_make_tag("abc", a, 3);
+    assert(ta && ta == shader_pack_make_tag("abc", a, 3) && ta != shader_pack_make_tag("abc", b, 3) && ta != shader_pack_make_tag("abd", a, 3));
+    shader_pack_close(&pk);
     unlink(ppath);
 }
 
@@ -354,7 +573,10 @@ int main(void) {
     test_crc32c_parity();
     test_roundtrip_vstrim_and_corruption(tdir);
     test_concurrent_rw(tdir);
-    test_nondestructive_importer(tdir);
+    test_spv_codec();
+    test_migrate_loose(tdir);
+    test_compaction(tdir);
+    test_old_version_and_full_storage(tdir);
     rmdir(tdir);
     printf("test_shader_pack: ALL PASSED\n");
     return 0;
