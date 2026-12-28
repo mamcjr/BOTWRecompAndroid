@@ -1395,6 +1395,8 @@
  "Minimale GPU-klok"},
 {"Keeps the GPU's clock up so a frame doesn't cost more GPU time because the clock had dropped while the GPU idled between frames. Auto: only while frames miss their deadline. On: always while the game runs. Off (default): the GPU's own governor - the clock is what heats the phone and drains the battery, so On and Auto cost both. Applies at once. Adreno GPUs with the Turnip driver.",
  "Houdt de klok van de GPU hoog, zodat een beeld niet meer GPU-tijd kost doordat de klok was gezakt terwijl de GPU tussen de beelden stilstond. Auto: alleen zolang beelden hun deadline missen. Aan: altijd zolang het spel draait. Uit (standaard): de eigen regelaar van de GPU - de klok is wat de telefoon verhit en de accu leegtrekt, dus Aan en Auto kosten allebei. Geldt direct. Adreno-GPU's met het Turnip-stuurprogramma."},
+{"With Frame rate at 20 or 30 fps, On works as Auto: the GPU has time to spare there, and keeping its clock up only drained the battery faster.",
+ "Met de framerate op 20 of 30 fps werkt Aan als Auto: daar heeft de GPU tijd over, en de klok hoog houden trok alleen de accu sneller leeg."},
 {"The game files folder was moved or can't be read",
  "De map met de spelbestanden is verplaatst of kan niet worden gelezen"},
 {"Android doesn't let the app read your game files folder any more: allow access to all files on the page that opened (Settings > Apps > BOTWRecompAndroid), then come back",

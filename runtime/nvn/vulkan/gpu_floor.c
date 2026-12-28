@@ -25,7 +25,7 @@
 // heats and drains), On (held while frames come), Auto: held while frames miss their deadline (the present interval
 // longer than the frame rate's period by 12 %), released after a hold of 300 frames in which none did; if the release is
 // followed by misses within 300 frames the next hold doubles (up to 4800), so a frame that needs the clock does not
-// oscillate. Binary: host-DCVS kernels take no step in between.
+// oscillate. Binary: host-DCVS kernels take no step in between. With Frame rate at 30 or 20 fps, On works as Auto.
 //
 // LARECOMP_GPU_FLOOR=0 / 1 / auto (over the setting; a number 2-100: On, as that % of the highest clock where the
 //   kernel takes it - GMU DCVS - else the highest).
@@ -299,7 +299,12 @@ void vk_gpu_floor_frame(uint64_t frame) {
     extern int vk_ab(const char *what);
     extern uint64_t framepace_period_ns(void);
     int pct = 100, mode = env_mode(&pct);
-    if (mode < 0) mode = g_settings.gpu_floor;
+    if (mode < 0) {
+        mode = g_settings.gpu_floor;
+        // (Frame rate 30 or 20, fixed: On works as Auto. The frame has time to spare at the governor's clock, and the floor
+        // cost 0.35 W for nothing: 3.97 W against 3.62, still 30 fps, the POCO F7 Ultra off the charger, 2026-12-27)
+        if (mode == 1 && (fps_mode_now() == 1 || fps_mode_now() == 3)) mode = 2;
+    }
     int ab = vk_ab("gpufloor");
     if (ab == 0) mode = 0;
     else if (ab == 1 && mode == 0) mode = 1;
