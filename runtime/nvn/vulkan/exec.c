@@ -2432,6 +2432,25 @@ static bool rt_one_off(NvnTexture *t, uint64_t frame) {
     }
     return b->rt_oneoff;
 }
+// And a depth map without colour drawn into now and then: BOTW's map of what stands above the ground (192x192, seen from
+// above), from which the lighting tells how much of the sky each point sees - less under trees and roofs. The game draws
+// it a few times as a save loads and again as Link moves, not while he stands still. Its draws left out while their
+// pipelines were being built left it empty until then, and the shade too light (Xclipse 960, a save in Hateno: 24 of the
+// 24 draws with Samsung's driver, 19 with RADV). The sun's shadow maps, drawn into every frame, keep skipping: a target
+// once drawn into two frames in a row doesn't wait, nor does one at its first use, when nothing tells which it is yet.
+// LARECOMP_WAIT_DEPTH_ONCE=0: skip there too (as before).
+static bool rt_depth_once(NvnTexture *t, uint64_t frame) {
+    static int on = -1;
+    if (on < 0) on = !getenv("LARECOMP_WAIT_DEPTH_ONCE") || atoi(getenv("LARECOMP_WAIT_DEPTH_ONCE"));
+    TexBackend *b = t ? (TexBackend *)t->backend : NULL;
+    if (!on || !b) return false;
+    if (b->rt_frame != frame + 1) {  // its first draw or clear this frame
+        if (b->rt_frame && b->rt_frame == frame) b->rt_often = true;
+        b->rt_oneoff = b->rt_frame && !b->rt_often;
+        b->rt_frame = frame + 1;
+    }
+    return b->rt_oneoff;
+}
 // And every draw without a depth target, drawn into each frame or not: post-processing, the final composite and the HUD
 // are a few full-screen passes, and one skipped there while its shader built showed the whole frame black - TOTK's
 // flashes on new ground (2026-10-25; the first use of each such shader waits once, then the caches have it).
@@ -12507,6 +12526,7 @@ static void draw_(CmdRec *r, bool indexed) {
                 if (once && !st.rt.depth) kreason |= 4u;
                 kkeep |= pers | (once && !st.rt.depth);
             }
+            if (!st.rt.ncolor && rt_depth_once(st.rt.depth, frame)) kkeep = true, kreason |= 4u;
         }
         keep = kkeep;
         keep_reason = kreason;
@@ -15090,6 +15110,7 @@ static void exec_list(uint64_t handle, int depth) {
                         st.rt.dview.setmask, st.rt.ncolor);
                 alias_before_write(d, full, "clear");
             }
+            if (!st.rt.ncolor) rt_depth_once(st.rt.depth, renderer_present_count());
             if (st.rt.depth) {
                 bool has_stencil = renderer_format_has_stencil(st.rt.depth->format);
 #ifdef __ANDROID__

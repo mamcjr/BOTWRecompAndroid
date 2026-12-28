@@ -172,6 +172,7 @@ typedef struct TexBackend {
     uint64_t touched_frame, frame_cleared;
     uint64_t rt_frame;  // the last frame a draw rendered into it, + 1 (0: never) - exec.c rt_one_off
     bool rt_oneoff;     // (that frame's draws into it: not drawn into the frame before)
+    bool rt_often;      // (a depth map without colour: drawn into two frames in a row at some point - rt_depth_once)
     uint32_t level_gen;
     float sx, sy;
     void *pending_rgba;  // host-produced pixels (video) waiting to be uploaded on the render thread
