@@ -637,7 +637,7 @@ static void tab_display(void) {
     static bool overlay_open;
     if (g_settings.show_fps) {  // (ui/perf_overlay.mm; LASRecompAndroid's, with Swap2-Native's overlay's settings)
         opt_indent(1);
-        if (opt_action("Overlay settings", overlay_open ? "Hide" : "Show",
+        if (opt_action("Overlay settings", tr(overlay_open ? "Hide" : "Show"),
                        "The overlay's style, size, opacity and background, and what it shows."))
             overlay_open = !overlay_open;
     }
@@ -780,7 +780,7 @@ static void tab_display(void) {
     {   // Effects (settings.h; vulkan/effects.h): the game's post effects, each one drawn or left out. Folded by default
         static bool fx_open;
         opt_indent(1);
-        if (opt_action("Effects", fx_open ? "Hide" : "Show",
+        if (opt_action("Effects", tr(fx_open ? "Hide" : "Show"),
                        "The game's light and blur effects, each one on or off: turned off, it isn't drawn - a plainer "
                        "picture for less GPU work. For phones that can't keep up, Mali ones above all. Applies at once."))
             fx_open = !fx_open;
@@ -1263,8 +1263,8 @@ static void tab_about(void) {
         for (int i = 1; i < N_LANGUAGES; i++) names[i] = g_language_names[i];
         if (opt_choice("Language", &g_settings.language, names, N_LANGUAGES, 0,
                        "The game's text language, as its own system setting, and the app's menus' too (Auto: the phone's). "
-                       "The game's text changes when the game restarts (Quit -> Title screen, then Play); the menus when "
-                       "the app starts again."))
+                       "The game's text changes when the game restarts (Quit -> Return to start, then Play); the menus "
+                       "when the app starts again."))
             settings_save();
     }
     opt_section("Controls");

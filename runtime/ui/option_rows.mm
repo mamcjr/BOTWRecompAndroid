@@ -593,7 +593,7 @@ bool opt_radio(const char *label, bool selected, const char *desc, bool focus) {
 
 bool opt_action(const char *label, const char *value, const char *desc, bool upper) {
     (void)upper;
-    const char *v = value && *value ? tr(value) : NULL;
+    const char *v = value && *value ? value : NULL;  // (not translated: a key's name can be a menu word too, see option_rows.h)
     float vw = v ? text_size(F_VALUE, v).x + 12 * k : 0;
     ImGui::PushID(label);
     Row r = row_layout(label, desc, vw + 20 * k, 30 * k, false);
