@@ -13,7 +13,8 @@
 //  - rscale table -> binding 18: `uniform RScale { vec4 rscale[65]; };` (std140, the MSL buffer 18 contents).
 //  - per-draw tint -> binding 19: `uniform Tint { vec4 ltint[2]; };` (fragment, when uses_tint).
 //  - texture slot i (ShaderInfo.tex[i]) -> binding 32 + i, a combined image sampler: sampler1D/2D/3D/Cube/
-//    1DArray/2DArray/CubeArray, or its *Shadow variant when tex[i].shadow.
+//    1DArray/2DArray/CubeArray, or its *Shadow variant when tex[i].shadow; usampler* / isampler* when bit i of
+//    key->tex_uint / tex_sint is set (the bound view's format is an integer one).
 //  - vertex inputs `layout(location=i) in vec4|ivec4|uvec4 a<i>;` (key->attr_kind); varyings: location i =
 //    generic attribute i, `vec4 v<i>` (fragment side flat / noperspective as in MSL); `invariant gl_Position`;
 //    gl_PointSize when writes_point_size. Fragment outputs `layout(location=rt) out vec4|ivec4|uvec4 c<rt>;`,
@@ -57,6 +58,10 @@ typedef struct {
     uint64_t soft_linear_mip;    // subset of soft_linear using mipmapped min_filter (select LOD when >= 2)
     uint64_t soft_linear_rep_u;  // subset of soft_linear using REPEAT wrap on U (wrap[0] == 1; else CLAMP_TO_EDGE)
     uint64_t soft_linear_rep_v;  // subset of soft_linear using REPEAT wrap on V (wrap[1] == 1; else CLAMP_TO_EDGE)
+    uint8_t local_read_slot[8];  // (fragment) 1 + FS texture slot lowered to subpassInput (0 = unused), sorted
+    uint8_t local_read_att[8];   // (fragment) target color attachment index (0..7) for each local_read_slot
+    uint32_t tex_uint, tex_sint; // (GLSL) texture slots (ShaderInfo.tex) bound to unsigned / signed integer formats:
+                                 // usampler* / isampler*, results kept as their bits (0 for each: GLSL as before)
 } ShaderKey;
 // ShaderKey.perf (gu-native, khorne-hub, 1df350c1):
 // NMINMAX fmin / fmax / saturate as GLSL.std.450 NMin / NMax / NClamp (one instruction each, NaN rules kept); IPA a
@@ -68,6 +73,7 @@ typedef struct {
     uint32_t handle_offset;  // byte offset of the texture handle in the bound texture cbuf
     uint8_t type;            // TEXTYPE_*
     bool shadow, is_array, is_image, bindless, sampled;
+    uint8_t local_read_var;  // (fragment) 1 + varying index (1..32) if all reads use unmodified screen UV, else 0
     uint32_t bindless_cbuf, bindless_offset;
 } ShaderTexture;
 
@@ -95,6 +101,7 @@ typedef struct {
                             // target scale, [1 + i] = allocation scale of texture i
     uint32_t local_mem;     // bytes of local memory
     uint32_t num_insts;
+    uint32_t screen_uv_mask; // (vertex) bit i set if v<i> == ((pos.x+w)*0.5, (±pos.y+w)*0.5, _, w)
     char error[256];        // set when translation fails
 } ShaderInfo;
 
@@ -169,6 +176,10 @@ void maxwell_trim_outputs(ShaderInfo *vs, uint32_t keep);
 uint32_t maxwell_screen_linear_mask(const uint8_t *blob, size_t max_size);
 // Constants immediately following code, with their actual readable byte count (zero disables table inspection).
 ShaderInfo *maxwell_translate_bounded(const uint8_t *code, size_t max_size, size_t const_size, int stage, const ShaderKey *key);
+// Fast static pre-filter for romfs shader archives (rejects bad SPH, SULD/SUST, TLDS.2D.MS, TLD.MS).
+bool maxwell_precheck_supported(const uint8_t *blob, size_t max_size, int stage);
+// Initialize one-time translator environment flags before launching multi-threaded pre-translation workers.
+void maxwell_init_env(void);
 void maxwell_free(ShaderInfo *s);
 // Disassemble for debugging (writes text to f).
 void maxwell_disassemble(const uint8_t *code, size_t max_size, int stage, void *file);

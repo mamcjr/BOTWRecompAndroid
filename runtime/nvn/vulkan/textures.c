@@ -816,7 +816,11 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     bool depthfmt = renderer_format_is_depth(t->format);
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (depthfmt) usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-    else if (format_supports(vf, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    else if (format_supports(vf, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
+        usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        if ((g_vk.classic_roaa || vk_feedback_input_att()) && type == VK_IMAGE_TYPE_2D && samples == 1)
+            usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+    }
     VkImageCreateFlags flags = 0;
     // Render targets (NVN's COMPRESSIBLE flag) without MUTABLE_FORMAT, but for their sRGB / UNORM twin named in a format
     // list: a Mali driver doesn't compress (AFBC) an image whose views may take any format - each pass's loads and
@@ -895,6 +899,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
 #endif
     }
     b->format = vf;
+    b->can_input_att = (ci.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) != 0;
     b->width = tw; b->height = th; b->depth = depth; b->layers = layers; b->levels = levels; b->samples = samples;
     b->aspect = depthfmt ? aspect_of(t->format) : VK_IMAGE_ASPECT_COLOR_BIT;
     b->base_type = type == VK_IMAGE_TYPE_1D ? (layers > 1 ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D)
@@ -1034,6 +1039,7 @@ static void undiscard(TexBackend *b) {
 
 static void destroy_image(TexBackend *b) {
 #ifdef __ANDROID__
+    if (b->image) vk_mali_rp_forget_image(b->image);
     bc_shadow_destroy(b);
 #endif
     views_forget(b);
@@ -1295,6 +1301,20 @@ static void upload_pending(TexBackend *b) {
     VkBufferImageCopy rg = {.bufferOffset = s.off, .bufferRowLength = stride / 4,
                             .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {w, h, 1}};
     VkCommandBuffer cb = vk_upload_cmd();
+#ifdef __ANDROID__
+    if (b->image) {
+        if (scaled || (w == b->width && h == b->height)) {
+            vk_mali_rp_pop_color_clear_sub(b->image, 0, 0, NULL);
+        } else {
+            VkClearColorValue clr = {0};
+            if (vk_mali_rp_pop_color_clear_sub(b->image, 0, 0, &clr)) {
+                VkImageSubresourceRange clr_rg = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vkCmdClearColorImage(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, &clr, 1, &clr_rg);
+                vk_full_barrier(cb);
+            }
+        }
+    }
+#endif
     if (scaled) { upload_scaled(cb, b, s, rg, w, h); return; }
     vk_dl_note_upload((void *)b->image, rg.imageExtent.width, rg.imageExtent.height, rg.imageSubresource.mipLevel);
                 vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
@@ -1915,6 +1935,19 @@ VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uin
     return v;
 }
 
+VkImageView vk_create_temp_view(VkImage img, VkFormat fmt, uint32_t lv, uint32_t ly, VkImageAspectFlags aspect) {
+    if (!img) return VK_NULL_HANDLE;
+    VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                .image = img,
+                                .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                                .format = fmt,
+                                .subresourceRange = {aspect, lv, 1, ly, 1}};
+    VkImageView v = VK_NULL_HANDLE;
+    if (vkCreateImageView(g_vk.dev, &vi, NULL, &v) != VK_SUCCESS) return VK_NULL_HANDLE;
+    dv_set(v, false);
+    return v;
+}
+
 static VkImageViewType view_type_for(int textype) {
     switch (textype) {
     case TEXTYPE_1D: return VK_IMAGE_VIEW_TYPE_1D;
@@ -1998,6 +2031,17 @@ VkFormat vk_sampled_format(NvnTexture *t, const NvnTextureView *v, bool has_view
     VkFormat vf = resolve_tex_format(t, &bc_vf, &bc_am, NULL, true);
     VkImageAspectFlags asp = renderer_format_is_depth(t->format) ? aspect_of(t->format) : VK_IMAGE_ASPECT_COLOR_BIT;
     return view_format(vf, bc_vf, bc_am, asp, false, VK_FORMAT_UNDEFINED, t, v, has_view, false);
+}
+
+VkFormat vk_view_format(const NvnTexture *t, const TexBackend *b, const NvnTextureView *v) {
+#ifdef __ANDROID__
+    VkFormat bc_vf = b->bc_vf;
+    uint8_t bc_am = b->bc_astc_mode;
+#else
+    VkFormat bc_vf = VK_FORMAT_UNDEFINED;
+    uint8_t bc_am = 0;
+#endif
+    return view_format(b->format, bc_vf, bc_am, b->aspect, b->fixed_fmt, b->view_alt, t, v, v != NULL, false);
 }
 
 VkImageView vk_view(NvnTexture *t, const NvnTextureView *v, bool has_view, bool render, int want_textype) {
@@ -2134,6 +2178,7 @@ static void bc_shadow_destroy(TexBackend *b) {
     for (int i = 0; i < nbc_dirty; i++)
         if (bc_dirty[i] == b) bc_dirty[i--] = bc_dirty[--nbc_dirty];
     if (!s) return;
+    if (s->img.image) vk_mali_rp_forget_image(s->img.image);
     views_forget(&s->img);
     defer((Dead){.img = s->img.image, .mem = s->img.mem});
     free(s->drawn);
@@ -2218,6 +2263,7 @@ static BcShadow *bc_shadow_create(NvnTexture *t, TexBackend *b, VkFormat vf, uin
     s->bsize = bsize;
     bc_shadow_fill(t, b, s, from);
     if (from) {  // (replaced: not dirty - vk_bc_shadows_resolve decoded it)
+        if (from->img.image) vk_mali_rp_forget_image(from->img.image);
         views_forget(&from->img);
         defer((Dead){.img = from->img.image, .mem = from->img.mem});
         free(from->drawn);
@@ -2388,6 +2434,8 @@ VkImageView vk_dummy_view(int textype) {
                             .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {1, 1, 1}, .mipLevels = 1, .arrayLayers = cube ? 6 : 1,
                             .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                             .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+    if ((g_vk.classic_roaa || vk_feedback_input_att()) && ci.imageType == VK_IMAGE_TYPE_2D)
+        ci.usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
     VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, NULL));
     VkCommandBuffer cb = vk_upload_cmd();
@@ -2588,3 +2636,40 @@ VkSampler vk_default_sampler(bool linear) {
 }
 
 void vk_texture_views_drop(TexBackend *b) { views_forget(b); }
+
+bool vk_tex_can_input_att(const NvnTexture *t) {
+    return t && t->backend && ((const TexBackend *)t->backend)->can_input_att;
+}
+
+static int fmt_channels(VkFormat vf) {
+    switch (vf) {
+    case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SNORM: case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT:
+    case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_SNORM: case VK_FORMAT_R16_UINT:
+    case VK_FORMAT_R16_SINT: case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT:
+        return 1;
+    case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R8G8_SNORM: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:
+    case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R16G16_UNORM: case VK_FORMAT_R16G16_SNORM:
+    case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R32G32_SFLOAT:
+    case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT:
+        return 2;
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+    case VK_FORMAT_R5G6B5_UNORM_PACK16:
+        return 3;
+    default:
+        return 4;
+    }
+}
+
+bool vk_view_is_identity_swizzle(const NvnTexture *t, const NvnTextureView *v, bool has_view) {
+    if (!t) return false;
+    uint32_t eff_fmt = (has_view && v && (v->setmask & 4)) ? v->format : t->format;
+    if (renderer_format_is_depth(t->format) || renderer_format_is_depth(eff_fmt)) return false;
+    if (fmt_of(t->format).alpha_one || fmt_of(eff_fmt).alpha_one) return false;
+    const uint8_t *s = (has_view && v && (v->setmask & 8)) ? v->swizzle : t->swizzle;
+    uint8_t c[4];
+    for (int i = 0; i < 4; i++) c[i] = s[i] <= 5 ? s[i] : (uint8_t)(2 + i);
+    if (!(c[0] || c[1] || c[2] || c[3])) return true;
+    int nch = fmt_channels(fmt_of(eff_fmt).vf);
+    return c[0] == 2 && (c[1] == 3 || (nch < 2 && c[1] == 0)) &&
+           (c[2] == 4 || (nch < 3 && c[2] == 0)) && (c[3] == 5 || (nch < 4 && c[3] == 1));
+}

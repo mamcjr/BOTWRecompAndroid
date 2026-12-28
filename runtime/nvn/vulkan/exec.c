@@ -33,6 +33,15 @@
 #include "glsl_input_att.h"
 #include "panvk_cs_hangs.h"
 #include "shader_meta_cache.h"
+#include "copy_layout.h"
+#include "local_read.h"
+#include "mali_barriers.h"
+#ifdef __ANDROID__
+#include "mali_rp_opt.h"
+#include "shader_pack.h"
+#include "pipe_manifest.h"
+#include "romfs_precompile.h"
+#endif
 #include "vk.h"
 #include "s2nfg.h"
 #include "s2nsr.h"
@@ -77,11 +86,15 @@ static int ab_n = -1;  // (LARECOMP_AB's frame count; 0: no A/B)
 int vk_ab(const char *what);
 #define AB(what) (ab_n == 0 ? -1 : vk_ab(what))
 static uint64_t hash_words(uint64_t h, const void *p, size_t n);
+static uint64_t pw_hash_words(uint64_t h, const void *p, size_t n);
+static uint64_t prog_cache_key_hash(uint64_t vs_code, uint64_t fs_code, const ShaderKey *vkey, const ShaderKey *fkey);
 
 static uint64_t stat_draws, stat_skipped, stat_passes, stat_dispatches, stat_wait_ns, stat_flushes, stat_feedback_copies;
 static uint64_t stat_dchained;  // (dispatches with no barrier before them: dchain)
 static uint64_t stat_feedback_reads;  // (attachments sampled as they are: only read, resolve_feedback)
 static uint64_t stat_inplace_breaks;  // (passes ended so a draw reads a target the pass wrote: resolve_feedback)
+static uint64_t stat_roaa_draws, stat_roaa_mode1_passes, stat_roaa_mode2_passes, stat_roaa_subpass_switches;
+static uint64_t stat_bar_narrow, stat_bar_elided;
 static uint64_t stat_upload_bytes;
 static uint64_t stat_cb_bytes[2], stat_cb_n[2], stat_cb_copied, stat_cbwin;  // (LARECOMP_LOG_CBUF_BYTES: game constant buffers bound,
                                                                  // fixed [0] / dynamically indexed [1], and bytes copied)
@@ -181,10 +194,19 @@ static pthread_mutex_t seq_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool in_pass;
 static uint32_t pass_written;  // Attachments written by clears or draws in this pass (depth and stencil share bit 8).
 static uint32_t pass_att_used;  // (LARECOMP_FEEDBACK_INPUT_ATT: colour targets this pass's draws read as input attachments)
+static VkDescriptorBufferInfo *cs_drv_out;
 static VkImageView pass_cview_vk[8];  // (the open pass's colour views as its framebuffer has them, NULL where none)
 static uint64_t stat_inplace_bars, stat_inplace_atts;
 static bool inplace_bar_due, inplace_att_due;
 static uint32_t pass_dup_null;  // (color slots left unbound: their image is bound in another slot - begin_pass)
+static VkImageView pass_color_view[8];  // (live views bound in current pass, NULL if unbound / dropped duplicate)
+static NvnTexture *pass_color_tex[8];   // (guest textures backing each color slot in current pass)
+static uint32_t pass_att_w[8], pass_att_h[8];
+static uint8_t pass_roaa_mode, pass_subpass;
+static MaliBarrierTracker g_mali_bar = {0, true, true};
+static bool pass_had_nonfrag_store;
+static bool wb_host_barrier_pending;
+typedef struct { uint64_t tex; NvnTextureView view; uint8_t has_view; int32_t region[6]; } TexRefRec;
 static const void *g_cur_rec;   // (exec_list: the record being run)
 static struct { const void *rec; uint32_t aspects; } lclear[16];  // (clears the pass's load operations did: begin_pass)
 static int nlclear;
@@ -1047,6 +1069,8 @@ void vk_full_barrier(VkCommandBuffer cb) {
                            .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
     VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
     vkCmdPipelineBarrier2(cb, &di);
+    Sub *s = sub();
+    if (s->main_begun && cb == s->main) vk_mali_bar_on_full(&g_mali_bar);
 }
 
 static void ring_retire(void);
@@ -1181,9 +1205,15 @@ static bool dchain;              // the last GPU work recorded was a dispatch; s
 static VkCommandBuffer dchain_cb;
 static bool dchain_after;        // that dispatch's barrier after it is still owed
 
+#ifdef __ANDROID__
+static void vk_mali_rp_flush_all_clears(void);
+#endif
 void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra) {
     (void)extra;
     vk_end_pass();
+#ifdef __ANDROID__
+    vk_mali_rp_flush_all_clears();
+#endif
     Sub *s = sub();
     if (!s->main_begun && !s->upload_begun && !wait && !signal) return;
     VkCommandBufferSubmitInfo cbs[2];
@@ -1203,6 +1233,12 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
         dchain_after = false;
     }
     dchain = false;
+    if (wb_host_barrier_pending) {
+        VkMemoryBarrier2 mb = vk_mali_wb_host_read_barrier();
+        VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+        vkCmdPipelineBarrier2(s->main, &di);
+        wb_host_barrier_pending = false;
+    }
 #ifdef __ANDROID__
     if (vk_counter_mode() == 2 && cq[cur_sub].pool) {  // the submission's end (cq_resolve: the idle between submissions)
         vkCmdWriteTimestamp2(s->main, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, cq[cur_sub].pool, CQ_MAX + 1);
@@ -1319,9 +1355,18 @@ void renderer_sync(void) {
     vk_wait_seq(s);
 }
 
+#ifdef __ANDROID__
+static _Atomic int g_mali_dclears_pending;
+#endif
+
 uint64_t renderer_fence_seq(void) {
     pthread_mutex_lock(&seq_lock);
-    uint64_t q = submit_seq + (subs[cur_sub].main_begun || subs[cur_sub].upload_begun ? 1 : 0);
+#ifdef __ANDROID__
+    bool dclears = atomic_load_explicit(&g_mali_dclears_pending, memory_order_acquire) > 0;
+#else
+    bool dclears = false;
+#endif
+    uint64_t q = submit_seq + (subs[cur_sub].main_begun || subs[cur_sub].upload_begun || dclears ? 1 : 0);
 #ifdef __ANDROID__
     static int fence_present = -1;
     if (fence_present < 0) fence_present = getenv("LARECOMP_FENCE_PRESENT") != NULL;
@@ -1362,7 +1407,7 @@ VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {
                                             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32768},
                                             {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_SAMPLER, 1024},
                                             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768},
-                                            {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1024},  // (LARECOMP_FEEDBACK_INPUT_ATT)
+                                            {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, g_vk.classic_roaa ? 4096u : 1024u},
                                             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256}};  // (S2NFG, S2NSR: their passes)
             VkDescriptorPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 8192,
                                              .poolSizeCount = 8, .pPoolSizes = sizes};
@@ -2062,11 +2107,22 @@ static VkWarmInlineBudget warm_budget = {.frame = ~0ull};
 static uint64_t warm_budget_fps_frame = ~0ull;
 static bool warm_budget_env_checked, warm_budget_env_override;
 static uint64_t warm_budget_env_ns;
+static bool warm_burst_env_checked;
+static uint64_t warm_burst_ns;
+static uint64_t warm_burst_prev_scene;
+static uint64_t warm_burst_until_frame;
 static _Atomic uint64_t stat_warm_prog_hits, stat_warm_pipe_hits, stat_warm_pipe_misses;
 static inline void warm_inline_budget_refresh(uint64_t frame) {
     if (!warm_budget_env_checked) {
         warm_budget_env_checked = true;
         warm_budget_env_override = vk_warm_inline_parse_env_ns(getenv("LARECOMP_INLINE_WARM_US"), &warm_budget_env_ns);
+    }
+    if (!warm_burst_env_checked) {
+        warm_burst_env_checked = true;
+        const char *be = getenv("LARECOMP_WARM_BURST_US");
+        uint64_t bns = 16000ull * 1000ull;  /* 16 ms bounded transition burst for CACHE_ONLY warm hits */
+        if (be && *be) (void)vk_warm_inline_parse_env_ns(be, &bns);
+        warm_burst_ns = bns;
     }
     if (!g_vk.pipe_cache_ctrl) {
         warm_budget.limit_ns = 0;
@@ -2265,6 +2321,21 @@ void vk_shader_build_report(const char *where) {
     if (wprog || wpipe_h || wpipe_m)
         LOG("[vk] warm-cache fastpath (%s): prog %llu hits, pipe %llu hits / %llu misses\n",
             where ? where : "?", (unsigned long long)wprog, (unsigned long long)wpipe_h, (unsigned long long)wpipe_m);
+    ShaderPack *spk = vk_shader_pack_global();
+    if (spk) {
+        ShaderPackStats pst;
+        shader_pack_get_stats(spk, &pst);
+        LOG("[shader-pack] (%s): spv=%u fp16=%u smeta=%u hits(spv=%llu fp16=%llu smeta=%llu) misses=%llu stores=%llu dedup=%llu crc_err=%llu size=%.2f MiB\n",
+            where ? where : "?", pst.count_spv, pst.count_fp16, pst.count_smeta,
+            (unsigned long long)pst.hits_spv, (unsigned long long)pst.hits_fp16, (unsigned long long)pst.hits_smeta,
+            (unsigned long long)pst.misses, (unsigned long long)pst.stores, (unsigned long long)pst.dedup_skips,
+            (unsigned long long)pst.crc_errors, pst.file_bytes / 1048576.0);
+    }
+    PipeManifest *pm = vk_pipe_manifest_global();
+    if (pm) {
+        LOG("[pipe-manifest] (%s): count=%u uncompiled=%u epoch=%08x\n",
+            where ? where : "?", pipe_manifest_count(pm), pipe_manifest_count_uncompiled(pm, false), pm->cur_epoch);
+    }
 #endif
 }
 
@@ -2456,15 +2527,28 @@ const char *renderer_stats(void) {
     }
 #endif
     int compiles = atomic_exchange(&stat_compiles, 0);
-    compiles_before += (uint64_t)compiles;
-    skipped_before += stat_skipped;
+    char roaa_buf[96] = "";
+    if (g_vk.classic_roaa) {
+        uint64_t m1rp = 0, m2m = 0, m2u = 0;
+        vk_rp_roaa_merge_stats(&m1rp, &m2m, &m2u);
+        snprintf(roaa_buf, sizeof roaa_buf, ", roaa %llu (m1 %llu m2 %llu sp %llu rps %llu/%llu/%llu)",
+                 (unsigned long long)stat_roaa_draws, (unsigned long long)stat_roaa_mode1_passes,
+                 (unsigned long long)stat_roaa_mode2_passes, (unsigned long long)stat_roaa_subpass_switches,
+                 (unsigned long long)m1rp, (unsigned long long)m2m, (unsigned long long)m2u);
+    }
+    char bar_buf[96] = "";
+    int bpos = 0;
+    if (g_vk.mali_narrow_barriers)
+        bpos += snprintf(bar_buf + bpos, sizeof bar_buf - (size_t)bpos, ", bar narrow %llu elided %llu",
+                         (unsigned long long)stat_bar_narrow, (unsigned long long)stat_bar_elided);
     snprintf(stats_text, sizeof stats_text,
-             "%llu draws, %llu skipped, %llu passes, %llu dispatches (%llu chained), %llu flushes, wait %.0fms, compile %d (waited %.0fms), fbcopy %llu (read %llu, breaks %llu), upload %.1fMB, binds %llu pipe %llu sets",
+             "%llu draws, %llu skipped, %llu passes, %llu dispatches (%llu chained), %llu flushes, wait %.0fms, compile %d (waited %.0fms), fbcopy %llu (read %llu, breaks %llu%s%s), upload %.1fMB, binds %llu pipe %llu sets",
              (unsigned long long)stat_draws, (unsigned long long)stat_skipped, (unsigned long long)stat_passes,
              (unsigned long long)stat_dispatches, (unsigned long long)stat_dchained, (unsigned long long)stat_flushes, (double)stat_wait_ns / 1e6,
-             compiles, (double)stat_build_wait_ns / 1e6, (unsigned long long)stat_feedback_copies, (unsigned long long)stat_feedback_reads, (unsigned long long)stat_inplace_breaks, (double)stat_upload_bytes / 1048576.0,
+             compiles, (double)stat_build_wait_ns / 1e6, (unsigned long long)stat_feedback_copies, (unsigned long long)stat_feedback_reads, (unsigned long long)stat_inplace_breaks, roaa_buf, bar_buf, (double)stat_upload_bytes / 1048576.0,
              (unsigned long long)stat_pipe_binds, (unsigned long long)stat_set_binds);
     stat_feedback_copies = stat_feedback_reads = stat_inplace_breaks = stat_upload_bytes = stat_build_wait_ns = stat_pipe_binds = stat_set_binds = 0;
+    stat_roaa_draws = stat_roaa_mode1_passes = stat_roaa_mode2_passes = stat_roaa_subpass_switches = 0;
     if (getenv("LARECOMP_LOG_CBUF_BYTES")) {
         LOG("[cbuf] fixed %llu x %.1f KB, dynamic %llu x %.1f KB; copied %.1f MB; in place, patched %llu\n",
             (unsigned long long)stat_cb_n[0], stat_cb_n[0] ? stat_cb_bytes[0] / 1024.0 / stat_cb_n[0] : 0,
@@ -2616,6 +2700,9 @@ static bool gmem_miss_log_on(void) {
 }
 #endif
 
+#ifdef __ANDROID__
+static void init_pipe_manifest_from_exec(void);
+#endif
 void vk_exec_init(void) {
     prof = getenv("LARECOMP_VK_PROF") != NULL;
 #ifdef __ANDROID__
@@ -2636,6 +2723,10 @@ void vk_exec_init(void) {
     qcom_no_switch();
     cbwin_wanted();
     gmem_miss_log_on();
+#ifdef __ANDROID__
+    vk_shader_pack_init();
+    init_pipe_manifest_from_exec();
+#endif
 #endif
     if (prof) {
         prof_up_ns = 0;
@@ -2786,7 +2877,7 @@ static bool wb_eligible(NvnTexture *t, TexBackend *b, uint32_t lv) {
     return t->addr >= HEAP_BASE && tegra_total_size(&t->layout) <= ((lin && (t->flags & 0x50)) ? WB_SLOT : WB_MAX);
 }
 
-static void wb_queue(NvnTexture *t) {
+static void wb_queue_one(NvnTexture *t, bool batch_mode, VkCommandBuffer *pre_copy_cb) {
     TexBackend *b = t->backend;
     pthread_mutex_lock(&wb_lock);
     if (!wb_buf) {
@@ -2852,15 +2943,27 @@ static void wb_queue(NvnTexture *t) {
                 t->width, t->height, t->format, t->flags, (unsigned long long)t->addr, (unsigned long long)e->seq);
     }
     VkCommandBuffer cb = vk_cmd();
-    vk_full_barrier(cb);
-    VkBufferImageCopy c = {.bufferOffset = (VkDeviceSize)off, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                           .imageExtent = {t->width, t->height, 1}};
-    vkCmdCopyImageToBuffer(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, wb_buf, 1, &c);
-    VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-                           .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
-                           .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
-    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
-    vkCmdPipelineBarrier2(cb, &di);
+    if (batch_mode) {
+        if (*pre_copy_cb != cb) {
+            VkMemoryBarrier2 pre = vk_mali_wb_pre_copy_barrier(&g_mali_bar);
+            VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &pre};
+            vkCmdPipelineBarrier2(cb, &di);
+            *pre_copy_cb = cb;
+        }
+        VkBufferImageCopy c = {.bufferOffset = (VkDeviceSize)off, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                               .imageExtent = {t->width, t->height, 1}};
+        vkCmdCopyImageToBuffer(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, wb_buf, 1, &c);
+        vk_mali_bar_on_wb_read(&g_mali_bar);
+        wb_host_barrier_pending = true;
+    } else {
+        vk_full_barrier(cb);
+        VkBufferImageCopy c = {.bufferOffset = (VkDeviceSize)off, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                               .imageExtent = {t->width, t->height, 1}};
+        vkCmdCopyImageToBuffer(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, wb_buf, 1, &c);
+        VkMemoryBarrier2 mb = vk_mali_wb_host_read_barrier();
+        VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+        vkCmdPipelineBarrier2(cb, &di);
+    }
     stat_wb++;
     static int nlog;  // LARECOMP_LOG_WRITEBACK=1: the targets written back
     static int lw = -2;  // (=<w> > 1: only targets that wide)
@@ -2895,6 +2998,15 @@ void vk_wb_forget(uint64_t lo, uint64_t hi) {
     if (nlog++ < 20 || !(nlog & 255))
         LOG("[vk] write-backs into a finalized memory pool %#llx-%#llx: %d not landed (%llu so far)\n", (unsigned long long)lo,
             (unsigned long long)hi, n, (unsigned long long)k);
+}
+
+static void wb_queue_batch(NvnTexture *const *texs, int count) {
+    if (!g_vk.mali_narrow_barriers) {
+        for (int i = 0; i < count; i++) wb_queue_one(texs[i], false, NULL);
+        return;
+    }
+    VkCommandBuffer pre_copy_cb = VK_NULL_HANDLE;
+    for (int i = 0; i < count; i++) wb_queue_one(texs[i], true, &pre_copy_cb);
 }
 
 static void wb_apply(uint64_t done) {
@@ -2979,6 +3091,9 @@ static void dump_layers_raw(TexBackend *b) {  // every layer, level 0, as stored
     if (lvl >= b->levels) lvl = 0;
     uint32_t w = b->width >> lvl ? b->width >> lvl : 1, h = b->height >> lvl ? b->height >> lvl : 1;
     uint64_t one = (uint64_t)w * h * bpp;
+#ifdef __ANDROID__
+    vk_mali_rp_flush_clears_for(b->image);
+#endif
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);
     VkSpan out = vk_readback(one * nl);
@@ -3014,6 +3129,9 @@ void vk_dump_watch_frame(void) {
     NvnTexture *t = vk_texture_at(wa);
     TexBackend *b = t ? t->backend : NULL;
     if (!b || !b->image) { LOG("[vk] dump_watch: no texture at %llx\n", (unsigned long long)wa); return; }
+#ifdef __ANDROID__
+    vk_mali_rp_flush_clears_for(b->image);
+#endif
     uint32_t bpp = b->format == VK_FORMAT_R16_UNORM || b->format == VK_FORMAT_R16_SFLOAT ? 2 : b->format == VK_FORMAT_R8_UNORM ? 1
                  : b->format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4;
     uint32_t nl = b->layers ? b->layers : 1;
@@ -3041,6 +3159,27 @@ void vk_dump_watch_frame(void) {
     LOG("[vk] dump_watch frame %llu: %ux%u, %u layers, %u levels, vkformat %d (%u bytes a texel)\n",
         (unsigned long long)renderer_present_count(), b->width, b->height, nl, b->levels, (int)b->format, bpp);
 }
+#ifdef __ANDROID__
+static MaliDeferredClearTable g_mali_dclears;
+static inline void mali_dclear_publish_count(void) {
+    atomic_store_explicit(&g_mali_dclears_pending, g_mali_dclears.count, memory_order_release);
+}
+static MaliActivePassImgs g_mali_active_pass;
+static uint32_t g_mali_pass_draws;
+static uint32_t g_mali_pass_store_none_mask;
+static uint64_t g_mali_last_fs_code;
+static int g_exec_depth;
+static bool g_mali_ct_lclear;
+
+typedef struct { uint64_t code; uint32_t out_mask; uint8_t valid; } MaliFsMetaEnt;
+#define MALI_FS_META_CAP 4096u
+static MaliFsMetaEnt g_mali_fs_meta[MALI_FS_META_CAP];
+
+typedef struct { uint64_t code; bool reads_tex_or_gmem; uint8_t valid; } MaliVsMetaEnt;
+#define MALI_VS_META_CAP 2048u
+static MaliVsMetaEnt g_mali_vs_meta[MALI_VS_META_CAP];
+static uint64_t g_mali_last_vs_code;
+#endif
 static void vk_end_pass_at(int line);
 static void save_texture_raw(TexBackend *b, const char *path);
 static TexBackend *pass_dump_b;  // (debug frame) the color target the open pass draws into
@@ -3056,6 +3195,18 @@ static void vk_end_pass_at(int line) {
     vk_end_rendering(vk_cmd());
     in_pass = false;
     if (nfg_composite == 2) nfg_composite = 0, vk_nfg_scene(nfg_final);
+    pass_roaa_mode = VK_RP_ROAA_NONE;
+    pass_subpass = 0;
+    vk_mali_bar_on_pass_end(&g_mali_bar, pass_had_nonfrag_store);
+    pass_had_nonfrag_store = false;
+#ifdef __ANDROID__
+    if (g_vk.mali_rp_merge_opt || g_vk.mali_rp_store_opt) {
+        g_mali_pass_draws = 0;
+        g_mali_pass_store_none_mask = 0;
+        g_mali_last_fs_code = 0;
+        mali_active_pass_reset(&g_mali_active_pass);
+    }
+#endif
     {   extern TexBackend *g_dump_sampled;
         if (g_dump_sampled) { TexBackend *db = g_dump_sampled; g_dump_sampled = NULL; dump_layers_raw(db); }
     }
@@ -3071,7 +3222,7 @@ static void vk_end_pass_at(int line) {
             dump_layers_raw((TexBackend *)g_pass_t0->backend);
         }
     }
-    for (int i = 0; i < wb_npass; i++) wb_queue(wb_pass[i]);
+    wb_queue_batch(wb_pass, wb_npass);
     wb_npass = 0;
     {   // (diagnosis) LARECOMP_DEBUG_WAIT_PASSES=<first>-<last>: in debug frames, the GPU finishes the work so far
         // after each of those passes (numbered from 0 each frame) - what the pass dumps do, without the dumps
@@ -3143,7 +3294,747 @@ static bool no_chunks_now(void) {
     extern bool framepace_in_menu(void);
     return !keep && framepace_in_menu();
 }
-static void begin_pass(void) {
+#ifdef __ANDROID__
+
+static void mali_fs_meta_put(uint64_t code, uint32_t out_mask) {
+    if (!code) return;
+    uint32_t h = (uint32_t)((code * 0x9E3779B97F4A7C15ull) >> 52);
+    for (uint32_t p = 0; p < 8; p++) {
+        uint32_t s = (h + p) & (MALI_FS_META_CAP - 1u);
+        if (!g_mali_fs_meta[s].valid || g_mali_fs_meta[s].code == code) {
+            g_mali_fs_meta[s] = (MaliFsMetaEnt){code, out_mask, 1};
+            return;
+        }
+    }
+    g_mali_fs_meta[h & (MALI_FS_META_CAP - 1u)] = (MaliFsMetaEnt){code, out_mask, 1};
+}
+
+static bool mali_fs_meta_get(uint64_t code, uint32_t *out_mask) {
+    if (!code) return false;
+    uint32_t h = (uint32_t)((code * 0x9E3779B97F4A7C15ull) >> 52);
+    for (uint32_t p = 0; p < 8; p++) {
+        uint32_t s = (h + p) & (MALI_FS_META_CAP - 1u);
+        const MaliFsMetaEnt *e = &g_mali_fs_meta[s];
+        if (!e->valid) return false;
+        if (e->code == code) {
+            *out_mask = e->out_mask;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void mali_fs_meta_reset(void) {
+    memset(g_mali_fs_meta, 0, sizeof g_mali_fs_meta);
+}
+
+static void mali_vs_meta_put(uint64_t code, bool reads_tex_or_gmem) {
+    if (!code) return;
+    uint32_t h = (uint32_t)((code * 0x9E3779B97F4A7C15ull) >> 53);
+    for (uint32_t p = 0; p < 8; p++) {
+        uint32_t s = (h + p) & (MALI_VS_META_CAP - 1u);
+        if (!g_mali_vs_meta[s].valid || g_mali_vs_meta[s].code == code) {
+            g_mali_vs_meta[s] = (MaliVsMetaEnt){code, reads_tex_or_gmem, 1};
+            return;
+        }
+    }
+    g_mali_vs_meta[h & (MALI_VS_META_CAP - 1u)] = (MaliVsMetaEnt){code, reads_tex_or_gmem, 1};
+}
+
+static bool mali_vs_meta_get(uint64_t code, bool *reads_out) {
+    if (!code) return false;
+    uint32_t h = (uint32_t)((code * 0x9E3779B97F4A7C15ull) >> 53);
+    for (uint32_t p = 0; p < 8; p++) {
+        uint32_t s = (h + p) & (MALI_VS_META_CAP - 1u);
+        const MaliVsMetaEnt *e = &g_mali_vs_meta[s];
+        if (!e->valid) return false;
+        if (e->code == code) {
+            *reads_out = e->reads_tex_or_gmem;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void mali_vs_meta_reset(void) {
+    memset(g_mali_vs_meta, 0, sizeof g_mali_vs_meta);
+}
+
+typedef struct { uint64_t rt_sig, vs_code, fs_code; uint8_t valid; } MaliRoaaHintEnt;
+#define MALI_ROAA_HINT_CAP 2048u
+static MaliRoaaHintEnt g_mali_roaa_hint[MALI_ROAA_HINT_CAP];
+
+static uint64_t mali_roaa_rt_sig(uint32_t nc, const VkFormat pcolor[8], VkFormat pdepth, uint32_t samples) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    h = (h ^ nc) * 0x100000001B3ull;
+    h = (h ^ (uint64_t)(uintptr_t)st.rt.depth) * 0x100000001B3ull;
+    h = (h ^ (uint64_t)pdepth ^ ((uint64_t)samples << 32)) * 0x100000001B3ull;
+    for (uint32_t i = 0; i < nc && i < 8; i++) {
+        h = (h ^ (uint64_t)(uintptr_t)st.rt.color[i]) * 0x100000001B3ull;
+        h = (h ^ (uint64_t)pcolor[i]) * 0x100000001B3ull;
+    }
+    return h ? h : 1;
+}
+
+static void mali_roaa_hint_put(uint64_t rt_sig, uint64_t vs_code, uint64_t fs_code) {
+    if (!rt_sig || !vs_code || !fs_code) return;
+    uint32_t h = (uint32_t)(((rt_sig ^ vs_code * 31ull ^ fs_code * 131ull) * 0x9E3779B97F4A7C15ull) >> 53);
+    for (uint32_t p = 0; p < 8; p++) {
+        uint32_t s = (h + p) & (MALI_ROAA_HINT_CAP - 1u);
+        MaliRoaaHintEnt *e = &g_mali_roaa_hint[s];
+        if (!e->valid || (e->rt_sig == rt_sig && e->vs_code == vs_code && e->fs_code == fs_code)) {
+            *e = (MaliRoaaHintEnt){rt_sig, vs_code, fs_code, 1};
+            return;
+        }
+    }
+    g_mali_roaa_hint[h & (MALI_ROAA_HINT_CAP - 1u)] = (MaliRoaaHintEnt){rt_sig, vs_code, fs_code, 1};
+}
+
+static bool mali_roaa_hint_has(uint64_t rt_sig, uint64_t vs_code, uint64_t fs_code) {
+    if (!rt_sig || !vs_code || !fs_code) return false;
+    uint32_t h = (uint32_t)(((rt_sig ^ vs_code * 31ull ^ fs_code * 131ull) * 0x9E3779B97F4A7C15ull) >> 53);
+    for (uint32_t p = 0; p < 8; p++) {
+        uint32_t s = (h + p) & (MALI_ROAA_HINT_CAP - 1u);
+        const MaliRoaaHintEnt *e = &g_mali_roaa_hint[s];
+        if (!e->valid) return false;
+        if (e->rt_sig == rt_sig && e->vs_code == vs_code && e->fs_code == fs_code) return true;
+    }
+    return false;
+}
+
+static void mali_roaa_hint_reset(void) {
+    memset(g_mali_roaa_hint, 0, sizeof g_mali_roaa_hint);
+}
+
+static void mali_dclear_materialize(const MaliDeferredClear *e) {
+    if (!e || !e->image) return;
+    VkImageAspectFlags aspect = e->has_color ? VK_IMAGE_ASPECT_COLOR_BIT : e->image_aspect;
+    VkFormat vfmt = e->has_color ? e->view_format : e->image_format;
+    static const VkComponentMapping idm = {0};
+    TexBackend *tb = (TexBackend *)e->tex_backend;
+    VkImageView v = tb ? vk_image_view(tb, VK_IMAGE_VIEW_TYPE_2D, vfmt, e->mip_level, 1, e->array_layer, 1, idm, aspect)
+                       : vk_create_temp_view(e->image, vfmt, e->mip_level, e->array_layer, aspect);
+    if (!v) return;
+    if (in_pass) {
+        vk_end_pass();
+        st.rt_dirty = true;
+    }
+    VkCommandBuffer cb = vk_cmd();
+    VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    VkRenderingAttachmentInfo da = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    VkRenderingAttachmentInfo sa = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    bool has_d = false, has_s = false;
+    VkFormat colors[1] = {VK_FORMAT_UNDEFINED};
+    VkFormat ds_fmt = VK_FORMAT_UNDEFINED;
+    if (e->has_color) {
+        colors[0] = vfmt;
+        ca = (VkRenderingAttachmentInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                         .imageView = v,
+                                         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                         .clearValue.color = e->color};
+    } else {
+        ds_fmt = vfmt;
+        if (e->image_aspect & VK_IMAGE_ASPECT_DEPTH_BIT) {
+            has_d = true;
+            da = (VkRenderingAttachmentInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                             .imageView = v,
+                                             .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                             .loadOp = e->has_depth ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+                                             .storeOp = e->has_depth ? VK_ATTACHMENT_STORE_OP_STORE
+                                                                     : (g_vk.mali_rp_store_opt ? VK_ATTACHMENT_STORE_OP_NONE
+                                                                                               : VK_ATTACHMENT_STORE_OP_STORE),
+                                             .clearValue.depthStencil.depth = e->depth_val};
+        }
+        if (e->image_aspect & VK_IMAGE_ASPECT_STENCIL_BIT) {
+            has_s = true;
+            sa = (VkRenderingAttachmentInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                             .imageView = v,
+                                             .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                             .loadOp = e->has_stencil ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+                                             .storeOp = e->has_stencil ? VK_ATTACHMENT_STORE_OP_STORE
+                                                                       : (g_vk.mali_rp_store_opt ? VK_ATTACHMENT_STORE_OP_NONE
+                                                                                                 : VK_ATTACHMENT_STORE_OP_STORE),
+                                             .clearValue.depthStencil.stencil = e->stencil_val};
+        }
+    }
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                          .renderArea = {{0, 0}, {e->extent_w, e->extent_h}},
+                          .layerCount = 1,
+                          .colorAttachmentCount = e->has_color ? 1u : 0u,
+                          .pColorAttachments = e->has_color ? &ca : NULL,
+                          .pDepthAttachment = has_d ? &da : NULL,
+                          .pStencilAttachment = has_s ? &sa : NULL};
+    if (vk_begin_rendering(cb, &ri, e->has_color ? colors : NULL, ds_fmt, e->samples)) {
+        vk_end_rendering(cb);
+        stat_passes++;
+    }
+    if (!tb) vk_defer_view(v);
+}
+
+bool vk_mali_rp_pop_color_clear_sub(VkImage img, uint32_t mip, uint32_t layer, VkClearColorValue *out_color) {
+    bool ok = mali_dclear_pop_color_sub(&g_mali_dclears, img, mip, layer, out_color);
+    if (ok) mali_dclear_publish_count();
+    return ok;
+}
+
+void vk_mali_rp_forget_image(VkImage img) {
+    if (g_mali_dclears.count <= 0 || !img) return;
+    mali_dclear_forget_image(&g_mali_dclears, img);
+    mali_dclear_publish_count();
+}
+
+void vk_mali_rp_flush_clears_for(VkImage img) {
+    if (g_mali_dclears.count <= 0 || !img) return;
+    MaliDeferredClear e;
+    bool did = false;
+    while (mali_dclear_pop_for_image(&g_mali_dclears, img, &e)) {
+        if (!did) {
+            if (in_pass) {
+                vk_end_pass();
+                st.rt_dirty = true;
+            }
+            vk_full_barrier(vk_cmd());
+            did = true;
+        }
+        mali_dclear_materialize(&e);
+    }
+    if (did) {
+        mali_dclear_publish_count();
+        vk_full_barrier(vk_cmd());
+    }
+}
+
+static void vk_mali_rp_flush_all_clears(void) {
+    if (g_mali_dclears.count <= 0) return;
+    MaliDeferredClear e;
+    bool did = false;
+    while (mali_dclear_pop_any(&g_mali_dclears, &e)) {
+        if (!did) {
+            if (in_pass) {
+                vk_end_pass();
+                st.rt_dirty = true;
+            }
+            vk_full_barrier(vk_cmd());
+            did = true;
+        }
+        mali_dclear_materialize(&e);
+    }
+    if (did) {
+        mali_dclear_publish_count();
+        vk_full_barrier(vk_cmd());
+    }
+}
+
+static void mali_prepare_rt_scales(void) {
+    NvnTexture *all[9];
+    int n = 0;
+    for (int i = 0; i < st.rt.ncolor && i < 8; i++)
+        if (st.rt.color[i]) all[n++] = st.rt.color[i];
+    if (st.rt.depth) all[n++] = st.rt.depth;
+    for (int i = 0; i < n; i++) {
+        if (!renderer_texture_scalable(all[i])) continue;
+        for (int k = 0; k < n; k++)
+            if (all[k]->width == all[i]->width && all[k]->height == all[i]->height)
+                vk_make_scalable_like(all[k], all[i]);
+        break;
+    }
+}
+
+static bool mali_rt_check_dims(uint32_t *w_out, uint32_t *minw_out, uint32_t *minh_out, float *sx_out, float *sy_out) {
+    uint32_t w = 0, minw = UINT32_MAX, minh = UINT32_MAX;
+    float rsx = 1.0f, rsy = 1.0f;
+    for (int i = 0; i < st.rt.ncolor && i < 8; i++) {
+        NvnTexture *t = st.rt.color[i];
+        if (!t) continue;
+        // Read existing backend extents only; calling vk_tex(..., true) here would mark unowned
+        // write-back attachments gpu_owned before begin_pass() uploads their initial guest contents.
+        TexBackend *b = t->backend;
+        if (!b || !b->image) return false;
+        uint32_t lv = st.rt.has_cview[i] && (st.rt.cview[i].setmask & 1) ? st.rt.cview[i].base_level : 0;
+        uint32_t ew = level_extent(b->width, lv), eh = level_extent(b->height, lv);
+        if (!w) { renderer_texture_scale(t, &rsx, &rsy); w = ew; }
+        if (ew < minw) minw = ew;
+        if (eh < minh) minh = eh;
+    }
+    if (st.rt.depth && renderer_format_is_depth(st.rt.depth->format)) {
+        TexBackend *b = st.rt.depth->backend;
+        if (!b || !b->image) return false;
+        uint32_t lv = st.rt.has_dview && (st.rt.dview.setmask & 1) ? st.rt.dview.base_level : 0;
+        uint32_t ew = level_extent(b->width, lv), eh = level_extent(b->height, lv);
+        if (!w) { renderer_texture_scale(st.rt.depth, &rsx, &rsy); w = ew; }
+        if (ew < minw) minw = ew;
+        if (eh < minh) minh = eh;
+    }
+    if (!w || minw == UINT32_MAX) return false;
+    *w_out = w;
+    *minw_out = minw;
+    *minh_out = minh;
+    *sx_out = rsx;
+    *sy_out = rsy;
+    return true;
+}
+
+static bool mali_rt_scissor_covers(uint32_t minw, uint32_t minh, float rsx, float rsy, uint32_t ew, uint32_t eh) {
+    if (minw != ew || minh != eh) return false;
+    // Temporarily evaluate scissor_rect() against the candidate render target extent and scale
+    // before begin_pass() initializes pass_w/pass_h/vp_s*.
+    uint32_t spw = pass_w, sph = pass_h;
+    float spsx = pass_sx, spsy = pass_sy, s0 = vp_sx, s1 = vp_sy, s2 = vp_ox, s3 = vp_oy;
+    pass_w = minw; pass_h = minh;
+    pass_sx = rsx; pass_sy = rsy;
+    vp_sx = rsx; vp_sy = rsy; vp_ox = 0; vp_oy = 0;
+    VkRect2D rc = scissor_rect();
+    pass_w = spw; pass_h = sph;
+    pass_sx = spsx; pass_sy = spsy;
+    vp_sx = s0; vp_sy = s1; vp_ox = s2; vp_oy = s3;
+    return rc.offset.x == 0 && rc.offset.y == 0 && rc.extent.width == ew && rc.extent.height == eh;
+}
+
+static bool mali_try_defer_rt_clear(int index, const float *color_raw, uint32_t mask,
+                                    bool want_d, float dval, bool want_s, uint32_t sval, uint32_t smask) {
+    if (!g_vk.mali_rp_merge_opt || (in_pass && !st.rt_dirty)) return false;
+
+    NvnTexture *t = NULL;
+    const NvnTextureView *tv = NULL;
+    bool has_v = false;
+    if (index >= 0) {
+        if (index >= st.rt.ncolor || index >= 8 || !st.rt.color[index] || (mask & 0xF) != 0xF) return false;
+        t = st.rt.color[index];
+        tv = &st.rt.cview[index];
+        has_v = st.rt.has_cview[index] != 0;
+    } else {
+        t = st.rt.depth;
+        if (!t || !renderer_format_is_depth(t->format)) return false;
+        tv = &st.rt.dview;
+        has_v = st.rt.has_dview != 0;
+    }
+
+    uint32_t lv = has_v && (tv->setmask & 1) ? tv->base_level : 0;
+    uint32_t ly = has_v && (tv->setmask & 2) ? tv->min_layer : 0;
+    uint32_t nly = (has_v && (tv->setmask & 2) && tv->num_layers) ? tv->num_layers : 1;
+    if (nly != 1) return false;
+
+    TexBackend *b = t->backend;
+    if (!b || !b->image || !b->gpu_owned || b->skip || b->samples > 1 || b->depth > 1 ||
+        (b->base_type != VK_IMAGE_VIEW_TYPE_2D && b->base_type != VK_IMAGE_VIEW_TYPE_2D_ARRAY) ||
+        lv >= b->levels || ly >= b->layers ||
+        b->bc_vf != VK_FORMAT_UNDEFINED || b->astc_bw != 0 || wb_eligible(t, b, lv))
+        return false;
+
+    if (index >= 0 && has_v && (tv->setmask & 4) && vk_format(t->format) != b->format &&
+        rt_kind(tv->format) != rt_kind(t->format))
+        return false;
+
+    bool set_d = false, set_s = false;
+    if (index < 0) {
+        set_d = want_d && (b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT);
+        if (want_d && !set_d) return false;
+        set_s = want_s && renderer_format_has_stencil(t->format) && (b->aspect & VK_IMAGE_ASPECT_STENCIL_BIT);
+        if (want_s && (!set_s || (smask & 0xFF) != 0xFF)) return false;
+        if (!set_d && !set_s) return false;
+    }
+
+    mali_prepare_rt_scales();
+    uint32_t w = 0, minw = 0, minh = 0;
+    float rsx = 1.0f, rsy = 1.0f;
+    if (!mali_rt_check_dims(&w, &minw, &minh, &rsx, &rsy)) return false;
+    b = t->backend;
+    if (!b || !b->image || lv >= b->levels || ly >= b->layers) return false;
+
+    uint32_t ew = level_extent(b->width, lv), eh = level_extent(b->height, lv);
+    if (!mali_rt_scissor_covers(minw, minh, rsx, rsy, ew, eh)) return false;
+
+    if (lv) vk_tex_upload_for_mips(t);
+    (void)renderer_texture_first_write(t);
+    (void)renderer_texture_level_fresh(t);
+    (void)renderer_texture_frame_fresh(t);
+
+    VkFormat vf = b->format;
+    if (index >= 0 && has_v && (tv->setmask & 4) && vk_format(t->format) == b->format) {
+        vf = vk_format(tv->format);
+        if (b->fixed_fmt && vf != b->format && vf != b->view_alt) vf = b->format;
+    }
+
+    VkClearColorValue cc = {0};
+    if (index >= 0 && color_raw) memcpy(&cc, color_raw, 16);
+    int rc = mali_dclear_upsert_tex(&g_mali_dclears, b->image, b, vf, b->format, b->aspect, lv, ly, ew, eh,
+                                    (VkSampleCountFlagBits)(b->samples ? b->samples : 1),
+                                    index >= 0, &cc, set_d, dval, set_s, sval);
+    if (rc == MALI_DCLEAR_CONFLICT) {
+        vk_mali_rp_flush_clears_for(b->image);
+        rc = mali_dclear_upsert_tex(&g_mali_dclears, b->image, b, vf, b->format, b->aspect, lv, ly, ew, eh,
+                                    (VkSampleCountFlagBits)(b->samples ? b->samples : 1),
+                                    index >= 0, &cc, set_d, dval, set_s, sval);
+    } else if (rc == MALI_DCLEAR_FULL) {
+        vk_mali_rp_flush_all_clears();
+        rc = mali_dclear_upsert_tex(&g_mali_dclears, b->image, b, vf, b->format, b->aspect, lv, ly, ew, eh,
+                                    (VkSampleCountFlagBits)(b->samples ? b->samples : 1),
+                                    index >= 0, &cc, set_d, dval, set_s, sval);
+    }
+    mali_dclear_publish_count();
+    return rc == MALI_DCLEAR_OK;
+}
+
+static bool mali_try_defer_clear_texture(NvnTexture *t, const NvnTextureView *tv, bool has_v,
+                                         const int32_t rg[6], const float color[4], uint32_t mask,
+                                         bool *out_full_whole) {
+    if (!g_vk.mali_rp_merge_opt) return false;
+    uint32_t lv = has_v && (tv->setmask & 1) ? tv->base_level : 0;
+    uint32_t ly = has_v && (tv->setmask & 2) ? tv->min_layer : 0;
+    uint32_t nly = (has_v && (tv->setmask & 2) && tv->num_layers) ? tv->num_layers : 1;
+    uint32_t gw = level_extent(t->width ? t->width : 1, lv);
+    uint32_t gh = level_extent(t->height ? t->height : 1, lv);
+    bool full_xy = (rg[3] <= 0 || rg[4] <= 0) ||
+                   (rg[0] <= 0 && rg[1] <= 0 && (int64_t)rg[0] + rg[3] >= (int64_t)gw &&
+                    (int64_t)rg[1] + rg[4] >= (int64_t)gh);
+    bool full_z = rg[2] == 0 && (rg[5] <= 1);
+    bool whole = full_xy && full_z && (mask & 0xF) == 0xF && nly == 1;
+    if (out_full_whole) *out_full_whole = whole;
+    if (!whole || renderer_format_is_depth(t->format)) return false;
+
+    TexBackend *b = t->backend;
+    if (!b || !b->image || !b->gpu_owned || b->skip || b->samples > 1 || b->depth > 1 ||
+        (b->base_type != VK_IMAGE_VIEW_TYPE_2D && b->base_type != VK_IMAGE_VIEW_TYPE_2D_ARRAY) ||
+        lv >= b->levels || ly >= b->layers ||
+        b->bc_vf != VK_FORMAT_UNDEFINED || b->astc_bw != 0 || wb_eligible(t, b, lv))
+        return false;
+    if (has_v && (tv->setmask & 4) && vk_format(t->format) != b->format &&
+        rt_kind(tv->format) != rt_kind(t->format))
+        return false;
+    if (lv) vk_tex_upload_for_mips(t);
+    (void)renderer_texture_first_write(t);
+    (void)renderer_texture_level_fresh(t);
+    (void)renderer_texture_frame_fresh(t);
+
+    if (in_pass && !st.rt_dirty && mali_active_pass_conflicts(&g_mali_active_pass, b->image)) {
+        vk_end_pass();
+        st.rt_dirty = true;
+    }
+
+    VkFormat vf = b->format;
+    if (has_v && (tv->setmask & 4) && vk_format(t->format) == b->format) {
+        vf = vk_format(tv->format);
+        if (b->fixed_fmt && vf != b->format && vf != b->view_alt) vf = b->format;
+    }
+    uint32_t ew = level_extent(b->width, lv), eh = level_extent(b->height, lv);
+    VkClearColorValue cc = {0};
+    memcpy(&cc, color, 16);
+    int rc = mali_dclear_upsert_tex(&g_mali_dclears, b->image, b, vf, b->format, b->aspect, lv, ly, ew, eh,
+                                    (VkSampleCountFlagBits)(b->samples ? b->samples : 1),
+                                    true, &cc, false, 0.0f, false, 0);
+    if (rc == MALI_DCLEAR_CONFLICT) {
+        vk_mali_rp_flush_clears_for(b->image);
+        rc = mali_dclear_upsert_tex(&g_mali_dclears, b->image, b, vf, b->format, b->aspect, lv, ly, ew, eh,
+                                    (VkSampleCountFlagBits)(b->samples ? b->samples : 1),
+                                    true, &cc, false, 0.0f, false, 0);
+    } else if (rc == MALI_DCLEAR_FULL) {
+        vk_mali_rp_flush_all_clears();
+        rc = mali_dclear_upsert_tex(&g_mali_dclears, b->image, b, vf, b->format, b->aspect, lv, ly, ew, eh,
+                                    (VkSampleCountFlagBits)(b->samples ? b->samples : 1),
+                                    true, &cc, false, 0.0f, false, 0);
+    }
+    mali_dclear_publish_count();
+    return rc == MALI_DCLEAR_OK;
+}
+
+static uint8_t mali_lookahead_pass_ops(VkRenderingAttachmentInfo ca[8], VkRenderingAttachmentInfo *da,
+                                       VkRenderingAttachmentInfo *sa, bool has_d, bool has_s,
+                                       bool can_roaa, uint64_t roaa_rt_sig,
+                                       bool need_narrow, bool *pass_needs_nonfrag_out) {
+    g_mali_pass_store_none_mask = 0;
+    if (pass_needs_nonfrag_out) *pass_needs_nonfrag_out = need_narrow;
+    if (!g_cur_rec) return VK_RP_ROAA_NONE;
+    bool do_store = g_vk.mali_rp_store_opt;
+    bool need_roaa = g_vk.classic_roaa && can_roaa && roaa_rt_sig != 0;
+    if (!do_store && !need_roaa && !need_narrow) return VK_RP_ROAA_NONE;
+
+    static int nodt = -1;
+    if (nodt < 0) nodt = getenv("LARECOMP_NO_DEPTH_TEST") != NULL;
+    static int always_restart = -1;
+    if (always_restart < 0) always_restart = getenv("LARECOMP_VK_PASS_RESTART") != NULL;
+    static int fence_flush = -1;
+    if (fence_flush < 0) fence_flush = getenv("LARECOMP_FENCE_FLUSH") ? 1 : 0;
+
+    uint32_t cand_mask = 0;
+    if (do_store) {
+        for (uint32_t i = 0; i < pass_ncolor && i < 8; i++)
+            if (ca[i].imageView && ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) cand_mask |= 1u << i;
+        if (has_d && da->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) cand_mask |= 1u << 8;
+        if (has_s && sa->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) cand_mask |= 1u << 9;
+    }
+    if (!cand_mask && !need_roaa && !need_narrow) return VK_RP_ROAA_NONE;
+
+    uint32_t sim_written = 0;
+    uint32_t sim_chmask = st.channel_mask;
+    uint8_t sim_ds[8];
+    memcpy(sim_ds, st.ds, sizeof sim_ds);
+    uint32_t sim_smask[2] = {st.stencil_mask[0], st.stencil_mask[1]};
+    NvnProgram *sim_prog = st.program;
+    uint32_t sim_draws = 0;
+    bool hit_end = false;
+    bool store_done = !cand_mask;
+    bool store_hit_end = false;
+    bool roaa_found_lr = false;
+    uint32_t roaa_prefix_draws = 0;
+    bool needs_nonfrag = false;
+
+    const CmdRec *q = (const CmdRec *)g_cur_rec;
+    for (int step = 0; step < 2048 && q; step++) {
+        switch (q->op) {
+        case CMD_END:
+            if (g_exec_depth == 0) {
+                hit_end = true;
+                if (!store_done) store_hit_end = true;
+            }
+            goto scan_a_done;
+        case CMD_JUMP:
+            q = (const CmdRec *)(uintptr_t)q->x[0];
+            continue;
+        case CMD_CALL:
+            goto scan_a_done;
+        case CMD_SET_RENDER_TARGETS: {
+            if (always_restart) { hit_end = true; if (!store_done) store_hit_end = true; goto scan_a_done; }
+            const struct { uint64_t tex[8]; NvnTextureView views[8]; uint8_t has_view[8]; uint64_t depth;
+                           NvnTextureView dview; uint8_t has_dview; } *rt = (const void *)q->extra;
+            RtState cand;
+            memset(&cand, 0, sizeof cand);
+            cand.ncolor = (int)q->x[0] > 8 ? 8 : (int)q->x[0];
+            for (int i = 0; i < cand.ncolor; i++) {
+                cand.color[i] = (NvnTexture *)(uintptr_t)rt->tex[i];
+                cand.cview[i] = rt->views[i];
+                cand.has_cview[i] = rt->has_view[i];
+            }
+            cand.depth = (NvnTexture *)(uintptr_t)rt->depth;
+            cand.dview = rt->dview;
+            cand.has_dview = rt->has_dview;
+            if (memcmp(&st.rt, &cand, sizeof cand) != 0) {
+                hit_end = true;
+                if (!store_done) store_hit_end = true;
+                goto scan_a_done;
+            }
+            break;
+        }
+        case CMD_COPY_TEXTURE_TO_TEXTURE:
+        case CMD_DOWNSAMPLE: {
+            const TexRefRec *t = (const TexRefRec *)q->extra;
+            if (t[0].tex && t[1].tex) {
+                hit_end = true;
+                if (!store_done) store_hit_end = true;
+                goto scan_a_done;
+            }
+            break;
+        }
+        case CMD_COPY_BUFFER_TO_TEXTURE: {
+            const TexRefRec *dst = (const TexRefRec *)q->extra;
+            if (dst->tex && q->x[0]) {
+                hit_end = true;
+                if (!store_done) store_hit_end = true;
+                goto scan_a_done;
+            }
+            break;
+        }
+        case CMD_COPY_TEXTURE_TO_BUFFER: {
+            const TexRefRec *src = (const TexRefRec *)q->extra;
+            if (src->tex && q->x[3] >= HEAP_BASE) {
+                hit_end = true;
+                if (!store_done) store_hit_end = true;
+                goto scan_a_done;
+            }
+            break;
+        }
+        case CMD_COPY_BUFFER_TO_BUFFER:
+            hit_end = true;
+            if (!store_done) store_hit_end = true;
+            goto scan_a_done;
+        case CMD_DISPATCH:
+            if ((uint32_t)q->x[0] && (uint32_t)q->x[1] && (uint32_t)q->x[2] && sim_prog) {
+                hit_end = true;
+                if (!store_done) store_hit_end = true;
+                goto scan_a_done;
+            }
+            break;
+        case CMD_CLEAR_TEXTURE: {
+            const struct { uint64_t tex; NvnTextureView view; uint8_t has_view; int32_t region[6]; float color[4]; } *ct =
+                (const void *)q->extra;
+            NvnTexture *t = (NvnTexture *)(uintptr_t)ct->tex;
+            if (step == 0) {
+                if (!store_done && ca[0].imageView) sim_written |= 1u;
+                hit_end = true;
+                if (!store_done) store_hit_end = true;
+                goto scan_a_done;
+            }
+            bool conflicts = false;
+            if (t && t == st.rt.depth) conflicts = true;
+            for (int i = 0; i < st.rt.ncolor && !conflicts; i++)
+                if (t && st.rt.color[i] == t) conflicts = true;
+            if (!g_vk.mali_rp_merge_opt || conflicts) {
+                hit_end = true;
+                if (!store_done) store_hit_end = true;
+                goto scan_a_done;
+            }
+            break;
+        }
+        case CMD_BIND_PROGRAM:
+            sim_prog = (NvnProgram *)(uintptr_t)q->x[0];
+            break;
+        case CMD_BIND_CHANNEL_MASK:
+            memcpy(&sim_chmask, q->extra, 4);
+            break;
+        case CMD_BIND_DEPTH_STENCIL:
+            memcpy(sim_ds, q->extra, 8);
+            break;
+        case CMD_SET_STENCIL: {
+            int face = (int)q->x[0];
+            if (q->x[6] == 1) {
+                for (int f = 0; f < 2; f++)
+                    if (face & (1 << f)) sim_smask[f] = (uint32_t)q->x[1];
+            }
+            break;
+        }
+        case CMD_FENCE_SYNC:
+            if (fence_flush) { hit_end = true; if (!store_done) store_hit_end = true; goto scan_a_done; }
+            break;
+        case CMD_CLEAR_COLOR: {
+            if (!store_done) {
+                bool folded = false;
+                for (int k = 0; k < nlclear; k++)
+                    if (lclear[k].rec == q && (lclear[k].aspects & 1)) { folded = true; break; }
+                int idx = (int)q->x[0];
+                if (!folded && idx >= 0 && idx < (int)pass_ncolor && idx < 8 && ca[idx].imageView && (q->x[2] & 0xF)) {
+                    sim_written |= 1u << (uint32_t)idx;
+                    if ((sim_written & cand_mask) == cand_mask) {
+                        store_done = true;
+                        store_hit_end = true;
+                        if ((!need_roaa || roaa_found_lr) && (!need_narrow || needs_nonfrag)) { hit_end = true; goto scan_a_done; }
+                    }
+                }
+            }
+            break;
+        }
+        case CMD_CLEAR_DEPTH_STENCIL: {
+            if (!store_done) {
+                uint32_t folded_asp = 0;
+                for (int k = 0; k < nlclear; k++)
+                    if (lclear[k].rec == q) folded_asp |= lclear[k].aspects;
+                if (has_d && q->x[0] != 0 && !(folded_asp & 1)) sim_written |= 1u << 8;
+                if (has_s && st.rt.depth && renderer_format_has_stencil(st.rt.depth->format) && (q->x[2] & 0xFF) != 0 &&
+                    !(folded_asp & 2))
+                    sim_written |= 1u << 9;
+                if ((sim_written & cand_mask) == cand_mask) {
+                    store_done = true;
+                    store_hit_end = true;
+                    if ((!need_roaa || roaa_found_lr) && (!need_narrow || needs_nonfrag)) { hit_end = true; goto scan_a_done; }
+                }
+            }
+            break;
+        }
+        case CMD_DRAW_ARRAYS:
+        case CMD_DRAW_ELEMENTS: {
+            if (need_narrow && !needs_nonfrag) {
+                bool vs_reads = true;
+                if (!sim_prog || (sim_prog->stage_mask & ~3u) || !(sim_prog->stage_mask & 1u) ||
+                    !mali_vs_meta_get(sim_prog->stages[0].code_addr, &vs_reads) || vs_reads)
+                    needs_nonfrag = true;
+            }
+            if (!sim_prog || !(sim_prog->stage_mask & 1) || !(sim_prog->stage_mask & 2)) {
+                if (need_narrow && needs_nonfrag && store_done && (!need_roaa || roaa_found_lr)) {
+                    hit_end = true;
+                    goto scan_a_done;
+                }
+                break;
+            }
+            if (!store_done || (step > 0 && pass_dup_null)) {
+                uint32_t dw_bits = 0;
+                uint32_t fs_out = ~0u;
+                if ((!store_done && (cand_mask & 0xFFu)) || pass_dup_null) {
+                    (void)mali_fs_meta_get(sim_prog->stages[1].code_addr, &fs_out);
+                    if (!store_done && (cand_mask & 0xFFu)) {
+                        for (uint32_t i = 0; i < pass_ncolor && i < 8; i++) {
+                            if ((cand_mask & (1u << i)) && ((fs_out >> (i * 4)) & 0xF) &&
+                                ((sim_chmask >> (i * 4)) & 0xF))
+                                dw_bits |= 1u << i;
+                        }
+                    }
+                }
+                if (!store_done && (cand_mask & (1u << 8)) && vk_mali_depth_state_writes(sim_ds[0] && !nodt, sim_ds[1] != 0))
+                    dw_bits |= 1u << 8;
+                if (!store_done && (cand_mask & (1u << 9))) {
+                    uint32_t ops = (uint32_t)sim_ds[5] | ((uint32_t)sim_ds[6] << 8) | ((uint32_t)sim_ds[7] << 16);
+                    if (vk_mali_stencil_state_writes(sim_ds[3] != 0, ops, sim_smask[0], sim_smask[1]))
+                        dw_bits |= 1u << 9;
+                }
+                if (step > 0 && pass_dup_null) {
+                    uint32_t dup_hit = 0;
+                    for (uint32_t i = 0; i < pass_ncolor && i < 8; i++)
+                        if ((pass_dup_null & (1u << i)) && st.rt.color[i] &&
+                            ((fs_out >> (i * 4)) & 0xF) && ((sim_chmask >> (i * 4)) & 0xF))
+                            dup_hit |= 1u << i;
+                    if (dup_hit) {
+                        hit_end = true;
+                        if (!store_done) store_hit_end = true;
+                        goto scan_a_done;
+                    }
+                }
+                if (!store_done) {
+                    sim_written |= dw_bits;
+                    if ((sim_written & cand_mask) == cand_mask) {
+                        store_done = true;
+                        store_hit_end = true;
+                    }
+                }
+            }
+            if (need_roaa && !roaa_found_lr) {
+                if (mali_roaa_hint_has(roaa_rt_sig, sim_prog->stages[0].code_addr, sim_prog->stages[1].code_addr))
+                    roaa_found_lr = true;
+                else
+                    roaa_prefix_draws++;
+            }
+            sim_draws++;
+            if (store_done && (!need_roaa || roaa_found_lr) && (!need_narrow || needs_nonfrag)) {
+                hit_end = true;
+                goto scan_a_done;
+            }
+            if (sim_draws >= MALI_RP_MAX_DRAWS_PER_PASS) goto scan_a_done;
+            break;
+        }
+        case CMD_DRAW_ARRAYS_INDIRECT:
+        case CMD_DRAW_ELEMENTS_INDIRECT:
+        case CMD_DRAW_TEXTURE:
+        case CMD_DISPATCH_INDIRECT:
+        default:
+            if (q->op == CMD_DRAW_ARRAYS_INDIRECT || q->op == CMD_DRAW_ELEMENTS_INDIRECT ||
+                q->op == CMD_DRAW_TEXTURE || q->op == CMD_DISPATCH_INDIRECT || q->op == CMD_RESOLVE_DEPTH)
+                goto scan_a_done;
+            break;
+        }
+        q = q->size ? (const CmdRec *)((const uint8_t *)q + q->size) : NULL;
+    }
+
+scan_a_done:
+    if (pass_needs_nonfrag_out) *pass_needs_nonfrag_out = need_narrow ? (!hit_end || needs_nonfrag) : false;
+    if (cand_mask) {
+        if (!store_hit_end && !hit_end) sim_written = cand_mask;
+        for (uint32_t i = 0; i < pass_ncolor && i < 8; i++) {
+            if (!(cand_mask & (1u << i))) continue;
+            ca[i].storeOp = vk_mali_choose_store_op(ca[i].loadOp, ((sim_written >> i) & 1) != 0);
+            if (ca[i].storeOp == VK_ATTACHMENT_STORE_OP_NONE) g_mali_pass_store_none_mask |= 1u << i;
+        }
+        if (cand_mask & (1u << 8)) {
+            da->storeOp = vk_mali_choose_store_op(da->loadOp, (sim_written & (1u << 8)) != 0);
+            if (da->storeOp == VK_ATTACHMENT_STORE_OP_NONE) g_mali_pass_store_none_mask |= 1u << 8;
+        }
+        if (cand_mask & (1u << 9)) {
+            sa->storeOp = vk_mali_choose_store_op(sa->loadOp, (sim_written & (1u << 9)) != 0);
+            if (sa->storeOp == VK_ATTACHMENT_STORE_OP_NONE) g_mali_pass_store_none_mask |= 1u << 9;
+        }
+    }
+    if (!need_roaa || !roaa_found_lr) return VK_RP_ROAA_NONE;
+    return roaa_prefix_draws == 0 ? VK_RP_ROAA_SINGLE : VK_RP_ROAA_SPLIT2;
+}
+#endif
+static void begin_pass_ex(bool cur_draw_has_lr) {
     if (in_pass && !st.rt_dirty) return;
     pipeline_dirty = true;
     vk_end_pass();
@@ -3205,11 +4096,8 @@ static void begin_pass(void) {
     vk_bc_shadows_resolve(st.rt.color, st.rt.cview, st.rt.has_cview, st.rt.ncolor);  // (BC textures drawn into before: decoded, unless this pass draws on)
 #endif
     st.rt_dirty = false;
+    pass_had_nonfrag_store = false;
     VkCommandBuffer cb = vk_cmd();
-    static int no_barrier = -1;  // (LARECOMP_VK_NO_PASS_BARRIER=1: none - unsafe, a measurement of what it costs)
-    if (no_barrier < 0) no_barrier = getenv("LARECOMP_VK_NO_PASS_BARRIER") != NULL;
-    extern int vk_ab(const char *what);
-    if (!no_barrier && AB("nobarrier") != 1) vk_full_barrier(cb);  // passes, copies and dispatches see each other's results
     {
         NvnTexture *t0n = st.rt.ncolor ? st.rt.color[0] : NULL;
         dl_note("pass %d color %ux%u fmt %#x depth %p", st.rt.ncolor, t0n ? t0n->width : 0, t0n ? t0n->height : 0, t0n ? t0n->format : 0,
@@ -3248,6 +4136,10 @@ static void begin_pass(void) {
     wb_npass = 0;
     uint32_t unowned_slots = 0, unowned_wb = 0;
     uint32_t att_ew[8] = {0}, att_eh[8] = {0};
+    memset(pass_color_view, 0, sizeof pass_color_view);
+    memset(pass_color_tex, 0, sizeof pass_color_tex);
+    memset(pass_att_w, 0, sizeof pass_att_w);
+    memset(pass_att_h, 0, sizeof pass_att_h);
     for (int i = 0; i < st.rt.ncolor; i++) {
         NvnTexture *t = st.rt.color[i];
         ca[i] = (VkRenderingAttachmentInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -3292,11 +4184,17 @@ static void begin_pass(void) {
                                     t->width, t->height, t->format, st.rt.cview[i].format, b->format);
                 continue;
             }
-            vf = view_fmt && vk_format(t->format) == b->format ? vk_format(st.rt.cview[i].format) : b->format;
+            vf = vk_view_format(t, b, st.rt.has_cview[i] ? &st.rt.cview[i] : NULL);
             ew = level_extent(b->width, lv), eh = level_extent(b->height, lv);
         }
         ca[i].imageView = v;
-        if (i < 8) { att_ew[i] = ew; att_eh[i] = eh; }
+        if (i < 8) {
+            att_ew[i] = ew; att_eh[i] = eh;
+            pass_color_view[i] = v;
+            pass_color_tex[i] = t;
+            pass_att_w[i] = ew;
+            pass_att_h[i] = eh;
+        }
         ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -3328,6 +4226,12 @@ static void begin_pass(void) {
             int drop = wj || !wi ? i : j;
             ca[drop].imageView = VK_NULL_HANDLE;
             pass_color[drop] = VK_FORMAT_UNDEFINED;
+            if (drop < 8) {
+                pass_color_view[drop] = VK_NULL_HANDLE;
+                pass_color_tex[drop] = NULL;
+                pass_att_w[drop] = 0;
+                pass_att_h[drop] = 0;
+            }
             pass_dup_null |= 1u << drop;
         }
     pass_depth = pass_stencil = VK_FORMAT_UNDEFINED;
@@ -3352,6 +4256,57 @@ static void begin_pass(void) {
     }
     if (!w) { pass_sx = pass_sy = 1; minw = minh = 16; }
     pass_w = minw; pass_h = minh;
+#ifdef __ANDROID__
+    if (g_vk.mali_rp_merge_opt && g_mali_dclears.count > 0) {
+        VkImage mat_imgs[9];
+        int nmat = 0;
+        bool consumed = false;
+        for (uint32_t i = 0; i < pass_ncolor && i < 8; i++) {
+            if (!ca[i].imageView || !st.rt.color[i] || !st.rt.color[i]->backend) continue;
+            VkImage img = ((TexBackend *)st.rt.color[i]->backend)->image;
+            uint32_t clv = st.rt.has_cview[i] && (st.rt.cview[i].setmask & 1) ? st.rt.cview[i].base_level : 0;
+            uint32_t cly = st.rt.has_cview[i] && (st.rt.cview[i].setmask & 2) ? st.rt.cview[i].min_layer : 0;
+            VkClearColorValue cc = {0};
+            bool need_mat = false;
+            if (mali_dclear_consume_color(&g_mali_dclears, img, clv, cly, pass_color[i], minw, minh,
+                                          &cc, &need_mat)) {
+                ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                ca[i].clearValue.color = cc;
+                consumed = true;
+            } else if (need_mat && nmat < 9) {
+                mat_imgs[nmat++] = img;
+            }
+        }
+        if ((has_d || has_s) && st.rt.depth && st.rt.depth->backend) {
+            VkImage img = ((TexBackend *)st.rt.depth->backend)->image;
+            uint32_t dlv = st.rt.has_dview && (st.rt.dview.setmask & 1) ? st.rt.dview.base_level : 0;
+            uint32_t dly = st.rt.has_dview && (st.rt.dview.setmask & 2) ? st.rt.dview.min_layer : 0;
+            VkFormat dsf = has_d ? pass_depth : pass_stencil;
+            bool got_d = false, got_s = false, need_mat = false;
+            float dval = 0.0f;
+            uint32_t sval = 0;
+            mali_dclear_consume_ds(&g_mali_dclears, img, dlv, dly, dsf, minw, minh, has_d, has_s,
+                                   &got_d, &dval, &got_s, &sval, &need_mat);
+            if (got_d) {
+                da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                da.clearValue.depthStencil.depth = dval;
+                consumed = true;
+            }
+            if (got_s) {
+                sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                sa.clearValue.depthStencil.stencil = sval;
+                consumed = true;
+            }
+            if (need_mat && nmat < 9) mat_imgs[nmat++] = img;
+        }
+        if (nmat > 0) {
+            for (int k = 0; k < nmat; k++) vk_mali_rp_flush_clears_for(mat_imgs[k]);
+            cb = vk_cmd();
+        } else if (consumed) {
+            mali_dclear_publish_count();
+        }
+    }
+#endif
     // A pass that begins with clears of whole attachments (BOTW's G-buffer, its light buffers): their load operations
     // clear instead. Loaded and then cleared by vkCmdClearAttachments, a tiler read each attachment from memory into
     // every bin first, for nothing. Only the clears right at the start, one after another (the same scissor), each over
@@ -3396,18 +4351,71 @@ static void begin_pass(void) {
             // The clear scanner distinguishes depth and stencil; feedback tracks their shared image.
             cleared_at_load = (done & 0xffu) | ((done >> 8) ? 1u << 8 : 0);
         }
+#ifdef __ANDROID__
+        if (g_mali_ct_lclear && g_vk.mali_rp_merge_opt && q && q->op == CMD_CLEAR_TEXTURE &&
+            !nlclear && !naliases && pass_ncolor == 1 && ca[0].imageView && w && minw != UINT32_MAX) {
+            const struct { uint64_t tex; NvnTextureView view; uint8_t has_view; int32_t region[6]; float color[4]; } *ct =
+                (const void *)q->extra;
+            ca[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            memcpy(ca[0].clearValue.color.float32, ct->color, 16);
+            lclear[0].rec = q;
+            lclear[0].aspects = 1;
+            nlclear = 1;
+        }
+#endif
     }
     if (unowned_wb) {
         for (uint32_t i = 0; i < pass_ncolor && i < 8; i++) {
             if (!((unowned_wb >> i) & 1) || !ca[i].imageView) continue;
             if (ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR && att_ew[i] <= minw && att_eh[i] <= minh) continue;
             if (vk_tex_upload_for_load(st.rt.color[i])) {
+                vk_mali_bar_on_nonfrag_prod(&g_mali_bar);
                 bool armed_inplace = false;
                 for (int k = 0; k < ninplace; k++) armed_inplace |= inplace_tex[k] == st.rt.color[i];
                 if (!armed_inplace) snapshots_invalidate_for(st.rt.color[i], "cpu-upload");
             }
         }
     }
+    uint8_t roaa_mode = VK_RP_ROAA_NONE;
+    bool pass_needs_nonfrag = false;
+#ifdef __ANDROID__
+    bool pass_can_roaa = false;
+    uint64_t roaa_rt_sig = 0;
+    if (g_vk.classic_roaa && pass_samples == 1 && pass_ncolor > 0 && pass_ncolor <= 8 &&
+        !(st.rt.color[0] && renderer_texture_presented(st.rt.color[0]))) {
+        uint32_t max_ia = g_vk.props.limits.maxPerStageDescriptorInputAttachments < g_vk.props.limits.maxDescriptorSetInputAttachments
+                        ? g_vk.props.limits.maxPerStageDescriptorInputAttachments
+                        : g_vk.props.limits.maxDescriptorSetInputAttachments;
+        if (pass_ncolor <= max_ia) {
+            pass_can_roaa = true;
+            for (uint32_t i = 0; i < pass_ncolor; i++) {
+                if (!ca[i].imageView) continue;
+                if (!pass_color_tex[i] || !vk_tex_can_input_att(pass_color_tex[i]) ||
+                    pass_att_w[i] != minw || pass_att_h[i] != minh || pass_color[i] == VK_FORMAT_UNDEFINED) {
+                    pass_can_roaa = false;
+                    break;
+                }
+            }
+            if (pass_can_roaa)
+                roaa_rt_sig = mali_roaa_rt_sig(pass_ncolor, pass_color,
+                                               pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
+                                               pass_samples);
+        }
+    }
+    bool need_narrow = g_vk.mali_narrow_barriers && !g_mali_bar.nonfrag_hazard && g_mali_bar.unseen_by_nonfrag;
+    pass_needs_nonfrag = need_narrow;
+    if (g_vk.mali_rp_store_opt || (g_vk.classic_roaa && pass_can_roaa && !cur_draw_has_lr) || need_narrow) {
+        if (g_cur_rec)
+            roaa_mode = mali_lookahead_pass_ops(ca, &da, &sa, has_d, has_s,
+                                                pass_can_roaa && !cur_draw_has_lr, roaa_rt_sig,
+                                                need_narrow, &pass_needs_nonfrag);
+        else
+            g_mali_pass_store_none_mask = 0;
+    }
+    if (cur_draw_has_lr && pass_can_roaa) roaa_mode = VK_RP_ROAA_SINGLE;
+#else
+    (void)cur_draw_has_lr;
+#endif
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {minw, minh}}, .layerCount = 1,
                           .colorAttachmentCount = pass_ncolor, .pColorAttachments = ca,
                           .pDepthAttachment = has_d ? &da : NULL, .pStencilAttachment = has_s ? &sa : NULL};
@@ -3428,10 +4436,34 @@ static void begin_pass(void) {
                     (void *)b, b ? (void *)b->image : NULL, (unsigned long long)vk_frame_counter());
         }
     }
+    {
+        static int no_barrier = -1;  // (LARECOMP_VK_NO_PASS_BARRIER=1: none - unsafe, a measurement of what it costs)
+        if (no_barrier < 0) no_barrier = getenv("LARECOMP_VK_NO_PASS_BARRIER") != NULL;
+        extern int vk_ab(const char *what);
+        if (!no_barrier && AB("nobarrier") != 1) {
+            cb = vk_cmd();
+            if (!g_vk.mali_narrow_barriers) {
+                vk_full_barrier(cb);  // passes, copies and dispatches see each other's results
+            } else {
+                VkMemoryBarrier2 mb;
+                MaliPassBarrierPlan bp = vk_mali_bar_pass_entry_plan(&g_mali_bar, pass_needs_nonfrag, &mb);
+                if (bp == MALI_BAR_FULL) {
+                    vk_full_barrier(cb);
+                } else if (bp == MALI_BAR_NARROW_FRAG) {
+                    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+                    vkCmdPipelineBarrier2(cb, &di);
+                    stat_bar_narrow++;
+                } else {
+                    stat_bar_elided++;
+                }
+            }
+        }
+    }
     vk_pass_ring_note(pass_dup_null, nfeedback, ninplace);  // (a crash report's last passes: rpcompat.c)
-    if (!vk_begin_rendering_ex(cb, &ri, pass_color, pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
-                               (VkSampleCountFlagBits)pass_samples, true))
+    if (!vk_begin_rendering_ex2(cb, &ri, pass_color, pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
+                                (VkSampleCountFlagBits)pass_samples, roaa_mode, true)) {
         return;
+    }
     memset(pass_cview_vk, 0, sizeof pass_cview_vk);
     for (uint32_t i = 0; i < pass_ncolor && i < 8; i++) pass_cview_vk[i] = ca[i].imageView;
 #ifdef __ANDROID__
@@ -3450,6 +4482,10 @@ static void begin_pass(void) {
         }
     }
 #endif
+    pass_roaa_mode = roaa_mode;
+    pass_subpass = 0;
+    if (roaa_mode == VK_RP_ROAA_SINGLE) stat_roaa_mode1_passes++;
+    else if (roaa_mode == VK_RP_ROAA_SPLIT2) stat_roaa_mode2_passes++;
     if (g_debug_frame) pass_dump_b = st.rt.ncolor && st.rt.color[0] ? st.rt.color[0]->backend : NULL;
     pass_dump_layer = ~0u;
     if (g_debug_frame && !pass_dump_b && st.rt.depth && st.rt.depth->backend) {  // depth only (shadow maps)
@@ -3472,9 +4508,27 @@ static void begin_pass(void) {
     pass_att_used = 0;
     gp_current = row;
     if (row) gp_attachments_begin(row, &ri, pass_color, pass_depth, pass_stencil, pass_samples, pass_dup_null, nlclear);
+#ifdef __ANDROID__
+    if (g_vk.mali_rp_merge_opt) {
+        for (uint32_t i = 0; i < pass_ncolor && i < 8; i++)
+            if (ca[i].imageView && ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) pass_written |= 1u << i;
+        if ((has_d && da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) || (has_s && sa.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR))
+            pass_written |= 1u << 8;
+        g_mali_pass_draws = 0;
+        VkImage aimgs[MALI_ACTIVE_PASS_ATT_MAX];
+        int n_a = 0;
+        for (uint32_t i = 0; i < pass_ncolor && i < 8 && n_a < MALI_ACTIVE_PASS_ATT_MAX; i++)
+            if (ca[i].imageView && st.rt.color[i] && st.rt.color[i]->backend)
+                aimgs[n_a++] = ((TexBackend *)st.rt.color[i]->backend)->image;
+        if ((has_d || has_s) && st.rt.depth && st.rt.depth->backend && n_a < MALI_ACTIVE_PASS_ATT_MAX)
+            aimgs[n_a++] = ((TexBackend *)st.rt.depth->backend)->image;
+        mali_active_pass_begin(&g_mali_active_pass, aimgs, n_a);
+    }
+#endif
     vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
     stat_passes++;
 }
+static void begin_pass(void) { begin_pass_ex(false); }
 
 static void pass_size(int *w, int *h) {
     *w = *h = 0;
@@ -3648,6 +4702,7 @@ static VkPipeline clear_pipeline(int index, int kind, uint32_t mask, bool depth,
     uint64_t key = 0xcbf29ce484222325ull;
 #define MIX(v) do { uint64_t v_ = (uint64_t)(v); for (int b_ = 0; b_ < 8; b_++) { key ^= (v_ >> (b_ * 8)) & 0xFF; key *= 0x100000001B3ull; } } while (0)
     MIX(index); MIX(kind); MIX(mask); MIX(depth); MIX(stencil); MIX(pass_ncolor); MIX(pass_depth); MIX(pass_stencil); MIX(pass_samples);
+    MIX(pass_roaa_mode); MIX(pass_subpass);
     for (uint32_t i = 0; i < pass_ncolor; i++) MIX(pass_color[i]);
     uint32_t slot = (uint32_t)key & (CLEAR_TAB - 1);
     for (int p = 0; p < CLEAR_TAB; p++, slot = (slot + 1) & (CLEAR_TAB - 1)) {
@@ -3676,6 +4731,10 @@ static VkPipeline clear_pipeline(int index, int kind, uint32_t mask, bool depth,
         if ((int)i == index) cba[i].colorWriteMask = mask & 0xF;
     VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
                                               .attachmentCount = pass_ncolor, .pAttachments = cba};
+#ifdef VK_EXT_rasterization_order_attachment_access
+    if (g_vk.classic_roaa && g_vk.roaa_color && vk_rp_subpass_is_roaa(pass_roaa_mode, pass_subpass))
+        cb.flags |= VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT;
+#endif
     VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
                                            .dynamicStateCount = NDYN, .pDynamicStates = DYN};
     if (!g_vk.eds) {  // (no extended dynamic state: as clear() sets them)
@@ -3692,9 +4751,10 @@ static VkPipeline clear_pipeline(int index, int kind, uint32_t mask, bool depth,
                                        .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds,
                                        .pColorBlendState = &cb, .pDynamicState = &dy, .layout = pc_layout()};
     if (!g_vk.dyn_render) {  // (no dynamic rendering: against a compatible render pass, rpcompat.c)
-        VkRenderPass crp = vk_rp_compat_ex(pass_ncolor, pass_color, pass_depth, pass_stencil, ms.rasterizationSamples, true);
+        VkRenderPass crp = vk_rp_compat_ex2(pass_ncolor, pass_color, pass_depth, pass_stencil, ms.rasterizationSamples,
+                                            pass_roaa_mode, true);
         if (!crp) return VK_NULL_HANDLE;
-        pi.pNext = rinfo.pNext, pi.renderPass = crp;
+        pi.pNext = rinfo.pNext, pi.renderPass = crp, pi.subpass = pass_subpass;
     }
     VkPipeline p = VK_NULL_HANDLE;
     if (vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p) != VK_SUCCESS) LOG("[vk] clear pipeline failed\n");
@@ -3704,8 +4764,46 @@ static VkPipeline clear_pipeline(int index, int kind, uint32_t mask, bool depth,
     return p;
 }
 
+#ifdef __ANDROID__
+static void mali_check_store_none_write(uint32_t write_mask, const char *where) {
+    if (!g_vk.mali_rp_store_opt || !in_pass) return;
+    uint32_t bad = write_mask & g_mali_pass_store_none_mask;
+    if (bad) {
+        static int nlog;
+        if (nlog++ < 20)
+            LOG("[mali-rp] INVARIANT VIOLATION (%s): wrote mask %#x against STORE_OP_NONE mask %#x\n",
+                where, write_mask, g_mali_pass_store_none_mask);
+    }
+}
+
+static uint32_t mali_draw_store_write_mask(uint32_t draw_w) {
+    static int nodt = -1;
+    if (nodt < 0) nodt = getenv("LARECOMP_NO_DEPTH_TEST") != NULL;
+    uint32_t actual_w = draw_w & 0xFFu;
+    if (pass_depth != VK_FORMAT_UNDEFINED && vk_mali_depth_state_writes(st.ds[0] && !nodt, st.ds[1] != 0))
+        actual_w |= 1u << 8;
+    if (pass_stencil != VK_FORMAT_UNDEFINED) {
+        uint32_t ops = (uint32_t)st.ds[5] | ((uint32_t)st.ds[6] << 8) | ((uint32_t)st.ds[7] << 16);
+        if (vk_mali_stencil_state_writes(st.ds[3] != 0, ops, st.stencil_mask[0], st.stencil_mask[1]))
+            actual_w |= 1u << 9;
+    }
+    return actual_w;
+}
+#endif
+
 static void clear(int index, int kind, const void *color, uint32_t mask, bool depth, float dval, bool stencil, uint32_t sval,
                   uint32_t smask) {
+#ifdef __ANDROID__
+    if (g_vk.mali_rp_store_opt && in_pass && !st.rt_dirty && g_mali_pass_store_none_mask) {
+        uint32_t cw = 0;
+        if (index >= 0 && index < 8 && (mask & 0xF)) cw |= 1u << (uint32_t)index;
+        if (index < 0) {
+            if (depth && pass_depth != VK_FORMAT_UNDEFINED) cw |= 1u << 8;
+            if (stencil && pass_stencil != VK_FORMAT_UNDEFINED && (smask & 0xFF)) cw |= 1u << 9;
+        }
+        if (cw & g_mali_pass_store_none_mask) st.rt_dirty = true;
+    }
+#endif
     begin_pass();
     if (!in_pass) return;
     for (int i = 0; i < nlclear; i++) {  // (done by the pass's load operations: begin_pass - each once)
@@ -3719,6 +4817,17 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
             if (!depth && !stencil) return;
         }
     }
+#ifdef __ANDROID__
+    if (g_vk.mali_rp_store_opt) {
+        uint32_t cw = 0;
+        if (index >= 0 && index < 8 && (mask & 0xF)) cw |= 1u << (uint32_t)index;
+        if (index < 0) {
+            if (depth && pass_depth) cw |= 1u << 8;
+            if (stencil && pass_stencil && (smask & 0xFF)) cw |= 1u << 9;
+        }
+        mali_check_store_none_write(cw, "clear");
+    }
+#endif
     VkCommandBuffer cb = vk_cmd();
     vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
     VkRect2D rect = scissor_rect();
@@ -3807,7 +4916,7 @@ static bool prewarm_enabled(void) {
     return e >= 0 ? e != 0 : __atomic_load_n(&g_settings.pipe_prewarm, __ATOMIC_RELAXED);
 }
 #endif
-typedef struct {
+typedef struct Prog {
     ShaderInfo *vi, *fi;
     uint64_t code[2], cmax[2];  // guest addresses retained for translation and diagnostics
     size_t const_bytes[2];
@@ -3825,7 +4934,8 @@ typedef struct {
     uint32_t fs_out_mask;  // fi->out_mask: the render targets the fragment shader writes (read by every draw; in
                            // ShaderInfo it sits 1.4 KB in, past the 64 textures - a cache miss each draw, ~7% of the
                            // render thread on the POCO F7 Ultra: draw_writes)
-    uint8_t fs_gather;  // (up_fix) the fragment stage's first gathered texture: 1 none, 2 + its slot
+    uint64_t fs_hash;      // hmix(code[1] + 0x30, 0x200) computed once on creation (immutable guest shader bytes)
+    uint8_t fs_gather;     // (up_fix) the fragment stage's first gathered texture: 1 none, 2 + its slot
     _Atomic int state;  // 0 building, 1 ready, 2 failed
     _Atomic int urgent; // 1: synchronous draw waiting on this program
     uint32_t bump_frame; // (prog_bump) the frame its queued job last moved to the queue head
@@ -3835,6 +4945,12 @@ typedef struct {
     uint8_t evict;      // (prog_evict, vk_exec_reset) 1: to be freed, 2: kept - a pipeline of its still building
     uint32_t used_s;    // when a draw last used it (g_exec_s), and that submission (prog_evict)
     uint64_t used_seq;
+    struct Prog *ivar;       // (draw_) the variant for the integer texture slots ivar_mask last named
+    uint32_t ivar_mask[4];   // (vkey / fkey tex_uint, tex_sint)
+#ifdef __ANDROID__
+    uint64_t vs_spv_hash, fs_spv_hash;
+    uint32_t vs_nwords, fs_nwords;
+#endif
 } Prog;
 
 static VkPipelineLayout make_layout(Prog *p, int nsets, VkShaderStageFlags s0, VkShaderStageFlags s1) {
@@ -3913,6 +5029,125 @@ static bool meta_cache_on(void) {
     return false;
 #endif
 }
+
+// Pair-keyed .smeta support for MW_PERF_VSTRIM (LARECOMP_VSTRIM_META=0: rollback to async-only under VSTRIM).
+static bool vstrim_meta_on(void) {
+    static _Atomic int on = -1;
+    int v = atomic_load_explicit(&on, memory_order_relaxed);
+    if (v < 0) {
+        const char *e = getenv("LARECOMP_VSTRIM_META");
+        v = (!e || atoi(e) != 0) ? 1 : 0;
+        atomic_store_explicit(&on, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+static bool prog_meta_allowed(const Prog *p) {
+    return meta_cache_on() && !p->fkey.emulate_linear_inputs && !p->fetch_n &&
+           (!(p->vkey.perf & MW_PERF_VSTRIM) || vstrim_meta_on());
+}
+
+static bool prog_compute_vs_meta_key(const Prog *p, uint32_t vs_tf, uint32_t fs_tf, uint64_t *out_h1, uint64_t *out_h2) {
+    uint64_t vs_h1 = 0, vs_h2 = 0;
+    if (!mw_stage_key((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], p->const_bytes[0], STAGE_VERTEX, &p->vkey,
+                      vs_tf, HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &vs_h1, &vs_h2))
+        return false;
+    if (!(p->vkey.perf & MW_PERF_VSTRIM)) {
+        *out_h1 = vs_h1;
+        *out_h2 = vs_h2;
+        return true;
+    }
+    ShaderKey fs_pre = p->fkey;
+    fs_pre.vs_out_mask = 0;
+    uint64_t fs_pre_h1 = 0, fs_pre_h2 = 0;
+    if (!mw_stage_key((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1], p->const_bytes[1], STAGE_FRAGMENT, &fs_pre,
+                      fs_tf, HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &fs_pre_h1, &fs_pre_h2))
+        return false;
+    return mw_vstrim_pair_key(vs_h1, vs_h2, fs_pre_h1, fs_pre_h2, out_h1, out_h2);
+}
+
+static bool prog_meta_exists(uint64_t h1, uint64_t h2) {
+    ShaderPack *pk = vk_shader_pack_global();
+    if (pk) {
+        if (shader_pack_has(pk, SHADER_PACK_KIND_SMETA_V6, h1, h2)) return true;
+        if (!vk_shader_pack_allow_loose_fallback()) return false;
+    }
+    return mw_meta_exists("cache/spirv", h1);
+}
+
+static bool prog_meta_peek_stage(uint64_t h1, uint64_t h2, int stage, uint32_t *out_mask, uint64_t *out_spv_hash) {
+    ShaderPack *pk = vk_shader_pack_global();
+    if (pk) {
+        if (shader_pack_peek_smeta(pk, h1, h2, (uint8_t)stage, out_mask, out_spv_hash)) return true;
+        if (!vk_shader_pack_allow_loose_fallback()) return false;
+    }
+    return mw_meta_peek_stage("cache/spirv", h1, h2, stage, out_mask, out_spv_hash);
+}
+
+static ShaderInfo *prog_meta_load(uint64_t h1, uint64_t h2, int stage, uint64_t *out_spv_hash,
+                                  bool *out_vs_uses_vid, uint8_t *out_fs_gather) {
+    ShaderPack *pk = vk_shader_pack_global();
+    if (pk) {
+        size_t sz = 0;
+        uint8_t *raw = shader_pack_load(pk, SHADER_PACK_KIND_SMETA_V6, h1, h2, &sz, NULL, NULL);
+        if (raw) {
+            ShaderInfo *si = mw_meta_decode(raw, sz, h1, h2, stage, out_spv_hash, out_vs_uses_vid, out_fs_gather);
+            free(raw);
+            if (si) return si;
+        }
+        if (!vk_shader_pack_allow_loose_fallback()) return NULL;
+        ShaderInfo *loose = mw_meta_load("cache/spirv", h1, h2, stage, out_spv_hash, out_vs_uses_vid, out_fs_gather);
+        if (loose) {
+            enum { MW_BUF_CAP = sizeof(MwMetaHdr) + 64 * sizeof(MwMetaTex) };
+            uint8_t mbuf[MW_BUF_CAP];
+            bool vid = out_vs_uses_vid ? *out_vs_uses_vid : false;
+            uint8_t gat = out_fs_gather ? *out_fs_gather : 0;
+            size_t msz = mw_meta_encode(h1, h2, stage, loose, *out_spv_hash, vid, gat, mbuf, sizeof mbuf);
+            if (msz) shader_pack_store(pk, SHADER_PACK_KIND_SMETA_V6, (uint8_t)stage, h1, h2,
+                                       loose->out_mask, *out_spv_hash, mbuf, msz, false);
+        }
+        return loose;
+    }
+    return mw_meta_load("cache/spirv", h1, h2, stage, out_spv_hash, out_vs_uses_vid, out_fs_gather);
+}
+
+static bool prog_meta_store(uint64_t h1, uint64_t h2, int stage, const ShaderInfo *si,
+                            uint64_t spv_hash, bool vs_uses_vid, uint8_t fs_gather) {
+    ShaderPack *pk = vk_shader_pack_global();
+    if (pk) {
+        enum { MW_BUF_CAP = sizeof(MwMetaHdr) + 64 * sizeof(MwMetaTex) };
+        uint8_t mbuf[MW_BUF_CAP];
+        size_t msz = mw_meta_encode(h1, h2, stage, si, spv_hash, vs_uses_vid, fs_gather, mbuf, sizeof mbuf);
+        if (!msz) return false;
+        return shader_pack_store(pk, SHADER_PACK_KIND_SMETA_V6, (uint8_t)stage, h1, h2,
+                                 si->out_mask, spv_hash, mbuf, msz, false);
+    }
+    vk_shader_cache_ensure_dirs();
+    return mw_meta_store("cache/spirv", h1, h2, stage, si, spv_hash, vs_uses_vid, fs_gather);
+}
+
+#ifdef __ANDROID__
+// Verify both .smeta headers and both target .spv binaries exist before taking the synchronous inline path.
+static bool prog_inline_warm_ready(const Prog *p, uint32_t fs_tf, uint32_t *out_vs_mask,
+                                   uint64_t *out_fs_h1, uint64_t *out_fs_h2) {
+    uint32_t vs_out_mask = 0;
+    uint64_t vs_spv_h = 0, fs_spv_h = 0, fs_h1 = 0, fs_h2 = 0;
+    if (!prog_meta_peek_stage(p->meta_h1[0], p->meta_h2[0], STAGE_VERTEX, &vs_out_mask, &vs_spv_h))
+        return false;
+    if (!vk_spirv_has_cached(vs_spv_h)) return false;
+    ShaderKey fs_key = p->fkey;
+    fs_key.vs_out_mask = vs_out_mask;
+    if (!mw_stage_key((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1], p->const_bytes[1], STAGE_FRAGMENT, &fs_key,
+                      fs_tf, HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &fs_h1, &fs_h2))
+        return false;
+    if (!prog_meta_peek_stage(fs_h1, fs_h2, STAGE_FRAGMENT, NULL, &fs_spv_h)) return false;
+    if (!vk_spirv_has_cached(fs_spv_h)) return false;
+    *out_vs_mask = vs_out_mask;
+    *out_fs_h1 = fs_h1;
+    *out_fs_h2 = fs_h2;
+    return true;
+}
+#endif
 
 static pthread_once_t trans_env_once = PTHREAD_ONCE_INIT;
 static uint32_t trans_env_tf;
@@ -4016,11 +5251,15 @@ static void compile_program_from_spirv(Prog *p, uint32_t *sv, size_t nv, uint32_
     if (prewarm_enabled()) {
         p->pw_id.nv = (uint32_t)nv;
         p->pw_id.nf = (uint32_t)nf;
-        uint64_t vh = hash_words(0xcbf29ce484222325ull, sv, nv * sizeof *sv);
+        uint64_t vh = pw_hash_words(0xcbf29ce484222325ull, sv, nv * sizeof *sv);
         p->pw_id.vs_h = vh ? vh : 1;
-        p->pw_id.fs_h = hash_words(0xcbf29ce484222325ull, sf, nf * sizeof *sf);
-        uint64_t kh = hash_words(0xcbf29ce484222325ull, &p->vkey, sizeof p->vkey);
-        p->pw_id.key_h = hash_words(kh, &p->fkey, sizeof p->fkey);
+        p->pw_id.fs_h = pw_hash_words(0xcbf29ce484222325ull, sf, nf * sizeof *sf);
+        _Static_assert(offsetof(ShaderKey, local_read_slot) == 88, "ShaderKey prefix before local_read_slot must stay 88 bytes");
+        _Static_assert(sizeof(ShaderKey) == 112, "ShaderKey size unexpected");
+        size_t vk_len = (p->vkey.local_read_slot[0] || p->vkey.tex_uint || p->vkey.tex_sint) ? sizeof p->vkey : offsetof(ShaderKey, local_read_slot);
+        size_t fk_len = (p->fkey.local_read_slot[0] || p->fkey.tex_uint || p->fkey.tex_sint) ? sizeof p->fkey : offsetof(ShaderKey, local_read_slot);
+        uint64_t kh = pw_hash_words(0xcbf29ce484222325ull, &p->vkey, vk_len);
+        p->pw_id.key_h = pw_hash_words(kh, &p->fkey, fk_len);
     }
 #endif
     p->nbinds = vk_reflect(sv, nv, p->binds, MAX_BIND);
@@ -4085,18 +5324,21 @@ static void compile_program(void *arg) {
     free(p->vi->msl); p->vi->msl = NULL;
     free(p->fi->msl); p->fi->msl = NULL;
     if (sv && sf && !atomic_load_explicit(&jobs_abort, memory_order_acquire) && meta_cache_on() && vs_spv_h && fs_spv_h) {
-        vk_shader_cache_ensure_dirs();
         if (p->meta_key_ok[0])
-            mw_meta_store("cache/spirv", p->meta_h1[0], p->meta_h2[0], STAGE_VERTEX, p->vi, vs_spv_h, p->vs_uses_vid, 0);
+            prog_meta_store(p->meta_h1[0], p->meta_h2[0], STAGE_VERTEX, p->vi, vs_spv_h, p->vs_uses_vid, 0);
         if (p->meta_key_ok[1])
-            mw_meta_store("cache/spirv", p->meta_h1[1], p->meta_h2[1], STAGE_FRAGMENT, p->fi, fs_spv_h, false, p->fs_gather);
+            prog_meta_store(p->meta_h1[1], p->meta_h2[1], STAGE_FRAGMENT, p->fi, fs_spv_h, false, p->fs_gather);
     }
+#ifdef __ANDROID__
+    p->vs_spv_hash = vs_spv_h;
+    p->fs_spv_hash = fs_spv_h;
+    p->vs_nwords = (uint32_t)nv;
+    p->fs_nwords = (uint32_t)nf;
+#endif
     compile_program_from_spirv(p, sv, nv, sf, nf, false);
 }
 
-#ifdef __ANDROID__
-static uint64_t hmix(uint64_t h, const void *p, size_t n);  // (below; LARECOMP_DUMP_FS)
-#endif
+static uint64_t hmix(uint64_t h, const void *p, size_t n);  // (below; fragment shader hash + LARECOMP_DUMP_FS)
 
 #ifdef __ANDROID__
 // The structured control flow (maxwell_structured) unless LARECOMP_NO_STRUCTURE - and not on Qualcomm's own driver,
@@ -4264,11 +5506,9 @@ static void translate_program(void *arg) {
     }
     save_glsl(p->vi->msl, p->code[0], "vs");
     save_glsl(p->fi->msl, p->code[1], "fs");
-    // (MW_PERF_VSTRIM / input-attachment variants: don't store .smeta under standalone stage keys)
-    if (meta_cache_on() && !p->fkey.emulate_linear_inputs && !(p->vkey.perf & MW_PERF_VSTRIM) && !p->fetch_n) {
-        p->meta_key_ok[0] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], p->const_bytes[0],
-                                          STAGE_VERTEX, &p->vkey, vs_tf,
-                                          HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &p->meta_h1[0], &p->meta_h2[0]);
+    // (input-attachment variants: never stored under stage/pair keys; MW_PERF_VSTRIM uses pair-keyed VS .smeta)
+    if (prog_meta_allowed(p)) {
+        p->meta_key_ok[0] = prog_compute_vs_meta_key(p, vs_tf, fs_tf, &p->meta_h1[0], &p->meta_h2[0]);
         p->meta_key_ok[1] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1], p->const_bytes[1],
                                           STAGE_FRAGMENT, &p->fkey, fs_tf,
                                           HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &p->meta_h1[1], &p->meta_h2[1]);
@@ -4292,12 +5532,12 @@ static bool prog_load_from_meta_cache(Prog *p, bool have_fs_key, uint32_t expect
     uint8_t fs_gather = 1;
 
     if (!p->meta_key_ok[0]) {
-        p->meta_key_ok[0] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], p->const_bytes[0],
-                                          STAGE_VERTEX, &p->vkey, current_trans_flags(STAGE_VERTEX),
-                                          HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &p->meta_h1[0], &p->meta_h2[0]);
+        p->meta_key_ok[0] = prog_compute_vs_meta_key(p, current_trans_flags(STAGE_VERTEX),
+                                                     current_trans_flags(STAGE_FRAGMENT),
+                                                     &p->meta_h1[0], &p->meta_h2[0]);
     }
     if (p->meta_key_ok[0])
-        vi = mw_meta_load("cache/spirv", p->meta_h1[0], p->meta_h2[0], STAGE_VERTEX, &vs_spv_h, &vs_uses_vid, NULL);
+        vi = prog_meta_load(p->meta_h1[0], p->meta_h2[0], STAGE_VERTEX, &vs_spv_h, &vs_uses_vid, NULL);
     if (vi) {
         uint64_t fs_h1 = 0, fs_h2 = 0;
         bool fs_key_ok = false;
@@ -4313,11 +5553,11 @@ static bool prog_load_from_meta_cache(Prog *p, bool have_fs_key, uint32_t expect
                                      &fs_h1, &fs_h2);
         }
         if (fs_key_ok) {
-            fi = mw_meta_load("cache/spirv", fs_h1, fs_h2, STAGE_FRAGMENT, &fs_spv_h, NULL, &fs_gather);
+            fi = prog_meta_load(fs_h1, fs_h2, STAGE_FRAGMENT, &fs_spv_h, NULL, &fs_gather);
             if (fi) {
                 sv = vk_spirv_load_cached(vs_spv_h, &nv);
                 sf = sv ? vk_spirv_load_cached(fs_spv_h, &nf) : NULL;
-                if (sv && sf) {
+                            if (sv && sf) {
                     if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) {
                         free(sv);
                         free(sf);
@@ -4334,6 +5574,12 @@ static bool prog_load_from_meta_cache(Prog *p, bool have_fs_key, uint32_t expect
                     p->fs_out_mask = fi->out_mask;
                     p->vs_uses_vid = vs_uses_vid;
                     p->fs_gather = fs_gather;
+#ifdef __ANDROID__
+                    p->vs_spv_hash = vs_spv_h;
+                    p->fs_spv_hash = fs_spv_h;
+                    p->vs_nwords = (uint32_t)nv;
+                    p->fs_nwords = (uint32_t)nf;
+#endif
                     compile_program_from_spirv(p, sv, nv, sf, nf, true);
                     return true;
                 }
@@ -4387,15 +5633,7 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
     }
     last_np = np, last_code[0] = np->stages[0].code_addr, last_code[1] = np->stages[1].code_addr;
     last_vkey = *vkey, last_fkey = *fkey;
-    uint64_t h = 0xcbf29ce484222325ull;
-    for (int i = 0; i < 2; i++) { uint64_t a = np->stages[i].code_addr; for (int k = 0; k < 8; k++) { h ^= (a >> (k * 8)) & 0xFF; h *= 0x100000001B3ull; } }
-    h = hash_words(h, vkey, sizeof *vkey);  // (8 bytes a step: the table is in memory only)
-    for (int i = 0; i < 8; i++) { h ^= fkey->rt_kind[i]; h *= 0x100000001B3ull; }
-#ifdef __ANDROID__
-    if (fkey->no_ds_write) { h ^= 0xE1; h *= 0x100000001B3ull; }  // (keys without it hash as before)
-#endif
-    if (fkey->soft_linear) h = hash_words(h, &fkey->soft_linear, 4 * sizeof(uint64_t));
-    if (!h) h = 1;
+    uint64_t h = prog_cache_key_hash(np->stages[0].code_addr, np->stages[1].code_addr, vkey, fkey);
     VkObjectEntry *entry = vk_object_slot(&prog_cache, h);
     if (entry->object) {
         Prog *hit_p = entry->object;
@@ -4413,6 +5651,7 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
         p->cmax[i] = np->stages[i].const_offset ? np->stages[i].const_offset : 0x10000;
         p->const_bytes[i] = np->stages[i].const_offset ? np->stages[i].const_size : 0;
     }
+    p->fs_hash = p->code[1] ? hmix(1469598103934665603ull, (const void *)(uintptr_t)(p->code[1] + 0x30), 0x200) : 0;
     p->vkey = *vkey;
     p->fkey = *fkey;
 #ifdef __ANDROID__
@@ -4422,36 +5661,28 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
     p->fkey.emulate_linear_inputs = vk_driver_is_mali() && strstr(g_vk.props.deviceName, "Mali-G1-Ultra") &&
             maxwell_screen_linear_mask((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1]);
 #endif
-    // For these pairs the emitted vertex code depends on the translated fragment inputs,
-    // so a metadata cache keyed by either stage alone cannot serve the unweighted vertex.
-    // (MW_PERF_VSTRIM: the vertex stage's text depends on the fragment stage it goes with - not under its own key)
-    if (meta_cache_on() && !p->fkey.emulate_linear_inputs && !(p->vkey.perf & MW_PERF_VSTRIM)) {
-        p->meta_key_ok[0] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], p->const_bytes[0],
-                                          STAGE_VERTEX, &p->vkey, current_trans_flags(STAGE_VERTEX),
-                                          HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &p->meta_h1[0], &p->meta_h2[0]);
-        if (p->meta_key_ok[0] && mw_meta_exists("cache/spirv", p->meta_h1[0])) {
+    // For emulate_linear_inputs pairs the emitted vertex code depends on translated fragment inputs,
+    // so standalone/pair metadata cache is skipped; MW_PERF_VSTRIM uses deterministic (VS, FS) pair keys.
+    if (prog_meta_allowed(p)) {
+        uint32_t vs_tf = current_trans_flags(STAGE_VERTEX), fs_tf = current_trans_flags(STAGE_FRAGMENT);
+        p->meta_key_ok[0] = prog_compute_vs_meta_key(p, vs_tf, fs_tf, &p->meta_h1[0], &p->meta_h2[0]);
+        if (p->meta_key_ok[0] && prog_meta_exists(p->meta_h1[0], p->meta_h2[0])) {
 #ifdef __ANDROID__
-            // Try bounded inline cache load so warm SPIR-V hits do not skip depth-buffered draws for a frame.
-            if (g_vk.pipe_cache_ctrl && g_vk.pcache && !urgent && !sync_shaders() && !g_inline_steal) {
+            // Try inline SPIR-V meta load only when both .smeta headers and both .spv binaries exist on disk
+            // (bounded for regular draws, direct on urgent keep draws); cold .spv misses dispatch async.
+            if (g_vk.pipe_cache_ctrl && g_vk.pcache && !sync_shaders() && !g_inline_steal) {
                 uint64_t frame = renderer_present_count();
-                warm_inline_budget_refresh(frame);
-                if (vk_warm_budget_allow(&warm_budget, frame)) {
+                if (!urgent) warm_inline_budget_refresh(frame);
+                if (urgent || vk_warm_budget_allow(&warm_budget, frame)) {
                     WdMark wm = vk_wd_enter(WD_R_BUILD_WAIT, p->code[1]);
                     uint64_t bench_t0 = bench_clock();
                     uint64_t t0 = plat_now_ns();
                     uint32_t vs_out_mask = 0;
                     uint64_t fs_h1 = 0, fs_h2 = 0;
-                    ShaderKey fs_key = p->fkey;
-                    bool fs_meta_ready =
-                        mw_meta_peek_out_mask("cache/spirv", p->meta_h1[0], p->meta_h2[0], &vs_out_mask) &&
-                        (fs_key.vs_out_mask = vs_out_mask,
-                         mw_stage_key((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1], p->const_bytes[1],
-                                      STAGE_FRAGMENT, &fs_key, current_trans_flags(STAGE_FRAGMENT), HEAP_BASE, HEAP_MAX,
-                                      MW_META_BUILD_ID, &fs_h1, &fs_h2)) &&
-                        mw_meta_exists("cache/spirv", fs_h1);
-                    bool hit = fs_meta_ready && prog_load_from_meta_cache(p, true, vs_out_mask, fs_h1, fs_h2);
+                    bool hit = prog_inline_warm_ready(p, fs_tf, &vs_out_mask, &fs_h1, &fs_h2) &&
+                               prog_load_from_meta_cache(p, true, vs_out_mask, fs_h1, fs_h2);
                     uint64_t dt = plat_now_ns() - t0;
-                    vk_warm_budget_account(&warm_budget, frame, dt);
+                    if (!urgent) vk_warm_budget_account(&warm_budget, frame, dt);
                     account_build_wait(dt);
                     if (hit && bench_t0) {
                         bench_elapsed(BP_BUILD_NS, bench_t0);
@@ -4782,6 +6013,7 @@ typedef struct {
     uint8_t prim_restart;  // (no extended dynamic state 2 only: primitive restart is pipeline state then)
     uint32_t write_mask[8];
     PipeFx fx;
+    uint8_t rp_roaa_mode, rp_subpass;
 } PipeKey;
 
 typedef struct {
@@ -4798,6 +6030,7 @@ typedef struct {
     bool waited;         // (schedule_pipeline_build) a draw waits for this build (LARECOMP_TEST_BUILD_HANG counts those)
 #ifdef __ANDROID__
     bool prewarmed;
+    bool from_lookahead;
 #endif
 } Pipe;
 // A pipeline that failed for lack of memory (build_pipeline): pipe_evict frees the unused ones at once, whatever
@@ -4970,6 +6203,10 @@ static void prog_evict(void) {
             if (p && p->evict) { if (marked < want) marked++; else p->evict = 0; }
         }
         if (!marked) continue;
+        for (size_t i = 0; i < prog_cache.capacity; i++) {
+            Prog *p = prog_cache.entries[i].object;
+            if (p && !p->evict && p->ivar && p->ivar->evict == 1) p->ivar = NULL;
+        }
         size_t np = pipe_cache.count;
         cache_drop(&pipe_cache, pipe_gone);
         fpipes += (int)(np - pipe_cache.count);
@@ -4995,6 +6232,30 @@ static uint64_t hmix(uint64_t h, const void *p, size_t n) {
     const uint8_t *b = p;
     for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 0x100000001B3ull; }
     return h;
+}
+
+static uint64_t pw_hash_words(uint64_t h, const void *p, size_t n) {
+    const uint8_t *b = p;
+    for (; n >= 8; n -= 8, b += 8) { uint64_t w; memcpy(&w, b, 8); h = (h ^ w) * 0x9E3779B97F4A7C15ull; h ^= h >> 29; }
+    for (; n; n--, b++) { h = (h ^ *b) * 0x100000001B3ull; }
+    return h ^ (h >> 32);
+}
+
+static uint64_t prog_cache_key_hash(uint64_t vs_code, uint64_t fs_code, const ShaderKey *vkey, const ShaderKey *fkey) {
+    uint64_t codes[2] = {vs_code, fs_code};
+    uint64_t h = hash_words(0xcbf29ce484222325ull, codes, sizeof codes);
+    h = hash_words(h, vkey, sizeof *vkey);
+    uint8_t ftail[9];
+    memcpy(ftail, fkey->rt_kind, 8);
+    ftail[8] = fkey->no_ds_write ? 0xE1u : 0u;
+    h = hash_words(h, ftail, sizeof ftail);
+    if (fkey->soft_linear) h = hash_words(h, &fkey->soft_linear, 4 * sizeof(uint64_t));
+    if (fkey->local_read_slot[0]) {
+        h = hash_words(h, fkey->local_read_slot, sizeof fkey->local_read_slot);
+        h = hash_words(h, fkey->local_read_att, sizeof fkey->local_read_att);
+    }
+    if (fkey->tex_uint | fkey->tex_sint) h = hash_words(h ^ 0x17, &fkey->tex_uint, 8);
+    return h ? h : 1ull;
 }
 
 static VkPrimitiveTopology topo_class_base(uint8_t c) {
@@ -5093,11 +6354,15 @@ static bool build_pipeline_ex(Pipe *pp, bool cache_only) {
     }
     VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
                                               .attachmentCount = k->ncolor, .pAttachments = cba};
+#ifdef VK_EXT_rasterization_order_attachment_access
+    if (g_vk.classic_roaa && g_vk.roaa_color && vk_rp_subpass_is_roaa(k->rp_roaa_mode, k->rp_subpass))
+        cb.flags |= VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT;
+#endif
     VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
                                            .dynamicStateCount = NDYN, .pDynamicStates = DYN};
 #ifdef __ANDROID__
-    _Static_assert(sizeof DYN / sizeof DYN[0] < 20, "gdyn buffer too small for VK_DYNAMIC_STATE_VERTEX_INPUT_EXT");
-    VkDynamicState gdyn[20];
+    _Static_assert(sizeof DYN / sizeof DYN[0] + 1 <= 24, "gdyn buffer too small");
+    VkDynamicState gdyn[24];
     if (g_vk.dyn_vi) {
         uint32_t ngdyn = NDYN;
         memcpy(gdyn, DYN, ngdyn * sizeof *gdyn);
@@ -5127,7 +6392,8 @@ static bool build_pipeline_ex(Pipe *pp, bool cache_only) {
                                        .pDepthStencilState = &ds, .pColorBlendState = &cb, .pDynamicState = &dy,
                                        .layout = k->prog->layout};
     if (!g_vk.dyn_render) {  // (no dynamic rendering: against a compatible render pass, rpcompat.c)
-        VkRenderPass crp = vk_rp_compat_ex(k->ncolor, k->color, k->depth, k->stencil, ms.rasterizationSamples, true);
+        VkRenderPass crp = vk_rp_compat_ex2(k->ncolor, k->color, k->depth, k->stencil, ms.rasterizationSamples,
+                                            k->rp_roaa_mode, true);
         if (!crp) {
             if (cache_only) return false;
             pp->retry_s = g_exec_s + 5;
@@ -5135,7 +6401,7 @@ static bool build_pipeline_ex(Pipe *pp, bool cache_only) {
             signal_build_done(&pp->state, 2);
             return false;
         }
-        pi.pNext = ri.pNext, pi.renderPass = crp;
+        pi.pNext = ri.pNext, pi.renderPass = crp, pi.subpass = k->rp_subpass;
     }
 #ifdef __ANDROID__
     if (cache_only) pi.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
@@ -5209,6 +6475,12 @@ static bool build_pipeline_ex(Pipe *pp, bool cache_only) {
     if (r == VK_SUCCESS) {
         atomic_fetch_add(&live_gpipes, 1);
         pp->oom_tries = 0;
+#ifdef __ANDROID__
+        if (k->prog && !k->prog->fetch_n && k->prog->vs_spv_hash && k->prog->fs_spv_hash)
+            vk_pipe_manifest_record_live(k->prog->vs_spv_hash, k->prog->fs_spv_hash,
+                                         k->prog->vs_nwords, k->prog->fs_nwords,
+                                         &k->color, (uint32_t)(sizeof(PipeKey) - offsetof(PipeKey, color)));
+#endif
     }
     if (r != VK_SUCCESS) {  // (each failing key once: its draws are dropped - for lack of memory, until a retry)
         static int n;
@@ -5274,6 +6546,29 @@ static void prog_bump(Prog *p) {
         bump_queue(&tjobs_lock, &tjobs_cond, &tjobs_head, &tjobs_tail, p);
 }
 
+static bool keep_build_log_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_LOG_KEEP_BUILD");
+        on = e && *e && atoi(e) != 0;
+    }
+    return on != 0;
+}
+
+static uint8_t g_cur_keep_reason;
+static uint32_t g_keep_la_dispatched;
+#ifdef __ANDROID__
+static bool keep_lookahead_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_NO_KEEP_LOOKAHEAD");
+        on = !e || atoi(e) == 0;
+    }
+    return on != 0;
+}
+static uint32_t keep_lookahead_dispatch(void);
+#endif
+
 static void build_pipeline_urgent(Pipe *pp) {
 #ifdef __ANDROID__
     WdMark wm = vk_wd_enter(WD_R_BUILD_WAIT, pp->k.prog ? pp->k.prog->code[1] : 0);
@@ -5282,7 +6577,21 @@ static void build_pipeline_urgent(Pipe *pp) {
     g_render_build = true;
     build_pipeline(pp);
     g_render_build = false;
-    account_build_wait(plat_now_ns() - t0);
+    uint64_t dt = plat_now_ns() - t0;
+    account_build_wait(dt);
+    if (keep_build_log_on()) {
+        NvnTexture *rt0 = st.rt.ncolor ? st.rt.color[0] : NULL;
+        uint8_t kr = g_cur_keep_reason;
+        LOG("[keep-build] frame %llu reason=%u(%s%s%s) ncolor=%d rt0=%ux%u lv=%u f=%#x tgt=%u depth=%d vs=%llx fs=%llx dt=%.2f ms la_queued=%u la_hit=%d\n",
+            (unsigned long long)renderer_present_count(), kr,
+            (kr & 1u) ? "no_depth" : "", ((kr & 1u) && (kr & 6u)) ? "|" : "",
+            (kr & 2u) ? ((kr & 4u) ? "persistent|one_off" : "persistent") : ((kr & 4u) ? "one_off" : ""),
+            st.rt.ncolor, rt0 ? rt0->width : 0u, rt0 ? rt0->height : 0u, rt0 ? rt0->levels : 0u,
+            rt0 ? rt0->format : 0u, rt0 ? rt0->target : 0u, st.rt.depth != NULL,
+            (unsigned long long)(pp->k.prog ? pp->k.prog->code[0] : 0),
+            (unsigned long long)(pp->k.prog ? pp->k.prog->code[1] : 0),
+            dt / 1e6, g_keep_la_dispatched, pp->from_lookahead ? 1 : 0);
+    }
 #ifdef __ANDROID__
     vk_wd_leave(wm);
 #endif
@@ -5313,6 +6622,27 @@ static void schedule_pipeline_build(Pipe *pp, bool keep) {
         return;
     }
     if (keep && urgent_shaders_on()) {
+        g_keep_la_dispatched = 0;
+#ifdef __ANDROID__
+        if (g_vk.pipe_cache_ctrl && g_vk.pcache && !g_vk.exec_stats && !g_inline_steal) {
+            WdMark wm = vk_wd_enter(WD_R_BUILD_WAIT, pp->k.prog ? pp->k.prog->code[1] : 0);
+            uint64_t t0 = plat_now_ns();
+            bool hit = build_pipeline_ex(pp, true);
+            uint64_t dt = plat_now_ns() - t0;
+            account_build_wait(dt);
+            vk_wd_leave(wm);
+            if (hit) {
+                atomic_fetch_add_explicit(&stat_warm_pipe_hits, 1, memory_order_relaxed);
+                return;
+            }
+            if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) {
+                signal_build_done(&pp->state, 2);
+                return;
+            }
+            atomic_fetch_add_explicit(&stat_warm_pipe_misses, 1, memory_order_relaxed);
+            if (keep_lookahead_on()) g_keep_la_dispatched = keep_lookahead_dispatch();
+        }
+#endif
         if (inline_builds_ok()) build_pipeline_urgent(pp);
         // (on a helper thread, waited for under the ceiling - wait_built_job)
         else if (!build_helper_start(build_pipeline, pp)) run_job_ex(build_pipeline, pp, true);
@@ -5346,7 +6676,405 @@ static void schedule_pipeline_build(Pipe *pp, bool keep) {
 }
 
 #ifdef __ANDROID__
+#define PW_HASH_WORDS pw_hash_words
 #include "pipeline_prewarm.inc"
+#undef PW_HASH_WORDS
+
+static uint8_t trsw_perf(void);
+
+static void fill_pipe_manifest_env(PipeManifestEnv *env) {
+    memset(env, 0, sizeof *env);
+    env->game_version = g_game_version ? g_game_version : rt_game_version();
+    env->vendor_id = g_vk.props.vendorID;
+    env->device_id = g_vk.props.deviceID;
+    env->driver_version = g_vk.props.driverVersion;
+    env->vk_flags = prewarm_vk_flags();
+    env->hdr_mode = (uint32_t)g_vk.sc_format;
+    env->reserved_flags = (g_vk.vb_compact ? 1u : 0u) | (g_vk.mali_rp_store_opt ? 2u : 0u);
+    env->trsw_perf = trsw_perf();
+    env->baked_size = PW_BAKED_SIZE;
+    memcpy(env->cache_uuid, g_vk.props.pipelineCacheUUID, VK_UUID_SIZE);
+}
+
+static void init_pipe_manifest_from_exec(void) {
+    PipeManifestEnv env;
+    fill_pipe_manifest_env(&env);
+    vk_pipe_manifest_init(&env);
+}
+
+void vk_exec_prepare_maxwell_globals(void) {
+    pthread_mutex_lock(&translate_lock);
+    uint32_t vs_tf = current_trans_flags(STAGE_VERTEX);
+    maxwell_gmem_base = HEAP_BASE;
+    maxwell_gmem_size = HEAP_MAX;
+    maxwell_no_int64 = (vs_tf & MW_TF_NO_INT64) != 0;
+    extern bool vk_heap_file_asked(void);
+    bool will_map_all = gcopy_mode || gwin_mode;
+    if ((g_vk.map_placed || vk_heap_file_asked()) && !getenv("LARECOMP_VK_NO_GWIN"))
+        will_map_all = HEAP_MAX > g_vk.props.limits.maxStorageBufferRange;
+    maxwell_gmem_map_all = will_map_all;
+    maxwell_gmem_miss_log = gmem_miss_log_on();
+    if (getenv("LARECOMP_GMISS_STAGES"))
+        maxwell_gmem_miss_stages = (unsigned)strtoul(getenv("LARECOMP_GMISS_STAGES"), NULL, 0);
+    maxwell_brx_window = !getenv("LARECOMP_BRX_ALL_LABELS");
+    maxwell_static_stacks = !getenv("LARECOMP_DYN_STACKS");
+    maxwell_structured = structure_on();
+    maxwell_struct_skips = !getenv("LARECOMP_NO_STRUCT_SKIPS");
+    maxwell_no_switch = qcom_no_switch();
+    maxwell_no_local_struct = qcom_no_switch() && !getenv("LARECOMP_QCOM_LOCAL");
+    maxwell_native_half = !getenv("LARECOMP_BITWISE_HALF");
+    maxwell_fast_minmax = !getenv("LARECOMP_SAFE_MATH");
+    maxwell_cb_window = cbwin_wanted();
+    maxwell_cb1_opaque = cb1_opaque_on();
+    maxwell_finite_position = finite_position_on();
+    pthread_mutex_unlock(&translate_lock);
+}
+
+void vk_exec_get_precompile_env(VkPrecompileEnv *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    PipeManifestEnv pme;
+    fill_pipe_manifest_env(&pme);
+    extern bool vk_heap_file_asked(void);
+    extern size_t vk_pipeline_cache_loaded_bytes(void);
+    uint32_t vs_tf = current_trans_flags(STAGE_VERTEX);
+    uint32_t fs_tf = current_trans_flags(STAGE_FRAGMENT);
+    if ((g_vk.map_placed || vk_heap_file_asked()) && !getenv("LARECOMP_VK_NO_GWIN")) {
+        if (HEAP_MAX > g_vk.props.limits.maxStorageBufferRange) {
+            vs_tf |= MW_TF_GMEM_MAP_ALL;
+            fs_tf |= MW_TF_GMEM_MAP_ALL;
+        } else {
+            vs_tf &= ~MW_TF_GMEM_MAP_ALL;
+            fs_tf &= ~MW_TF_GMEM_MAP_ALL;
+        }
+    }
+    out->vs_tf = vs_tf;
+    out->fs_tf = fs_tf;
+    out->trsw_perf = (uint8_t)pme.trsw_perf;
+    out->meta_build_id = MW_META_BUILD_ID;
+    out->gmem_base = HEAP_BASE;
+    out->gmem_size = HEAP_MAX;
+    out->vk_flags = pme.vk_flags;
+    out->hdr_mode = pme.hdr_mode;
+    out->reserved_flags = pme.reserved_flags;
+    out->baked_size = pme.baked_size;
+    out->game_version = pme.game_version;
+    out->driver_epoch = pipe_manifest_compute_epoch(&pme);
+    out->pcache_empty = vk_pipeline_cache_loaded_bytes() < 4096u;
+    out->pipe_cache_ctrl = g_vk.pipe_cache_ctrl;
+}
+
+/* Flat-RSS batched graphics pipeline prewarmer: builds batch into g_vk.pcache and destroys every handle immediately. */
+uint32_t vk_exec_precompile_pipe_batch(const PipeManifestRec *recs, uint32_t n,
+                                       uint32_t *out_ok_mask, uint32_t *out_failed) {
+    if (out_failed) *out_failed = 0;
+    if (!recs || n == 0 || n > 128u || !g_vk.dev || !g_vk.pcache) return 0;
+
+    typedef struct {
+        uint64_t spv_h;
+        uint8_t is_fs;
+        VkShaderModule mod;
+        VkBindingInfo binds[MAX_BIND];
+        int nbinds;
+    } BatchMod;
+    typedef struct {
+        uint32_t rec_idx;
+        VkDescriptorSetLayout dsl[2];
+        VkPipelineLayout layout;
+        VkPipelineShaderStageCreateInfo stages[2];
+        VkVertexInputAttributeDescription va[32];
+        VkVertexInputBindingDescription vb[17];
+        VkVertexInputBindingDivisorDescriptionEXT vd[17];
+        VkPipelineVertexInputDivisorStateCreateInfoEXT dvi;
+        VkPipelineVertexInputStateCreateInfo vi;
+        VkPipelineInputAssemblyStateCreateInfo ia;
+        VkPipelineViewportStateCreateInfo vp;
+        VkPipelineRasterizationStateCreateInfo rs;
+        VkPipelineMultisampleStateCreateInfo ms;
+        VkPipelineDepthStencilStateCreateInfo ds;
+        VkPipelineColorBlendAttachmentState cba[8];
+        VkPipelineColorBlendStateCreateInfo cb;
+        VkPipelineDynamicStateCreateInfo dy;
+        VkDynamicState gdyn[24];
+        VkPipelineRenderingCreateInfo ri;
+        PipeKey k;
+    } BatchItem;
+
+    BatchMod *mods = (BatchMod *)calloc(n * 2u, sizeof *mods);
+    BatchItem *items = (BatchItem *)calloc(n, sizeof *items);
+    VkGraphicsPipelineCreateInfo *cis = (VkGraphicsPipelineCreateInfo *)calloc(n, sizeof *cis);
+    VkPipeline *pipes = (VkPipeline *)calloc(n, sizeof *pipes);
+    if (!mods || !items || !cis || !pipes) {
+        free(mods); free(items); free(cis); free(pipes);
+        if (out_failed) *out_failed = n;
+        return 0;
+    }
+
+    uint32_t nmods = 0, nvalid = 0, nfail = 0;
+    uint32_t dyn_lim = getenv("LARECOMP_NO_DYN_UBO") ? 0u : g_vk.props.limits.maxDescriptorSetUniformBuffersDynamic;
+    if (dyn_lim > 64u) dyn_lim = 64u;
+
+    for (uint32_t i = 0; i < n; i++) {
+        const PipeManifestRec *rec = &recs[i];
+        int v_mi = -1, f_mi = -1;
+        for (uint32_t m = 0; m < nmods; m++) {
+            if (mods[m].spv_h == rec->vs_spv_hash && mods[m].is_fs == 0) v_mi = (int)m;
+            if (mods[m].spv_h == rec->fs_spv_hash && mods[m].is_fs == 1) f_mi = (int)m;
+        }
+        if (v_mi < 0) {
+            size_t nv = 0;
+            uint32_t *sv = vk_spirv_load_cached(rec->vs_spv_hash, &nv);
+            if (sv && nv) {
+                BatchMod *bm = &mods[nmods];
+                bm->spv_h = rec->vs_spv_hash;
+                bm->is_fs = 0;
+                bm->nbinds = vk_reflect(sv, nv, bm->binds, MAX_BIND);
+                bm->mod = vk_module(sv, nv);
+                if (bm->mod) v_mi = (int)(nmods++);
+            }
+            free(sv);
+        }
+        if (v_mi >= 0 && f_mi < 0) {
+            size_t nf = 0;
+            uint32_t *sf = vk_spirv_load_cached(rec->fs_spv_hash, &nf);
+            if (sf && nf) {
+                BatchMod *bm = &mods[nmods];
+                bm->spv_h = rec->fs_spv_hash;
+                bm->is_fs = 1;
+                bm->nbinds = vk_reflect(sf, nf, bm->binds, MAX_BIND);
+                bm->mod = vk_module(sf, nf);
+                if (bm->mod) f_mi = (int)(nmods++);
+            }
+            free(sf);
+        }
+        if (v_mi < 0 || f_mi < 0) { nfail++; continue; }
+
+        BatchItem *it = &items[nvalid];
+        it->rec_idx = i;
+        memset(&it->k, 0, sizeof it->k);
+        memcpy(&it->k.color, rec->baked, PW_BAKED_SIZE);
+        PipeKey *k = &it->k;
+        if (k->ncolor > 8u || k->samples == 0 || k->samples > 64u) { nfail++; continue; }
+
+        VkBindingInfo binds[MAX_BIND];
+        int nb = mods[v_mi].nbinds;
+        if (nb > MAX_BIND) nb = MAX_BIND;
+        memcpy(binds, mods[v_mi].binds, (size_t)nb * sizeof *binds);
+        int fnb = mods[f_mi].nbinds;
+        if (nb + fnb > MAX_BIND) fnb = MAX_BIND - nb;
+        if (fnb > 0) {
+            memcpy(binds + nb, mods[f_mi].binds, (size_t)fnb * sizeof *binds);
+            nb += fnb;
+        }
+        uint32_t used = 0;
+        for (int pass = 0; pass < 2; pass++)
+            for (int bi_ = 0; bi_ < nb && used < dyn_lim; bi_++) {
+                bool game = binds[bi_].binding >= 1 && binds[bi_].binding < 17;
+                if (binds[bi_].type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || game != (pass == 0)) continue;
+                binds[bi_].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+                used++;
+            }
+        it->dsl[0] = vk_set_layout(binds, nb, 0, VK_SHADER_STAGE_VERTEX_BIT);
+        it->dsl[1] = vk_set_layout(binds, nb, 1, VK_SHADER_STAGE_FRAGMENT_BIT);
+        VkPipelineLayoutCreateInfo lci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = 2,
+            .pSetLayouts = it->dsl,
+        };
+        if (vkCreatePipelineLayout(g_vk.dev, &lci, NULL, &it->layout) != VK_SUCCESS) {
+            if (it->dsl[0]) vkDestroyDescriptorSetLayout(g_vk.dev, it->dsl[0], NULL);
+            if (it->dsl[1]) vkDestroyDescriptorSetLayout(g_vk.dev, it->dsl[1], NULL);
+            it->dsl[0] = it->dsl[1] = VK_NULL_HANDLE;
+            nfail++;
+            continue;
+        }
+
+        it->stages[0] = (VkPipelineShaderStageCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = mods[v_mi].mod, .pName = "main"
+        };
+        it->stages[1] = (VkPipelineShaderStageCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = mods[f_mi].mod, .pName = "main"
+        };
+        it->vi = (VkPipelineVertexInputStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        it->dvi = (VkPipelineVertexInputDivisorStateCreateInfoEXT){.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT};
+        if (!g_vk.dyn_vi) {
+            uint32_t na = 0, nbd = 0, nd = 0;
+            for (int a = 0; a < 32; a++)
+                if (k->attr_mask & (1u << a))
+                    it->va[na++] = (VkVertexInputAttributeDescription){(uint32_t)a, vb_slot(k->used_streams, k->attr_bind[a]), k->attr_fmt[a], k->attr_off[a]};
+            for (uint32_t s = 0; s < 17; s++) {
+                if (!(k->used_streams & (1u << s))) continue;
+                bool inst = k->divisor[s] != 0;
+                uint32_t slot = vb_slot(k->used_streams, s);
+                it->vb[nbd++] = (VkVertexInputBindingDescription){slot, k->stride[s], inst ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
+                if (inst && k->divisor[s] > 1 && g_vk.divisor)
+                    it->vd[nd++] = (VkVertexInputBindingDivisorDescriptionEXT){slot, k->divisor[s]};
+            }
+            it->dvi.vertexBindingDivisorCount = nd;
+            it->dvi.pVertexBindingDivisors = it->vd;
+            it->vi.pNext = nd ? &it->dvi : NULL;
+            it->vi.vertexBindingDescriptionCount = nbd;
+            it->vi.pVertexBindingDescriptions = it->vb;
+            it->vi.vertexAttributeDescriptionCount = na;
+            it->vi.pVertexAttributeDescriptions = it->va;
+        }
+        it->ia = (VkPipelineInputAssemblyStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            .topology = topo_class_base(k->topo_class), .primitiveRestartEnable = k->prim_restart
+        };
+        it->vp = (VkPipelineViewportStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1
+        };
+        it->rs = (VkPipelineRasterizationStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            .polygonMode = k->poly_fill ? VK_POLYGON_MODE_FILL : VK_POLYGON_MODE_LINE, .lineWidth = 1.0f,
+            .depthClampEnable = k->depth_clamp, .depthBiasEnable = !g_vk.eds2
+        };
+        it->ms = (VkPipelineMultisampleStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+            .rasterizationSamples = (VkSampleCountFlagBits)k->samples, .alphaToCoverageEnable = k->a2c
+        };
+        it->ds = (VkPipelineDepthStencilStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        for (uint32_t c = 0; c < k->ncolor; c++) {
+            it->cba[c].colorWriteMask = k->write_mask[c];
+            if ((k->blend_on >> c) & 1u) {
+                const uint8_t *b = k->blend[c];
+                it->cba[c].blendEnable = VK_TRUE;
+                it->cba[c].srcColorBlendFactor = blend_factor(b[1]);
+                it->cba[c].dstColorBlendFactor = blend_factor(b[2]);
+                it->cba[c].srcAlphaBlendFactor = blend_factor(b[3]);
+                it->cba[c].dstAlphaBlendFactor = blend_factor(b[4]);
+                it->cba[c].colorBlendOp = blend_op(b[5]);
+                it->cba[c].alphaBlendOp = blend_op(b[6]);
+            }
+        }
+        it->cb = (VkPipelineColorBlendStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            .attachmentCount = k->ncolor, .pAttachments = it->cba
+        };
+#ifdef VK_EXT_rasterization_order_attachment_access
+        if (g_vk.classic_roaa && g_vk.roaa_color && vk_rp_subpass_is_roaa(k->rp_roaa_mode, k->rp_subpass))
+            it->cb.flags |= VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT;
+#endif
+        it->dy = (VkPipelineDynamicStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+            .dynamicStateCount = NDYN, .pDynamicStates = DYN
+        };
+        if (g_vk.dyn_vi) {
+            uint32_t ngdyn = NDYN;
+            memcpy(it->gdyn, DYN, ngdyn * sizeof *it->gdyn);
+            it->gdyn[ngdyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_EXT;
+            it->dy.dynamicStateCount = ngdyn;
+            it->dy.pDynamicStates = it->gdyn;
+        }
+        if (k->fx.on) {
+            const PipeFx *x = &k->fx;
+            it->ia.topology = (VkPrimitiveTopology)x->topo;
+            it->rs.cullMode = x->cull;
+            it->rs.frontFace = (VkFrontFace)x->ff;
+            it->ds.depthTestEnable = x->dt;
+            it->ds.depthWriteEnable = x->dw;
+            it->ds.depthCompareOp = (VkCompareOp)x->dop;
+            it->ds.stencilTestEnable = x->sten;
+            it->ds.front = (VkStencilOpState){(VkStencilOp)x->sop[0][0], (VkStencilOp)x->sop[0][1], (VkStencilOp)x->sop[0][2], (VkCompareOp)x->sop[0][3]};
+            it->ds.back = (VkStencilOpState){(VkStencilOp)x->sop[1][0], (VkStencilOp)x->sop[1][1], (VkStencilOp)x->sop[1][2], (VkCompareOp)x->sop[1][3]};
+        }
+        it->ri = (VkPipelineRenderingCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+            .colorAttachmentCount = k->ncolor, .pColorAttachmentFormats = k->color,
+            .depthAttachmentFormat = k->depth, .stencilAttachmentFormat = k->stencil
+        };
+        VkGraphicsPipelineCreateInfo *pi = &cis[nvalid];
+        *pi = (VkGraphicsPipelineCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &it->ri,
+            .stageCount = 2, .pStages = it->stages,
+            .pVertexInputState = g_vk.dyn_vi ? NULL : &it->vi, .pInputAssemblyState = &it->ia,
+            .pViewportState = &it->vp, .pRasterizationState = &it->rs, .pMultisampleState = &it->ms,
+            .pDepthStencilState = &it->ds, .pColorBlendState = &it->cb, .pDynamicState = &it->dy,
+            .layout = it->layout
+        };
+        if (!g_vk.dyn_render) {
+            VkRenderPass crp = vk_rp_compat_ex2(k->ncolor, k->color, k->depth, k->stencil, it->ms.rasterizationSamples,
+                                                k->rp_roaa_mode, true);
+            if (!crp) {
+                vkDestroyPipelineLayout(g_vk.dev, it->layout, NULL);
+                vkDestroyDescriptorSetLayout(g_vk.dev, it->dsl[0], NULL);
+                vkDestroyDescriptorSetLayout(g_vk.dev, it->dsl[1], NULL);
+                it->layout = VK_NULL_HANDLE;
+                it->dsl[0] = it->dsl[1] = VK_NULL_HANDLE;
+                nfail++;
+                continue;
+            }
+            pi->pNext = it->ri.pNext;
+            pi->renderPass = crp;
+            pi->subpass = k->rp_subpass;
+        }
+        nvalid++;
+    }
+
+    uint32_t built = 0;
+    if (nvalid > 0) {
+        VkResult r = vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, nvalid, cis, NULL, pipes);
+        if (r == VK_SUCCESS) {
+            for (uint32_t j = 0; j < nvalid; j++) {
+                if (pipes[j] != VK_NULL_HANDLE) {
+                    vkDestroyPipeline(g_vk.dev, pipes[j], NULL);
+                    built++;
+                    if (out_ok_mask) {
+                        uint32_t ri = items[j].rec_idx;
+                        out_ok_mask[ri >> 5] |= 1u << (ri & 31u);
+                    }
+                } else {
+                    nfail++;
+                }
+            }
+        } else {
+            /* Fallback per-pipeline if a single item in the batch errored. */
+            for (uint32_t j = 0; j < nvalid; j++) {
+                if (pipes[j] != VK_NULL_HANDLE) {
+                    vkDestroyPipeline(g_vk.dev, pipes[j], NULL);
+                    built++;
+                    if (out_ok_mask) {
+                        uint32_t ri = items[j].rec_idx;
+                        out_ok_mask[ri >> 5] |= 1u << (ri & 31u);
+                    }
+                } else {
+                    VkPipeline one = VK_NULL_HANDLE;
+                    if (vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &cis[j], NULL, &one) == VK_SUCCESS &&
+                        one != VK_NULL_HANDLE) {
+                        vkDestroyPipeline(g_vk.dev, one, NULL);
+                        built++;
+                        if (out_ok_mask) {
+                            uint32_t ri = items[j].rec_idx;
+                            out_ok_mask[ri >> 5] |= 1u << (ri & 31u);
+                        }
+                    } else {
+                        if (one != VK_NULL_HANDLE) vkDestroyPipeline(g_vk.dev, one, NULL);
+                        nfail++;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Immediately free all temporary layouts and shader modules to keep driver RSS flat. */
+    for (uint32_t j = 0; j < nvalid; j++) {
+        if (items[j].layout) vkDestroyPipelineLayout(g_vk.dev, items[j].layout, NULL);
+        if (items[j].dsl[0]) vkDestroyDescriptorSetLayout(g_vk.dev, items[j].dsl[0], NULL);
+        if (items[j].dsl[1]) vkDestroyDescriptorSetLayout(g_vk.dev, items[j].dsl[1], NULL);
+    }
+    for (uint32_t m = 0; m < nmods; m++) {
+        if (mods[m].mod) vkDestroyShaderModule(g_vk.dev, mods[m].mod, NULL);
+    }
+    free(mods);
+    free(items);
+    free(cis);
+    free(pipes);
+    if (out_failed) *out_failed = nfail;
+    return built;
+}
 #endif
 
 // ================================================================== feedback snapshots (renderer.m resolve_feedback)
@@ -5398,6 +7126,45 @@ static NvnTexEntry *shader_texture_entry(int stage, ShaderTexture *st_) {
     uint32_t tic = h & 0xFFFFF;
     if (!h || !st.tpool || tic >= (uint32_t)st.tpool->count) return NULL;
     return &((NvnTexEntry *)st.tpool->entries)[tic];
+}
+
+// 2 unsigned, 1 signed integer, 0 other (matches textures.c vk_format_is_int())
+static int vk_format_int_kind(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8_UINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8B8_UINT: case VK_FORMAT_B8G8R8_UINT:
+    case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_B8G8R8A8_UINT: case VK_FORMAT_A8B8G8R8_UINT_PACK32:
+    case VK_FORMAT_A2R10G10B10_UINT_PACK32: case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+    case VK_FORMAT_R16_UINT: case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16B16_UINT: case VK_FORMAT_R16G16B16A16_UINT:
+    case VK_FORMAT_R32_UINT: case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32B32_UINT: case VK_FORMAT_R32G32B32A32_UINT:
+    case VK_FORMAT_S8_UINT:
+        return 2;
+    case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8B8_SINT: case VK_FORMAT_B8G8R8_SINT:
+    case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_B8G8R8A8_SINT: case VK_FORMAT_A8B8G8R8_SINT_PACK32:
+    case VK_FORMAT_A2R10G10B10_SINT_PACK32: case VK_FORMAT_A2B10G10R10_SINT_PACK32:
+    case VK_FORMAT_R16_SINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16B16_SINT: case VK_FORMAT_R16G16B16A16_SINT:
+    case VK_FORMAT_R32_SINT: case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32B32_SINT: case VK_FORMAT_R32G32B32A32_SINT:
+        return 1;
+    default: return 0;
+    }
+}
+
+static void tex_int_kinds(int stage, ShaderInfo *si, uint32_t *u, uint32_t *s) {
+    *u = *s = 0;
+    for (int i = 0; si && i < si->ntex && i < 32; i++) {
+        ShaderTexture *t = &si->tex[i];
+        if (t->shadow || t->is_image) continue;
+        NvnTexEntry *e = shader_texture_entry(stage, t);
+        if (!e || !e->tex) continue;
+        TexBackend *b = e->tex->backend;
+        uint32_t raw_fmt = (e->has_view && (e->view.setmask & 4)) ? e->view.format : e->tex->format;
+        bool may_int = rt_kind(raw_fmt) != 0 || raw_fmt == 0x31 || (b && vk_format_int_kind(b->format) != 0);
+        if (!may_int) continue;
+        if (!b) b = vk_tex(e->tex, false);
+        int k = b ? vk_format_int_kind(vk_view_format(e->tex, b, e->has_view ? &e->view : NULL))
+                  : (raw_fmt == 0x31 ? 2 : rt_kind(raw_fmt));
+        if (k == 2) *u |= 1u << i;
+        else if (k == 1) *s |= 1u << i;
+    }
 }
 
 // The 3D scene upscaled for this draw (scene_upscale): sampled instead of the scene texture, at its scale.
@@ -5503,6 +7270,9 @@ static TexBackend *snapshot_image(NvnTexture *t, TexBackend *src) {
 static void debug_save_depth(TexBackend *b, const char *path) {
     if (!b || !b->image || !(b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ||
         (b->format != VK_FORMAT_D32_SFLOAT_S8_UINT && b->format != VK_FORMAT_D32_SFLOAT)) return;
+#ifdef __ANDROID__
+    vk_mali_rp_flush_clears_for(b->image);
+#endif
     uint64_t n = (uint64_t)b->width * b->height;
     VkSpan out = vk_readback(n * 4);
     VkCommandBuffer cb = vk_cmd();
@@ -5597,6 +7367,10 @@ static void alias_copy(CopyAlias *a, VkImageAspectFlags aspects, const char *why
     TexBackend *s = a->src->backend, *d = a->dst->backend;
     aspects &= d->aspect;
     if (!aspects) return;
+#ifdef __ANDROID__
+    vk_mali_rp_flush_clears_for(s->image);
+    vk_mali_rp_flush_clears_for(d->image);
+#endif
     vk_end_pass();
     st.rt_dirty = true;
     VkCommandBuffer cb = vk_cmd();
@@ -5633,6 +7407,10 @@ static void alias_before_write(NvnTexture *t, VkImageAspectFlags full, const cha
     if (rename >= 0) {
         CopyAlias *a = &aliases[rename];
         TexBackend *s = a->src->backend, *d = a->dst->backend;
+#ifdef __ANDROID__
+        vk_mali_rp_flush_clears_for(s->image);
+        vk_mali_rp_flush_clears_for(d->image);
+#endif
         vk_end_pass();
         st.rt_dirty = true;
         VkImage im = s->image; s->image = d->image; d->image = im;
@@ -5804,6 +7582,8 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
     }
     for (int sg = 0; sg < 2; sg++)
         for (int i = 0; i < infos[sg]->ntex; i++) {
+            if (g_vk.classic_roaa && sg == 1 && pr->fkey.local_read_slot[0] &&
+                vk_local_read_slot_att(pr->fkey.local_read_slot, pr->fkey.local_read_att, i) >= 0) continue;
             NvnTexEntry *e = shader_texture_entry(sg, &infos[sg]->tex[i]);
             if (!is_attachment_entry(e)) continue;
             NvnTexture *t = e->tex;
@@ -5876,7 +7656,9 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
                         if (in_pass && !st.rt_dirty && (pass_written & bit) && AB("fbnobreak") != 1) {
                             if (sg == 1 && ((fa_mask >> i) & 1)) inplace_att_due = true;
                             else if (AB("fbbar") == 1) inplace_bar_due = true;
-                            else st.rt_dirty = true, stat_inplace_breaks++, prof_dirty[0]++;
+                            else {
+                                st.rt_dirty = true, stat_inplace_breaks++, prof_dirty[0]++;
+                            }
                         }
                         if (si < 0) { static int rr; si = rr++ & 7; snap_tex[si] = t; }
                         snap_ok[si] = true;
@@ -6150,6 +7932,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         }
         uint64_t size = si->cbuf_size[0] > sizeof drv ? sizeof drv : (si->cbuf_size[0] ? si->cbuf_size[0] : 256);
         if (size < 0x500 && stage == 5) size = 0x500;
+        if (stage == 5 && cs_drv_out) return *cs_drv_out = ubo_span(vk_transient_copy(drv, size, 256), size);
         return ubo_span(copy_dedupe(stage == 5 ? DEDUPE_DRV_C : stage == 1 ? DEDUPE_DRV_F : DEDUPE_DRV_V, drv, size, 256), size);
     }
     if (k == 1) {  // compiler constants stored after the shader code
@@ -6674,6 +8457,23 @@ RT_ON_RESET(ubo_inline_reset) {
     atomic_store_explicit(&cbwin_snap_env, -1, memory_order_relaxed);
     cbwin_base_reset(&g_cbwin_cache);
 }
+#ifdef __ANDROID__
+RT_ON_RESET(mali_rp_opt_reset) {
+    mali_dclear_reset(&g_mali_dclears);
+    mali_dclear_publish_count();
+    mali_active_pass_reset(&g_mali_active_pass);
+    mali_fs_meta_reset();
+    mali_vs_meta_reset();
+    mali_roaa_hint_reset();
+    g_mali_pass_draws = 0;
+    g_mali_pass_store_none_mask = 0;
+    g_mali_last_fs_code = 0;
+    g_mali_last_vs_code = 0;
+    pass_had_nonfrag_store = false;
+    g_exec_depth = 0;
+    g_mali_ct_lclear = false;
+}
+#endif
 
 // The rows updates write inside [addr, addr + size): the first one's guest address | (the row count (1..64) - 1) << 48,
 // 0 without any (or more than 64 rows apart)
@@ -6777,7 +8577,8 @@ static bool gmem_import(uint64_t size) {
                                            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &eb, .size = size,
                              .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT};
+                                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                                      VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT};
     VkBuffer buf;
     if (vkCreateBuffer(g_vk.dev, &bi, NULL, &buf) != VK_SUCCESS) { vkFreeMemory(g_vk.dev, mem, NULL); return false; }
     vkBindBufferMemory(g_vk.dev, buf, mem, 0);
@@ -6883,7 +8684,7 @@ bool vk_heap_place(uint64_t size) {
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = memfd ? &ebi : NULL, .size = size,
                              .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};  // (ubo_direct)
+                                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT};  // (ubo_direct + indirect)
     VkPhysicalDeviceMemoryProperties mp;
     vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &mp);
     // The exported file's kind: opaque first, a dma-buf where the opaque one takes no host-visible coherent memory (the
@@ -8601,6 +10402,8 @@ static int compute_reset(void);  // (below compute_program)
 // is keyed by guest addresses (programs by code address, their pipelines, compute programs, shared copies) and the
 // heap import.
 static int g_present_scaled;
+#ifdef __ANDROID__
+#endif
 void vk_exec_reset(void) {
     jobs_drain();
     pthread_mutex_lock(&build_done_lock);
@@ -8608,10 +10411,34 @@ void vk_exec_reset(void) {
     pthread_mutex_unlock(&build_done_lock);
     g_present_scaled = -1;  // (back at the start screen: the Scaling filter's row was left greyed out by the last game image, #788)
 #ifdef __ANDROID__
+    vk_precompile_stop_and_drain();
     prewarm_reset();
     cw_reset();
     vk_warm_budget_reset(&warm_budget);
     warm_budget_fps_frame = ~0ull;
+#ifdef __ANDROID__
+    mali_dclear_reset(&g_mali_dclears);
+    mali_dclear_publish_count();
+    mali_active_pass_reset(&g_mali_active_pass);
+    mali_fs_meta_reset();
+    mali_vs_meta_reset();
+    mali_roaa_hint_reset();
+    g_mali_pass_draws = 0;
+    g_mali_pass_store_none_mask = 0;
+    g_mali_last_fs_code = 0;
+    g_mali_last_vs_code = 0;
+    g_exec_depth = 0;
+    g_mali_ct_lclear = false;
+#endif
+    pass_had_nonfrag_store = false;
+    wb_host_barrier_pending = false;
+    vk_mali_bar_reset(&g_mali_bar);
+    pass_roaa_mode = VK_RP_ROAA_NONE;
+    pass_subpass = 0;
+    warm_burst_prev_scene = 0;
+    warm_burst_until_frame = 0;
+    vk_pipe_manifest_flush();
+    vk_shader_pack_flush();
 #endif
     vk_shader_build_report("reboot");
     int np = 0, ng = 0, kept = 0;
@@ -8773,7 +10600,18 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
                     } else if (st_->type == TEXTYPE_2D_ARRAY) view = vk_dummy_view(TEXTYPE_2D_ARRAY);
                 }
         }
+#ifdef __ANDROID__
+        else if (stage < 2 && g_vk.mali_rp_merge_opt && in_pass && !g_mali_active_pass.read_overflow && st_->bindless) {
+            g_mali_active_pass.read_overflow = true;
+        }
+#endif
     }
+#ifdef __ANDROID__
+    else if (stage < 2 && g_vk.mali_rp_merge_opt && in_pass && !g_mali_active_pass.read_overflow &&
+             (st_->is_image || st_->bindless)) {
+        g_mali_active_pass.read_overflow = true;
+    }
+#endif
     if (h && st.spool && tsc < (uint32_t)st.spool->count) {
         NvnSamplerDesc *sd = &((NvnSamplerDesc *)st.spool->entries)[tsc];
         smp = st_->shadow ? vk_sampler(sd) : vk_sampler_plain(sd);
@@ -8877,7 +10715,12 @@ static VkDescriptorSet stage_set_fast(Prog *p, VkDescriptorSetLayout layout, uin
             }
             if (b->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
                 VkImageView iv = VK_NULL_HANDLE;
-                for (int k = 0; k < p->fetch_n; k++) if (p->fetch_slot[k] == ti) iv = pass_cview_vk[p->fetch_att[k] & 7];
+                if (p->fetch_n) {
+                    for (int k = 0; k < p->fetch_n; k++) if (p->fetch_slot[k] == ti) iv = pass_cview_vk[p->fetch_att[k] & 7];
+                } else if (ti < si->ntex) {
+                    int att = vk_local_read_slot_att(p->fkey.local_read_slot, p->fkey.local_read_att, ti);
+                    if (att >= 0 && att < (int)pass_ncolor) iv = pass_color_view[att];
+                }
                 val[n].i = (VkDescriptorImageInfo){VK_NULL_HANDLE, iv ? iv : vk_dummy_view(TEXTYPE_2D), VK_IMAGE_LAYOUT_GENERAL};
             }
             DS_MIX((uintptr_t)val[n].i.sampler); DS_MIX((uintptr_t)val[n].i.imageView); DS_MIX(val[n].i.imageLayout);
@@ -9023,7 +10866,12 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
             }
             if (b->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
                 VkImageView iv = VK_NULL_HANDLE;
-                for (int k = 0; k < p->fetch_n; k++) if (p->fetch_slot[k] == ti) iv = pass_cview_vk[p->fetch_att[k] & 7];
+                if (p->fetch_n) {
+                    for (int k = 0; k < p->fetch_n; k++) if (p->fetch_slot[k] == ti) iv = pass_cview_vk[p->fetch_att[k] & 7];
+                } else if (ti < si->ntex) {
+                    int att = vk_local_read_slot_att(p->fkey.local_read_slot, p->fkey.local_read_att, ti);
+                    if (att >= 0 && att < (int)pass_ncolor) iv = pass_color_view[att];
+                }
                 ii[n] = (VkDescriptorImageInfo){VK_NULL_HANDLE, iv ? iv : vk_dummy_view(TEXTYPE_2D), VK_IMAGE_LAYOUT_GENERAL};
             }
             w[n].pImageInfo = &ii[n];
@@ -9306,8 +11154,9 @@ static CsProg *compute_program_ex(NvnProgram *np, const ShaderKey *slk, bool war
     NvnShaderStage *ss = &np->stages[5];
     if (!ss->code_addr) return NULL;
     uint64_t key = ss->code_addr;
-    if (slk && slk->soft_linear) {
-        key = hash_words(key, &slk->soft_linear, 4 * sizeof(uint64_t));
+    if (slk && (slk->soft_linear || slk->tex_uint || slk->tex_sint)) {
+        if (slk->soft_linear) key = hash_words(key, &slk->soft_linear, 4 * sizeof(uint64_t));
+        if (slk->tex_uint || slk->tex_sint) key = hash_words(key ^ 0x17, &slk->tex_uint, 8);
         if (!key) key = 1;
     }
     pthread_mutex_lock(&compute_cache_lock);
@@ -9350,6 +11199,8 @@ static CsProg *compute_program_ex(NvnProgram *np, const ShaderKey *slk, bool war
         k.soft_linear_mip = slk->soft_linear_mip;
         k.soft_linear_rep_u = slk->soft_linear_rep_u;
         k.soft_linear_rep_v = slk->soft_linear_rep_v;
+        k.tex_uint = slk->tex_uint;
+        k.tex_sint = slk->tex_sint;
     }
 #ifdef __ANDROID__
     {   // Keep the cached binary lookup for graphics and Turnip; Qualcomm rejects it in large compute shaders.
@@ -9408,6 +11259,11 @@ static bool cs_writes_image(const ShaderInfo *si) {
         if (si->tex[i].is_image) return true;
     return false;
 }
+static inline void mali_end_none_pass_on_skip(void) {
+    if (g_vk.mali_rp_store_opt && in_pass && g_mali_pass_store_none_mask) vk_end_pass();
+}
+#else
+static inline void mali_end_none_pass_on_skip(void) {}
 #endif
 
 #ifdef __ANDROID__
@@ -9570,9 +11426,30 @@ static void warm_report(const char *where) {
 }
 #endif
 
-static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
+// indirect: the guest address of the group counts (nvnCommandBufferDispatchComputeIndirect; gx..gz unused). The GPU
+// reads them where the guest heap is its buffer - a dispatch before may have written them; otherwise (copy mode:
+// shader stores reach guest memory when their submission is done) the CPU reads them now.
+static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz, uint64_t indirect) {
     snap_reason = "compute"; snapshots_invalidate(NULL);
-    if (!st.program || !gx || !gy || !gz) return;
+    if (indirect) {
+#ifdef __ANDROID__
+        if (!gmem_buf && !gcopy_mode) gmem_info();  // (the heap import, made on first use)
+#else
+        if (!gmem_buf) gmem_info();
+#endif
+        bool gpu = gmem_buf && indirect >= HEAP_BASE && indirect + 12 <= HEAP_BASE + gmem_size && !(indirect & 3);
+#ifdef __ANDROID__
+        gpu &= !gcopy_mode;
+#endif
+        if (!gpu) {
+            if (indirect < HEAP_BASE || indirect + 12 > HEAP_BASE + kernel_heap_size() || indirect & 3) return;
+            const uint32_t *g = (const uint32_t *)(uintptr_t)indirect;
+            dispatch_compute(g[0], g[1], g[2], 0);
+            return;
+        }
+        gx = gy = gz = 0;
+    }
+    if (!st.program || (!indirect && (!gx || !gy || !gz))) return;
     {   extern uint64_t nvn_watch_texaddr(void);
         uint64_t wa = nvn_watch_texaddr();
         for (int i = 0; wa && i < 16; i++)
@@ -9588,15 +11465,20 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
         atomic_fetch_add_explicit(atomic_load(&cp->p.state) == 1 ? &cw_stat_hit : &cw_stat_late, 1, memory_order_relaxed);
     }
 #endif
+    ShaderKey ivk = {0};
+    if (cp && atomic_load(&cp->p.state) == 1 && cp->si->ntex) {  // (integer textures: their own variant)
+        tex_int_kinds(5, cp->si, &ivk.tex_uint, &ivk.tex_sint);
+        if (ivk.tex_uint | ivk.tex_sint) cp = compute_program(st.program, &ivk);
+    }
     if (cp && !atomic_load(&cp->p.state)) stat_skipped_building++;
-    if (!cp || atomic_load(&cp->p.state) != 1) { stat_skipped++; return; }
+    if (!cp || atomic_load(&cp->p.state) != 1) { mali_end_none_pass_on_skip(); stat_skipped++; return; }
     if (vk_any_format_no_linear()) {
-        ShaderKey ck = {0};
+        ShaderKey ck = ivk;
         stage_fill_soft_linear(5, cp->si, &ck);
         if (ck.soft_linear) {
             CsProg *sl = compute_program(st.program, &ck);
             int sl_state = sl ? atomic_load(&sl->p.state) : 2;
-            if (sl_state == 0) { stat_skipped_building++; stat_skipped++; return; }
+            if (sl_state == 0) { mali_end_none_pass_on_skip(); stat_skipped_building++; stat_skipped++; return; }
             if (sl_state == 1) cp = sl;
         }
     }
@@ -9611,9 +11493,9 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
             else
                 for (; e && *e && nskip < 16; e += *e == ',') skip[nskip++] = strtoull(e, (char **)&e, 16);
         }
-        if (skip_store && cp->si->uses_gmem_store) { stat_skipped++; return; }
+        if (skip_store && cp->si->uses_gmem_store) { mali_end_none_pass_on_skip(); stat_skipped++; return; }
         for (int i = 0; i < nskip; i++)
-            if (st.program->stages[5].code_addr == skip[i]) { stat_skipped++; return; }
+            if (st.program->stages[5].code_addr == skip[i]) { mali_end_none_pass_on_skip(); stat_skipped++; return; }
     }
     if (cp->si->uses_gmem && getenv("LARECOMP_LOG_CS_SBUF")) {  // (debug) the storage buffers bound to gmem dispatches
         static uint64_t seen_cs[16];
@@ -9630,13 +11512,32 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     }
     vk_end_pass();
 #ifdef __ANDROID__
+    if (g_mali_dclears.count > 0 && cp->si) {
+        bool any_unresolved = false;
+        for (int i = 0; i < cp->si->ntex && i < 64; i++) {
+            NvnTexture *t = shader_texture_object(5, &cp->si->tex[i]);
+            if (cp->si->tex[i].bindless && !t) {
+                any_unresolved = true;
+                break;
+            }
+            if (t) {
+                NvnTexture *rt = naliases ? alias_read(t) : t;
+                TexBackend *b = rt ? (TexBackend *)rt->backend : NULL;
+                if (b && b->image && mali_dclear_has_image(&g_mali_dclears, b->image))
+                    vk_mali_rp_flush_clears_for(b->image);
+            }
+        }
+        if (any_unresolved) vk_mali_rp_flush_all_clears();
+    }
     vk_bc_shadows_resolve(NULL, NULL, NULL, 0);  // (BC textures drawn into: decoded before anything outside a pass reads them)
 #endif
     VkCommandBuffer cb = vk_cmd();
-    bool chained = dchain && cb == dchain_cb && dchain_ok();
+    bool chained = !indirect && dchain && cb == dchain_cb && dchain_ok();
     bool owe_after = chained && dchain_after;
     if (chained) stat_dchained++;
-    else vk_full_barrier(cb);
+    else {
+        vk_full_barrier(cb);
+    }
     dchain = false;
     dchain_after = owe_after;
     gp_mark(cb, "dispatch %ux%ux%u (local %ux%ux%u) cs %llx gmem %d", gx, gy, gz, cp->local[0], cp->local[1], cp->local[2],
@@ -9656,19 +11557,32 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     if (atomic_load_explicit(&gcopy_mode, memory_order_relaxed) && cp->si->uses_gmem_map)
         gres_learn_misses(), gcopy_prepare(1u << 5, cp->si->uses_gmem_store), gcopied = true;
     else if (cp->si->uses_gmem_map && cs_snap_wanted()) {
-        if (dchain_after) { vk_full_barrier(cb); dchain_after = false; }  // (the snapshot's copy-back follows earlier stores)
+        if (dchain_after) {
+            vk_full_barrier(cb);
+            dchain_after = false;  // (the snapshot's copy-back follows earlier stores)
+        }
         cs_snapped = cs_snap_prepare();
     }
 #endif
     if (cp->si->uses_gmem_map && !cs_snapped && !gcopied) gfast_prepare(cb);
+    VkDescriptorBufferInfo drv = {0};
+    cs_drv_out = indirect ? &drv : NULL;
     VkDescriptorSet ds = stage_set(&cp->p, cp->p.set_layout[0], 0, 5, cp->si, NULL, NULL, gx, gy, gz, NULL, NULL, NULL);
+    cs_drv_out = NULL;
+    if (indirect && drv.buffer) {  // the group counts into the driver cbuf (0x200), as a direct dispatch has them
+        VkBufferCopy bc = {indirect - HEAP_BASE, drv.offset + 0x200, 12};
+        vkCmdCopyBuffer(cb, gmem_buf, drv.buffer, 1, &bc);
+        vk_full_barrier(cb);
+    }
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->p.layout, 0, 1, &ds, 0, NULL);
-    vkCmdDispatch(cb, gx, gy, gz);
+    if (indirect) vkCmdDispatchIndirect(cb, gmem_buf, indirect - HEAP_BASE);
+    else vkCmdDispatch(cb, gx, gy, gz);
 #ifdef __ANDROID__
     if (cs_snapped) {
         cs_snap_finish(cb, cp->si->uses_gmem_store);
         if (cp->si->uses_gmem_store) vc_mark_sbufs(5), note_gmem_store(5);
+        if (cp->si->uses_gmem_store || cs_writes_image(cp->si)) vk_mali_bar_on_nonfrag_prod(&g_mali_bar);
         stat_dispatches++;
         dchain = false;
         dchain_cb = cb;
@@ -9682,22 +11596,26 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
         gfast_finish(cb);
 #ifdef __ANDROID__
         if (!gfast_handled && (cp->si->uses_gmem_store || cs_writes_image(cp->si))) {
-            if (dchain_ok()) dchain_after = true;
-            else vk_full_barrier(cb);
+            if (dchain_ok()) { vk_mali_bar_on_nonfrag_prod(&g_mali_bar); dchain_after = true; }
+            else {
+                vk_full_barrier(cb);
+            }
         }
 #endif
     } else {
 #ifdef __ANDROID__
         if (cp->si->uses_gmem_store || cs_writes_image(cp->si)) {
-            if (dchain_ok()) dchain_after = true;
-            else vk_full_barrier(cb);
+            if (dchain_ok()) { vk_mali_bar_on_nonfrag_prod(&g_mali_bar); dchain_after = true; }
+            else {
+                vk_full_barrier(cb);
+            }
         }
 #endif
     }
     if (cp->si->uses_gmem_store) vc_mark_sbufs(5), note_gmem_store(5);
     stat_dispatches++;
 #ifdef __ANDROID__
-    dchain = !gfast_n && vk_cmd() == cb && dchain_ok();
+    dchain = !indirect && !gfast_n && vk_cmd() == cb && dchain_ok();
 #endif
     dchain_cb = cb;
 }
@@ -9834,6 +11752,370 @@ void vk_pick_report(void) {
     pick.draws = 0;
 }
 
+
+
+static void pipe_key_fill(Prog *pr, uint32_t nc, const VkFormat pcolor[8], VkFormat pdepth, VkFormat pstencil,
+                          uint32_t psamples, uint32_t chmask, uint8_t color_state0, const uint8_t blend[8][8], bool a2c,
+                          uint8_t cls, bool poly_fill, bool depth_clamp, uint8_t pre_key, const PipeFx *fx,
+                          int nattrib, const uint32_t *attrib, int nstream, const uint32_t (*stream)[2],
+                          const uint32_t rt_fmt[8], PipeKey *k) {
+    memset(k, 0, sizeof *k);
+    k->prog = pr;
+    k->prim_restart = pre_key;
+    k->fx = *fx;
+    k->ncolor = nc;
+    memcpy(k->color, pcolor, sizeof k->color);
+    k->depth = pdepth;
+    k->stencil = pstencil;
+    k->samples = psamples;
+    if (!g_vk.dyn_vi) {
+        for (int i = 0; i < 32; i++) {
+            if (!(pr->vi->attr_mask & (1u << i))) continue;
+            k->attr_mask |= 1u << i;
+            uint32_t a = i < nattrib ? attrib[i] : 0x2E;
+            uint32_t fmt = a & 0xFF, s_idx = (a >> 8) & 0x1F, off = a >> 13;
+            if (i >= nattrib || fmt == 0 || s_idx >= 16) {
+                k->attr_fmt[i] = VK_FORMAT_R32G32B32A32_SFLOAT;
+                k->attr_bind[i] = ZERO_BINDING;
+                k->used_streams |= 1u << ZERO_BINDING;
+                continue;
+            }
+            k->attr_fmt[i] = vertex_format_supported(vertex_format(fmt));
+            k->attr_off[i] = off;
+            k->attr_bind[i] = s_idx;
+            k->used_streams |= 1u << s_idx;
+        }
+        for (int s_idx = 0; s_idx < 16; s_idx++) {
+            if (!(k->used_streams & (1u << s_idx))) continue;
+            k->stride[s_idx] = s_idx < nstream ? stream[s_idx][0] : 0;
+            uint32_t want = s_idx < nstream && k->stride[s_idx] ? stream[s_idx][1] : 0;
+            k->divisor[s_idx] = vk_divisor_map(&g_vk.divisor_caps, want, NULL);
+        }
+    }
+    for (uint32_t i = 0; i < k->ncolor && i < 8; i++) {
+        if (k->color[i] == VK_FORMAT_UNDEFINED) continue;
+        k->write_mask[i] = ((pr->fs_out_mask >> (i * 4)) & 0xF) ? (chmask >> (i * 4)) & 0xF : 0;
+        if (((color_state0 >> i) & 1) && !rt_kind(rt_fmt[i])) {
+            k->blend_on |= (uint8_t)(1u << i);
+            memcpy(k->blend[i], blend[i], 8);
+        }
+    }
+    k->a2c = a2c;
+    k->topo_class = cls;
+    k->poly_fill = poly_fill;
+    k->depth_clamp = depth_clamp;
+}
+
+#ifdef __ANDROID__
+static uint8_t trsw_perf(void);
+// On a cold keep==true pipeline miss, scan upcoming draws in this pass read-only and pre-enqueue
+// cold Prog/Pipe compiles with urgent=true across the 4 vk-shaderc workers while Thread-5 compiles pp.
+static uint32_t keep_lookahead_dispatch(void) {
+    if (!g_cur_rec || atomic_load_explicit(&jobs_abort, memory_order_acquire)) return 0;
+    const CmdRec *q = (const CmdRec *)g_cur_rec;
+    q = q->size ? (const CmdRec *)((const uint8_t *)q + q->size) : NULL;
+    if (!q) return 0;
+
+    static int nodt = -1;
+    if (nodt < 0) nodt = getenv("LARECOMP_NO_DEPTH_TEST") != NULL;
+    static int flipw = -1;
+    if (flipw < 0) flipw = getenv("LARECOMP_VK_FLIP_WINDING") != NULL;
+
+    NvnProgram *la_prog = st.program;
+    uint8_t la_blend[8][8];
+    memcpy(la_blend, st.blend, sizeof la_blend);
+    uint32_t la_chmask = st.channel_mask;
+    uint8_t la_color_state[4];
+    memcpy(la_color_state, st.color_state, sizeof la_color_state);
+    uint8_t la_ds[8];
+    memcpy(la_ds, st.ds, sizeof la_ds);
+    uint32_t la_smask[2] = {st.stencil_mask[0], st.stencil_mask[1]};
+    uint8_t la_ms_a2c = st.ms[0xC] != 0;
+    uint8_t la_poly[4];
+    memcpy(la_poly, st.poly, sizeof la_poly);
+    bool la_depth_clamp = st.depth_clamp;
+    bool la_prim_restart = st.prim_restart;
+    int la_nattrib = st.nattrib;
+    uint32_t la_attrib[16];
+    memcpy(la_attrib, st.attrib, sizeof la_attrib);
+    int la_nstream = st.nstream;
+    uint32_t la_stream[16][2];
+    memcpy(la_stream, st.stream, sizeof la_stream);
+
+    RtState la_rt = st.rt;
+    uint32_t la_ncolor = pass_ncolor;
+    VkFormat la_color[8];
+    memcpy(la_color, pass_color, sizeof la_color);
+    VkFormat la_depth = pass_depth, la_stencil = pass_stencil;
+    uint32_t la_samples = pass_samples;
+    uint32_t la_rt_fmt[8] = {0};
+    bool la_has_c[8] = {false};
+    for (uint32_t i = 0; i < la_ncolor && i < 8; i++) {
+        if (st.rt.color[i] && la_color[i] != VK_FORMAT_UNDEFINED) {
+            la_has_c[i] = true;
+            la_rt_fmt[i] = rt_format((int)i);
+        }
+    }
+
+    const CmdRec *seen_jumps[8] = {0};
+    int n_jumps = 0;
+    const CmdRec *ret_q = NULL;
+    const uint64_t *call_h = NULL;
+    uint64_t call_i = 0, call_n = 0;
+    uint32_t enqueued = 0;
+    bool flip_y = nvn_window_origin() == 0;
+    bool depth_minus_one = nvn_depth_mode() == 0;
+    bool miss_log = gmem_miss_log_on();
+
+    for (int step = 0; step < 256 && q && enqueued < 16; step++) {
+        switch (q->op) {
+        case CMD_END:
+            if (call_h && call_i < call_n) {
+                q = (const CmdRec *)(uintptr_t)call_h[call_i++];
+                continue;
+            }
+            if (ret_q) {
+                q = ret_q;
+                ret_q = NULL;
+                call_h = NULL;
+                q = q->size ? (const CmdRec *)((const uint8_t *)q + q->size) : NULL;
+                continue;
+            }
+            return enqueued;
+        case CMD_CALL:
+            if (!call_h && q->x[0] > 0) {
+                call_h = (const uint64_t *)q->extra;
+                call_n = q->x[0] > 8 ? 8 : q->x[0];
+                call_i = 0;
+                ret_q = q;
+                q = (const CmdRec *)(uintptr_t)call_h[call_i++];
+                continue;
+            }
+            return enqueued;
+        case CMD_JUMP: {
+            const CmdRec *tgt = (const CmdRec *)(uintptr_t)q->x[0];
+            if (!tgt || tgt <= q || n_jumps >= 8) return enqueued;
+            for (int ji = 0; ji < n_jumps; ji++) if (seen_jumps[ji] == tgt) return enqueued;
+            seen_jumps[n_jumps++] = tgt;
+            q = tgt;
+            continue;
+        }
+        case CMD_BIND_PROGRAM:
+            la_prog = (NvnProgram *)(uintptr_t)q->x[0];
+            break;
+        case CMD_BIND_BLEND: {
+            const uint8_t *b = (const uint8_t *)q->extra;
+            memcpy(la_blend[b[0] & 7], b, 8);
+            break;
+        }
+        case CMD_BIND_CHANNEL_MASK:
+            memcpy(&la_chmask, q->extra, 4);
+            break;
+        case CMD_BIND_COLOR:
+            memcpy(la_color_state, q->extra, 4);
+            break;
+        case CMD_BIND_DEPTH_STENCIL:
+            memcpy(la_ds, q->extra, 8);
+            break;
+        case CMD_BIND_MULTISAMPLE:
+            la_ms_a2c = ((const uint8_t *)q->extra)[0xC] != 0;
+            break;
+        case CMD_BIND_POLYGON:
+            memcpy(la_poly, q->extra, 4);
+            break;
+        case CMD_BIND_VERTEX_ATTRIB: {
+            int n = (int)q->x[0] > 16 ? 16 : (int)q->x[0];
+            la_nattrib = n;
+            memcpy(la_attrib, q->extra, (size_t)n * 4);
+            break;
+        }
+        case CMD_BIND_VERTEX_STREAM: {
+            int n = (int)q->x[0] > 16 ? 16 : (int)q->x[0];
+            la_nstream = n;
+            memcpy(la_stream, q->extra, (size_t)n * 8);
+            break;
+        }
+        case CMD_SET_STENCIL: {
+            if (q->x[6] == 1) {
+                int face = (int)q->x[0];
+                for (int f = 0; f < 2; f++)
+                    if (face & (1 << f)) la_smask[f] = (uint32_t)q->x[1];
+            }
+            break;
+        }
+        case CMD_SET_PRIMITIVE_RESTART:
+            la_prim_restart = q->x[0] != 0;
+            break;
+        case CMD_SET_DEPTH_CLAMP:
+            la_depth_clamp = q->x[0] != 0;
+            break;
+        case CMD_SET_RENDER_TARGETS: {
+            const struct { uint64_t tex[8]; NvnTextureView views[8]; uint8_t has_view[8]; uint64_t depth;
+                           NvnTextureView dview; uint8_t has_dview; } *rt = (const void *)q->extra;
+            RtState cand;
+            memset(&cand, 0, sizeof cand);
+            cand.ncolor = (int)q->x[0] > 8 ? 8 : (int)q->x[0];
+            for (int i = 0; i < cand.ncolor; i++) {
+                cand.color[i] = (NvnTexture *)(uintptr_t)rt->tex[i];
+                cand.cview[i] = rt->views[i];
+                cand.has_cview[i] = rt->has_view[i];
+            }
+            cand.depth = (NvnTexture *)(uintptr_t)rt->depth;
+            cand.dview = rt->dview;
+            cand.has_dview = rt->has_dview;
+            if (!memcmp(&cand, &la_rt, sizeof cand)) break;
+            if (!wait_no_depth() || cand.depth || !cand.ncolor || naliases) return enqueued;
+            bool ok = true;
+            VkFormat nc[8];
+            uint32_t nrf[8] = {0};
+            bool nhc[8] = {false};
+            uint32_t nsamp = 1;
+            for (int i = 0; i < 8; i++) nc[i] = VK_FORMAT_UNDEFINED;
+            for (int i = 0; i < cand.ncolor; i++) {
+                NvnTexture *ct = cand.color[i];
+                if (!ct) continue;
+                for (int k = 0; k < i; k++) if (cand.color[k] == ct) { ok = false; break; }
+                if (!ok) break;
+                TexBackend *cb_ = (TexBackend *)ct->backend;
+                if (!cb_ || !cb_->image || cb_->bc_vf || cb_->scalable) { ok = false; break; }
+                if (cand.has_cview[i] && (cand.cview[i].setmask & 4) && cand.cview[i].format != ct->format) {
+                    ok = false; break;
+                }
+                nhc[i] = true;
+                nc[i] = cb_->format;
+                nrf[i] = ct->format;
+                nsamp = cb_->samples ? cb_->samples : 1u;
+            }
+            if (!ok) return enqueued;
+            la_rt = cand;
+            la_ncolor = (uint32_t)cand.ncolor;
+            memcpy(la_color, nc, sizeof la_color);
+            memcpy(la_rt_fmt, nrf, sizeof la_rt_fmt);
+            memcpy(la_has_c, nhc, sizeof la_has_c);
+            la_depth = VK_FORMAT_UNDEFINED;
+            la_stencil = VK_FORMAT_UNDEFINED;
+            la_samples = nsamp;
+            break;
+        }
+        case CMD_DRAW_ARRAYS:
+        case CMD_DRAW_ELEMENTS: {
+            if (!la_prog || !(la_prog->stage_mask & 1) || !(la_prog->stage_mask & 2)) break;
+            uint32_t mode = (uint32_t)q->x[0];
+            VkPrimitiveTopology topo;
+            uint8_t cls;
+            bool native = topology(mode, &topo, &cls);
+            if (!native && mode != 6 && mode != 7 && mode != 9) break;
+            ShaderKey vk_l = {0}, fk_l = {0};
+            vk_l.glsl = fk_l.glsl = 1;
+            vk_l.perf = fk_l.perf = trsw_perf();
+            vk_l.flip_y = fk_l.flip_y = flip_y;
+            vk_l.depth_minus_one = depth_minus_one;
+            for (int i = 0; i < la_nattrib; i++) vk_l.attr_kind[i] = (uint8_t)attr_kind(la_attrib[i] & 0xFF);
+            for (uint32_t i = 0; i < la_ncolor && i < 8; i++)
+                if (la_has_c[i]) fk_l.rt_kind[i] = (uint8_t)rt_kind_key(la_rt_fmt[i]);
+            if (miss_log)
+                fk_l.no_ds_write = !la_rt.depth || !((la_ds[0] && la_ds[1]) || (la_ds[3] && ((la_smask[0] | la_smask[1]) & 0xFF)));
+
+            uint64_t ph = prog_cache_key_hash(la_prog->stages[0].code_addr, la_prog->stages[1].code_addr, &vk_l, &fk_l);
+            VkObjectEntry *pe = vk_object_slot(&prog_cache, ph);
+            Prog *la_pr = pe->object;
+            if (!la_pr) {
+                atomic_store(&program_keys, prog_cache.count);
+                la_pr = calloc(1, sizeof *la_pr);
+                if (!la_pr) break;
+                atomic_store_explicit(&la_pr->urgent, 1, memory_order_relaxed);
+                pe->object = la_pr;
+                la_pr->used_s = g_exec_s;
+                la_pr->used_seq = vk_pending_seq();
+                for (int i = 0; i < 2; i++) {
+                    la_pr->code[i] = la_prog->stages[i].code_addr;
+                    la_pr->cmax[i] = la_prog->stages[i].const_offset ? la_prog->stages[i].const_offset : 0x10000;
+                    la_pr->const_bytes[i] = la_prog->stages[i].const_offset ? la_prog->stages[i].const_size : 0;
+                }
+                la_pr->fs_hash = la_pr->code[1] ? hmix(1469598103934665603ull, (const void *)(uintptr_t)(la_pr->code[1] + 0x30), 0x200) : 0;
+                la_pr->vkey = vk_l;
+                la_pr->fkey = fk_l;
+                la_pr->fkey.emulate_linear_inputs = vk_driver_is_mali() && strstr(g_vk.props.deviceName, "Mali-G1-Ultra") &&
+                        maxwell_screen_linear_mask((const uint8_t *)(uintptr_t)la_pr->code[1], la_pr->cmax[1]);
+                if (prog_meta_allowed(la_pr)) {
+                    la_pr->meta_key_ok[0] = prog_compute_vs_meta_key(la_pr, current_trans_flags(STAGE_VERTEX),
+                                                                     current_trans_flags(STAGE_FRAGMENT),
+                                                                     &la_pr->meta_h1[0], &la_pr->meta_h2[0]);
+                    if (la_pr->meta_key_ok[0] && prog_meta_exists(la_pr->meta_h1[0], la_pr->meta_h2[0])) {
+                        run_job_ex(prog_fast_or_translate, la_pr, true);
+                        enqueued++;
+                        break;
+                    }
+                    atomic_fetch_add_explicit(&stat_meta_misses, 1, memory_order_relaxed);
+                }
+                run_translate_ex(translate_program, la_pr, true);
+                enqueued++;
+                break;
+            }
+            if (atomic_load_explicit(&la_pr->state, memory_order_acquire) != 1) break;
+            if (vk_any_format_no_linear()) break;
+
+            bool dt = la_ds[0] && !nodt && la_depth;
+            VkBool32 dw = dt && la_ds[1];
+            VkCompareOp dop = dt ? compare_fn(la_ds[2]) : VK_COMPARE_OP_ALWAYS;
+            bool sten = la_ds[3] && la_stencil;
+            PipeFx fx = {0};
+            if (!g_vk.eds) {
+                uint8_t cull = vk_l.flip_x ? 0 : la_poly[0];
+                VkCullModeFlags cm = cull == 1 ? VK_CULL_MODE_FRONT_BIT : cull == 2 ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
+                bool ccw = la_poly[1] == 1;
+                bool front_ccw = (ccw != vk_l.flip_y) != (flipw != 0);
+                VkFrontFace ff = front_ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+                VkPrimitiveTopology tp = native ? topo : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+                fx.on = 1; fx.cull = (uint8_t)cm; fx.ff = (uint8_t)ff; fx.topo = (uint8_t)tp;
+                fx.dt = dt; fx.dw = (uint8_t)dw; fx.dop = (uint8_t)dop; fx.sten = sten;
+                if (sten) {
+                    uint32_t ops = la_ds[5] | la_ds[6] << 8 | la_ds[7] << 16;
+                    for (int f = 0; f < 2; f++) {
+                        uint32_t o = f ? ops >> 12 : ops;
+                        fx.sop[f][0] = (uint8_t)stencil_op(o & 0xF);
+                        fx.sop[f][1] = (uint8_t)stencil_op((o >> 8) & 0xF);
+                        fx.sop[f][2] = (uint8_t)stencil_op((o >> 4) & 0xF);
+                        fx.sop[f][3] = (uint8_t)compare_fn(f ? la_ds[4] >> 4 : la_ds[4] & 0xF);
+                    }
+                }
+            }
+            uint8_t pre_key = !g_vk.eds2 && (la_prim_restart && native && (mode == 3 || mode == 5));
+            PipeKey la_k;
+            pipe_key_fill(la_pr, la_ncolor, la_color, la_depth, la_stencil, la_samples, la_chmask, la_color_state[0],
+                          la_blend, la_ms_a2c != 0, cls, la_poly[2] != 1, la_depth_clamp, pre_key, &fx,
+                          la_nattrib, la_attrib, la_nstream, la_stream, la_rt_fmt, &la_k);
+            for (uint32_t i = 0; i < la_k.ncolor && i < 8; i++) {
+                if (!la_rt.color[i]) {
+                    la_k.write_mask[i] = 0;
+                    la_k.blend_on &= (uint8_t)~(1u << i);
+                    memset(la_k.blend[i], 0, 8);
+                }
+            }
+            uint64_t lph = hash_words(0xcbf29ce484222325ull, &la_k, sizeof la_k);
+            if (!lph) lph = 1;
+            VkObjectEntry *pipe_ent = vk_object_slot(&pipe_cache, lph);
+            if (!pipe_ent->object) {
+                atomic_store(&pipeline_keys, pipe_cache.count);
+                Pipe *la_pp = calloc(1, sizeof *la_pp);
+                if (!la_pp) break;
+                la_pp->k = la_k;
+                la_pp->from_lookahead = true;
+                pipe_ent->object = la_pp;
+                run_job_ex(build_pipeline, la_pp, true);
+                enqueued++;
+            }
+            break;
+        }
+        default:
+            break;
+        }
+        q = q->size ? (const CmdRec *)((const uint8_t *)q + q->size) : NULL;
+    }
+    return enqueued;
+}
+#endif
+
 static void draw(CmdRec *r, bool indexed) {
     PROF_T0();
     draw_(r, indexed);
@@ -9855,8 +12137,300 @@ static uint8_t trsw_perf(void) {
     if (!m) return 0;
     return AB("trsw") == 0 ? 0 : (uint8_t)m;
 }
+
+static bool tex_in_list(NvnTexture *const *list, int count, const NvnTexture *t) {
+    for (int i = 0; i < count; i++) if (list[i] == t) return true;
+    return false;
+}
+
+static void add_disqualified_tex(NvnTexture *disq[96], int *ndisq, NvnTexture *t) {
+    if (!t || tex_in_list(disq, *ndisq, t) || *ndisq >= 96) return;
+    disq[(*ndisq)++] = t;
+}
+
+static int local_read_max_atts(void) {
+    uint32_t m = g_vk.props.limits.maxPerStageDescriptorInputAttachments < g_vk.props.limits.maxDescriptorSetInputAttachments
+               ? g_vk.props.limits.maxPerStageDescriptorInputAttachments
+               : g_vk.props.limits.maxDescriptorSetInputAttachments;
+    return m < 8u ? (int)m : 8;
+}
+
+static Prog *local_read_fallback_prog(ShaderKey *vkey, ShaderKey *fkey, bool keep) {
+    memset(fkey->local_read_slot, 0, sizeof fkey->local_read_slot);
+    memset(fkey->local_read_att, 0, sizeof fkey->local_read_att);
+    Prog *fb_pr = get_program(st.program, vkey, fkey, keep && urgent_shaders_on());
+    if (fb_pr && keep) wait_built_job(&fb_pr->state, &fb_pr->urgent, fb_pr, fb_pr->code[1]);
+    if (fb_pr && !atomic_load(&fb_pr->state)) stat_skipped_building++;
+    return (fb_pr && atomic_load(&fb_pr->state) == 1) ? fb_pr : NULL;
+}
+
+static bool local_read_pred_layout(uint32_t draw_w, bool elig[8], NvnTexture *pt[8], VkFormat pf[8],
+                                   uint32_t pew[8], uint32_t peh[8], uint32_t *minw_out, uint32_t *minh_out) {
+    memset(elig, 0, 8 * sizeof elig[0]);
+    memset(pt, 0, 8 * sizeof pt[0]);
+    memset(pf, 0, 8 * sizeof pf[0]);
+    memset(pew, 0, 8 * sizeof pew[0]);
+    memset(peh, 0, 8 * sizeof peh[0]);
+
+    bool using_cur_pass = in_pass && !st.rt_dirty && !(draw_w & pass_dup_null);
+    if (using_cur_pass) {
+        for (int i = 0; i < st.rt.ncolor && i < 8; i++) {
+            pt[i] = pass_color_tex[i];
+            elig[i] = pass_samples == 1 && pass_color_view[i] != VK_NULL_HANDLE && pass_color_tex[i] != NULL &&
+                      vk_tex_can_input_att(pass_color_tex[i]);
+            pf[i] = pass_color[i];
+            pew[i] = pass_att_w[i];
+            peh[i] = pass_att_h[i];
+        }
+        *minw_out = pass_w;
+        *minh_out = pass_h;
+        return true;
+    }
+
+    const NvnTexture *all[9];
+    const TexBackend *all_b[9];
+    int nall = 0;
+    for (int i = 0; i < st.rt.ncolor && i < 8; i++) {
+        if (!st.rt.color[i]) continue;
+        const TexBackend *tb = st.rt.color[i]->backend;
+        if (!tb || !tb->image) return false;
+        all[nall] = st.rt.color[i];
+        all_b[nall++] = tb;
+    }
+    if (st.rt.depth) {
+        const TexBackend *db = st.rt.depth->backend;
+        if (!db || !db->image) return false;
+        all[nall] = st.rt.depth;
+        all_b[nall++] = db;
+    }
+    for (int i = 0; i < nall; i++) {
+        if (!all_b[i]->scalable) continue;
+        uint8_t sg = all_b[i]->rs_group;
+        for (int k = 0; k < nall; k++) {
+            if (all[k]->width == all[i]->width && all[k]->height == all[i]->height &&
+                !all_b[k]->rs_group && sg && (all[k]->target == 1 || all[k]->target == 4) && all[k]->samples <= 1)
+                return false;
+        }
+        break;
+    }
+
+    VkFormat pvf_raw[8] = {0};
+    uint32_t plv[8] = {0}, ply[8] = {0};
+    uint32_t minw = UINT32_MAX, minh = UINT32_MAX;
+    for (int i = 0; i < st.rt.ncolor && i < 8; i++) {
+        NvnTexture *t = st.rt.color[i];
+        if (!t) continue;
+        const TexBackend *b = t->backend;
+        if (b->bc_vf && st.rt.has_cview[i]) return false;
+        bool view_fmt = st.rt.has_cview[i] && (st.rt.cview[i].setmask & 4);
+        if (view_fmt && vk_format(t->format) != b->format &&
+            rt_kind(st.rt.cview[i].format) != rt_kind(t->format))
+            continue;
+        if (b->base_type == VK_IMAGE_VIEW_TYPE_3D) return false;
+        uint32_t lv = st.rt.has_cview[i] && (st.rt.cview[i].setmask & 1) ? st.rt.cview[i].base_level : 0;
+        VkFormat vf = vk_view_format(t, b, st.rt.has_cview[i] ? &st.rt.cview[i] : NULL);
+        VkFormat view_fmt_raw = vk_sampled_format(t, &st.rt.cview[i], st.rt.has_cview[i] != 0);
+        uint32_t ew = level_extent(b->width, lv), eh = level_extent(b->height, lv);
+        uint32_t rlv = lv > b->skip ? lv - b->skip : 0;
+        if (b->levels && rlv >= b->levels) rlv = b->levels - 1;
+        uint32_t rly = st.rt.has_cview[i] && (st.rt.cview[i].setmask & 2) ? st.rt.cview[i].min_layer : 0;
+        if (b->layers && rly >= b->layers) rly = b->layers - 1;
+
+        pt[i] = t;
+        pvf_raw[i] = view_fmt_raw;
+        plv[i] = rlv;
+        ply[i] = rly;
+        elig[i] = lv == 0 && b->can_input_att && b->samples == 1 && !b->bc_vf &&
+                  vk_format(t->format) == b->format && view_fmt_raw == vf;
+        pf[i] = elig[i] ? vf : VK_FORMAT_UNDEFINED;
+        pew[i] = ew;
+        peh[i] = eh;
+        if (ew < minw) minw = ew;
+        if (eh < minh) minh = eh;
+    }
+    if (st.rt.depth) {
+        const TexBackend *db = st.rt.depth->backend;
+        if (renderer_format_is_depth(st.rt.depth->format)) {
+            uint32_t lv = st.rt.has_dview && (st.rt.dview.setmask & 1) ? st.rt.dview.base_level : 0;
+            uint32_t ew = level_extent(db->width, lv), eh = level_extent(db->height, lv);
+            if (ew < minw) minw = ew;
+            if (eh < minh) minh = eh;
+        }
+    }
+    if (minw == UINT32_MAX || minh == UINT32_MAX) return false;
+    for (int i = 1; i < st.rt.ncolor && i < 8; i++)
+        for (int j = 0; j < i && pt[i]; j++) {
+            if (pt[j] != pt[i] || pvf_raw[j] != pvf_raw[i] || plv[j] != plv[i] || ply[j] != ply[i]) continue;
+            bool wi = (st.channel_mask >> (i * 4)) & 0xF, wj = (st.channel_mask >> (j * 4)) & 0xF;
+            int drop = wj || !wi ? i : j;
+            pt[drop] = NULL;
+            elig[drop] = false;
+            pf[drop] = VK_FORMAT_UNDEFINED;
+        }
+    for (int i = 0; i < st.rt.ncolor && i < 8; i++)
+        if (pt[i] && (!elig[i] || pew[i] != minw || peh[i] != minh)) return false;
+    *minw_out = minw;
+    *minh_out = minh;
+    return true;
+}
+
+static void stage_fill_local_read(const Prog *ref_pr, uint64_t fs_hash, ShaderKey *fk) {
+    memset(fk->local_read_slot, 0, sizeof fk->local_read_slot);
+    memset(fk->local_read_att, 0, sizeof fk->local_read_att);
+    int max_lr = local_read_max_atts();
+    if (!g_vk.classic_roaa || max_lr <= 0 || !ref_pr || !ref_pr->vi || !ref_pr->fi) return;
+    const ShaderInfo *vi = ref_pr->vi, *fi = ref_pr->fi;
+    if (!vi->screen_uv_mask || !fi->ntex || !st.rt.ncolor || !st.tpool || !st.spool) return;
+
+    static int fb_off = -1, fb_always = -1, fb_copy = -1;
+    if (fb_off < 0) {
+        fb_off = getenv("LARECOMP_NO_FEEDBACK") != NULL;
+        fb_always = getenv("LARECOMP_FEEDBACK_ALWAYS") != NULL;
+        fb_copy = getenv("LARECOMP_FEEDBACK_COPY") != NULL;
+    }
+    extern int vk_ab(const char *what);
+    if (fb_off || fb_always || fb_copy || AB("copy") == 1) return;
+
+    if (st.viewport[0][0] != 0.0f || st.viewport[0][1] != 0.0f ||
+        st.viewport[0][2] <= 0.0f || st.viewport[0][3] <= 0.0f) return;
+    extern float widescreen_effect_stretch(uint64_t fs_hash);
+    if (widescreen_effect_stretch(fs_hash) > 1.0f) return;
+    extern bool widescreen_ui_centred(void);
+    if (widescreen_ui_centred() && st.rt.color[0] && st.rt.color[0]->backend &&
+        ((const TexBackend *)st.rt.color[0]->backend)->rs_group == RS_OUT) return;
+    if (st.rt.color[0] && renderer_texture_presented(st.rt.color[0])) return;
+
+    bool elig[8];
+    NvnTexture *pt[8];
+    VkFormat pf[8];
+    uint32_t pew[8], peh[8], pred_minw = 0, pred_minh = 0;
+    const uint32_t draw_w = draw_writes(ref_pr);
+    if (!local_read_pred_layout(draw_w, elig, pt, pf, pew, peh, &pred_minw, &pred_minh)) return;
+
+    NvnTexture *disq[96];
+    int ndisq = 0;
+    if (scene_up.t) add_disqualified_tex(disq, &ndisq, scene_up.t);
+    for (int i = 0; i < st.rt.ncolor && i < 8; i++) {
+        if (!pt[i]) continue;
+        for (int j = i + 1; j < st.rt.ncolor && j < 8; j++)
+            if (pt[j] == pt[i]) add_disqualified_tex(disq, &ndisq, pt[i]);
+    }
+    for (int i = 0; i < vi->ntex && i < 64; i++) {
+        NvnTexture *vt = shader_texture_object(0, (ShaderTexture *)&vi->tex[i]);
+        if (vt) add_disqualified_tex(disq, &ndisq, vt);
+    }
+
+    int8_t cand_att[64];
+    NvnTexture *cand_tex[64];
+    for (int i = 0; i < 64; i++) { cand_att[i] = -1; cand_tex[i] = NULL; }
+
+    for (int i = 0; i < fi->ntex && i < 64; i++) {
+        const ShaderTexture *st_ = &fi->tex[i];
+        NvnTexEntry *e = shader_texture_entry(1, (ShaderTexture *)st_);
+        if (!e || !e->tex || !is_attachment_entry(e)) continue;
+        NvnTexture *t = e->tex;
+        if (naliases && alias_read(t) != t) {
+            add_disqualified_tex(disq, &ndisq, t);
+            add_disqualified_tex(disq, &ndisq, alias_read(t));
+            continue;
+        }
+        if (tex_in_list(disq, ndisq, t)) continue;
+
+        bool ok = st_->local_read_var >= 1u && st_->local_read_var <= 32u &&
+                  ((vi->screen_uv_mask >> (st_->local_read_var - 1u)) & 1u) != 0u &&
+                  !((fk->soft_linear >> i) & 1ull) &&
+                  st_->type == TEXTYPE_2D && st_->sampled && !st_->shadow && !st_->is_image && !st_->bindless;
+        int att = -1;
+        if (ok) {
+            for (int a = 0; a < st.rt.ncolor && a < 8; a++)
+                if (pt[a] == t && elig[a]) { att = a; break; }
+            if (att < 0 || (!g_vk.roaa_color && ((draw_w >> att) & 1u))) ok = false;
+        }
+        if (ok) {
+            uint32_t lv0 = e->has_view && (e->view.setmask & 1) ? e->view.base_level : 0;
+            uint32_t nlv = e->has_view && (e->view.setmask & 1) && e->view.num_levels ? e->view.num_levels
+                         : (t->levels > lv0 ? t->levels - lv0 : 1);
+            uint32_t ly0 = e->has_view && (e->view.setmask & 2) ? e->view.min_layer : 0;
+            uint32_t nly = e->has_view && (e->view.setmask & 2) && e->view.num_layers ? e->view.num_layers : 1;
+            if (lv0 != 0 || ly0 != 0 || nly != 1) ok = false;
+            if (!view_overlaps_rt(e, &st.rt.cview[att], st.rt.has_cview[att] != 0)) ok = false;
+            if (!vk_tex_can_input_att(t)) ok = false;
+            VkFormat sf = vk_sampled_format(t, &e->view, e->has_view);
+            if (sf == VK_FORMAT_UNDEFINED || sf != pf[att] || vk_format_is_int(pf[att])) ok = false;
+            if (!vk_view_is_identity_swizzle(t, &e->view, e->has_view)) ok = false;
+            if (!vk_view_is_identity_swizzle(t, &st.rt.cview[att], st.rt.has_cview[att] != 0)) ok = false;
+            if (pew[att] != pred_minw || peh[att] != pred_minh) ok = false;
+            if (fabsf((float)t->width - st.viewport[0][2]) > 1e-3f ||
+                fabsf((float)t->height - st.viewport[0][3]) > 1e-3f) ok = false;
+            if (ok) {
+                uint64_t h = shader_texture_handle(1, st_);
+                uint32_t tsc = (uint32_t)(h >> 20) & 0xFFF;
+                if (tsc >= (uint32_t)st.spool->count) ok = false;
+                else {
+                    const NvnSamplerDesc *sd = &((const NvnSamplerDesc *)st.spool->entries)[tsc];
+                    if (sd->compare_mode != 0) ok = false;
+                    if (nlv > 1 && (sd->lod_min > 0.0f || sd->lod_bias > 0.0f)) ok = false;
+                }
+            }
+        }
+        if (!ok) {
+            add_disqualified_tex(disq, &ndisq, t);
+            continue;
+        }
+        cand_att[i] = (int8_t)att;
+        cand_tex[i] = t;
+    }
+
+    int reserved = 0;
+    NvnTexture *acc[8] = {0};
+    int nacc = 0;
+    for (int i = 0; i < fi->ntex && i < 64; i++) {
+        if (cand_att[i] < 0 || tex_in_list(disq, ndisq, cand_tex[i]) || tex_in_list(acc, nacc, cand_tex[i])) continue;
+        int need = 0;
+        for (int j = i; j < fi->ntex && j < 64; j++)
+            if (cand_att[j] >= 0 && cand_tex[j] == cand_tex[i]) need++;
+        if (reserved + need > max_lr) {
+            add_disqualified_tex(disq, &ndisq, cand_tex[i]);
+            continue;
+        }
+        acc[nacc++] = cand_tex[i];
+        reserved += need;
+    }
+
+    int n = 0;
+    for (int i = 0; i < fi->ntex && i < 64 && n < 8; i++) {
+        if (cand_att[i] < 0 || !tex_in_list(acc, nacc, cand_tex[i])) continue;
+        fk->local_read_slot[n] = (uint8_t)(i + 1);
+        fk->local_read_att[n] = (uint8_t)cand_att[i];
+        n++;
+    }
+}
+
+static void update_draw_snapshots_ex(uint32_t draw_w, bool check_dup) {
+    snap_reason = "draw-depthwrite";
+    if (st.rt.depth && st.ds[0] && st.ds[1]) {
+        bool fb = false;
+        for (int k = 0; k < nfeedback; k++) fb |= feedback_tex[k] == st.rt.depth;
+        for (int k = 0; k < ninplace; k++) fb |= inplace_tex[k] == st.rt.depth;
+        if (fb) snapshots_mark_fb_dirty(st.rt.depth);
+        else snapshots_invalidate(st.rt.depth);
+    }
+    if (check_dup && in_pass && (draw_w & pass_dup_null)) st.rt_dirty = true, prof_dirty[2]++;
+    snap_reason = "draw-colorwrite";
+    for (int i = 0; i < st.rt.ncolor; i++) {
+        if ((draw_w >> i) & 1) {
+            bool fb = false;
+            for (int k = 0; k < nfeedback; k++) fb |= feedback_tex[k] == st.rt.color[i];
+            for (int k = 0; k < ninplace; k++) fb |= inplace_tex[k] == st.rt.color[i];
+            if (fb) snapshots_mark_fb_dirty(st.rt.color[i]);
+            else snapshots_invalidate(st.rt.color[i]);
+        }
+    }
+}
+
 static void draw_(CmdRec *r, bool indexed) {
     if (prof) prof_tp_ = SDL_GetTicksNS();
+    scene_up.t = NULL;
     if (!st.program) { stat_skipped++; return; }
     ShaderKey vkey = {0}, fkey = {0};
     vkey.glsl = fkey.glsl = 1;
@@ -9870,11 +12444,18 @@ static void draw_(CmdRec *r, bool indexed) {
         fkey.no_ds_write = !st.rt.depth || !((st.ds[0] && st.ds[1]) || (st.ds[3] && ((st.stencil_mask[0] | st.stencil_mask[1]) & 0xFF)));
 #endif
     bool keep = false;  // (a target built once and kept: wait for the shader and pipeline - wait_built_job)
+    uint8_t keep_reason = 0;
+    static int wait_scene_arr = -1;
+    if (wait_scene_arr < 0) {
+        const char *e = getenv("LARECOMP_WAIT_SCENE_ARRAY");
+        wait_scene_arr = e && atoi(e) != 0;
+    }
     {   // (the same targets as the previous draw, same frame: their answer again - reading 6 texture objects a draw
         // showed up)
         static NvnTexture *kc[8], *kd;
         static int kn = -1;
         static bool kkeep;
+        static uint8_t kreason;
         static uint64_t kframe = ~0ull;
         uint64_t frame = renderer_present_count();
         if (kn != st.rt.ncolor || memcmp(kc, st.rt.color, sizeof kc) || kd != st.rt.depth || kframe != frame) {
@@ -9883,23 +12464,48 @@ static void draw_(CmdRec *r, bool indexed) {
             kd = st.rt.depth;
             kframe = frame;
             kkeep = !st.rt.depth && st.rt.ncolor && wait_no_depth();
+            kreason = kkeep ? 1u : 0u;
             for (int i = 0; i < st.rt.ncolor; i++) {  // (every target: rt_one_off records each one's frame)
-                bool once = rt_one_off(st.rt.color[i], frame);
-                kkeep |= rt_is_persistent(st.rt.color[i]) | (once && !st.rt.depth);
+                NvnTexture *ct = st.rt.color[i];
+                bool once = rt_one_off(ct, frame);
+                bool scene_arr = !wait_scene_arr && st.rt.depth != NULL && ct && ct->target == 4 && ct->levels <= 1 &&
+                                 !once && vk_texture_scale_group(ct) == RS_SCENE;
+                bool pers = !scene_arr && rt_is_persistent(ct);
+                if (pers) kreason |= 2u;
+                if (once && !st.rt.depth) kreason |= 4u;
+                kkeep |= pers | (once && !st.rt.depth);
             }
         }
         keep = kkeep;
+        keep_reason = kreason;
     }
+    g_cur_keep_reason = keep ? keep_reason : 0;
     ShaderKey vbase = vkey, fbase = fkey;
-    bool masks_done = false;
-    if (vk_any_format_no_linear() && last_prog && atomic_load(&last_prog->state) == 1 &&
-        last_prog->code[0] == st.program->stages[0].code_addr && last_prog->code[1] == st.program->stages[1].code_addr) {
-        stage_fill_soft_linear(0, last_prog->vi, &vkey);
-        stage_fill_soft_linear(1, last_prog->fi, &fkey);
-        masks_done = true;
+    bool want_sl = vk_any_format_no_linear();
+    bool masks_done = false, lr_done = false;
+    if (want_sl || g_vk.classic_roaa) {
+        bool last_prog_ok = last_prog && atomic_load(&last_prog->state) == 1 &&
+                            last_prog->code[0] == st.program->stages[0].code_addr &&
+                            last_prog->code[1] == st.program->stages[1].code_addr &&
+                            last_prog->vkey.flip_y == vkey.flip_y && last_prog->vkey.flip_x == vkey.flip_x;
+        if (last_prog_ok && want_sl) {
+            stage_fill_soft_linear(0, last_prog->vi, &vkey);
+            stage_fill_soft_linear(1, last_prog->fi, &fkey);
+            masks_done = true;
+        }
+        if (last_prog_ok && g_vk.classic_roaa && last_prog->vi->screen_uv_mask) {
+            stage_fill_local_read(last_prog, last_prog->fs_hash, &fkey);
+            lr_done = true;
+        }
     }
     Prog *pr = get_program(st.program, &vkey, &fkey, keep && urgent_shaders_on());
     if (pr && keep) wait_built_job(&pr->state, &pr->urgent, pr, pr->code[1]);
+    if (lr_done && fkey.local_read_slot[0] && (!pr || atomic_load(&pr->state) != 1)) {
+        memset(fkey.local_read_slot, 0, sizeof fkey.local_read_slot);
+        memset(fkey.local_read_att, 0, sizeof fkey.local_read_att);
+        pr = get_program(st.program, &vkey, &fkey, keep && urgent_shaders_on());
+        if (pr && keep) wait_built_job(&pr->state, &pr->urgent, pr, pr->code[1]);
+    }
     if (masks_done && (vkey.soft_linear || fkey.soft_linear) && (!pr || atomic_load(&pr->state) == 2)) {
         vkey = vbase;
         fkey = fbase;
@@ -9913,7 +12519,14 @@ static void draw_(CmdRec *r, bool indexed) {
         if (pr && !atomic_load(&pr->state)) prog_bump(pr);
         return;
     }
-    if (!masks_done && vk_any_format_no_linear()) {
+    static int draw_any_dbg = -1;
+    if (draw_any_dbg < 0)
+        draw_any_dbg = getenv("LARECOMP_SKIP_FSHASH") || getenv("LARECOMP_SKIPVS") || getenv("LARECOMP_LOG_FS_VB") ||
+                       getenv("LARECOMP_LOG_FSHASH") || getenv("LARECOMP_COUNT_FS") || getenv("LARECOMP_LOG_MENUCLIP") ||
+                       getenv("LARECOMP_LOG_FSHASH_FROM") || getenv("LARECOMP_WATCH_DRAWS") || getenv("LARECOMP_LOG_RT") ||
+                       getenv("LARECOMP_LOG_RT3D") || getenv("LARECOMP_LOG_UI") || getenv("LARECOMP_FIND_PROJ") ||
+                       getenv("LARECOMP_VK_NO_CULL") || getenv("LARECOMP_LOG_DRAW_BUFS") || getenv("LARECOMP_COPY_TRACE");
+    if (!masks_done && want_sl) {
         ShaderKey vk2 = vkey, fk2 = fkey;
         stage_fill_soft_linear(0, pr->vi, &vk2);
         stage_fill_soft_linear(1, pr->fi, &fk2);
@@ -9925,45 +12538,49 @@ static void draw_(CmdRec *r, bool indexed) {
             if (sl_state == 1) { vkey = vk2; fkey = fk2; pr = sl; }
         }
     }
-    {   // fragment-shader hash: interior backdrop detection (widescreen), skip lists, item twinkle (renderer.m)
-        static uint64_t last_fs, last_hash;
-        uint64_t fs = st.program->stages[1].code_addr;
-        if (fs != last_fs) {
-            last_fs = fs;
-#ifdef __ANDROID__
-            // (memoized per shader address, checked against a copy of its bytes: the byte-serial hash on every
-            // fragment-shader change was ~40% of draw_)
-            // (1024 slots: BOTW draws a few hundred fragment shaders a frame, and 64 kept colliding)
-            static struct { uint64_t addr, hash; uint8_t code[0x200]; } fsh[1024];
-            const void *code = (const void *)(uintptr_t)(fs + 0x30);
-            unsigned i = (unsigned)((fs * 0x9E3779B97F4A7C15ull) >> 54);
-            if (!fs) last_hash = 0;
-            else if (fsh[i].addr == fs && !memcmp(fsh[i].code, code, 0x200)) last_hash = fsh[i].hash;
-            else {
-                last_hash = hmix(1469598103934665603ull, code, 0x200);
-                fsh[i].addr = fs, fsh[i].hash = last_hash;
-                memcpy(fsh[i].code, code, 0x200);
-            }
-#else
-            last_hash = fs ? hmix(1469598103934665603ull, (const void *)(uintptr_t)(fs + 0x30), 0x200) : 0;
-#endif
+    if (!lr_done && g_vk.classic_roaa && pr->vi->screen_uv_mask) {
+        ShaderKey fk2 = fkey;
+        stage_fill_local_read(pr, pr->fs_hash, &fk2);
+        if (fk2.local_read_slot[0]) {
+            Prog *lr = get_program(st.program, &vkey, &fk2, keep && urgent_shaders_on());
+            if (lr && keep) wait_built_job(&lr->state, &lr->urgent, lr, lr->code[1]);
+            if (lr && atomic_load(&lr->state) == 1) { fkey = fk2; pr = lr; }
         }
-        static uint64_t skip[128];  // (bisecting a frame's shaders: many at once)
-        static int nskip = -1;
-        if (nskip < 0) {
-            nskip = 0;
-            for (const char *p = getenv("LARECOMP_SKIP_FSHASH"); p && *p && nskip < 128;) {
-                skip[nskip++] = strtoull(p, (char **)&p, 16);
-                while (*p == ',' || *p == '+') p++;
+    }
+    if (pr && atomic_load(&pr->state) == 1 && (pr->vi->ntex || pr->fi->ntex)) {  // (integer textures: their own variant)
+        tex_int_kinds(0, pr->vi, &vkey.tex_uint, &vkey.tex_sint);
+        tex_int_kinds(1, pr->fi, &fkey.tex_uint, &fkey.tex_sint);
+        uint32_t m[4] = {vkey.tex_uint, vkey.tex_sint, fkey.tex_uint, fkey.tex_sint};
+        if (m[0] | m[1] | m[2] | m[3]) {  // (the variant memoized on the program: get_program's one-entry memo stays
+            Prog *base = pr;              // on the plain keys)
+            if (base->ivar && !memcmp(base->ivar_mask, m, sizeof m)) {
+                pr = prog_used(base->ivar);
+                if (pr && keep) wait_built_job(&pr->state, &pr->urgent, pr, pr->code[1]);
+            } else {
+                pr = get_program(st.program, &vkey, &fkey, keep && urgent_shaders_on());
+                if (pr && keep) wait_built_job(&pr->state, &pr->urgent, pr, pr->code[1]);
+                if (pr && atomic_load(&pr->state) == 1) base->ivar = pr, memcpy(base->ivar_mask, m, sizeof m);
             }
+            if (pr && !atomic_load(&pr->state)) stat_skipped_building++;
+            if (!pr || atomic_load(&pr->state) != 1) { mali_end_none_pass_on_skip(); stat_skipped++; skip_note("shader"); return; }
         }
-        for (int i = 0; i < nskip; i++) if (last_hash == skip[i]) { stat_skipped++; return; }
+    }
+    {   // fragment-shader hash precomputed once per Prog (interior backdrop, shadows, skip lists, item twinkle)
+        uint64_t fs = st.program->stages[1].code_addr, last_hash = pr->fs_hash;
+        if (__builtin_expect(draw_any_dbg, 0)) {
+            static uint64_t skip[128];  // (bisecting a frame's shaders: many at once)
+            static int nskip = -1;
+            if (nskip < 0) {
+                nskip = 0;
+                for (const char *p = getenv("LARECOMP_SKIP_FSHASH"); p && *p && nskip < 128;) {
+                    skip[nskip++] = strtoull(p, (char **)&p, 16);
+                    while (*p == ',' || *p == '+') p++;
+                }
+            }
+            for (int i = 0; i < nskip; i++) if (last_hash == skip[i]) { stat_skipped++; return; }
+        }
         {   // Video > Shadows off (g_settings.shadows; LARECOMP_SHADOWS=0 / 1 over it): the draws of a depth-only pass into a
-            // target outside the 3D scene's skipped - the shadow maps. In BOTW 1.8.2 that is one target, the sun's
-            // cascades (896x896, 3 layers): no depth pre-pass or occlusion pass matched, and with them gone the scene
-            // is evenly lit. Mostly a look; it pays on a phone at its limit. A/B in one run (LARECOMP_AB=60:shadow, drawn
-            // on side B), Adreno 750, 720p: at 30 fps GPU -0.8 ms, the same power; at 60 fps (GPU-bound) 55.4 -> 59.3 fps,
-            // GPU 18.3 -> 15.5 ms, render thread 17.0 -> 13.3 ms.
+            // target outside the 3D scene's skipped - the shadow maps.
             static int env = -2;
             if (env == -2) env = getenv("LARECOMP_SHADOWS") ? atoi(getenv("LARECOMP_SHADOWS")) != 0 : -1;
             if (!(env >= 0 ? env : g_settings.shadows) && AB("shadow") != 1 &&
@@ -9972,61 +12589,60 @@ static void draw_(CmdRec *r, bool indexed) {
                 return;
             }
         }
-        {   // LARECOMP_SKIPVS=1 (diagnosis): build/skipvs.txt lists vertex shader code addresses or fragment
-            // shader hashes ("3da039b00,477912f75d2e8819"; empty: none) whose draws are skipped - re-read twice a second, so a draw can be found by toggling it while
-            // the game runs
-            static uint64_t vskip[32], vskip_frame = ~0ull;
-            static int nvskip, vskip_on = -1;
-            if (vskip_on < 0) vskip_on = getenv("LARECOMP_SKIPVS") != NULL;
-            uint64_t now = renderer_present_count();
-            if (vskip_on && now / 15 != vskip_frame) {
-                vskip_frame = now / 15;
-                char buf[512] = "";
-                FILE *f = fopen("build/skipvs.txt", "rb");
-                if (f) { buf[fread(buf, 1, sizeof buf - 1, f)] = 0; fclose(f); }
-                int n = 0;
-                for (const char *p = buf; *p && n < 32;) {
-                    while (*p && !isxdigit((unsigned char)*p)) p++;
-                    if (!*p) break;
-                    vskip[n++] = strtoull(p, (char **)&p, 16);
+        if (__builtin_expect(draw_any_dbg, 0)) {
+            {   // LARECOMP_SKIPVS=1 (diagnosis): build/skipvs.txt lists vertex shader code addresses or fragment shader hashes
+                static uint64_t vskip[32], vskip_frame = ~0ull;
+                static int nvskip, vskip_on = -1;
+                if (vskip_on < 0) vskip_on = getenv("LARECOMP_SKIPVS") != NULL;
+                if (vskip_on) {
+                    uint64_t now = renderer_present_count();
+                    if (now / 15 != vskip_frame) {
+                        vskip_frame = now / 15;
+                        char buf[512] = "";
+                        FILE *f = fopen("build/skipvs.txt", "rb");
+                        if (f) { buf[fread(buf, 1, sizeof buf - 1, f)] = 0; fclose(f); }
+                        int n = 0;
+                        for (const char *p = buf; *p && n < 32;) {
+                            while (*p && !isxdigit((unsigned char)*p)) p++;
+                            if (!*p) break;
+                            vskip[n++] = strtoull(p, (char **)&p, 16);
+                        }
+                        if (n != nvskip) LOG("[vk] skipvs: %d vertex shaders skipped\n", n);
+                        nvskip = n;
+                    }
+                    for (int i = 0; i < nvskip; i++)
+                        if (st.program->stages[0].code_addr == vskip[i] || last_hash == vskip[i]) { stat_skipped++; return; }
                 }
-                if (n != nvskip) LOG("[vk] skipvs: %d vertex shaders skipped\n", n);
-                nvskip = n;
             }
-            for (int i = 0; i < nvskip; i++)
-                if (st.program->stages[0].code_addr == vskip[i] || last_hash == vskip[i]) { stat_skipped++; return; }
-        }
-        {   // LARECOMP_LOG_FS_VB=<fs hash>:<stream> (diagnosis): that vertex stream's first 4 floats for the first draw of
-            // that fragment shader each frame, as the draw reads them (beside LARECOMP_LOG_FS_CB: a per-instance
-            // value and a constant that should change in the same frame)
-            static uint64_t want = ~0ull, last_frame = ~0ull;
-            static int ws;
-            if (want == ~0ull) {
-                const char *e = getenv("LARECOMP_LOG_FS_VB");
-                unsigned long long h;
-                want = e && sscanf(e, "%llx:%d", &h, &ws) == 2 ? h : 0;
-            }
-            if (want && last_hash == want && renderer_present_count() != last_frame && ws >= 0 && ws < 16 &&
-                st.vbuf[ws].addr && st.vbuf[ws].size >= 16) {
-                last_frame = renderer_present_count();
-                const float *v = (const float *)(uintptr_t)st.vbuf[ws].addr;
-                LOG("[fsvb] frame %llu stream %d %llx: %g %g %g %g\n", (unsigned long long)last_frame, ws,
-                    (unsigned long long)st.vbuf[ws].addr, v[0], v[1], v[2], v[3]);
-            }
-        }
-        if (g_debug_frame && getenv("LARECOMP_LOG_FSHASH")) LOG("[fshash] fs=%llx hash %016llx\n", (unsigned long long)fs, (unsigned long long)last_hash);
-        {   // LARECOMP_COUNT_FS=<fs hash> (diagnosis): that fragment shader's draws a frame, logged when the count changes
-            // (#168: do the ground's leaves stop being drawn, or get drawn somewhere else?)
-            static uint64_t want = ~0ull, frame = ~0ull;
-            static unsigned n, last_n = ~0u;
-            if (want == ~0ull) want = getenv("LARECOMP_COUNT_FS") ? strtoull(getenv("LARECOMP_COUNT_FS"), NULL, 16) : 0;
-            if (want) {
-                uint64_t f = renderer_present_count();
-                if (f != frame) {
-                    if (n != last_n) LOG("[fscount] frame %llu: %u draws\n", (unsigned long long)frame, n);
-                    last_n = n, n = 0, frame = f;
+            {   // LARECOMP_LOG_FS_VB=<fs hash>:<stream> (diagnosis)
+                static uint64_t want = ~0ull, last_frame = ~0ull;
+                static int ws;
+                if (want == ~0ull) {
+                    const char *e = getenv("LARECOMP_LOG_FS_VB");
+                    unsigned long long h;
+                    want = e && sscanf(e, "%llx:%d", &h, &ws) == 2 ? h : 0;
                 }
-                if (last_hash == want) n++;
+                if (want && last_hash == want && renderer_present_count() != last_frame && ws >= 0 && ws < 16 &&
+                    st.vbuf[ws].addr && st.vbuf[ws].size >= 16) {
+                    last_frame = renderer_present_count();
+                    const float *v = (const float *)(uintptr_t)st.vbuf[ws].addr;
+                    LOG("[fsvb] frame %llu stream %d %llx: %g %g %g %g\n", (unsigned long long)last_frame, ws,
+                        (unsigned long long)st.vbuf[ws].addr, v[0], v[1], v[2], v[3]);
+                }
+            }
+            if (g_debug_frame && getenv("LARECOMP_LOG_FSHASH")) LOG("[fshash] fs=%llx hash %016llx\n", (unsigned long long)fs, (unsigned long long)last_hash);
+            {   // LARECOMP_COUNT_FS=<fs hash> (diagnosis)
+                static uint64_t want = ~0ull, frame = ~0ull;
+                static unsigned n, last_n = ~0u;
+                if (want == ~0ull) want = getenv("LARECOMP_COUNT_FS") ? strtoull(getenv("LARECOMP_COUNT_FS"), NULL, 16) : 0;
+                if (want) {
+                    uint64_t f = renderer_present_count();
+                    if (f != frame) {
+                        if (n != last_n) LOG("[fscount] frame %llu: %u draws\n", (unsigned long long)frame, n);
+                        last_n = n, n = 0, frame = f;
+                    }
+                    if (last_hash == want) n++;
+                }
             }
         }
         g_cur_fs_hash = last_hash;
@@ -10194,101 +12810,166 @@ static void draw_(CmdRec *r, bool indexed) {
         for (int b = 0; b < 6 && !s2_scene_done(); b++)
             s2_scene_draw((const void *)(uintptr_t)st.ubuf[0][b].addr, st.ubuf[0][b].size, b, st.rt.depth, st.viewport[0][2], st.viewport[0][3]);
     if (g_debug_frame) debug_draw(pr, r, indexed);
-    {   // LARECOMP_LOG_RT=<w>x<h>[:<fmt hex>][+<w>x<h>[:<fmt>]...][,<max>[,<from frame>]]: draws into one color target of
-        // those guest sizes (and formats), described as in a debug frame, with the frame number (the pause menu's
-        // capture of the world and its blur)
-        static int nsz = -1, lw[4], lh[4], lf[4], left;
-        static long from;
-        if (nsz < 0) {
-            nsz = 0;
-            const char *e = getenv("LARECOMP_LOG_RT");
-            while (e && nsz < 4 && sscanf(e, "%dx%d", &lw[nsz], &lh[nsz]) == 2) {
-                const char *colon = strchr(e, ':'), *end = strpbrk(e, "+,");
-                lf[nsz] = colon && (!end || colon < end) ? (int)strtol(colon + 1, NULL, 16) : -1;
-                nsz++;
-                const char *plus = strchr(e, '+'), *comma = strchr(e, ',');
-                if (!plus || (comma && comma < plus)) break;
-                e = plus + 1;
-            }
-            const char *comma = e ? strchr(e, ',') : NULL;
-            if (comma) sscanf(comma + 1, "%d,%ld", &left, &from);
-            if (left <= 0) left = 40;
-        }
-        bool match = false;
-        for (int k = 0; k < nsz && st.rt.ncolor == 1 && st.rt.color[0]; k++)
-            match |= (int)st.rt.color[0]->width == lw[k] && (int)st.rt.color[0]->height == lh[k] &&
-                     (lf[k] < 0 || (int)st.rt.color[0]->format == lf[k]);
-        match &= (long)renderer_present_count() >= from;
-        static int rt3d = -1;  // (LARECOMP_LOG_RT3D=1: draws into 3D targets too - colour LUTs rendered slice by slice)
-        if (rt3d < 0) rt3d = getenv("LARECOMP_LOG_RT3D") != NULL;
-        if (rt3d && st.rt.ncolor >= 1 && st.rt.color[0] && st.rt.color[0]->target == 2) match = true;
-        if (match && left > 0 && !g_debug_frame) {
-            left--;
-            LOG("[logrt] frame %llu fs hash %016llx:\n", (unsigned long long)renderer_present_count(), (unsigned long long)g_cur_fs_hash);
-            debug_draw(pr, r, indexed);
-        }
-    }
-    {   // LARECOMP_LOG_UI=<frame>: that frame's 2D-layout draws (nn::ui2d: projection in cb3[0..3], the pane's matrix in
-        // cb3[4..6], its quad in cb3[33]) - where each pane is
-        static long at = -2;
-        if (at == -2) at = getenv("LARECOMP_LOG_UI") ? atol(getenv("LARECOMP_LOG_UI")) : -1;
-        const Range *u = &st.ubuf[0][0];
-        if (at >= 0 && (long)renderer_present_count() == at && u->addr && u->size >= 80) {
-            const float *f = (const float *)(uintptr_t)u->addr;
-            if (getenv("LARECOMP_LOG_UI_ALL") && st.rt.ncolor && st.rt.color[0] && st.rt.color[0]->width == 1920)
-                LOG("[ui-all] fs %016llx vs %llx cb3 size %#llx: %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f\n",
-                    (unsigned long long)g_cur_fs_hash, (unsigned long long)st.program->stages[0].code_addr, (unsigned long long)u->size,
-                    f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15], f[16], f[17],
-                    f[18], f[19]);
-            if (u->size >= 0x230 && f[12] == 0 && f[13] == 0 && f[14] == -1.0f && f[15] == 0)
-                LOG("[ui] fs %016llx rt %ux%u pane x %.1f y %.1f z %.1f scale %.3f %.3f quad %.1f %.1f %.1f %.1f proj %.4f %.4f\n",
-                    (unsigned long long)g_cur_fs_hash, st.rt.ncolor && st.rt.color[0] ? st.rt.color[0]->width : 0,
-                    st.rt.ncolor && st.rt.color[0] ? st.rt.color[0]->height : 0, f[19], f[23], f[27], f[16], f[21],
-                    f[33 * 4], f[33 * 4 + 1], f[33 * 4 + 2], f[33 * 4 + 3], f[0], f[5]);
-        }
-    }
-    {   // LARECOMP_FIND_PROJ=<frame>: the constant buffers of that frame's draws holding a 16:9 perspective projection
-        // (P[1][1] / P[0][0] = 16/9, five floats apart in either order): where the camera is (widescreen, frame generation)
-        static long at = -2;
-        if (at == -2) at = getenv("LARECOMP_FIND_PROJ") ? atol(getenv("LARECOMP_FIND_PROJ")) : -1;
-        if (at >= 0 && (long)renderer_present_count() == at) {
-            static int nlog;
-            static uint64_t seen[64];
-            static int nseen;
-            for (int sg = 0; sg < 2 && nlog < 80; sg++)
-                for (int b = 0; b < 18 && nlog < 80; b++) {
-                    const Range *u = &st.ubuf[sg][b];
-                    if (!u->addr || u->size < 64) continue;
-                    const float *f = (const float *)(uintptr_t)u->addr;
-                    uint64_t nf = (u->size > 0x1000 ? 0x1000 : u->size) / 4;
-                    for (uint64_t k = 0; k + 15 < nf; k++) {
-                        float p0 = f[k], p1 = f[k + 5];
-                        if (!(p0 > 0.3f && p0 < 6.0f && p1 > p0)) continue;
-                        float r = p1 / p0;
-                        if (r < 1.76f || r > 1.80f) continue;
-                        uint64_t key = (u->addr + k * 4) ^ ((uint64_t)sg << 62);
-                        bool dup = false;
-                        for (int i = 0; i < nseen; i++) dup |= seen[i] == key;
-                        if (dup) continue;
-                        if (nseen < 64) seen[nseen++] = key;
-                        LOG("[proj] stage %d cbuf %d (+%#llx of %#llx at %llx) fs %016llx: %.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f\n",
-                            sg, b, (unsigned long long)(k * 4), (unsigned long long)u->size, (unsigned long long)u->addr,
-                            (unsigned long long)g_cur_fs_hash, f[k], f[k + 1], f[k + 2], f[k + 3], f[k + 4], f[k + 5], f[k + 6],
-                            f[k + 7], f[k + 8], f[k + 9], f[k + 10], f[k + 11], f[k + 12], f[k + 13], f[k + 14], f[k + 15]);
-                        const uint32_t *w = (const uint32_t *)f;  // (the exact bits: LARECOMP_FIND for the matrix's source)
-                        LOG("[proj]   bits %08x %08x %08x %08x and the buffer from +0: %08x %08x %08x %08x %08x %08x %08x %08x\n",
-                            w[k], w[k + 5], w[k + 10], w[k + 11], w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
-                        nlog++;
-                    }
+    if (__builtin_expect(draw_any_dbg, 0)) {
+        {   // LARECOMP_LOG_RT=<w>x<h>
+            static int nsz = -1, lw[4], lh[4], lf[4], left;
+            static long from;
+            if (nsz < 0) {
+                nsz = 0;
+                const char *e = getenv("LARECOMP_LOG_RT");
+                while (e && nsz < 4 && sscanf(e, "%dx%d", &lw[nsz], &lh[nsz]) == 2) {
+                    const char *colon = strchr(e, ':'), *end = strpbrk(e, "+,");
+                    lf[nsz] = colon && (!end || colon < end) ? (int)strtol(colon + 1, NULL, 16) : -1;
+                    nsz++;
+                    const char *plus = strchr(e, '+'), *comma = strchr(e, ',');
+                    if (!plus || (comma && comma < plus)) break;
+                    e = plus + 1;
                 }
+                const char *comma = e ? strchr(e, ',') : NULL;
+                if (comma) sscanf(comma + 1, "%d,%ld", &left, &from);
+                if (left <= 0) left = 40;
+            }
+            bool match = false;
+            if (nsz) {
+                for (int k = 0; k < nsz && st.rt.ncolor == 1 && st.rt.color[0]; k++)
+                    match |= (int)st.rt.color[0]->width == lw[k] && (int)st.rt.color[0]->height == lh[k] &&
+                             (lf[k] < 0 || (int)st.rt.color[0]->format == lf[k]);
+                if (match) match = (long)renderer_present_count() >= from;
+            }
+            static int rt3d = -1;
+            if (rt3d < 0) rt3d = getenv("LARECOMP_LOG_RT3D") != NULL;
+            if (rt3d && st.rt.ncolor >= 1 && st.rt.color[0] && st.rt.color[0]->target == 2) match = true;
+            if (match && left > 0 && !g_debug_frame) {
+                left--;
+                LOG("[logrt] frame %llu fs hash %016llx:\n", (unsigned long long)renderer_present_count(), (unsigned long long)g_cur_fs_hash);
+                debug_draw(pr, r, indexed);
+            }
         }
+        {   // LARECOMP_LOG_UI=<frame>
+            static long at = -2;
+            if (at == -2) at = getenv("LARECOMP_LOG_UI") ? atol(getenv("LARECOMP_LOG_UI")) : -1;
+            const Range *u = &st.ubuf[0][0];
+            if (at >= 0 && (long)renderer_present_count() == at && u->addr && u->size >= 80) {
+                const float *f = (const float *)(uintptr_t)u->addr;
+                static int ui_all = -1;
+                if (ui_all < 0) ui_all = getenv("LARECOMP_LOG_UI_ALL") != NULL;
+                if (ui_all && st.rt.ncolor && st.rt.color[0] && st.rt.color[0]->width == 1920)
+                    LOG("[ui-all] fs %016llx vs %llx cb3 size %#llx: %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f\n",
+                        (unsigned long long)g_cur_fs_hash, (unsigned long long)st.program->stages[0].code_addr, (unsigned long long)u->size,
+                        f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15], f[16], f[17],
+                        f[18], f[19]);
+                if (u->size >= 0x230 && f[12] == 0 && f[13] == 0 && f[14] == -1.0f && f[15] == 0)
+                    LOG("[ui] fs %016llx rt %ux%u pane x %.1f y %.1f z %.1f scale %.3f %.3f quad %.1f %.1f %.1f %.1f proj %.4f %.4f\n",
+                        (unsigned long long)g_cur_fs_hash, st.rt.ncolor && st.rt.color[0] ? st.rt.color[0]->width : 0,
+                        st.rt.ncolor && st.rt.color[0] ? st.rt.color[0]->height : 0, f[19], f[23], f[27], f[16], f[21],
+                        f[33 * 4], f[33 * 4 + 1], f[33 * 4 + 2], f[33 * 4 + 3], f[0], f[5]);
+            }
+        }
+        {   // LARECOMP_FIND_PROJ=<frame>
+            static long at = -2;
+            if (at == -2) at = getenv("LARECOMP_FIND_PROJ") ? atol(getenv("LARECOMP_FIND_PROJ")) : -1;
+            if (at >= 0 && (long)renderer_present_count() == at) {
+                static int nlog;
+                static uint64_t seen[64];
+                static int nseen;
+                for (int sg = 0; sg < 2 && nlog < 80; sg++)
+                    for (int b = 0; b < 18 && nlog < 80; b++) {
+                        const Range *u = &st.ubuf[sg][b];
+                        if (!u->addr || u->size < 64) continue;
+                        const float *f = (const float *)(uintptr_t)u->addr;
+                        uint64_t nf = (u->size > 0x1000 ? 0x1000 : u->size) / 4;
+                        for (uint64_t k = 0; k + 15 < nf; k++) {
+                            float p0 = f[k], p1 = f[k + 5];
+                            if (!(p0 > 0.3f && p0 < 6.0f && p1 > p0)) continue;
+                            float r = p1 / p0;
+                            if (r < 1.76f || r > 1.80f) continue;
+                            uint64_t key = (u->addr + k * 4) ^ ((uint64_t)sg << 62);
+                            bool dup = false;
+                            for (int i = 0; i < nseen; i++) dup |= seen[i] == key;
+                            if (dup) continue;
+                            if (nseen < 64) seen[nseen++] = key;
+                            LOG("[proj] stage %d cbuf %d (+%#llx of %#llx at %llx) fs %016llx: %.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f\n",
+                                sg, b, (unsigned long long)(k * 4), (unsigned long long)u->size, (unsigned long long)u->addr,
+                                (unsigned long long)g_cur_fs_hash, f[k], f[k + 1], f[k + 2], f[k + 3], f[k + 4], f[k + 5], f[k + 6],
+                                f[k + 7], f[k + 8], f[k + 9], f[k + 10], f[k + 11], f[k + 12], f[k + 13], f[k + 14], f[k + 15]);
+                            const uint32_t *w = (const uint32_t *)f;
+                            LOG("[proj]   bits %08x %08x %08x %08x and the buffer from +0: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                                w[k], w[k + 5], w[k + 10], w[k + 11], w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+                            nlog++;
+                        }
+                    }
+            }
+        }
+        if (ct_on()) ct_draw(pr, "draw");
     }
-    if (ct_on()) ct_draw(pr, "draw");
     alias_draw_check();
+#ifdef __ANDROID__
+    if (g_vk.mali_rp_store_opt && pr->code[1] != g_mali_last_fs_code) {
+        mali_fs_meta_put(pr->code[1], pr->fs_out_mask);
+        g_mali_last_fs_code = pr->code[1];
+    }
+    if (g_vk.mali_narrow_barriers && pr->code[0] != g_mali_last_vs_code && pr->vi) {
+        mali_vs_meta_put(pr->code[0], pr->vi->ntex > 0 || pr->vi->uses_gmem || pr->vi->uses_gmem_store);
+        g_mali_last_vs_code = pr->code[0];
+    }
+    if (g_mali_dclears.count > 0) {
+        ShaderInfo *infos[2] = {pr->vi, pr->fi};
+        bool flush_all = false;
+        for (int sg = 0; sg < 2 && !flush_all; sg++) {
+            for (int i = 0; infos[sg] && i < infos[sg]->ntex && i < 64; i++) {
+                NvnTexture *t = shader_texture_object(sg, &infos[sg]->tex[i]);
+                if (infos[sg]->tex[i].bindless && !t) {
+                    flush_all = true;
+                    break;
+                }
+                if (t) {
+                    NvnTexture *rt = naliases ? alias_read(t) : t;
+                    TexBackend *b = rt ? (TexBackend *)rt->backend : NULL;
+                    if (b && b->image && mali_dclear_has_image(&g_mali_dclears, b->image))
+                        vk_mali_rp_flush_clears_for(b->image);
+                }
+            }
+        }
+        if (flush_all) vk_mali_rp_flush_all_clears();
+    }
+#endif
     // (the attachments this draw writes: once a draw - the targets and masks don't change before it is recorded; three
     // computations of it were ~8% of the render thread on the POCO F7 Ultra)
-    const uint32_t draw_w = draw_writes(pr);
+    uint32_t draw_w = draw_writes(pr);
     fb_draw_count = (uint32_t)r->x[2];
+#ifdef __ANDROID__
+    if (g_vk.mali_rp_store_opt && in_pass && !st.rt_dirty && (mali_draw_store_write_mask(draw_w) & g_mali_pass_store_none_mask))
+        st.rt_dirty = true;
+#endif
+    VkFormat pre_pf[8] = {0};
+    bool have_pre_lr = false;
+    if (g_vk.classic_roaa && pr->fkey.local_read_slot[0]) {
+        bool pre_elig[8];
+        NvnTexture *pre_pt[8];
+        uint32_t pre_ew[8], pre_eh[8], pre_mw = 0, pre_mh = 0;
+        bool lr_pre_ok = local_read_pred_layout(draw_w, pre_elig, pre_pt, pre_pf, pre_ew, pre_eh, &pre_mw, &pre_mh);
+        have_pre_lr = lr_pre_ok;
+        for (int k = 0; lr_pre_ok && k < 8 && pr->fkey.local_read_slot[k]; k++) {
+            int ts = (int)pr->fkey.local_read_slot[k] - 1;
+            int att = (int)pr->fkey.local_read_att[k];
+            NvnTexEntry *lr_e = (ts >= 0 && ts < pr->fi->ntex) ? shader_texture_entry(1, &pr->fi->tex[ts]) : NULL;
+            if (!lr_e || !lr_e->tex || att >= st.rt.ncolor || !pre_elig[att] ||
+                pre_pt[att] != st.rt.color[att] || lr_e->tex != pre_pt[att] ||
+                pre_pf[att] == VK_FORMAT_UNDEFINED ||
+                vk_sampled_format(lr_e->tex, &lr_e->view, lr_e->has_view) != pre_pf[att] ||
+                pre_ew[att] != pre_mw || pre_eh[att] != pre_mh ||
+                (!g_vk.roaa_color && ((draw_w >> att) & 1u)))
+                lr_pre_ok = false;
+        }
+        if (!lr_pre_ok) {
+            Prog *fb_pr = local_read_fallback_prog(&vkey, &fkey, keep);
+            if (!fb_pr) { stat_skipped++; skip_note("shader"); return; }
+            pr = fb_pr;
+            pipeline_dirty = true;
+            draw_w = draw_writes(pr);
+            have_pre_lr = false;
+        }
+    }
     resolve_feedback(&pr, draw_w);  // (pr: possibly the input attachment variant)
     if (nfg_composite) vk_end_pass(), nfg_composite = 0;  // (S2NFG copies the final image between the composite and what is drawn after it)
     scene_upscale(pr, r);
@@ -10301,25 +12982,92 @@ static void draw_(CmdRec *r, bool indexed) {
         else snapshots_invalidate(st.rt.depth);
     }
     if (in_pass && (draw_w & pass_dup_null)) st.rt_dirty = true, prof_dirty[2]++;  // (writes a slot begin_pass left unbound)
-    snap_reason = "draw-colorwrite";
-    for (int i = 0; i < st.rt.ncolor; i++) {
-        if ((draw_w >> i) & 1) {
-            bool fb = false;
-            for (int k = 0; k < nfeedback; k++) fb |= feedback_tex[k] == st.rt.color[i];
-            for (int k = 0; k < ninplace; k++) fb |= inplace_tex[k] == st.rt.color[i];
-            if (fb) snapshots_mark_fb_dirty(st.rt.color[i]);
-            else snapshots_invalidate(st.rt.color[i]);
+    if (g_vk.classic_roaa && pr->fkey.local_read_slot[0] && scene_up.t) {
+        bool clash = false;
+        for (int k = 0; k < 8 && pr->fkey.local_read_slot[k]; k++) {
+            int att = (int)pr->fkey.local_read_att[k];
+            if (att < st.rt.ncolor && st.rt.color[att] == scene_up.t) { clash = true; break; }
+        }
+        if (clash) {
+            Prog *fb_pr = local_read_fallback_prog(&vkey, &fkey, keep);
+            if (!fb_pr) { stat_skipped++; skip_note("shader"); return; }
+            pr = fb_pr;
+            pipeline_dirty = true;
+            draw_w = draw_writes(pr);
+            resolve_feedback(&pr, draw_w);
+            have_pre_lr = false;
+            if (in_pass && (draw_w & pass_dup_null)) st.rt_dirty = true, prof_dirty[2]++;
         }
     }
 #ifdef __ANDROID__
-    if (atomic_load_explicit(&gcopy_mode, memory_order_relaxed) && (pr->vi->uses_gmem_map || pr->fi->uses_gmem_map)) {  // (before the pass opens)
+    if (g_vk.classic_roaa && pr->fkey.local_read_slot[0] && in_pass && !st.rt_dirty) {
+        mali_roaa_hint_put(mali_roaa_rt_sig(pass_ncolor, pass_color,
+                                            pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
+                                            pass_samples),
+                           pr->code[0], pr->code[1]);
+        if (pass_roaa_mode == VK_RP_ROAA_NONE) st.rt_dirty = true;
+    }
+#endif
+    if (!g_vk.classic_roaa || !pr->fkey.local_read_slot[0]) {
+        snap_reason = "draw-colorwrite";
+        for (int i = 0; i < st.rt.ncolor; i++) {
+            if ((draw_w >> i) & 1) {
+                bool fb = false;
+                for (int k = 0; k < nfeedback; k++) fb |= feedback_tex[k] == st.rt.color[i];
+                for (int k = 0; k < ninplace; k++) fb |= inplace_tex[k] == st.rt.color[i];
+                if (fb) snapshots_mark_fb_dirty(st.rt.color[i]);
+                else snapshots_invalidate(st.rt.color[i]);
+            }
+        }
+    }
+#ifdef __ANDROID__
+    if (atomic_load_explicit(&gcopy_mode, memory_order_relaxed) && (pr->vi->uses_gmem_map || pr->fi->uses_gmem_map)) {  // (#831: before the pass opens)
         gres_learn_misses();
         if (pr->vi->uses_gmem_store || pr->fi->uses_gmem_store)
             gres_premerge((pr->vi->uses_gmem_map ? 1u : 0u) | (pr->fi->uses_gmem_map ? 2u : 0u));
     }
 #endif
-    begin_pass();
+    begin_pass_ex(g_vk.classic_roaa && pr->fkey.local_read_slot[0] != 0);
     if (nfg_composite == 1) nfg_composite = in_pass ? 2 : 0, nfg_final = in_pass ? vk_tex(st.rt.color[0], false) : NULL;
+    if (in_pass && g_vk.classic_roaa && pr->fkey.local_read_slot[0]) {
+        bool lr_ok = pass_roaa_mode != VK_RP_ROAA_NONE;
+        for (int k = 0; lr_ok && k < 8 && pr->fkey.local_read_slot[k]; k++) {
+            int ts = (int)pr->fkey.local_read_slot[k] - 1;
+            int att = (int)pr->fkey.local_read_att[k];
+            NvnTexEntry *lr_e = (ts >= 0 && ts < pr->fi->ntex) ? shader_texture_entry(1, &pr->fi->tex[ts]) : NULL;
+            if (!lr_e || !lr_e->tex || att >= (int)pass_ncolor || !pass_color_view[att] ||
+                pass_color_tex[att] != st.rt.color[att] || lr_e->tex != pass_color_tex[att] ||
+                pass_color_tex[att] == scene_up.t ||
+                !vk_tex_can_input_att(pass_color_tex[att]) ||
+                pass_color[att] == VK_FORMAT_UNDEFINED ||
+                (have_pre_lr && pass_color[att] != pre_pf[att]) ||
+                vk_sampled_format(lr_e->tex, &lr_e->view, lr_e->has_view) != pass_color[att] ||
+                pass_att_w[att] != pass_w || pass_att_h[att] != pass_h ||
+                (!g_vk.roaa_color && ((draw_w >> att) & 1u))) {
+                lr_ok = false;
+                break;
+            }
+        }
+        if (!lr_ok) {
+            Prog *fb_pr = local_read_fallback_prog(&vkey, &fkey, keep);
+            if (!fb_pr) { vk_end_pass(); st.rt_dirty = true; stat_skipped++; skip_note("shader"); return; }
+            pr = fb_pr;
+            pipeline_dirty = true;
+            draw_w = draw_writes(pr);
+            resolve_feedback(&pr, draw_w);
+            update_draw_snapshots_ex(draw_w, true);
+            st.rt_dirty = true;
+            begin_pass_ex(false);
+        } else {
+#ifdef __ANDROID__
+            mali_roaa_hint_put(mali_roaa_rt_sig(pass_ncolor, pass_color,
+                                                pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
+                                                pass_samples),
+                               pr->code[0], pr->code[1]);
+#endif
+            update_draw_snapshots_ex(draw_w, false);
+        }
+    }
     if (fetch_base) {  // (input attachment variant: verify pass holds its target views)
         bool views = in_pass;
         for (int k = 0; k < pr->fetch_n; k++) views = views && pass_cview_vk[pr->fetch_att[k] & 7];
@@ -10361,6 +13109,16 @@ static void draw_(CmdRec *r, bool indexed) {
     ninplace = 0;
     if (!in_pass) { stat_skipped++; return; }
     VkCommandBuffer cb = vk_cmd();
+    if (g_vk.classic_roaa && pr->fkey.local_read_slot[0]) {
+        if (pass_roaa_mode == VK_RP_ROAA_SPLIT2 && pass_subpass == 0) {
+            vk_next_subpass(cb);
+            pass_subpass = 1;
+            pipeline_dirty = true;
+            ss.known &= ~SS_PIPE;
+            stat_roaa_subpass_switches++;
+        }
+        stat_roaa_draws++;
+    }
 
     uint32_t mode = (uint32_t)r->x[0];
     VkPrimitiveTopology topo;
@@ -10460,57 +13218,23 @@ static void draw_(CmdRec *r, bool indexed) {
                         dyn_vi_fmt, &cur_vi, vi_gen);
     bool hit = reuse && !pipeline_dirty && last_pipeline &&
                last_pipeline->k.prog == pr && last_pipeline->k.topo_class == cls && last_pipeline->k.prim_restart == pre_key &&
+               last_pipeline->k.rp_roaa_mode == pass_roaa_mode && last_pipeline->k.rp_subpass == pass_subpass &&
                (g_vk.eds || !memcmp(&last_pipeline->k.fx, &fx, sizeof fx));
     Pipe *pp = hit ? last_pipeline : NULL;
     if (!hit || verify) {
         PipeKey k;
-        memset(&k, 0, sizeof k);
-        k.prog = pr;
-        k.prim_restart = pre_key;
-        k.fx = fx;
-        k.ncolor = pass_ncolor;
-        memcpy(k.color, pass_color, sizeof k.color);
-        k.depth = pass_depth;
-        k.stencil = pass_stencil;
-        k.samples = pass_samples;
-        if (!g_vk.dyn_vi) {
-            for (int i = 0; i < 32; i++) {
-                if (!(pr->vi->attr_mask & (1u << i))) continue;
-                k.attr_mask |= 1u << i;
-                uint32_t a = i < st.nattrib ? st.attrib[i] : 0x2E;
-                uint32_t fmt = a & 0xFF, stream = (a >> 8) & 0x1F, off = a >> 13;
-                if (i >= st.nattrib || fmt == 0 || stream >= 16) {  // unbound attribute: (0, 0, 0, 1) from a constant stream
-                    k.attr_fmt[i] = VK_FORMAT_R32G32B32A32_SFLOAT;
-                    k.attr_bind[i] = ZERO_BINDING;
-                    k.used_streams |= 1u << ZERO_BINDING;
-                    continue;
-                }
-                k.attr_fmt[i] = vertex_format_supported(vertex_format(fmt));
-                k.attr_off[i] = off;
-                k.attr_bind[i] = stream;
-                k.used_streams |= 1u << stream;
-            }
-            for (int s = 0; s < 16; s++) {
-                if (!(k.used_streams & (1u << s))) continue;
-                k.stride[s] = s < st.nstream ? st.stream[s][0] : 0;
-                uint32_t want = s < st.nstream && k.stride[s] ? st.stream[s][1] : 0;
-                k.divisor[s] = vk_divisor_map(&g_vk.divisor_caps, want, NULL);
-            }
-        }
+        uint32_t drt_fmt[8] = {0};
+        for (uint32_t i = 0; i < pass_ncolor && i < 8; i++)
+            if (st.rt.color[i] && pass_color[i] != VK_FORMAT_UNDEFINED) drt_fmt[i] = rt_format((int)i);
+        pipe_key_fill(pr, pass_ncolor, pass_color, pass_depth, pass_stencil, pass_samples, st.channel_mask,
+                      st.color_state[0], st.blend, st.ms[0xC] != 0, cls, st.poly[2] != 1, st.depth_clamp, pre_key,
+                      &fx, st.nattrib, st.attrib, st.nstream, st.stream, drt_fmt, &k);
+        k.rp_roaa_mode = pass_roaa_mode;
+        k.rp_subpass = pass_subpass;
+        // Backwards compat check: clear write_mask/blend_on if st.rt.color[i] was NULL when pass_color[i] had format
         for (uint32_t i = 0; i < k.ncolor && i < 8; i++) {
-            if (!st.rt.color[i] || k.color[i] == VK_FORMAT_UNDEFINED) continue;
-            // Targets the fragment shader doesn't output keep their contents on Metal, but are undefined in Vulkan
-            // (NVIDIA writes black): mask them. Foliage depth pre-passes left black silhouettes (user 2026-10-08).
-            k.write_mask[i] = ((pr->fs_out_mask >> (i * 4)) & 0xF) ? (st.channel_mask >> (i * 4)) & 0xF : 0;
-            if (((st.color_state[0] >> i) & 1) && !rt_kind(rt_format(i))) {
-                k.blend_on |= (uint8_t)(1u << i);
-                memcpy(k.blend[i], st.blend[i], 8);
-            }
+            if (!st.rt.color[i]) { k.write_mask[i] = 0; k.blend_on &= (uint8_t)~(1u << i); memset(k.blend[i], 0, 8); }
         }
-        k.a2c = st.ms[0xC] != 0;
-        k.topo_class = cls;
-        k.poly_fill = st.poly[2] != 1;
-        k.depth_clamp = st.depth_clamp;
 #ifdef __ANDROID__
         // (consecutive draws mostly share their pipeline: a compare instead of the serial hash of the ~700-byte key)
         static PipeKey last_k;
@@ -10568,8 +13292,19 @@ static void draw_(CmdRec *r, bool indexed) {
     }
 #ifdef __ANDROID__
     if (pp->prewarmed) prewarm_first_draw(pp);
-#endif
+    if (keep && pp->from_lookahead && keep_build_log_on()) {
+        uint64_t t_la0 = plat_now_ns();
+        wait_built_job(&pp->state, NULL, pp, pp->k.prog ? pp->k.prog->code[1] : 0);
+        uint64_t la_dt = plat_now_ns() - t_la0;
+        LOG("[keep-la-wait] frame %llu vs=%llx fs=%llx wait=%.2f ms\n", (unsigned long long)renderer_present_count(),
+            (unsigned long long)(pp->k.prog ? pp->k.prog->code[0] : 0),
+            (unsigned long long)(pp->k.prog ? pp->k.prog->code[1] : 0), la_dt / 1e6);
+    } else if (keep) {
+        wait_built_job(&pp->state, NULL, pp, pp->k.prog ? pp->k.prog->code[1] : 0);
+    }
+#else
     if (keep) wait_built_job(&pp->state, NULL, pp, pp->k.prog ? pp->k.prog->code[1] : 0);
+#endif
     if (atomic_load(&pp->state) != 1) {
         if (g_debug_frame) LOG("[draw]   skipped: pipeline %s\n", atomic_load(&pp->state) ? "failed" : "still building");
         if (!atomic_load(&pp->state)) { stat_skipped_building++; build_bump(pp); }
@@ -10682,6 +13417,15 @@ static void draw_(CmdRec *r, bool indexed) {
     VkDescriptorImageInfo fii[64];
     uint64_t prof_tx_ = prof ? SDL_GetTicksNS() : 0;
     for (int i = 0; i < pr->fi->ntex && i < 64; i++) {
+        int lr_att = (g_vk.classic_roaa && pr->fkey.local_read_slot[0])
+                   ? vk_local_read_slot_att(pr->fkey.local_read_slot, pr->fkey.local_read_att, i) : -1;
+        if (lr_att >= 0) {
+            fii[i] = (VkDescriptorImageInfo){VK_NULL_HANDLE, pass_color_view[lr_att], VK_IMAGE_LAYOUT_GENERAL};
+            tex_sc[1][i][0] = pass_sx; tex_sc[1][i][1] = pass_sy;
+            tex_wh[1][i][0] = lr_att < 8 && pass_color_tex[lr_att] ? pass_color_tex[lr_att]->width : 0;
+            tex_wh[1][i][1] = lr_att < 8 && pass_color_tex[lr_att] ? pass_color_tex[lr_att]->height : 0;
+            continue;
+        }
         float sc[2]; uint32_t wh[2];
         texture_info(1, pr->fi, i, &fii[i], sc, wh);
         tex_sc[1][i][0] = sc[0]; tex_sc[1][i][1] = sc[1]; tex_wh[1][i][0] = wh[0]; tex_wh[1][i][1] = wh[1];
@@ -10777,6 +13521,8 @@ static void draw_(CmdRec *r, bool indexed) {
     }
     if (pr->vi->uses_gmem_store) vc_mark_sbufs(0), note_gmem_store(0);
     if (pr->fi->uses_gmem_store) vc_mark_sbufs(1), note_gmem_store(1);
+    if (pr->vi->uses_gmem_store || pr->fi->uses_gmem_store || (st.program && (st.program->stage_mask & ~3u)))
+        pass_had_nonfrag_store = true;
 
     uint64_t prof_t2_ = prof ? SDL_GetTicksNS() : 0;
     // ---- indices (copied; the largest index bounds the vertex data copied below)
@@ -10956,6 +13702,18 @@ static void draw_(CmdRec *r, bool indexed) {
 #endif
     if (g_debug_frame) pick_after_draw();
     pass_written |= draw_w;
+#ifdef __ANDROID__
+    if (g_vk.mali_rp_merge_opt) g_mali_pass_draws++;
+    if (g_vk.mali_rp_store_opt && g_mali_pass_store_none_mask) {
+        uint32_t actual_w = draw_w & 0xFFu;
+        if (pass_depth && dt && dw) actual_w |= 1u << 8;
+        if (pass_stencil && sten) {
+            uint32_t ops = st.ds[5] | st.ds[6] << 8 | st.ds[7] << 16;
+            if (vk_mali_stencil_state_writes(true, ops, st.stencil_mask[0], st.stencil_mask[1])) actual_w |= 1u << 9;
+        }
+        mali_check_store_none_write(actual_w, "draw");
+    }
+#endif
     stat_draws++;
     cum_draws++;
 }
@@ -11133,8 +13891,6 @@ static void debug_draw(Prog *pr, CmdRec *r, bool indexed) {
 }
 
 // ================================================================== texture copies
-typedef struct { uint64_t tex; NvnTextureView view; uint8_t has_view; int32_t region[6]; } TexRefRec;
-
 static void copy_region_dims(NvnTexture *t, const TexRefRec *ref, uint64_t row_stride, uint64_t img_stride,
                              const FormatInfo **fi, int32_t rg[6], int *level, uint64_t *row, uint64_t *img) {
     *fi = nvn_format_info(t->format);
@@ -11183,6 +13939,9 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst, uint64_t 
     }
 #endif
     renderer_mark_gpu_owned(t);
+#ifdef __ANDROID__
+    vk_mali_rp_flush_clears_for(b->image);
+#endif
     bool array = b->layers > 1 && b->depth == 1;
     uint32_t hb = ((uint32_t)rg[4] + fi->bh - 1) / fi->bh, wb = ((uint32_t)rg[3] + fi->bw - 1) / fi->bw;
     bool depth16_expand = vk_depth16_wide(t->format, b->format);
@@ -11212,6 +13971,7 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst, uint64_t 
                            .imageOffset = {rg[0], rg[1], array ? 0 : rg[2]},
                            .imageExtent = {(uint32_t)rg[3], (uint32_t)rg[4], array ? 1 : nz}};
     vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    vk_mali_bar_on_nonfrag_prod(&g_mali_bar);
 }
 
 static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst, uint64_t row_stride, uint64_t img_stride) {
@@ -11233,6 +13993,16 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst, uint64_t 
     copy_region_dims(t, src, row_stride, img_stride, &fi, rg, &level, &row, &img);
     if (!fi || !fi->bpb || fi->bpb == 3 || row % fi->bpb) return;
     TexBackend *b = vk_tex(t, false);
+#ifdef __ANDROID__
+    if (b->bc_vf || b->astc_bw) {  // decoded on the CPU: texels, not the guest's blocks (no encoder back)
+        static int nlog;           // (the first 5, then every 256th: the guest's buffer keeps what it had)
+        if (nlog++ < 5 || nlog % 256 == 0)
+            LOG("[vk] (%d so far) texture -> buffer copy from a CPU-decoded compressed texture skipped (%ux%u f%#x)\n",
+                nlog, t->width, t->height, t->format);
+        return;
+    }
+    vk_mali_rp_flush_clears_for(b->image);
+#endif
     bool depth16_pack = vk_depth16_wide(t->format, b->format);
     float tsx, tsy;
     renderer_texture_scale(t, &tsx, &tsy);
@@ -11255,16 +14025,18 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst, uint64_t 
     }
     bool array = b->layers > 1 && b->depth == 1;
     uint32_t nz = (uint32_t)rg[5];
-    uint64_t total = img * nz;
-    uint64_t readback_size = depth16_pack ? total * 2 : total;
+    uint32_t wb = ((uint32_t)rg[3] + fi->bw - 1) / fi->bw, hb = ((uint32_t)rg[4] + fi->bh - 1) / fi->bh;
+    ReadbackLayout rl = readback_layout((uint64_t)wb * (depth16_pack ? 4u : fi->bpb), hb, nz, row, img);
+    uint64_t readback_size = rl.size, total = readback_size;
     VkSpan out = vk_readback(readback_size);
-    VkBufferImageCopy c = {.bufferOffset = out.off, .bufferRowLength = (uint32_t)(row / fi->bpb) * fi->bw,
-                           .bufferImageHeight = (uint32_t)(img / row) * fi->bh,
+    VkBufferImageCopy c = {.bufferOffset = out.off, .bufferRowLength = wb * fi->bw,
+                           .bufferImageHeight = hb * fi->bh,
                            .imageSubresource = {b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : b->aspect,
                                                 (uint32_t)level, array ? (uint32_t)rg[2] : 0, array ? nz : 1},
                            .imageOffset = {rg[0], rg[1], array ? 0 : rg[2]},
                            .imageExtent = {(uint32_t)rg[3], (uint32_t)rg[4], array ? 1 : nz}};
     vkCmdCopyImageToBuffer(cb, srcimg, VK_IMAGE_LAYOUT_GENERAL, out.buf, 1, &c);
+    vk_mali_bar_on_nonfrag_prod(&g_mali_bar);
     wait_why = "texture -> buffer readback";
     renderer_flush();  // the CPU may read the result right after the fence
     vk_readback_ready(readback_size);
@@ -11274,11 +14046,11 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst, uint64_t 
             for (uint32_t y = 0; y < (uint32_t)rg[4]; y++)
                 for (uint32_t x = 0; x < (uint32_t)rg[3]; x++) {
                     uint32_t wide;
-                    memcpy(&wide, (const uint8_t *)out.ptr + (uint64_t)z * img * 2 + (uint64_t)y * row * 2 + x * 4, sizeof wide);
+                    memcpy(&wide, (const uint8_t *)out.ptr + (uint64_t)z * rl.slice + (uint64_t)y * rl.row + x * 4, sizeof wide);
                     uint16_t value = vk_depth16_in(wide, b->format);
                     memcpy((uint8_t *)(uintptr_t)dst + (uint64_t)z * img + (uint64_t)y * row + x * 2, &value, sizeof value);
                 }
-    } else memcpy((void *)(uintptr_t)dst, out.ptr, total);
+    } else readback_to_guest((uint8_t *)(uintptr_t)dst, out.ptr, rl, (uint64_t)wb * fi->bpb, hb, nz, row, img);
     {   static int nlog;
         if (getenv("LARECOMP_LOG_READBACK") && nlog++ < 20) {
             uint64_t nz = 0;
@@ -11329,6 +14101,13 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
     uint32_t sly = src->has_view && (src->view.setmask & 2) ? src->view.min_layer : 0;
     uint32_t dly = dst->has_view && (dst->view.setmask & 2) ? dst->view.min_layer : 0;
     if (slv >= s->levels || dlv >= d->levels || sly >= s->layers || dly >= d->layers) return;
+    // the region's z / depth: slices of a 3D image, layers of an array (copy_slice)
+    bool s3 = s->base_type == VK_IMAGE_VIEW_TYPE_3D, d3 = d->base_type == VK_IMAGE_VIEW_TYPE_3D;
+    int32_t snz = sr[5] ? sr[5] : dr[5], dnz = dr[5] ? dr[5] : sr[5];
+    uint32_t ns = copy_slice_count(sr[2], snz, s3 ? level_extent(s->depth, slv) : s->layers - sly);
+    uint32_t nd = copy_slice_count(dr[2], dnz, d3 ? level_extent(d->depth, dlv) : d->layers - dly);
+    uint32_t nz = ns < nd ? ns : nd;
+    if (!nz) return;
     {   // whole-image regions are the level's extent, and every region stays inside its level: scaled allocations
         // (internal resolution below 1x) round guest regions past the edge, and out-of-bounds copies / blits are
         // undefined in Vulkan (garbage that changed every frame on NVIDIA: flicker in the depth pyramid's users)
@@ -11358,6 +14137,16 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
     }
 #endif
     d = vk_tex(dt, true);
+#ifdef __ANDROID__
+    if (g_mali_dclears.count > 0) {
+        vk_mali_rp_flush_clears_for(s->image);
+        vk_mali_rp_flush_clears_for(d->image);
+        if (naliases) {
+            NvnTexture *sa_t = alias_read(st_);
+            if (sa_t && sa_t->backend) vk_mali_rp_flush_clears_for(((TexBackend *)sa_t->backend)->image);
+        }
+    }
+#endif
     renderer_mark_gpu_owned(dt);
     if (renderer_texture_presented(dt) && st_->width == dt->width && st_->height == dt->height) renderer_texture_mark_presented(st_);
     renderer_texture_first_write(dt);
@@ -11389,22 +14178,30 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
         && s->bc_astc_mode == d->bc_astc_mode
 #endif
     ) {
-        VkImageCopy c = {.srcSubresource = {sa, slv, sly, 1}, .srcOffset = {sx0, sy0, 0}, .dstSubresource = {da, dlv, dly, 1},
-                         .dstOffset = {dx0, dy0, 0}, .extent = {(uint32_t)sw, (uint32_t)sh, 1}};
-        vkCmdCopyImage(cb, s->image, VK_IMAGE_LAYOUT_GENERAL, d->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+        for (uint32_t i = 0; i < nz; i++) {
+            CopySlice a = copy_slice(s3, sly, sr[2], i), b = copy_slice(d3, dly, dr[2], i);
+            VkImageCopy c = {.srcSubresource = {sa, slv, a.layer, 1}, .srcOffset = {sx0, sy0, a.z}, .dstSubresource = {da, dlv, b.layer, 1},
+                             .dstOffset = {dx0, dy0, b.z}, .extent = {(uint32_t)sw, (uint32_t)sh, 1}};
+            vkCmdCopyImage(cb, s->image, VK_IMAGE_LAYOUT_GENERAL, d->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+        }
+        vk_mali_bar_on_nonfrag_prod(&g_mali_bar);
         return;
     }
     // scaled / converting copy: the game builds its depth pyramid this way (nearest), colour copies filter if asked
     bool depth = (sa | da) & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
     if (depth && s->format != d->format) return;
-    VkImageBlit bl = {.srcSubresource = {depth ? (sa & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : sa) : sa, slv, sly, 1},
-                      .srcOffsets = {{sx0, sy0, 0}, {sx0 + sw, sy0 + sh, 1}},
-                      .dstSubresource = {depth ? (da & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : da) : da, dlv, dly, 1},
-                      .dstOffsets = {{dx0, dy0, 0}, {dx0 + dw, dy0 + dh, 1}}};
     bool linear = (flags & 1) && !depth && !rt_kind(st_->format) && vk_format_filters_linear(s->format);
     dl_note("  blit %p lv%u/%u %ux%u (%d,%d %dx%d) -> %p lv%u/%u %ux%u (%d,%d %dx%d) %s", (void *)s->image, slv, s->levels, s->width,
             s->height, sx0, sy0, sw, sh, (void *)d->image, dlv, d->levels, d->width, d->height, dx0, dy0, dw, dh, linear ? "linear" : "nearest");
-    vkCmdBlitImage(cb, s->image, VK_IMAGE_LAYOUT_GENERAL, d->image, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+    for (uint32_t i = 0; i < nz; i++) {
+        CopySlice a = copy_slice(s3, sly, sr[2], i), b = copy_slice(d3, dly, dr[2], i);
+        VkImageBlit bl = {.srcSubresource = {depth ? (sa & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : sa) : sa, slv, a.layer, 1},
+                          .srcOffsets = {{sx0, sy0, a.z}, {sx0 + sw, sy0 + sh, a.z + 1}},
+                          .dstSubresource = {depth ? (da & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : da) : da, dlv, b.layer, 1},
+                          .dstOffsets = {{dx0, dy0, b.z}, {dx0 + dw, dy0 + dh, b.z + 1}}};
+        vkCmdBlitImage(cb, s->image, VK_IMAGE_LAYOUT_GENERAL, d->image, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+    }
+    vk_mali_bar_on_nonfrag_prod(&g_mali_bar);
 }
 
 // ================================================================== present helpers (device.c)
@@ -11895,6 +14692,9 @@ static void save_texture_raw(TexBackend *b, const char *path) {
     default: return;
     }
     if (!(b->aspect & VK_IMAGE_ASPECT_COLOR_BIT) || b->samples > 1) return;
+#ifdef __ANDROID__
+    vk_mali_rp_flush_clears_for(b->image);
+#endif
     vk_end_pass();
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);
@@ -11920,6 +14720,9 @@ void renderer_save_texture_tex(TexBackend *b, const char *path) {
     if (strstr(path, "frame_")) memcpy(crop, vk_shot_crop(), sizeof crop);
     uint32_t w = (uint32_t)(b->width * crop[2]), h = (uint32_t)(b->height * crop[3]);
     if (!w || !h) return;
+#ifdef __ANDROID__
+    vk_mali_rp_flush_clears_for(b->image);
+#endif
     vk_end_pass();
     VkImage img;
     VmaAllocation mem;
@@ -11997,12 +14800,20 @@ int vk_ab(const char *what) {
 static void split_long_pass(void) {
 #ifdef __ANDROID__
     static long split = -1;
+    static int split_explicit = -1;
     if (split < 0) {  // (3 ms by default; not on Qualcomm's driver, as LARECOMP_VK_CHUNK_US)
         extern bool vk_driver_is_qualcomm(void);
         const char *e = getenv("LARECOMP_VK_SPLIT_US");
+        split_explicit = (e && *e) ? 1 : 0;
         split = e ? atol(e) : vk_driver_is_qualcomm() ? 0 : 3000;
     }
     extern bool vk_async_on(void);
+    if (g_vk.mali_rp_merge_opt && !split_explicit) {
+        if (in_pass && vk_mali_should_split_pass(true, false, g_mali_pass_draws, false) &&
+            AB("split") != 1 && vk_async_on() && !no_chunks_now())
+            renderer_submit();
+        return;
+    }
     static unsigned n;  // (the clock every 32 draws: a clock read per draw showed up in the profile)
     if (split <= 0 || !in_pass || (++n & 31) || AB("split") == 1 || !vk_async_on() || !last_submit_ns)
         return;
@@ -12024,6 +14835,9 @@ static void split_long_pass(void) {
 }
 
 static void exec_list(uint64_t handle, int depth) {
+#ifdef __ANDROID__
+    if (g_vk.mali_rp_store_opt || g_vk.classic_roaa || g_vk.mali_narrow_barriers) g_exec_depth = depth;
+#endif
     uint64_t p = handle;
     for (int guard = 0; guard < 10000000; guard++) {
         CmdRec *r = (CmdRec *)(uintptr_t)p;
@@ -12037,11 +14851,18 @@ static void exec_list(uint64_t handle, int depth) {
             dchain_after = false;
         }
         switch (r->op) {
-        case CMD_END: return;
+        case CMD_END:
+#ifdef __ANDROID__
+            if (g_vk.mali_rp_store_opt || g_vk.classic_roaa || g_vk.mali_narrow_barriers) g_exec_depth = depth > 0 ? depth - 1 : 0;
+#endif
+            return;
         case CMD_JUMP: p = r->x[0]; continue;
         case CMD_CALL: {
             const uint64_t *h = x;
             for (uint64_t i = 0; i < r->x[0] && depth < 8; i++) exec_list(h[i], depth + 1);
+#ifdef __ANDROID__
+            if (g_vk.mali_rp_store_opt || g_vk.classic_roaa || g_vk.mali_narrow_barriers) g_exec_depth = depth;
+#endif
             break;
         }
         case CMD_BIND_PROGRAM: st.program = (NvnProgram *)(uintptr_t)r->x[0]; break;
@@ -12164,7 +14985,15 @@ static void exec_list(uint64_t handle, int depth) {
                 LOG("[ct] clear-color %p mask %#x sc %d %d %d %d\n", (void *)st.rt.color[index], (uint32_t)r->x[2], st.scissor[0][0], st.scissor[0][1],
                     st.scissor[0][2], st.scissor[0][3]);
             if (index < st.rt.ncolor && st.rt.color[index]) alias_before_write(st.rt.color[index], 0, "clear");
-            if (index < st.rt.ncolor && st.rt.color[index]) clear(index, (int)r->x[5], x, (uint32_t)r->x[2], false, 0, false, 0, 0);
+            if (index < st.rt.ncolor && st.rt.color[index]) {
+            }
+            if (index < st.rt.ncolor && st.rt.color[index]) {
+#ifdef __ANDROID__
+                if (mali_try_defer_rt_clear(index, x, (uint32_t)r->x[2], false, 0.0f, false, 0, 0)) break;
+                if (st.rt.color[index]->backend) vk_mali_rp_flush_clears_for(((TexBackend *)st.rt.color[index]->backend)->image);
+#endif
+                clear(index, (int)r->x[5], x, (uint32_t)r->x[2], false, 0, false, 0, 0);
+            }
             break;
         }
         case CMD_CLEAR_TEXTURE: {
@@ -12174,6 +15003,13 @@ static void exec_list(uint64_t handle, int depth) {
             if (!t) break;
             snap_reason = "clear-texture"; snapshots_invalidate(NULL);
             alias_before_write(t, 0, "clear");
+            uint32_t ct_mask = (uint32_t)r->x[4] ? (uint32_t)r->x[4] : 0xFu;
+#ifdef __ANDROID__
+            bool ct_whole = false;
+            if (mali_try_defer_clear_texture(t, &ct->view, ct->has_view != 0, ct->region, ct->color, ct_mask, &ct_whole))
+                break;
+            if (t->backend) vk_mali_rp_flush_clears_for(((TexBackend *)t->backend)->image);
+#endif
             RtState saved = st.rt;
             int32_t sc[4];
             memcpy(sc, st.scissor[0], sizeof sc);
@@ -12186,7 +15022,13 @@ static void exec_list(uint64_t handle, int depth) {
             const int32_t *rg = ct->region;
             if (rg[3] > 0 && rg[4] > 0) { st.scissor[0][0] = rg[0]; st.scissor[0][1] = rg[1]; st.scissor[0][2] = rg[3]; st.scissor[0][3] = rg[4]; }
             else { st.scissor[0][0] = st.scissor[0][1] = 0; st.scissor[0][2] = st.scissor[0][3] = 16384; }
+#ifdef __ANDROID__
+            if (g_vk.mali_rp_merge_opt) g_mali_ct_lclear = ct_whole;
+#endif
             clear(0, (int)r->x[6], ct->color, (uint32_t)r->x[4] ? (uint32_t)r->x[4] : 0xF, false, 0, false, 0, 0);
+#ifdef __ANDROID__
+            if (g_vk.mali_rp_merge_opt) g_mali_ct_lclear = false;
+#endif
             vk_end_pass();
             st.rt = saved;
             memcpy(st.scissor[0], sc, sizeof sc);
@@ -12218,10 +15060,17 @@ static void exec_list(uint64_t handle, int depth) {
             }
             if (st.rt.depth) {
                 bool has_stencil = renderer_format_has_stencil(st.rt.depth->format);
+#ifdef __ANDROID__
+                if (mali_try_defer_rt_clear(-1, NULL, 0, r->x[0] != 0, r->f[0], has_stencil && r->x[2] != 0,
+                                            (uint32_t)r->x[1], (uint32_t)r->x[2]))
+                    break;
+                if (st.rt.depth->backend) vk_mali_rp_flush_clears_for(((TexBackend *)st.rt.depth->backend)->image);
+#endif
                 clear(-1, 0, NULL, 0, r->x[0] != 0, r->f[0], has_stencil && r->x[2] != 0, (uint32_t)r->x[1], (uint32_t)r->x[2]);
             }
             break;
-        case CMD_DISPATCH: dispatch_compute((uint32_t)r->x[0], (uint32_t)r->x[1], (uint32_t)r->x[2]); break;
+        case CMD_DISPATCH: dispatch_compute((uint32_t)r->x[0], (uint32_t)r->x[1], (uint32_t)r->x[2], 0); break;
+        case CMD_DISPATCH_INDIRECT: dispatch_compute(0, 0, 0, r->x[0]); break;
         case CMD_DRAW_ARRAYS: frame_draws++; draw(r, false); split_long_pass(); break;
         case CMD_DRAW_ELEMENTS: frame_draws++; draw(r, true); split_long_pass(); break;
         case CMD_UPDATE_UNIFORM_BUFFER: {
@@ -12349,6 +15198,9 @@ static void exec_list(uint64_t handle, int depth) {
         }
         p += r->size;
     }
+#ifdef __ANDROID__
+    if (g_vk.mali_rp_store_opt || g_vk.classic_roaa || g_vk.mali_narrow_barriers) g_exec_depth = depth > 0 ? depth - 1 : 0;
+#endif
 }
 
 #ifdef __ANDROID__

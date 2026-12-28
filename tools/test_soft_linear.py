@@ -109,6 +109,7 @@ static bool mock_any_no_linear = true;
 static uint64_t mock_handles[64];
 
 static const char *getenv(const char *k) { (void)k; return 0; }
+static int atoi(const char *s) { (void)s; return 0; }
 #define LOG(...) ((void)0)
 
 static VkFmt fmt_of(uint32_t nvn_fmt) {
@@ -122,9 +123,12 @@ static VkFmt fmt_of(uint32_t nvn_fmt) {
 }
 static VkFormat vk_format(uint32_t nvn_fmt) { return fmt_of(nvn_fmt).vf; }
 static bool is_bc(VkFormat f) { return f >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && f <= VK_FORMAT_BC7_SRGB_BLOCK; }
-static VkFormat bc_target_ex(VkFormat bc, bool allow_astc, uint32_t *bpp, uint8_t *astc_mode) {
+static bool is_eac(VkFormat f) { return f >= VK_FORMAT_EAC_R11_UNORM_BLOCK && f <= VK_FORMAT_EAC_R11G11_SNORM_BLOCK; }
+static uint32_t bc_out_block(VkFormat bc) { return (bc == VK_FORMAT_BC4_UNORM_BLOCK || bc == VK_FORMAT_BC4_SNORM_BLOCK) ? 8u : 16u; }
+static VkFormat bc_target_ex(VkFormat bc, bool allow_astc, bool allow_eac, uint32_t *bpp, uint8_t *astc_mode) {
     (void)bc;
     (void)allow_astc;
+    (void)allow_eac;
     *bpp = 4;
     if (astc_mode) *astc_mode = VK_BC_ASTC_NONE;
     return VK_FORMAT_R8G8B8A8_UNORM;
@@ -139,6 +143,7 @@ static bool format_supports(VkFormat f, VkFormatFeatureFlags want) {
     if (is_bc(f)) return mock_bc_supported;
     return true;
 }
+static bool bc_off(void) { return !mock_bc_supported; }
 #define vk_any_format_no_linear vk_any_format_no_linear_prod
 ''' + '\n' + any_fn + r'''
 #undef vk_any_format_no_linear
@@ -156,12 +161,16 @@ static uint64_t shader_texture_handle(int stage, const ShaderTexture *t_) {
 }
 ''' + '\n' + resolve_fn + '\n' + view_fn + '\n' + is_int_fn + '\n' + mask_fn + r'''
 
-_Static_assert(sizeof(ShaderKey) == 88, "ShaderKey must be 88 bytes with explicit padding");
-_Static_assert(offsetof(ShaderKey, pad_) == 50, "ShaderKey pad_ offset");
+_Static_assert(sizeof(ShaderKey) == 112, "ShaderKey must be 112 bytes with explicit padding");
+_Static_assert(offsetof(ShaderKey, perf) == 51, "ShaderKey perf offset");
+_Static_assert(offsetof(ShaderKey, linear_output_mask) == 52, "ShaderKey linear_output_mask offset");
 _Static_assert(offsetof(ShaderKey, soft_linear) == 56, "ShaderKey soft_linear offset");
 _Static_assert(offsetof(ShaderKey, soft_linear_mip) == 64, "ShaderKey soft_linear_mip offset");
 _Static_assert(offsetof(ShaderKey, soft_linear_rep_u) == 72, "ShaderKey soft_linear_rep_u offset");
 _Static_assert(offsetof(ShaderKey, soft_linear_rep_v) == 80, "ShaderKey soft_linear_rep_v offset");
+_Static_assert(offsetof(ShaderKey, local_read_slot) == 88, "ShaderKey local_read_slot offset");
+_Static_assert(offsetof(ShaderKey, tex_uint) == 104, "ShaderKey tex_uint offset");
+_Static_assert(offsetof(ShaderKey, tex_sint) == 108, "ShaderKey tex_sint offset");
 
 static int cases;
 #define CHECK(cond) do { cases++; if (!(cond)) return -cases; } while (0)
@@ -176,8 +185,8 @@ int check(void) {
     k1.soft_linear_rep_u = 1ULL;
     k1.soft_linear_rep_v = 1ULL;
     const uint8_t *b0 = (const uint8_t *)&k0;
-    for (int i = 0; i < 6; i++) CHECK(k0.pad_[i] == 0 && b0[50 + i] == 0);
-    CHECK(sizeof(ShaderKey) == 88);
+    CHECK(k0.perf == 0 && k0.emulate_linear_inputs == 0 && b0[offsetof(ShaderKey, perf)] == 0);
+    CHECK(sizeof(ShaderKey) == 112);
 
     // 2. vk_sampled_format: backend present vs absent, views, fixed_fmt, BC fallback
     FormatInfo bc_fi = {.bpb = 8, .bw = 4, .bh = 4};

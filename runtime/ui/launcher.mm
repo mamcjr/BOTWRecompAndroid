@@ -54,6 +54,9 @@ extern "C" {
 #include "romfs_build.h"
 #include "settings.h"
 #include "input_bind.h"
+#ifdef __ANDROID__
+#include "nvn/vulkan/romfs_precompile.h"
+#endif
 int game_version_of_build(const uint8_t id[8]);  // runtime/loader.c: 100, 160, 182; 0 another one
 void controls_bindings_draw(float scale);  // ui/controls_ui.mm
 void ui_window_init(void);
@@ -3527,6 +3530,108 @@ extern "C" void launcher_run(const char *root) {
     }
     // play: hand the window to the game
     settings_save();
+#ifdef __ANDROID__
+    if (vk_precompile_enabled(false) && vk_precompile_begin(g_root.c_str())) {
+        bool detached = false;
+        while (!detached) {
+            SDL_Event ev;
+            while (SDL_PollEvent(&ev)) {
+                ImGui_ImplSDL3_ProcessEvent(&ev);
+                if (ev.type == SDL_EVENT_QUIT) {
+                    vk_precompile_stop_and_drain();
+                    exit(0);
+                }
+                if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN &&
+                    (ev.gbutton.button == SDL_GAMEPAD_BUTTON_EAST || ev.gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH)) {
+                    vk_precompile_detach_to_background();
+                    detached = true;
+                }
+            }
+            PrecompileProgress pr;
+            vk_precompile_get_progress(&pr);
+            if (pr.done || detached) break;
+            const char *skip_e = getenv("LARECOMP_PRECOMPILE_SKIP_MS");
+            uint32_t skip_ms = (skip_e && *skip_e) ? (uint32_t)strtoul(skip_e, NULL, 10) : 0u;
+            if (skip_ms && pr.elapsed_ms >= skip_ms) {
+                vk_precompile_detach_to_background();
+                detached = true;
+                break;
+            }
+
+            static const float clear_col[4] = {0.04f, 0.05f, 0.06f, 1.0f};
+            if (!vk_frame_begin(clear_col)) { SDL_Delay(16); continue; }
+            vk_imgui_backend_init();
+            ImGui_ImplVulkan_NewFrame();
+            ImGui_ImplSDL3_NewFrame();
+            ImGui::NewFrame();
+
+            ImVec2 ds = io.DisplaySize;
+            float s = ds.y / 720.0f;
+            ImGui::GetIO().FontGlobalScale = s * 0.5f;
+            ImDrawList *bg = ImGui::GetBackgroundDrawList();
+            if (g_bg) {
+                float ia = (float)g_bg_w / g_bg_h, wa = ds.x / ds.y;
+                ImVec2 uv0(0, 0), uv1(1, 1);
+                if (wa > ia) { float v = ia / wa; uv0.y = (1 - v) / 2; uv1.y = 1 - uv0.y; }
+                else { float u = wa / ia; uv0.x = (1 - u) / 2; uv1.x = 1 - uv0.x; }
+                bg->AddImage(BG_TEXID, ImVec2(0, 0), ds, uv0, uv1);
+            }
+            bg->AddRectFilled(ImVec2(0, 0), ds, IM_COL32(8, 12, 18, 200));
+
+            ImVec2 card(560 * s, 260 * s);
+            ImGui::SetNextWindowPos(ImVec2((ds.x - card.x) * 0.5f, (ds.y - card.y) * 0.5f));
+            ImGui::SetNextWindowSize(card);
+            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.08f, 0.11f, 0.13f, 0.94f));
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.84f, 0.78f, 0.58f, 0.45f));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.5f * s);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(28 * s, 24 * s));
+            ImGui::Begin("##precompile", NULL,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+            ImGui::PushFont(g_font_menu);
+            ImGui::TextColored(ImVec4(0.95f, 0.88f, 0.64f, 1.0f), "%s", tr("Preparing shaders"));
+            ImGui::PopFont();
+            ImGui::PushFont(g_font_small);
+            const char *stage_lbl = tr("Scanning shader archives...");
+            if (pr.stage == PRECOMPILE_STAGE_CORE_SHADERS) stage_lbl = tr("Compiling core shaders...");
+            else if (pr.stage == PRECOMPILE_STAGE_EFFECT_SHADERS) stage_lbl = tr("Compiling effect shaders...");
+            else if (pr.stage == PRECOMPILE_STAGE_PIPELINES) stage_lbl = tr("Warming graphics pipelines...");
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(0.76f, 0.84f, 0.80f, 1.0f), "%s", stage_lbl);
+            ImGui::Spacing();
+
+            float frac = 0.0f;
+            if (pr.stage == PRECOMPILE_STAGE_PIPELINES && pr.pipes_total > 0)
+                frac = (float)pr.pipes_done / (float)pr.pipes_total;
+            else if (pr.shaders_total > 0)
+                frac = (float)pr.shaders_done / (float)pr.shaders_total;
+            if (frac < 0.0f) frac = 0.0f;
+            if (frac > 1.0f) frac = 1.0f;
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.85f, 0.75f, 0.44f, 1.0f));
+            ImGui::ProgressBar(frac, ImVec2(-1.0f, 18 * s), "");
+            ImGui::PopStyleColor();
+            ImGui::Spacing();
+            ImGui::Text("%s %u / %u    %s %u / %u",
+                        tr("Shaders:"), pr.shaders_done, pr.shaders_total,
+                        tr("Pipelines:"), pr.pipes_done, pr.pipes_total);
+            ImGui::Spacing();
+            ImGui::Spacing();
+            if (ImGui::Button(tr("Skip / Run in Background"), ImVec2(-1.0f, 44 * s))) {
+                vk_precompile_detach_to_background();
+                detached = true;
+            }
+            ImGui::PopFont();
+            ImGui::End();
+            ImGui::PopStyleVar(2);
+            ImGui::PopStyleColor(2);
+
+            ImGui::Render();
+            if (vk_rendering_active())
+                ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), (VkCommandBuffer)vk_frame_cmd());
+            vk_frame_end(NULL);
+            SDL_Delay(16);
+        }
+    }
+#endif
 #ifdef __APPLE__
     ImGui_ImplMetal_Shutdown();
 #else
