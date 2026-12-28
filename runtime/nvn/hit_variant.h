@@ -37,6 +37,7 @@ static inline void nvn_note_hit_variant(NvnHitPrev last[2], NvnProgram *p, uint6
         b->hit[1] = p->stages[1];
         b->hit_check = nvn_hit_check(b->hit);
         __atomic_store_n(&b->hit_known, 1, __ATOMIC_RELEASE);
+        p->is_hit = 1;
     }
     last[0] = last[1];
     last[1].p = p, last[1].guest = guest;

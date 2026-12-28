@@ -30,7 +30,7 @@ int main(void) {
     static const int vs[N] = {30, 31, 31, 1, 2, 3, 4, 5, 6, 7, 8, 7}, fs[N] = {40, 41, 41, 11, 12, 13, 14, 15, 16, 17, 18, 19};
     NvnProgram *p[N];
     for (int i = 0; i < N; i++) p[order[i]] = set(last, at(0, order[i]), vs[order[i]], fs[order[i]]);
-    for (int i = 0; i < N; i++) assert(p[i]->hit_known == (i == 9));
+    for (int i = 0; i < N; i++) assert(p[i]->hit_known == (i == 9) && p[i]->is_hit == (i == 11));
     assert(p[9]->hit[0].code_addr == p[11]->stages[0].code_addr && p[9]->hit[1].code_addr == p[11]->stages[1].code_addr);
     assert(p[9]->hit_check == nvn_hit_check(p[11]->stages));
 

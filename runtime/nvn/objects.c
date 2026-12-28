@@ -1446,6 +1446,7 @@ static void set_shaders(Cpu *c, int stride) {
     memset(p->stages, 0, sizeof p->stages);
     p->stage_mask = 0;
     p->backend = NULL;
+    p->is_hit = 0;
     __atomic_store_n(&p->hit_known, 0, __ATOMIC_RELEASE);
     for (int i = 0; i < n; i++) {
         uint64_t code = *(uint64_t *)(data + i * stride);

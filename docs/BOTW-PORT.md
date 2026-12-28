@@ -692,19 +692,31 @@ na GPU só com 7 GB ou mais de RAM, #83), 05cb1b6 (giroscópio do celular com co
   a página vizinha nas laterais. Ferramentas: `LARECOMP_LOG_MENUCLIP`, `LARECOMP_LOG_PANEFIX`.
 - Tela preta com o driver padrão da Qualcomm.
 - Menus a 60 fps, como as cutscenes.
-- ~~O Link pisca ao levar o primeiro golpe~~ (2026-12-28, Adreno e PanVK; a causa é do renderizador, não do nativo):
-  no golpe o jogo troca os programas de todas as malhas dele pelos do clarão vermelho, nunca desenhados até ali. São
-  21, de 10 a 230 ms cada um no driver, e os draws são pulados enquanto isso: partes do corpo sumiam por 22 quadros na
-  primeira vez, e ele inteiro por 2 quadros com tudo já no cache. O jogo entrega essas variantes ao carregar o modelo,
-  e a do golpe é a segunda depois da normal, com o mesmo vertex shader (`runtime/nvn/hit_variant.h`): agora são feitas
-  logo que a malha aparece, na fila de prioridade baixa (`runtime/nvn/vulkan/hit_warm.inc`, `LARECOMP_HIT_WARM`). No
-  Mali-G68 com o PanVK ele sumia por 5 quadros (uns 0,4 s) e não some mais; essas variantes esperam só 640 MB livres,
-  porque o aparelho de 8 GB joga com 1,0 GB e a trava comum (1280) não deixava nenhuma ser feita. Falta: o driver da
-  Arm, onde são 26 quadros (2,7 s, Mali-G68 r32p1): ligado à força, fez as 194 variantes sem cair, mas fica desligado
-  até termos a trava do TOTKDroid #258, porque até o r32 o compilador dele pode cair com vários shaders ao mesmo
-  tempo; a Xclipse (não testada), e as variantes transparentes do Link quando a câmera encosta nele, com ou sem golpe
-  (outros alvos e outro estado: 13 a 34 quadros sem ele na primeira vez). `LARECOMP_LOG_SKIPS=1` mostra cada draw
-  pulado.
+- ~~O Link pisca ao levar o primeiro golpe~~ (2026-12-28: Adreno, PanVK e o driver da Arm até o r32; a causa é do
+  renderizador, não do nativo): no golpe o jogo troca os programas de todas as malhas dele pelos do clarão vermelho,
+  nunca desenhados até ali. São 21, de 10 a 230 ms cada um no driver, e os draws são pulados enquanto isso: partes do
+  corpo sumiam por 22 quadros na primeira vez, e ele inteiro por 2 quadros com tudo já no cache. O jogo entrega essas
+  variantes ao carregar o modelo, e a do golpe é a segunda depois da normal, com o mesmo vertex shader
+  (`runtime/nvn/hit_variant.h`): agora são feitas logo que a malha aparece, na fila de prioridade baixa
+  (`runtime/nvn/vulkan/hit_warm.inc`, `LARECOMP_HIT_WARM`). No Mali-G68 com o PanVK ele sumia por 5 quadros (uns 0,4
+  s) e não some mais; essas variantes esperam só 640 MB livres, porque o aparelho de 8 GB joga com 1,0 GB e a trava
+  comum (1280) não deixava nenhuma ser feita. No driver da Arm até o r32 também ficou ligado (Mali-G68 r32p1), junto
+  com a trava que veio do TOTKDroid #258: um pipeline por vez no driver, porque o compilador dele pode cair com vários
+  ao mesmo tempo (`runtime/nvn/vulkan/vk_compile_lock.h`, `LARECOMP_COMPILE_LOCK`). Com um por vez a ordem importa: o
+  que um draw espera, as variantes do Link e dos inimigos, os pipelines da cena, os shaders de computação (a
+  iluminação), o resto. Com o cache de pipelines vazio, no mesmo save: 15 partidas com a mudança, 15 golpes, 13 com
+  ele inteiro; nos outros 2, aos 18 e 19 s de mundo, com a cena ainda enchendo, faltaram até 3 e 5 das 21 malhas. Sem
+  a mudança, 12 partidas, 6 golpes, as 21 malhas sumiram em todos (28 quadros, uns 2,5 s, nos 2 que a partida mostrou
+  até o fim). Nenhuma queda nos dois casos, então a trava em si não tem ganho medido aqui. O custo, enquanto os
+  shaders são novos: a cena se completa em 21 s em vez de 14 s, a iluminação em 46 s em vez de 20 s, e o jogo para por
+  até 2,9 s quando um draw espera atrás de um shader de computação (2 a 3 s cada); a média cai de 13,2 para 12,6 fps.
+  Com o cache já cheio (2 partidas de cada) o custo some: a cena enche em 1 s e a maior parada é de 0,1 s; o Link
+  ficou inteiro nos 2 golpes com a mudança e sumiu nos 2 sem ela (21 e 28 quadros). Falta: preparar os shaders da
+  iluminação na tela inicial, que deve tirar boa parte desse custo; o driver da Arm mais novo que o r32 (desligado:
+  não temos aparelho, e um shader que trava o compilador, como na Mali-G925 r49p1, prenderia a fila;
+  `LARECOMP_COMPILE_LOCK=1` liga os dois para testar); a Xclipse (não testada), e as variantes transparentes do Link
+  quando a câmera encosta nele, com ou sem golpe (outros alvos e outro estado: 13 a 34 quadros sem ele na primeira
+  vez). `LARECOMP_LOG_SKIPS=1` mostra cada draw pulado.
 - A grama que só carrega de perto: devolver as máscaras de densidade (512x512 e 256x256) à CPU.
 
 **Issues novas (2026-10-28):**

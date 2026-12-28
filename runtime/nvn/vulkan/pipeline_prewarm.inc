@@ -524,6 +524,7 @@ static void prewarm_tick(void) {
         if (live + PW_HEADROOM >= (size_t)keep || pipe_cache.count + PW_HEADROOM >= (size_t)keep) return;
     }
     if (lane_phase ? warm_lane_busy() : !prewarm_workers_idle()) return;
+    if (lane_phase && vk_compile_lock_on() && !prewarm_workers_idle()) return;  // (it would stand behind all of the scene's)
     if (warm_mem_avail_mb() < warm_mem_floor_mb()) {  // (the phone is short of memory: nothing more made ahead for now)
         pw_mem_stops++;
         return;

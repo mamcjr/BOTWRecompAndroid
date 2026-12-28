@@ -6,8 +6,10 @@
 // can be told then (../hit_variant.h); it is drawn with the same state. So once a mesh of the 3D scene is drawn with a ready
 // pipeline, that variant's program and pipeline are made too, one at a time, on the warm lane (nice 10, the memory guard).
 // Not covered: the see-through variants Link is drawn with when the camera is right behind him (other targets and state).
-// On for Adreno (Qualcomm's driver and Turnip) and PanVK; LARECOMP_HIT_WARM=0 / 1: off / on, on any GPU. Off on Arm's own
-// driver: up to r32 its compiler can crash with several shaders at once (TOTKDroid #258), and this is one more at a time.
+// On for Adreno (Qualcomm's driver and Turnip), PanVK, and Arm's own driver where pipelines are compiled one at a time (up to
+// r32, vk_compile_lock.h: its compiler can crash with several at once). LARECOMP_HIT_WARM=0 / 1: off / on, on any GPU. Off on
+// Arm's newer drivers: none of ours to test on, and a compile that hangs (Mali-G925 r49p1) would hold the lane for good - one
+// at a hit holds only the draws that need it. There LARECOMP_COMPILE_LOCK=1 turns on both, to try.
 // Included from runtime/nvn/vulkan/exec.c (#ifdef __ANDROID__). Render thread only, but for the builds on the lane.
 #include "../hit_variant.h"
 
@@ -19,11 +21,13 @@ typedef struct {
     PipeKey k;            // the drawn pipeline's: prog and write_mask are the variant's own
     uint32_t chmask;
     Prog *pr;             // the variant's program, once asked for
+    bool body;            // (vk_compile_lock.h on: a part of Link or of an enemy, first in line)
 } HwEnt;
 static HwEnt *hw_ent[HW_MAX];  // (a ring)
 static unsigned hw_head, hw_n;
 static unsigned hw_made, hw_had, hw_dropped, hw_logged;
 static uint64_t hw_t0;
+static bool log_skips(void);  // (exec.c, LARECOMP_LOG_SKIPS)
 
 static bool hit_warm_on(void) {
     static int on = -1;
@@ -32,7 +36,8 @@ static bool hit_warm_on(void) {
         extern bool vk_driver_is_turnip(void);
         extern bool vk_driver_is_panvk(void);
         const char *e = getenv("LARECOMP_HIT_WARM");
-        on = e && *e ? atoi(e) != 0 : (vk_driver_is_qualcomm() || vk_driver_is_turnip() || vk_driver_is_panvk());
+        on = e && *e ? atoi(e) != 0 : (vk_driver_is_qualcomm() || vk_driver_is_turnip() || vk_driver_is_panvk() ||
+                                       (vk_driver_is_mali() && vk_compile_lock_on()));
         if (g_vk.exec_stats || sync_shaders()) on = 0;
         LOG("[hit-warm] %s (LARECOMP_HIT_WARM)\n", on ? "on" : "off");
     }
@@ -52,6 +57,11 @@ static bool hit_warm_mem_ok(void) {
     return warm_mem_avail_mb() >= floor_mb;
 }
 
+// Where one pipeline is compiled at a time (vk_compile_lock.h) a scene takes 20-30 s to fill, and a hit came 2 s after Link was
+// first drawn: the variants of his meshes don't wait for the workers to be idle. They are made by the translator and the
+// workers, eight at once, each compile before the scene's (VK_COMPILE_BODY: some 50 of 60 ms on that Mali-G68).
+static bool hit_warm_now(const HwEnt *e) { return e->body; }
+
 // A mesh drawn with np's program and pp, ready: np's damage variant is noted, once for each pipeline (pp->hit_fs).
 static void hit_warm_note(const NvnProgram *np, Pipe *pp, const ShaderKey *vkey, const ShaderKey *fkey) {
     uint64_t fs = np->hit[1].code_addr;
@@ -69,11 +79,28 @@ static void hit_warm_note(const NvnProgram *np, Pipe *pp, const ShaderKey *vkey,
     for (int i = 0; i < 8; i++)
         if (i >= st.rt.ncolor || !st.rt.color[i]) e->chmask &= ~(0xFu << (i * 4));
     if (!hw_n) hw_t0 = plat_now_ns();
-    hw_ent[(hw_head + hw_n++) % HW_MAX] = e;
+    // Where they are compiled one at a time, Link's and the enemies' go before the scenery's, three times as many: on a Mali-G68
+    // his were asked for 37 s into the world, 7 of 21 by the hit at 44 s. Theirs have bone indices (an integer attribute); the
+    // rigid parts don't, but no vertex colour either (attribute 12), and nearly all of the scenery has that. Not before the one
+    // being made.
+    if (vk_compile_lock_on()) {
+        const uint32_t attrs = pp->k.prog->vi->attr_mask;
+        e->body = !(attrs >> 12 & 1);
+        for (int i = 0; i < 16; i++)
+            if (vkey->attr_kind[i] && (attrs >> i & 1)) e->body = true;
+    }
+    unsigned at = hw_n++;
+    for (; e->body && at; at--) {
+        HwEnt *b = hw_ent[(hw_head + at - 1) % HW_MAX];
+        if (b->body || b->pr) break;
+        hw_ent[(hw_head + at) % HW_MAX] = b;
+    }
+    hw_ent[(hw_head + at) % HW_MAX] = e;
 }
 
-static void hit_warm_pop(unsigned *count) {
-    free(hw_ent[hw_head]);
+static void hit_warm_drop(unsigned i, unsigned *count) {  // (the i-th in line)
+    free(hw_ent[(hw_head + i) % HW_MAX]);
+    for (; i; i--) hw_ent[(hw_head + i) % HW_MAX] = hw_ent[(hw_head + i - 1) % HW_MAX];
     hw_ent[hw_head] = NULL;
     hw_head = (hw_head + 1) % HW_MAX;
     hw_n--;
@@ -103,8 +130,11 @@ static bool hit_warm_program(HwEnt *e) {
                                                      &p->meta_h1[0], &p->meta_h2[0]);
         stored = p->meta_key_ok[0] && prog_meta_exists(p->meta_h1[0], p->meta_h2[0]);
     }
-    // (translated before: read on the lane; else translated by the translator, which is idle - hit_warm_tick)
-    if (stored) {
+    // (translated before: read on the lane; else translated by the translator, which is idle - hit_warm_step)
+    if (hit_warm_now(e)) {
+        atomic_store(&p->urgent, 1);
+        run_translate_ex(stored ? prog_fast_or_translate : translate_program, p, true);
+    } else if (stored) {
         if (!warm_lane_enqueue(prog_fast_or_translate, p)) { free(p); return false; }
     } else {
         run_translate_ex(translate_program, p, false);
@@ -133,14 +163,46 @@ static int hit_warm_pipeline(HwEnt *e) {
     pp->k = *k;
     pp->used_s = g_exec_s;
     pp->seq = vk_pending_seq();
-    if (!warm_lane_enqueue(build_pipeline, pp)) { free(pp); return -1; }
+    if ((pp->body = hit_warm_now(e))) run_job_ex(build_pipeline, pp, true);
+    else if (!warm_lane_enqueue(build_pipeline, pp)) { free(pp); return -1; }
     vk_object_slot(&pipe_cache, ph)->object = pp;
     atomic_store(&pipeline_keys, pipe_cache.count);
     prog_used(pr);
     return 1;
 }
 
-// Once per submitted list: the next step of the oldest one, when the lane is free.
+// The next step of the i-th in line. True: it left the line.
+static bool hit_warm_step(unsigned i) {
+    HwEnt *e = hw_ent[(hw_head + i) % HW_MAX];
+    if (e->pr) {
+        if (!atomic_load(&e->pr->state)) {
+            if (hit_warm_now(e)) prog_bump(e->pr);  // (as a draw that lacks it would)
+            return false;
+        }
+        int r = hit_warm_pipeline(e);
+        if (r < 0) return false;
+        if (r && log_skips())
+            LOG("[hit-warm] vs %llx fs %llx after %.1f s, %u in line\n", (unsigned long long)e->s[0].code_addr,
+                (unsigned long long)e->s[1].code_addr, (plat_now_ns() - hw_t0) / 1e9, hw_n - 1);
+        hit_warm_drop(i, r ? &hw_made : &hw_had);
+        return true;
+    }
+    int keep = pipe_keep();
+    if (keep > 0 && atomic_load(&live_gpipes) + 256 >= keep) return false;  // (near the limit: the ones in use come first)
+    if (!hit_warm_mem_ok()) return false;
+    if (!hit_warm_now(e)) {
+        if (!prewarm_workers_idle()) return false;
+        if (vk_compile_lock_on() && atomic_load(&compute_line_on)) return false;  // (the frame's own compute shaders first)
+    }
+    if (stuck_shader(e->s[1].code_addr) || nvn_hit_check(e->s) != e->check) {
+        hit_warm_drop(i, &hw_dropped);  // (its build ran past the ceiling, or the model was unloaded: other bytes there now)
+        return true;
+    }
+    hit_warm_program(e);
+    return false;
+}
+
+// Once per submitted list.
 static void hit_warm_tick(void) {
     if (!hw_n) {
         if (hw_made != hw_logged) {
@@ -150,26 +212,14 @@ static void hit_warm_tick(void) {
         }
         return;
     }
-    if (warm_lane_busy() || rt_reboot_requested()) return;
-    HwEnt *e = hw_ent[hw_head];
-    if (e->pr) {
-        if (!atomic_load(&e->pr->state)) return;
-        int r = hit_warm_pipeline(e);
-        if (r > 0) hit_warm_pop(&hw_made);
-        else if (!r) hit_warm_pop(&hw_had);
-        return;
-    }
-    int keep = pipe_keep();
-    if (keep > 0 && atomic_load(&live_gpipes) + 256 >= keep) return;  // (near the limit: the ones in use come first)
-    if (!hit_warm_mem_ok() || !prewarm_workers_idle()) return;
-    if (stuck_shader(e->s[1].code_addr) || nvn_hit_check(e->s) != e->check) {
-        hit_warm_pop(&hw_dropped);  // (its build ran past the ceiling, or the model was unloaded: other bytes there now)
-        return;
-    }
-    hit_warm_program(e);
+    if (rt_reboot_requested()) return;
+    unsigned i = !hit_warm_now(hw_ent[hw_head]) && hw_ent[hw_head]->pr;  // (one of the scenery being made: they come after it)
+    for (unsigned n = i + 8; i < hw_n && i < n && hit_warm_now(hw_ent[(hw_head + i) % HW_MAX]);)
+        if (!hit_warm_step(i)) i++;
+    if (hw_n && !hit_warm_now(hw_ent[hw_head]) && !warm_lane_busy()) hit_warm_step(0);
 }
 
 static void hit_warm_reset(void) {  // (vk_exec_reset, the workers and the lane drained)
-    while (hw_n) hit_warm_pop(&hw_dropped);
+    while (hw_n) hit_warm_drop(0, &hw_dropped);
     hw_made = hw_had = hw_dropped = hw_logged = 0;
 }
