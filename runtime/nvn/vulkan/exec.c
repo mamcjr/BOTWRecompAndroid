@@ -4643,14 +4643,15 @@ static VkRect2D scissor_rect(void) {
     {   // ... and in the menus (pause, map) their layouts' panes and text stay in the 16:9 screen's part: pieces it
         // never shows (a black box right of the inventory's item description, the pages sliding in and out). The panes
         // as wide as the layout (the bars across the top and bottom) and the pictures of the world reach past it
-        // (g_off_layout, draw_)
+        // (g_off_layout, draw_). Not behind a rune or weapon picker: the HUD is out at the screen's edges
         extern bool widescreen_ui_centred(void);
         extern bool widescreen_in_menu(void);
+        extern bool widescreen_picker(void);
         extern float widescreen_factor(void);
         NvnTexture *t0 = st.rt.ncolor ? st.rt.color[0] : NULL;
         float g = widescreen_factor();
-        if (t0 && g_off_layout && g > 1.001f && widescreen_ui_centred() && widescreen_in_menu() && !widescreen_map_open(g) &&
-            vk_texture_scale_group(t0) == RS_OUT) {
+        if (t0 && g_off_layout && g > 1.001f && widescreen_ui_centred() && widescreen_in_menu() && !widescreen_picker() &&
+            !widescreen_map_open(g) && vk_texture_scale_group(t0) == RS_OUT) {
             int b0 = (int)floorf(w * (1 - 1 / g) * 0.5f), b1 = w - b0;
             if (x < b0) { sw -= b0 - x; x = b0; }
             if (x + sw > b1) sw = b1 - x;
