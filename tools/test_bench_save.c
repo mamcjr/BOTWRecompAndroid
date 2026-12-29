@@ -54,6 +54,7 @@ int main(int argc, char **argv) {
     CHECK(d && coop_save_check(&t.game, d, n, why, sizeof why));
     if (d) {
         CHECK(get(&t.game, d, "IsGet_PlayerStole2", 0) == 1);
+        CHECK(get(&t.game, d, "TreasureHunt_Aoc1_RunAutoOrder", 0) == 1);
         CHECK(get(&t.game, d, "MaxHartValue", 0) == 120);
         CHECK(get(&t.game, d, "PorchItem", 3 * 16) == 0x79616c50);  // "Play"
         CHECK(get(&t.game, d, "Item_VelRate", 0) == 1);             // (a new game's own value)

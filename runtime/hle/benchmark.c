@@ -545,7 +545,7 @@ static volatile bool hold_time, hold_weather;
 static volatile bool time_written;
 static enum { S_COOL, S_TITLE, S_ARRIVE, S_SETTLE, S_CAMERA, S_WARMUP, S_WINDOW, S_MEASURED, S_DONE } state;
 static uint64_t boot_t, phase_t, press_t, event_t, warm_t, calm_t, warm_dirty;
-static int good;
+static int good, npress;
 static uint64_t skipped_t0, compiles_t0, building_t0;
 static double hz_start, load_s, camera_s, warm_s;
 static float pos0[3];
@@ -604,7 +604,7 @@ void benchmark_boot(void) {
     for (;;) {
         char why[120] = "";
         hold_time = hold_weather = win_on = false;
-        time_mgr = 0, state = thermal_max < 0 ? S_TITLE : S_COOL, boot_t = phase_t = press_t = event_t = 0, good = 0;
+        time_mgr = 0, state = thermal_max < 0 ? S_TITLE : S_COOL, boot_t = phase_t = press_t = event_t = 0, good = npress = 0;
         if (prepare_save(&scenes[cur_scene], why, sizeof why)) break;
         Result *r = &results[nresults++];
         *r = (Result){.scene = cur_scene, .repeat = cur_repeat};
@@ -1025,6 +1025,7 @@ void benchmark_progress(BenchProgress *out) {
 void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
     extern bool widescreen_world_play(void);
     extern bool framepace_in_event(void);
+    extern const char *fs_aoc_image(void);
     *b = 0, *lx = *ly = *rx = *ry = 0;
     if (state == S_DONE || !nscenes || menu_ended) return;
     const Scene *s = &scenes[cur_scene];
@@ -1082,8 +1083,10 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
         break;
     }
     case S_TITLE:  // A on the title screen (Continue) until the game has loaded; the count starts at the first in-world frame
-        if (title && t - press_t > 2000000000ull) press_t = t;
-        if (title && t - press_t < 330000000ull) *b = 1;
+        // (with the DLC, a save that hasn't seen it - the menu's own never has - opens "Downloaded extra content" there,
+        // and only B closes that: the third press of every six. Not in turns: B also leaves the list of saves A opens)
+        if (title && t - press_t > 2000000000ull) press_t = t, npress++;
+        if (title && t - press_t < 330000000ull) *b = menu_run && npress % 6 == 3 && fs_aoc_image() ? 2 : 1;
         if (!title && world && !event && fabs(pos[0]) + fabs(pos[2]) > 1) {
             load_s = (t - boot_t) / 1e9;
             phase_t = t;
