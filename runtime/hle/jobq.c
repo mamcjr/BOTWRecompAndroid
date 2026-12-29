@@ -79,6 +79,9 @@ static void took(uint64_t now) {
 
 // At the back-edge, w14 as the pass left it. Returns with the loop's exit condition met (or at once in mode 2).
 void rt_jobq_pass(Cpu *c) {
+    // (a reboot: the thread that would take the item was stopped first, and this loop has no other safe point. The
+    // game stood still on its last picture when it went back to the start screen: 2026-12-29)
+    rt_unwind_point();
     int mode = rt_jobq_mode();
     if (!mode) return;
     uint64_t now = plat_now_ns();
