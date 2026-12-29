@@ -1495,7 +1495,8 @@ static void prerot_release(void) {  // (after g_vk.sc_views are destroyed: the l
 
 // Settings > Video > Output resolution's "Scaling to the screen: Display" (g_settings.out_display): the window images
 // at the final image's lines so the game draws its last pass and menus at that size and the display compositor scales
-// them up. LARECOMP_SWAP_H / LARECOMP_SWAP_AB / LARECOMP_SWAP_B_PREROTATE for in-run tests.
+// them up. LARECOMP_SWAP_H / LARECOMP_SWAP_AB / LARECOMP_SWAP_B_PREROTATE for in-run tests. Not on the start screen: it
+// draws at the window's size, so smaller images showed only its top left corner, the buttons outside.
 static bool swap_ab(void) {
     static int ab = -1;
     if (ab < 0) { const char *e = getenv("LARECOMP_SWAP_AB"); ab = e ? atoi(e) : 0; }
@@ -1508,6 +1509,8 @@ static bool swap_b_now(void) {
     return (SDL_GetTicks() - t0) / 1000 / (Uint64)atoi(getenv("LARECOMP_SWAP_AB")) % 2 == 1;
 }
 static int swap_lines(int screen_h) {
+    extern int g_start_screen;
+    if (g_start_screen) return 0;
     static int env = -1;
     if (env < 0) { const char *e = getenv("LARECOMP_SWAP_H"); env = e ? atoi(e) : 0; }
     if (env > 0) return env;
