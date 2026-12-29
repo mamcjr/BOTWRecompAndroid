@@ -14,7 +14,7 @@ It is built on the engine of **[LAS Recomp](https://github.com/peiikai/LASRecomp
 > [!WARNING]
 > **Beta.** Tested primarily on one phone (POCO F7 Ultra, Adreno 830, Mesa Turnip driver). Performance and compatibility
 > vary by device; expect bugs, especially on GPUs that have not been tested on physical hardware. See the
-> [0.9.3-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.9.3-beta) and the
+> [0.9.4-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.9.4-beta) and the
 > [development notes](docs/BOTW-PORT.md) (in Portuguese).
 
 ## Supported platform
@@ -193,6 +193,8 @@ Windows, Linux or macOS may still be used as development hosts with the Android 
   (#839). At 20 and 30 fps the GPU clock floor no longer spends extra power (#860). Menus in Indonesian (#843).
   On Adreno, PanVK and Arm's own Mali driver up to r32, parts of Link no longer vanish when he takes a hit.
   **In Recompiled mode the app asks to build the game code again once**; Native mode doesn't need it.
+- **0.9.4:** The start screen is whole again with **Scaling to the screen** on **Display**: its buttons were outside the
+  screen (#873). Updating from 0.9.3 doesn't build the game code or prepare the shaders again.
 - **Known issues:** short grass appears only up close; water reflections can move with the camera; the pause menu
   background can be black on Qualcomm's stock driver; on Arm's own Mali driver newer than r32 and on Xclipse, parts of
   Link may vanish for a few seconds the first time he takes a hit.
