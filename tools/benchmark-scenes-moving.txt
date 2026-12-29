@@ -1,0 +1,48 @@
+# Places of tools/benchmark-scenes-extended.txt with Link running laps, as in play (docs/BENCHMARK.md: run, route).
+format = 1
+repeats = 3
+# target_fps = 120
+warmup_s = 20
+calm_s = 5
+warmup_max_s = 60
+window_s = 30
+
+# Hyrule Field: tall grass to the horizon
+[scene]
+name = field-run
+pos = 42 133.9 1037
+time = 195
+weather = 0
+yaw = -150
+pitch = -5
+run = 12
+
+# Kakariko: houses, fences, villagers
+[scene]
+name = kakariko-run
+pos = 1822 219.0 991
+time = 135
+weather = 0
+yaw = 100
+pitch = -5
+run = 6
+
+# Faron: layered foliage
+[scene]
+name = faron-run
+pos = 1563.82 166.49 3338.38
+time = 180
+weather = 0
+yaw = 0
+pitch = -5
+run = 8
+
+# Zora's Domain in heavy rain: wet ground, water, glass
+[scene]
+name = zora-run
+pos = 3296.97 245.36 -452.76
+time = 150
+weather = 3
+yaw = 180
+pitch = -5
+run = 6

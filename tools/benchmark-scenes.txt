@@ -3,6 +3,7 @@
 # The report goes to <its path>.out/. A save past the Great Plateau, in the main field, normal mode.
 # pos: X Y Z, Y the ground's height or a little above it: Link's height must stay within 2 units of it (after the
 # settle, at the window's start and end), else harness_error at "position". time: 0..360 (180 noon). weather: 0 clear. yaw, pitch: the camera, degrees.
+# Optional, Link runs laps from the warm-up on: run = <radius>, on a circle around pos, or route = X Z, X Z, ... (docs/BENCHMARK.md).
 format = 1
 repeats = 3
 # Optional target in fps. Choose 30 (default), 60 or 120.
