@@ -98,7 +98,12 @@ static int target_fps = 30;
 
 bool g_benchmark;
 
-typedef struct { char name[32], title[48]; float pos[3], time, yaw, pitch, turn; int weather; } Scene;
+#define MAX_ROUTE 32
+typedef struct {
+    char name[32], title[48]; float pos[3], time, yaw, pitch, turn; int weather;
+    float route[MAX_ROUTE][2], run, reach;  // (Link runs laps through these points: "route" or "run", run_steer below)
+    int nroute;
+} Scene;
 typedef struct { double p50, p95, p99; } Pct;
 typedef struct { float batt_temp, batt_pct, watts, soc_temp, headroom; int thermal, plugged; } Power;
 typedef struct {
@@ -383,6 +388,16 @@ static bool parse_scenes(const char *path, char *err, size_t nerr) {
             ok = s->turn == 0 || fabsf(s->turn) == 360 || fabsf(s->turn) == 720;
         } else if (!strcmp(key, "title")) {
             ok = snprintf(s->title, sizeof s->title, "%s", val) < (int)sizeof s->title;
+        } else if (!strcmp(key, "run")) {  // (optional) laps on a circle of this radius around pos, 12 points
+            s->run = (float)atof(val);
+            ok = s->run >= 3 && s->run <= 200;
+        } else if (!strcmp(key, "route")) {  // (optional) laps through these points, "x z, x z, ..."; more lines: more points
+            ok = strlen(val) < sizeof val - 1;  // (a longer line was cut)
+            for (const char *c = val; ok && c && *c;) {
+                float *q = s->nroute < MAX_ROUTE ? s->route[s->nroute++] : NULL;
+                ok = q && sscanf(c, " %f %f", &q[0], &q[1]) == 2 && isfinite(q[0]) && isfinite(q[1]);
+                if ((c = strchr(c, ','))) c++;
+            }
         } else {
             ok = false;
         }
@@ -396,6 +411,21 @@ static bool parse_scenes(const char *path, char *err, size_t nerr) {
         warmup_max_s > 1800 || window_s < 5 || window_s > 600) {
         snprintf(err, nerr, "repeats 1-%d, warmup_s and calm_s 0-600, warmup_max_s up to 1800 and not under warmup_s, window_s 5-600", MAX_REPEATS);
         return false;
+    }
+    for (Scene *q = scenes; q < scenes + nscenes; q++) {
+        if (q->nroute == 1 || (q->nroute && q->run > 0)) {
+            snprintf(err, nerr, "scene %s: route needs two points or more, and no run", q->name);
+            return false;
+        }
+        if (q->turn && (q->nroute || q->run > 0)) {  // (both steer the camera)
+            snprintf(err, nerr, "scene %s: turn is for a scene without route or run", q->name);
+            return false;
+        }
+        for (; q->run > 0 && q->nroute < 12; q->nroute++) {
+            double a = 2 * M_PI * q->nroute / 12;
+            q->route[q->nroute][0] = q->pos[0] + (float)(q->run * sin(a)), q->route[q->nroute][1] = q->pos[2] + (float)(q->run * cos(a));
+        }
+        for (int i = 0; i < q->nroute; i++) q->reach = fmaxf(q->reach, hypotf(q->route[i][0] - q->pos[0], q->route[i][1] - q->pos[2]));
     }
     if (thermal_max < -1 || thermal_max > 6 || thermal_wait_s < 1 || thermal_wait_s > 3600) {
         snprintf(err, nerr, "thermal_max -1 (disabled) or 0-6; thermal_wait_s 1-3600"); return false;
@@ -785,6 +815,11 @@ static Result *measure(void) {
 // Y_TOLERANCE, the reason for a harness_error at "position"
 static bool off_scene(const char *when, const float *p, const Scene *s, char *why, size_t n) {
     double away = hypot(p[0] - s->pos[0], p[2] - s->pos[2]);
+    if (s->nroute && state != S_CAMERA && state != S_SETTLE) {  // (on his laps: only a warp or a long fall)
+        if (away < s->reach + 30 && fabs(p[1] - s->pos[1]) < 40) return false;
+        snprintf(why, n, "Link off his route %s, at %.1f %.1f %.1f", when, p[0], p[1], p[2]);
+        return true;
+    }
     if (away > MOVE_TOLERANCE) {
         snprintf(why, n, "Link taken %.0f units away from the scene %s, to %.1f %.1f %.1f", away, when, p[0], p[1], p[2]);
         return true;
@@ -1022,6 +1057,42 @@ void benchmark_progress(BenchProgress *out) {
     if (st == S_WINDOW && !menu_ended) out->left_s = (int)fmax(0, ceil(window_s - (plat_now_ns() - phase_t) / 1e9));
 }
 
+// A scene with a route: Link runs it in laps and the camera turns to where he goes, as in play. A still picture never has
+// what that costs: places coming into view, other materials, shaders not built yet. The stick is relative to the camera.
+// Stopped by something for 1.5 s he jumps; stopped again, he lets go (a wall he climbs) and takes the next point.
+static struct { int next, laps, blocked, stops; uint64_t check_t, press_t, log_t; uint64_t press; float from[2], last[2]; double metres; } run;
+static void run_steer(const Scene *s, const float *pos, double yaw, double pitch, uint64_t t, uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
+    extern uint64_t renderer_present_count(void);
+    double step = hypot(pos[0] - run.last[0], pos[2] - run.last[1]);
+    if (step < 5) run.metres += step;
+    run.last[0] = pos[0], run.last[1] = pos[2];
+    double dx = s->route[run.next][0] - pos[0], dz = s->route[run.next][1] - pos[2];
+    bool there = hypot(dx, dz) < 2.5;
+    if (!run.check_t) run.check_t = t, run.from[0] = pos[0], run.from[1] = pos[2];
+    if (t - run.check_t >= 1500000000ull) {
+        bool stopped = hypot(pos[0] - run.from[0], pos[2] - run.from[1]) < 1.0;
+        if (stopped) run.stops++, run.press_t = t, run.press = ++run.blocked < 2 ? 1u << 2 : 1u << 1;  // (X, then B)
+        if (run.blocked >= 2) there = true;
+        if (!stopped || there) run.blocked = 0;
+        run.check_t = t, run.from[0] = pos[0], run.from[1] = pos[2];
+    }
+    if (there) {
+        if (++run.next == s->nroute) run.next = 0, run.laps++;
+        dx = s->route[run.next][0] - pos[0], dz = s->route[run.next][1] - pos[2];
+    }
+    double off = wrap180(atan2(dx, dz) * 180 / M_PI - yaw), ep = s->pitch - pitch;
+    *lx = -(int32_t)(sin(off * M_PI / 180) * 32767);
+    *ly = (int32_t)(cos(off * M_PI / 180) * 32767);
+    if (fabs(off) > 4) *rx = -(int32_t)copysign(fmin(24000, 5000 + fabs(off) * 500), off);
+    if (fabs(ep) > 3) *ry = (int32_t)copysign(fmin(32767, 11000 + fabs(ep) * 1500), ep);
+    if (run.press_t && t - run.press_t < 150000000ull) *b = run.press;
+    if (t - run.log_t >= 250000000ull) {
+        run.log_t = t;
+        LOG("[benchmark] run %llu frame %llu at %.1f %.1f %.1f yaw %.0f to %d lap %d, %.0f m, stopped %d times\n", (unsigned long long)t,
+            (unsigned long long)renderer_present_count(), pos[0], pos[1], pos[2], yaw, run.next, run.laps, run.metres, run.stops);
+    }
+}
+
 void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
     extern bool widescreen_world_play(void);
     extern bool framepace_in_event(void);
@@ -1147,6 +1218,8 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
             camera_s = since;
             phase_t = warm_t = calm_t = t;
             warm_dirty = vk_skipped_building_total() + vk_compiles_total();
+            memset(&run, 0, sizeof run);
+            run.last[0] = pos[0], run.last[1] = pos[2];
             state = S_WARMUP;
             set_step("warmup");
         } else if (since > TIMEOUT_CAMERA_S) {
@@ -1167,6 +1240,7 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
         }
         event_t = 0;
         if (s->turn && angles) *rx = turn_stick(ey);
+        if (s->nroute && angles) run_steer(s, pos, yaw, pitch, t, b, lx, ly, rx, ry);
         uint64_t dirty = vk_skipped_building_total() + vk_compiles_total();
         if (dirty != warm_dirty) warm_dirty = dirty, calm_t = t;
         warm_s = (t - warm_t) / 1e9;
@@ -1193,6 +1267,7 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
             render_cpu_start = render_cpu_ns();
             if (menu_run) menu_window(true);
             win_n = 0, win_on = true;
+            run.metres = 0, run.stops = 0;
             phase_t = plat_now_ns();
             state = S_WINDOW;
         }
@@ -1209,6 +1284,7 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
                 bad = mismatch;
             }
         }
+        if (!bad && s->nroute && angles) run_steer(s, pos, yaw, pitch, t, b, lx, ly, rx, ry);
         if (bad) end_scene(NULL, false, "window", bad);
         else if (since >= window_s) {
             win_on = false;
@@ -1221,15 +1297,19 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
         if (since < 1) break;  // drain delayed display-timing feedback for the window
         if (!win_n) { end_scene(NULL, false, "window", "no frames recorded"); break; }
         Result *r = measure();
-        r->cam_err = hypot(ey, ep);
-        r->moved = hypot(pos[0] - pos0[0], pos[2] - pos0[2]);
+        r->cam_err = s->nroute ? 0 : hypot(ey, ep);
+        r->moved = s->nroute ? run.metres : hypot(pos[0] - pos0[0], pos[2] - pos0[2]);
         r->y_settle = y_settle, r->y_start = pos0[1], r->y_end = pos[1];
         char why[120];
         bool off_y = off_scene("at the window's end", pos, s, why, sizeof why);
         double drift = fabs(RDF(time_mgr + TM_TIME) - s->time);
         if (!angles) end_scene(r, false, "check", "the camera can't be read");
         else if (off_y) end_scene(r, false, "position", why);
-        else if (r->moved > MOVE_TOLERANCE) end_scene(r, false, "check", "Link moved in the window");
+        else if (s->nroute && r->moved < 2.0 * window_s) {
+            snprintf(why, sizeof why, "Link ran only %.0f m, stopped %d times", r->moved, run.stops);
+            end_scene(r, false, "check", why);
+        }
+        else if (!s->nroute && r->moved > MOVE_TOLERANCE) end_scene(r, false, "check", "Link moved in the window");
         else if (r->cam_err > (s->turn ? TURN_LAG : CAM_DRIFT)) end_scene(r, false, "check", "the camera drifted in the window");
         else if (drift > TIME_DRIFT) end_scene(r, false, "check", "the time of day didn't hold");
         else if (!w || RD8(w + W_WEATHER) != (uint8_t)s->weather) end_scene(r, false, "check", "the weather didn't hold");
