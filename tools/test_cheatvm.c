@@ -2,6 +2,8 @@
 //   test_cheatvm [<a cheat .txt to parse and run on zeroed memory>]
 // The extra file (a real cheat file, e.g. made from a public database) is never copied into the repo.
 #define CHEATVM_TEST 1
+#define CODE_SITES 100  // (small ones, to reach them)
+#define CODE_TICK 64
 #include "../runtime/cheatvm.c"
 
 static int g_fail, g_pass;
@@ -20,7 +22,7 @@ static bool fake_ok(void *u, uint64_t a, uint64_t n, bool w) {
     return g_big_size && a >= g_big_main && e <= g_big_main + g_big_size;
 }
 static CheatHost host(uint64_t keys) {
-    return (CheatHost){(uintptr_t)g_main, (uintptr_t)g_heap, keys, NULL, fake_ok};
+    return (CheatHost){(uintptr_t)g_main, (uintptr_t)g_heap, keys, NULL, fake_ok, 0, 0, NULL};
 }
 static uint32_t m32(unsigned off) { uint32_t v; memcpy(&v, g_main + off, 4); return v; }
 static uint32_t h32(unsigned off) { uint32_t v; memcpy(&v, g_heap + off, 4); return v; }
@@ -35,7 +37,152 @@ static void run(const char *text, int ticks, uint64_t keys) {
     while (ticks-- > 0) cheatvm_tick(&h);
 }
 
+// The game's code: g_main's first 0x800 bytes, written only through code_put (g_main itself refuses writes there)
+#define NOP 0xd503201fu
+static int g_puts, g_words;
+static uint64_t g_order[8];
+static bool g_refuse;
+static bool code_ok(void *u, uint64_t a, uint64_t n, bool w) { return fake_ok(u, a, n, w) && !(w && a < (uintptr_t)g_main + 0x800); }
+static bool code_put(void *u, const CheatWord *w, int n) {
+    (void)u;
+    if (g_refuse) return false;
+    g_puts++, g_words = n;
+    for (int i = 0; i < n; i++) {
+        if (i < 8) g_order[i] = w[i].addr - (uintptr_t)g_main;
+        memcpy((void *)(uintptr_t)w[i].addr, &w[i].word, 4);
+    }
+    return true;
+}
+static CheatHost code_host(uint64_t keys) {
+    return (CheatHost){(uintptr_t)g_main, (uintptr_t)g_heap, keys, NULL, code_ok, (uintptr_t)g_main, (uintptr_t)g_main + 0x800, code_put};
+}
+static void code_load(const char *text) {  // every instruction 0x11110000 + its offset
+    cheatvm_code_forget();
+    for (uint32_t i = 0; i < sizeof g_main; i += 4) { uint32_t v = 0x11110000u + i; memcpy(g_main + i, &v, 4); }
+    cheatvm_parse(text, strlen(text));
+    cheatvm_mark_code(0x800);
+    g_puts = 0, g_refuse = false;
+}
+static void code_tick(uint64_t keys) { CheatHost h = code_host(keys); cheatvm_tick(&h); }
+
+static void test_code(void) {
+    const char *why = "";
+    code_load("[a]\n04000000 00000100 D503201F\n[b]\n04000000 00000100 52800008\n04000000 00000200 D503201F\n[data]\n04000000 00000900 00000007\n");
+    cheatvm_set(0, true), code_tick(0);
+    check("code: a cheat's instruction goes in", m32(0x100) == NOP && g_puts == 1 && cheatvm_code_words() == 1);
+    code_tick(0), code_tick(0);
+    check("code: written once, not every frame", g_puts == 1);
+    cheatvm_set(1, true), code_tick(0);
+    check("code: the later of two cheats wins", m32(0x100) == 0x52800008 && m32(0x200) == NOP);
+    code_tick(0);
+    check("code: two cheats on one instruction don't take turns", g_puts == 2);
+    cheatvm_set(1, false), code_tick(0);
+    check("code: one off: the other's is back, its own undone", m32(0x100) == NOP && m32(0x200) == 0x11110200);
+    cheatvm_set(0, false), code_tick(0);
+    check("code: all off: the game's own", m32(0x100) == 0x11110100 && cheatvm_code_words() == 0);
+    cheatvm_set(2, true), code_tick(0);
+    check("code: a data cheat is not touched by any of it", m32(0x900) == 7 && cheatvm_code_words() == 0);
+    cheatvm_set(0, true), code_tick(0);
+    CheatHost h = code_host(0);
+    cheatvm_code_restore(&h);
+    check("code: restored (a co-op room)", m32(0x100) == 0x11110100 && cheatvm_code_words() == 0);
+    code_tick(0);
+    check("code: and back after it", m32(0x100) == NOP);
+    const char *t2 = "[other]\n04000000 00000300 D503201F\n";
+    cheatvm_parse(t2, strlen(t2)), code_tick(0);
+    check("code: another file read: undone", m32(0x100) == 0x11110100 && m32(0x300) == 0x11110300);
+
+    code_load("[held]\n80000010\n04000000 00000100 D503201F\n20000000\n");
+    cheatvm_set(0, true), code_tick(0);
+    check("code: with a key: not before it is held", m32(0x100) == 0x11110100);
+    code_tick(0x10), code_tick(0);
+    check("code: with a key: stays after it", m32(0x100) == NOP);
+    cheatvm_set(0, false), code_tick(0);
+    check("code: with a key: off undoes it", m32(0x100) == 0x11110100);
+
+    code_load("[same]\n04000000 00000100 11110100\n");
+    cheatvm_set(0, true), code_tick(0);
+    check("code: the game's own instruction written: nothing changed", !g_puts && cheatvm_code_words() == 0);
+
+    // b +0x10 at 0x100, then what it leads to
+    code_load("[jump]\n04000000 00000100 14000004\n04000000 00000110 D503201F\n[far]\n04000000 00000120 14000400\n");
+    check("code: a jump out of the code: unusable", cheatvm_usable(0, &why) && !cheatvm_usable(1, &why) && strstr(why, "no code can run"));
+    cheatvm_set(0, true), code_tick(0);
+    check("code: what a jump leads to goes in first", m32(0x100) == 0x14000004 && g_order[0] == 0x110 && g_order[1] == 0x100);
+    cheatvm_set(0, false), code_tick(0);
+    check("code: and comes out last", m32(0x100) == 0x11110100 && g_order[0] == 0x100 && g_order[1] == 0x110);
+
+    code_load("[adrp]\n04000000 00000100 90000008\n[nop]\n04000000 00000100 D503201F\n");
+    CheatMove mv = {0x100, 0x140, true, NULL};
+    cheatvm_relocate(&mv, 1), cheatvm_mark_code(0x800);
+    check("code: moved from another version: not what counts from its own place",
+          !cheatvm_usable(0, &why) && strstr(why, "other game version") && cheatvm_usable(1, &why));
+
+    code_load("[back]\n04000000 00000100 11110100\n04000000 00000200 D503201F\n");
+    { uint32_t stub = 0x14000400; memcpy(g_main + 0x100, &stub, 4); }
+    cheatvm_set(0, true), code_tick(0);
+    check("code: the runtime's own jump out of the code stays, the rest goes in", m32(0x100) == 0x14000400 && m32(0x200) == NOP);
+    cheatvm_set(0, false), code_tick(0);
+    check("code: and it stays when the cheat goes", m32(0x100) == 0x14000400 && m32(0x200) == 0x11110200);
+
+    // held once, then another cheat on the same instruction, a co-op room, the device refusing
+    code_load("[held]\n80000010\n04000000 00000100 D503201F\n20000000\n[b]\n04000000 00000100 52800008\n");
+    cheatvm_set(0, true), code_tick(0x10), cheatvm_set(1, true), code_tick(0);
+    check("code: a held one's change gives way to a later cheat", m32(0x100) == 0x52800008);
+    cheatvm_set(1, false), code_tick(0);
+    check("code: and is back when that one goes", m32(0x100) == NOP);
+    h = code_host(0), cheatvm_code_restore(&h);
+    check("code: a held one's change goes in a co-op room", m32(0x100) == 0x11110100);
+    code_tick(0);
+    check("code: and is back after it, not held again", m32(0x100) == NOP);
+    g_refuse = true, cheatvm_set(0, false), code_tick(0);
+    check("code: refused while undoing: still there", m32(0x100) == NOP);
+    g_refuse = false, code_tick(0);
+    check("code: undone as soon as it can be", m32(0x100) == 0x11110100 && cheatvm_code_words() == 0);
+
+    code_load("[jump8]\n08000000 00000100 D503201F 14000004\n[fine8]\n08000000 00000100 D503201F D503201F\n[far8]\n08000000 00000100 14000400 D503201F\n");
+    cheatvm_relocate(&mv, 1), cheatvm_mark_code(0x800);
+    check("code: 8 bytes: both instructions are looked at",
+          !cheatvm_usable(0, &why) && strstr(why, "other game version") && cheatvm_usable(1, &why) && !cheatvm_usable(2, &why));
+
+    // loops that write 2 instructions a turn: 60, 60 more elsewhere (over CODE_SITES together), 80 (over CODE_TICK)
+#define FILL(turns, from) "40010000 00000000 " from "\n30000000 " turns "\n08010000 00000000 D503201F D503201F\n78010000 00000008\n31000000\n"
+    code_load("[a]\n" FILL("0000001E", "00000000") "[b]\n" FILL("0000001E", "00000200") "[c]\n" FILL("00000028", "00000400"));
+    cheatvm_set(0, true), code_tick(0);
+    check("code: a loop's 60 instructions", cheatvm_code_words() == 60 && m32(0xec) == NOP && m32(0xf0) == 0x111100f0);
+    cheatvm_set(1, true), cheatvm_set(2, true), code_tick(0);
+    check("code: more than there is room for: none of an entry's go in", cheatvm_code_words() == 60 && m32(0x200) == 0x11110200 && m32(0x400) == 0x11110400);
+    cheatvm_set(0, false), code_tick(0), code_tick(0);
+    check("code: and they do once there is room", cheatvm_code_words() == 60 && m32(0) == 0x11110000 && m32(0x200) == NOP);
+
+    // the first write is fine, the second is outside memory: nothing of it is kept
+    code_load("[half]\n04000000 00000100 D503201F\n04000000 00FF0000 00000001\n");
+    cheatvm_set(0, true), code_tick(0);
+    check("code: an entry that fails changes nothing", m32(0x100) == 0x11110100 && !g_puts);
+
+    code_load("[wide]\n08000000 00000102 11223344 55667788\n");
+    cheatvm_set(0, true), code_tick(0);
+    check("code: 8 bytes across three instructions", m32(0x100) == 0x77880100 && m32(0x104) == 0x33445566 && m32(0x108) == 0x11111122);
+
+    code_load("[read]\n04000000 00000100 0000002A\n14050000 00000100 0000002A\n04000000 00000904 00000001\n20000000\n");
+    cheatvm_set(0, true), code_tick(0);
+    check("code: a cheat reads its own change", m32(0x904) == 1);
+
+    code_load("[r]\n04000000 00000100 D503201F\n");
+    g_refuse = true, cheatvm_set(0, true), code_tick(0), code_tick(0);
+    check("code: refused by the device: the game's own stays", m32(0x100) == 0x11110100);
+
+    code_load("[n]\n04000000 00000100 D503201F\n");
+    g_test_code_ok = false;
+    check("code: Recompiled: unusable, with the reason", !cheatvm_usable(0, &why) && strstr(why, "Native game code"));
+    cheatvm_set(0, true), code_tick(0);
+    check("code: Recompiled: can't be turned on", !cheatvm_on(0) && m32(0x100) == 0x11110100);
+    g_test_code_ok = true;
+    cheatvm_code_forget();
+}
+
 int main(int argc, char **argv) {
+    test_code();
     // ---- parser
     {
         const char *t = "{Master}\n00000000 00000000\n\n[One]\r\n04000000 00000010 DEADBEEF\r\nnot hex\n[Two]\n\n  580f0000 02ca1a78  \n[Bad name\n00000000\n[Three]\n";
@@ -253,7 +400,7 @@ int main(int argc, char **argv) {
     run("[x]\n40010000 FFFFFFFF FFFFFFFC\n68010000 00000000 11111111\n", 1, 0);
     check("an address that wraps around is refused", true);
     {
-        CheatHost nohost = {0, 0, 0, NULL, fake_ok};
+        CheatHost nohost = {0, 0, 0, NULL, fake_ok, 0, 0, NULL};
         const char *t = "[m]\n04000000 00000010 11111111\n04100000 00000010 11111111\n";
         cheatvm_parse(t, strlen(t)), cheatvm_set(0, true);
         cheatvm_tick(&nohost);
@@ -308,7 +455,7 @@ int main(int argc, char **argv) {
         void *big = calloc(1, g_big_size);
         g_big_main = (uintptr_t)big;
         for (int i = 0; i < cheatvm_count(); i++) cheatvm_set(i, true);
-        CheatHost h = {g_big_main, g_big_main + (g_big_size >> 1), 0, NULL, fake_ok};
+        CheatHost h = {g_big_main, g_big_main + (g_big_size >> 1), 0, NULL, fake_ok, 0, 0, NULL};
         for (int k = 0; k < 3; k++) cheatvm_tick(&h);
         h.keys = ~0ull;
         for (int k = 0; k < 3; k++) cheatvm_tick(&h);

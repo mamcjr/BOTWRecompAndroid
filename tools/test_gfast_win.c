@@ -97,6 +97,43 @@ int main(void) {
     assert(gfast_win_build(wide_hi, 2, GMEM, 1024ull * MB, 256, GMAP_MAX, tab, &base, &reach) == 0);
     assert(base == 0 && reach == 1024ull * MB && tab[GMAP_MAX * 4] == 0);
 
+    // 8. A 128 MB maxStorageBufferRange (Turnip on Adreno 7xx, #824): the particles' buffers span 177 MB, no window. Copied:
+    // storage and uniform buffers in the table, the storage buffers alone copied back.
+    {
+        GfastWinRange rw[] = {{2362ull * MB, 2363ull * MB}, {2500ull * MB, 2500ull * MB + 65536}, {2539ull * MB, 2539ull * MB + 4096}};
+        GfastWinRange all[] = {rw[0], {2400ull * MB, 2400ull * MB + 256}, rw[1], {2500ull * MB + 65536, 2500ull * MB + 65536 + 512}, rw[2]};
+        GfastCopy in[GMAP_MAX], back[GMAP_MAX];
+        int nback = -1;
+        assert(gfast_win_build(all, 5, GMEM, 128ull * MB, 256, GMAP_MAX, tab, &base, &reach) == 0);
+        int nw = gfast_merge(rw, 3), na = gfast_merge(all, 5);
+        assert(nw == 3 && na == 4);  // (the uniform buffer right after rw[1] joins it)
+        assert(gfast_copy_build(all, na, rw, nw, 32ull * MB, GMAP_MAX, tab, in, back, &nback) == 4 && nback == 3);
+        assert(tab[GMAP_MAX * 4] == 4);
+        uint64_t off = 0;
+        for (int i = 0; i < na; i++) {
+            assert(in[i].heap == all[i].lo && in[i].size == all[i].hi - all[i].lo && in[i].buf == off);
+            assert(tab[i * 4] == (uint32_t)all[i].lo && tab[i * 4 + 1] == (uint32_t)in[i].size && tab[i * 4 + 2] == (uint32_t)(off >> 2));
+            off += (in[i].size + 255) & ~255ull;
+        }
+        for (int i = 0; i < nw; i++) assert(back[i].heap == rw[i].lo && back[i].size == rw[i].hi - rw[i].lo);
+        assert(back[0].buf == in[0].buf && back[1].buf == in[2].buf && back[2].buf == in[3].buf);
+
+        // a storage buffer after a uniform one in the same entry: copied back from its own place in the copy
+        GfastWinRange rw2[] = {{1000ull * MB + 1024, 1000ull * MB + 2048}}, all2[] = {{1000ull * MB, 1000ull * MB + 2048}};
+        assert(gfast_copy_build(all2, 1, rw2, 1, 32ull * MB, GMAP_MAX, tab, in, back, &nback) == 1 && nback == 1);
+        assert(back[0].heap == rw2[0].lo && back[0].buf == 1024 && back[0].size == 1024);
+
+        // no storage buffer: read only, nothing copied back
+        assert(gfast_copy_build(all2, 1, NULL, 0, 32ull * MB, GMAP_MAX, tab, in, back, &nback) == 1 && nback == 0);
+
+        // more than fits (bytes, or entries): the storage buffers alone, as before; those too: nothing
+        GfastWinRange big[] = {rw[0], {2400ull * MB, 2432ull * MB}};
+        assert(gfast_copy_build(big, 2, rw, 1, 32ull * MB, GMAP_MAX, tab, in, back, &nback) == 1 && nback == 1 && tab[0] == (uint32_t)rw[0].lo);
+        assert(gfast_copy_build(many, 40, rw, 1, 32ull * MB, GMAP_MAX, tab, in, back, &nback) == 1 && nback == 1);
+        assert(gfast_copy_build(big, 2, big, 2, 32ull * MB, GMAP_MAX, tab, in, back, &nback) == 0 && nback == 0 && tab[GMAP_MAX * 4] == 0);
+        assert(gfast_copy_build(NULL, 0, NULL, 0, 32ull * MB, GMAP_MAX, tab, in, back, &nback) == 0 && nback == 0);
+    }
+
     printf("test_gfast_win: all tests passed!\n");
     return 0;
 }

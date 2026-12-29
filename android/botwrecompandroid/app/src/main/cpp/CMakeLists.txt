@@ -92,7 +92,7 @@ endif()
 # game thread's time
 target_compile_options(main PRIVATE -O2 -g -fno-strict-aliasing -Wall -Wno-unused-function -Wno-format  # (as on Linux: %llx for uint64_t)
     $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>)
-target_link_libraries(main PRIVATE SDL3 shaderc_shared adrenotools coop_opus android log dl m)
+target_link_libraries(main PRIVATE SDL3 shaderc_shared adrenotools coop_opus android log dl m z)
 # libs2nsr.so: S2NSR / S2NFG's NPU helper (android/s2nsr), loaded only in the app's :npu process (S2nsrService), the one
 # program that opens Qualcomm's QNN runtime; the game talks to it over a socket. Only with the SDK (its headers):
 # -DQNN_SDK_ROOT (Gradle -PbotwQnn)

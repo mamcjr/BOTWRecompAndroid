@@ -86,7 +86,7 @@ typedef struct {
     int fps_mode;         // 0: the game's own choice (30 / 60, the frame pacer), 1: 30 fps, 2: 60 fps, 3: 20 fps, 4: 45 fps,
                           // 5: 120 fps (what runs: fps_mode_now - 30 while the phone overheats, thermal_cap; 60 where
                           // 120 can't run: hle/framepace.c framepace_120_ok)
-    int gpu_floor;        // Android, Turnip on an Adreno: the GPU clock floor held through KGSL (vulkan/gpu_floor.c): 0 off, 1 on, 2 auto (only while frames miss their deadline)
+    int gpu_floor;        // Android, Turnip on an Adreno: the GPU clock floor held through KGSL (vulkan/gpu_floor.c): 0 off, 1 on (as auto at 20 / 30 fps), 2 auto (only while frames miss their deadline)
     bool thermal_cap;     // Android: 60 (or 40 / 45, 120) fps drop to 30 while Android says the phone is too hot (hle/framepace.c)
     bool shader_int32;    // shader address math in 32-bit words even where the driver offers 64-bit (vulkan/exec.c)
     bool native_code;     // Android: the game's own code on the CPU, no build of it (runtime/native.c); off by default
@@ -106,7 +106,7 @@ typedef struct {
     int inplace_reads;    // Turnip (Automatic on 8xx) and Mali (Automatic on, #549): draws sample targets they write as they are (vulkan/exec.c resolve_feedback); off: copies
     int turnip_lrz;       // Turnip's low-resolution Z; off: TU_DEBUG=nolrz before the driver loads (vulkan/device.c)
     int present_fifo;     // the swapchain's present mode: 1 FIFO (each image waits for the screen), 0 MAILBOX; -1
-                          // Automatic: FIFO on Adreno 7xx (#367: the picture froze with MAILBOX while the game ran on),
+                          // Automatic: FIFO on Adreno 7xx and 8xx (#367: the picture froze with MAILBOX while the game ran on),
                           // MAILBOX elsewhere (vulkan/device.c present_mode; LARECOMP_VK_PRESENT over it)
     int depth16;          // the game's 16-bit depth (NVN D16: its shadow maps) as: 0 D16, 1 D32, 2 D24; -1 Automatic (D32 on
                           // Huawei Maleoon, whose driver rejected D16 views - #301 - else D16). Read when the game starts;

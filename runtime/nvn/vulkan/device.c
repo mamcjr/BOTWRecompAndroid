@@ -2,6 +2,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -30,7 +31,18 @@
 #include "../output_scale.h"
 #include "../renderer.h"
 
+#include "local_read.h"
+#include "mali_barriers.h"
+#ifdef __ANDROID__
+#include "mali_rp_opt.h"
+#include "vk_compile_lock.h"
+#include "shader_pack.h"
+#include "pipe_manifest.h"
+#include "romfs_precompile.h"
+#endif
+
 static size_t g_pcache_loaded_bytes;  // (the pipeline cache file read at start: the autosave's first size to grow from)
+size_t vk_pipeline_cache_loaded_bytes(void) { return g_pcache_loaded_bytes; }
 
 VkG g_vk;
 #ifdef __ANDROID__
@@ -39,15 +51,21 @@ VkG g_vk;
 // switched between a driver of their own (Settings > Video > Driver) and the system's: the other driver's file was
 // read, refused, then overwritten. "-fp0": compiled with the host's FPCR (vk_fp_host below); the old single file may hold
 // pipelines compiled with the game's flush-to-zero, so it is not read, only removed after this driver's first save.
-static char pcache_path[96];
+static char pcache_path[256];
 static const char *pcache_file(void) {
     if (!pcache_path[0]) {
-        const uint8_t *u = g_vk.props.pipelineCacheUUID;
-        snprintf(pcache_path, sizeof pcache_path, "cache/vk_pipelines-%08x-%02x%02x%02x%02x%02x%02x%02x%02x-fp0.bin",
-                 g_vk.props.driverVersion, u[0], u[1], u[2], u[3], u[12], u[13], u[14], u[15]);
+        const char *env_p = getenv("LARECOMP_PCACHE_PATH");
+        if (env_p && *env_p) {
+            snprintf(pcache_path, sizeof pcache_path, "%s", env_p);
+        } else {
+            const uint8_t *u = g_vk.props.pipelineCacheUUID;
+            snprintf(pcache_path, sizeof pcache_path, "cache/vk_pipelines-%08x-%02x%02x%02x%02x%02x%02x%02x%02x-fp0.bin",
+                     g_vk.props.driverVersion, u[0], u[1], u[2], u[3], u[12], u[13], u[14], u[15]);
+        }
     }
     return pcache_path;
 }
+static size_t pcache_save_limit(void);
 const char *vk_pipeline_cache_file(void) { return pcache_file(); }
 #define PCACHE_FILE pcache_file()
 #else
@@ -348,11 +366,45 @@ void vk_fp_thread(const char *name) { (void)vk_fp_host(name); }
 static PFN_vkCreateGraphicsPipelines real_create_graphics;
 static PFN_vkCreateComputePipelines real_create_compute;
 static PFN_vkCreateShaderModule real_create_module;
+
+// ---- one compile at a time (vk_compile_lock.h)
+_Thread_local const void *vk_compile_job;
+_Thread_local int vk_compile_rank = VK_COMPILE_QUEUED;
+static VkCompileLock compile_lock = VK_COMPILE_LOCK_INIT(8000000000ull, 50000000ull, 30000000000ull, vk_compile_hurry);
+bool vk_compile_lock_on(void) {
+    static _Atomic int on = -1;
+    int v = atomic_load_explicit(&on, memory_order_relaxed);
+    if (v < 0) {
+        const char *e = getenv("LARECOMP_COMPILE_LOCK");
+        v = e && atoi(e) != 0;
+        if (atomic_exchange(&on, v) < 0 && v) LOG("[vk] pipelines compiled one at a time (LARECOMP_COMPILE_LOCK)\n");
+    }
+    return v != 0;
+}
+void vk_compile_wait_for(const void *job) { if (vk_compile_lock_on()) vk_compile_want(&compile_lock, job); }
+
+static uint64_t compile_enter(int rank) {
+    vk_compile_standing(true);
+    uint64_t t = vk_compile_enter(&compile_lock, vk_compile_job, rank, gettid());
+    vk_compile_standing(false);
+    return t;
+}
+static void compile_leave(uint64_t t, int rank) { vk_compile_leave(&compile_lock, t, vk_compile_job, rank, gettid()); }
+
 static VKAPI_ATTR VkResult VKAPI_CALL fp_create_graphics(VkDevice d, VkPipelineCache c, uint32_t n,
                                                           const VkGraphicsPipelineCreateInfo *ci,
                                                           const VkAllocationCallbacks *a, VkPipeline *p) {
     uint64_t f = vk_fp_host("a pipeline");
-    VkResult r = real_create_graphics(d, c, n, ci, a, p);
+    VkResult r = VK_SUCCESS;
+    // (asked only of the cache: nothing is compiled, and the render thread asks)
+    if (!vk_compile_lock_on() || (n == 1 && (ci->flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)))
+        r = real_create_graphics(d, c, n, ci, a, p);
+    else for (uint32_t i = 0; i < n; i++) {  // (a batch made ahead lets a draw's build in between two of its own)
+        uint64_t t = compile_enter(vk_compile_rank);
+        VkResult one = real_create_graphics(d, c, 1, &ci[i], a, &p[i]);
+        compile_leave(t, vk_compile_rank);
+        if (one != VK_SUCCESS) r = one;
+    }
     vk_fp_put(f);
     return r;
 }
@@ -360,7 +412,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL fp_create_compute(VkDevice d, VkPipelineCa
                                                          const VkComputePipelineCreateInfo *ci,
                                                          const VkAllocationCallbacks *a, VkPipeline *p) {
     uint64_t f = vk_fp_host("a pipeline");
+    bool lock = vk_compile_lock_on();
+    uint64_t t = lock ? compile_enter(VK_COMPILE_COMPUTE) : 0;
     VkResult r = real_create_compute(d, c, n, ci, a, p);
+    if (lock) compile_leave(t, VK_COMPILE_COMPUTE);
     vk_fp_put(f);
     return r;
 }
@@ -397,6 +452,7 @@ static void compat_aliases(void) {  // (after volkLoadDevice)
         vkCmdSetDepthBiasEnable = vkCmdSetDepthBiasEnableEXT;
     }
     if (g_vk.api < VK_API_VERSION_1_2) {
+        vkCreateRenderPass2 = vkCreateRenderPass2KHR;
         vkWaitSemaphores = vkWaitSemaphoresKHR;
         vkGetSemaphoreCounterValue = vkGetSemaphoreCounterValueKHR;
         vkSignalSemaphore = vkSignalSemaphoreKHR;
@@ -600,6 +656,10 @@ static void create_device(void) {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
     VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vids_have = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
+    VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT roaa_have = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT};
+    VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT smf_have = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT};
     VkPhysicalDeviceFeatures2 optional = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
 #define QUERY_OPTIONAL(name, feature) do { if (has_ext(ep, ne, name)) { \
         feature.pNext = optional.pNext; optional.pNext = &feature; } } while (0)
@@ -610,10 +670,12 @@ static void create_device(void) {
     QUERY_OPTIONAL(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, maintenance5_have);
     QUERY_OPTIONAL(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME, executable_have);
     QUERY_OPTIONAL(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME, vids_have);
+    QUERY_OPTIONAL(VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME, roaa_have);
+    QUERY_OPTIONAL(VK_EXT_SUBPASS_MERGE_FEEDBACK_EXTENSION_NAME, smf_have);
 #undef QUERY_OPTIONAL
     vkGetPhysicalDeviceFeatures2(g_vk.phys, &optional);
 #endif
-    const char *ext[48];
+    const char *ext[64];
     uint32_t n_ext = 0;
     ext[n_ext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
 #ifdef __ANDROID__
@@ -762,6 +824,9 @@ static void create_device(void) {
     // (frame generation, lsfg/: its shaders read unbound slots - null descriptors)
     bool robustness2 = has_ext(ep, ne, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME) && !env_on("LARECOMP_NO_ROBUSTNESS2");
     bool have_dyn_vi = has_ext(ep, ne, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+    bool have_roaa_ext = has_ext(ep, ne, VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME);
+    bool have_smf_ext = has_ext(ep, ne, VK_EXT_SUBPASS_MERGE_FEEDBACK_EXTENSION_NAME);
+    bool have_rp2 = g_vk.api >= VK_API_VERSION_1_2 || has_ext(ep, ne, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
 #endif
     free(ep);
 
@@ -873,6 +938,11 @@ static void create_device(void) {
         h13.maintenance4, have.features.shaderInt64, h12.shaderInt8, h12.storageBuffer8BitAccess,
         h12.uniformAndStorageBuffer8BitAccess, have.features.textureCompressionBC, have.features.textureCompressionASTC_LDR,
         g_vk.props.limits.timestampComputeAndGraphics);
+    {   // (test) LARECOMP_VK_STORAGE_RANGE_MB=128: act as a driver whose storage buffers reach no further (Turnip on Adreno 7xx)
+        const char *e = getenv("LARECOMP_VK_STORAGE_RANGE_MB");
+        uint64_t mb = e ? strtoull(e, NULL, 10) : 0;
+        if (mb >= 128 && mb << 20 < g_vk.props.limits.maxStorageBufferRange) g_vk.props.limits.maxStorageBufferRange = (uint32_t)(mb << 20);
+    }
     {   // (for driver compatibility reports: how far a storage buffer reaches and the memory types, vulkan/exec.c)
         VkPhysicalDeviceMemoryProperties mp;
         vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &mp);
@@ -1085,6 +1155,64 @@ static void create_device(void) {
         vids.pNext = f.pNext;
         f.pNext = &vids;
     }
+    const char *roaa_env = getenv("LARECOMP_MALI_CLASSIC_ROAA");
+    bool no_roaa = env_on("LARECOMP_NO_CLASSIC_ROAA") || env_on("LARECOMP_NO_LOCAL_READ") || env_on("LARECOMP_NO_RASTER_ORDER");
+    bool want_roaa = vk_classic_roaa_want((uint32_t)driver.driverID, driver.driverInfo, driver_props, roaa_env, no_roaa);
+    uint32_t max_lr = g_vk.props.limits.maxPerStageDescriptorInputAttachments < g_vk.props.limits.maxDescriptorSetInputAttachments
+                    ? g_vk.props.limits.maxPerStageDescriptorInputAttachments
+                    : g_vk.props.limits.maxDescriptorSetInputAttachments;
+    g_vk.classic_roaa = vk_classic_roaa_can_enable(want_roaa, g_vk.dyn_render, g_vk.sync2, have_rp2,
+                                                   have_roaa_ext, roaa_have.rasterizationOrderColorAttachmentAccess != VK_FALSE,
+                                                   max_lr);
+    g_vk.roaa_color = g_vk.classic_roaa;
+    const char *roaa_why = no_roaa ? "disabled by env"
+        : (roaa_env && *roaa_env && !want_roaa) ? "LARECOMP_MALI_CLASSIC_ROAA=0"
+        : !want_roaa ? (driver_props ? "driver excluded by default" : "no driver properties")
+        : g_vk.dyn_render ? "dynamic rendering active"
+        : !g_vk.sync2 ? "no synchronization2"
+        : !have_rp2 ? "no vkCreateRenderPass2"
+        : !have_roaa_ext ? "missing EXT_rasterization_order_attachment_access"
+        : !roaa_have.rasterizationOrderColorAttachmentAccess ? "color feature unsupported"
+        : max_lr < 1u ? "maxInputAttachments < 1"
+        : (roaa_env && *roaa_env) ? "LARECOMP_MALI_CLASSIC_ROAA" : "driver default";
+    LOG("[vk-cap] classic RP ROAA: %s (%s)\n", g_vk.classic_roaa ? "on" : "off", roaa_why);
+    VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT roaa_f = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT,
+        .rasterizationOrderColorAttachmentAccess = VK_TRUE};
+    if (g_vk.classic_roaa) {
+        if (g_vk.api < VK_API_VERSION_1_2 && !cg[OPT_DR] && n_ext < sizeof ext / sizeof ext[0])
+            ext[n_ext++] = VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME;
+        if (n_ext < sizeof ext / sizeof ext[0])
+            ext[n_ext++] = VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME;
+        roaa_f.pNext = f.pNext;
+        f.pNext = &roaa_f;
+    }
+    g_vk.subpass_merge_fb = g_vk.classic_roaa && have_smf_ext && smf_have.subpassMergeFeedback;
+    VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT smf_f = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT,
+        .subpassMergeFeedback = VK_TRUE};
+    if (g_vk.subpass_merge_fb && n_ext < sizeof ext / sizeof ext[0]) {
+        ext[n_ext++] = VK_EXT_SUBPASS_MERGE_FEEDBACK_EXTENSION_NAME;
+        smf_f.pNext = f.pNext;
+        f.pNext = &smf_f;
+    }
+    LOG("[vk-cap] subpass merge feedback: %s\n", g_vk.subpass_merge_fb ? "on" : "off");
+    bool has_bc = have.features.textureCompressionBC != VK_FALSE;
+    bool has_astc_ldr = have.features.textureCompressionASTC_LDR != VK_FALSE;
+    const char *mrm_why = NULL, *mrs_why = NULL;
+    g_vk.mali_rp_merge_opt = vk_mali_rp_merge_opt_want(
+        has_bc, has_astc_ldr, (uint32_t)driver.driverID, driver.driverInfo, driver_props,
+        getenv("LARECOMP_MALI_RP_MERGE_OPT"), &mrm_why);
+    g_vk.mali_rp_store_opt = vk_mali_rp_store_opt_want(
+        has_bc, has_astc_ldr, g_vk.api, (uint32_t)driver.driverID, driver.driverInfo, driver_props,
+        getenv("LARECOMP_MALI_RP_STORE_OPT"), &mrs_why);
+    LOG("[vk-cap] Mali RP merge opt: %s (%s)\n", g_vk.mali_rp_merge_opt ? "on" : "off", mrm_why);
+    LOG("[vk-cap] Mali RP store opt: %s (%s)\n", g_vk.mali_rp_store_opt ? "on" : "off", mrs_why);
+    const char *mnb_why = NULL;
+    g_vk.mali_narrow_barriers = vk_mali_narrow_barriers_want(
+        (uint32_t)driver.driverID, driver.driverInfo, driver_props,
+        getenv("LARECOMP_MALI_NARROW_BARRIERS"), g_vk.sync2, &mnb_why);
+    LOG("[vk-cap] Mali narrow pass barriers: %s (%s)\n", g_vk.mali_narrow_barriers ? "on" : "off", mnb_why);
     // Enable Vulkan 1.3 pipelineCreationCacheControl on verified Mali r49+ drivers so warm cache hits resolve inline
     // without skipping frames (LARECOMP_VK_CACHE_CTRL=1/0 overrides, LARECOMP_VK_NO_CACHE_CTRL=1: off).
     const char *pcc_env = getenv("LARECOMP_VK_CACHE_CTRL");
@@ -1148,6 +1276,12 @@ static void create_device(void) {
     VkCommandPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                                   .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = g_vk.qfam};
     VK_CHECK(vkCreateCommandPool(g_vk.dev, &pi, NULL, &g_vk.pool));
+#ifdef __ANDROID__
+    {
+        extern bool vk_pr1_packs_bg_watch(void *user, SDL_Event *e);
+        SDL_AddEventWatch(vk_pr1_packs_bg_watch, NULL);
+    }
+#endif
 
     // A null cache disables both persistence and in-memory retention by the driver. Merely
     // skipping the file still left an ever-growing cache during long Mali sessions.
@@ -1163,11 +1297,12 @@ static void create_device(void) {
     if (fp) {
 #ifdef __ANDROID__  // (a size cap and the public header checked: a file from another driver or a cut-off write)
         long length = -1;
+        size_t cache_limit = vk_backend_cache_read_limit(pcache_save_limit());
         if (!fseek(fp, 0, SEEK_END)) length = ftell(fp);
-        if (length >= 32 && (unsigned long)length <= VK_BACKEND_PIPELINE_CACHE_MAX && !fseek(fp, 0, SEEK_SET)) {
+        if (length >= 32 && (unsigned long)length <= cache_limit && !fseek(fp, 0, SEEK_SET)) {
             data = malloc((size_t)length);
             if (data && fread(data, 1, (size_t)length, fp) == (size_t)length &&
-                vk_backend_cache_compatible(data, (size_t)length, &g_vk.props)) sz = (size_t)length;
+                vk_backend_cache_compatible_ex(data, (size_t)length, cache_limit, &g_vk.props)) sz = (size_t)length;
         }
         if (!sz) { LOG("[vk-cache] ignoring unreadable, malformed or incompatible pipeline cache; starting empty\n");
             free(data); data = NULL; }
@@ -1180,7 +1315,8 @@ static void create_device(void) {
 #endif
         fclose(fp);
     }
-    VkPipelineCacheCreateInfo pc = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = sz,
+    // Pipeline cache is shared concurrently between Thread-5 and vk-shaderc workers; keep flags == 0 (never EXTERNALLY_SYNCHRONIZED).
+    VkPipelineCacheCreateInfo pc = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .flags = 0, .initialDataSize = sz,
                                     .pInitialData = data};
     if (vkCreatePipelineCache(g_vk.dev, &pc, NULL, &g_vk.pcache) != VK_SUCCESS) {
 #ifdef __ANDROID__
@@ -1197,39 +1333,99 @@ static void create_device(void) {
     free(data);
 }
 
-void vk_pipeline_cache_save(void) {
-    if (!g_vk.pcache) return;
-    size_t sz = 0;
-    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS || !sz) return;
-    // The loader rejects larger files too. Avoid a large temporary allocation under memory pressure.
-    if (sz > VK_BACKEND_PIPELINE_CACHE_MAX) {
-        static bool told;
-        if (!told) { told = true; LOG("[vk-cache] save skipped: %zu bytes exceeds the cache file limit\n", sz); }
-        return;
+#ifdef __ANDROID__
+bool vk_pr1_packs_bg_watch(void *user, SDL_Event *e) {
+    (void)user;
+    if (g_vk.dev && e && (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND || e->type == SDL_EVENT_DID_ENTER_BACKGROUND)) {
+        extern void vk_pipe_manifest_flush(void);
+        extern void vk_shader_pack_flush(void);
+        vk_pipe_manifest_flush();
+        vk_shader_pack_flush();
     }
+    return true;
+}
+#endif
+
+static size_t pcache_save_limit(void) {
+    static size_t limit;
+    if (!limit) {
+#ifdef __ANDROID__
+        extern bool vk_low_ram(void), vk_low_ram_auto(long *total_mb);
+        long total_mb = 0;
+        vk_low_ram_auto(&total_mb);
+        limit = vk_backend_cache_save_limit(getenv("LARECOMP_PCACHE_MAX_MB"), vk_low_ram(), total_mb);
+#else
+        limit = vk_backend_cache_save_limit(getenv("LARECOMP_PCACHE_MAX_MB"), false, 0);
+#endif
+    }
+    return limit;
+}
+
+// The bytes written, 0: nothing (over the limit, no memory, no room on the storage, or the cache grew meanwhile)
+static size_t pcache_save(void) {
+    if (!g_vk.pcache) return 0;
+    size_t sz = 0, wrote = 0;
+    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS || !sz) return 0;
+    // Avoid a large temporary allocation under memory pressure.
+    if (sz > pcache_save_limit()) {
+        static bool told;
+        if (!told) { told = true; LOG("[vk-cache] save skipped: %zu bytes exceeds the cache file limit (%zu MB)\n", sz, pcache_save_limit() >> 20); }
+        return 0;
+    }
+    // (room for the pipelines made between the two calls: with sz bytes the driver answers VK_INCOMPLETE, no save)
+    sz += sz >> 4;
+    size_t most = vk_backend_cache_read_limit(pcache_save_limit());
+    if (sz > most) sz = most;
     void *data = malloc(sz);
     if (!data) {
         LOG("[vk-cache] save skipped: cannot allocate %zu bytes\n", sz);
-        return;
+        return 0;
     }
-    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data) == VK_SUCCESS) {
+    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data) == VK_SUCCESS && sz) {
         mkdir("cache", 0755);
-        char tmp[128];
-        snprintf(tmp, sizeof tmp, "%s.tmp", PCACHE_FILE);
+        const char *dst = PCACHE_FILE;
+        char tmp[320];
+        snprintf(tmp, sizeof tmp, "%s.tmp", dst);
+        // (all of it on the storage before it takes the old file's place, and the old one stays until then)
+        errno = 0;
         FILE *f = fopen(tmp, "wb");
-        if (f) {
-            bool ok = fwrite(data, 1, sz, f) == sz;
-            fclose(f);
-            if (ok) {
-                remove(PCACHE_FILE);
-                rename(tmp, PCACHE_FILE);
-#ifdef __ANDROID__
-                remove("cache/vk_pipelines.bin");  // (the old single file: this driver's own is written now)
+        bool ok = f && fwrite(data, 1, sz, f) == sz && !fflush(f);
+#ifndef _WIN32
+        ok = ok && !fsync(fileno(f));
 #endif
-            }
+        int err = errno;
+        if (f && fclose(f) && ok) ok = false, err = errno;  // (a full storage may only show here)
+#ifdef _WIN32
+        if (ok) remove(dst);
+#endif
+        if (ok && rename(tmp, dst)) ok = false, err = errno;
+        if (ok) {
+            wrote = sz;
+#ifdef __ANDROID__
+            if (strcmp(dst, "cache/vk_pipelines.bin")) remove("cache/vk_pipelines.bin");  // (the old single file: this driver's own is written now)
+#endif
+        } else {
+            LOG("[vk-cache] save failed: could not write %zu bytes (%s)\n", sz, strerror(err));
+            if (f) remove(tmp);
         }
     }
     free(data);
+    return wrote;
+}
+
+// (one save at a time: the autosave's thread and quick_exit_handler write the same .tmp)
+static size_t pcache_save_locked(void) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    size_t wrote = pcache_save();
+    pthread_mutex_unlock(&lock);
+    return wrote;
+}
+void vk_pipeline_cache_save(void) { pcache_save_locked(); }
+bool vk_pipeline_cache_save_checked(size_t *out_written) {
+    size_t wrote = pcache_save_locked();
+    if (out_written) *out_written = wrote;
+    return wrote != 0;
 }
 
 // ================================================================== swapchain
@@ -1244,14 +1440,15 @@ static VkPresentModeKHR present_mode(void) {
     // a throttled / captured / busy compositor slowed the whole game (4-21 fps with the GPU mostly idle; mailbox:
     // 60). No tearing. LARECOMP_VK_PRESENT=fifo|immediate|mailbox to choose.
     // Android: the start screen's "Wait for the screen (FIFO)" (g_settings.present_fifo); its Automatic is FIFO on
-    // Adreno 7xx, where with MAILBOX the picture froze for seconds at a time while the game ran on and its audio
-    // played (#367, Adreno 730: FIFO ended it).
+    // Adreno 7xx and 8xx (vk_fifo_auto), where with MAILBOX the picture froze for seconds at a time while the game ran
+    // on and its audio played (#367, Adreno 730; an Adreno 830 on HyperOS 4, 2026-12-29: up to 54 s, SurfaceFlinger
+    // logging "Buffer processing hung ... due to QTI frame early check"). FIFO ended it on both.
     const char *e = getenv("LARECOMP_VK_PRESENT");
     bool fifo = false;
 #ifdef __ANDROID__
     if (!e) {
-        extern bool vk_adreno_7xx(const char *name);
-        fifo = g_settings.present_fifo < 0 ? vk_adreno_7xx(g_vk.props.deviceName) : g_settings.present_fifo != 0;
+        extern bool vk_fifo_auto(const char *name);
+        fifo = g_settings.present_fifo < 0 ? vk_fifo_auto(g_vk.props.deviceName) : g_settings.present_fifo != 0;
     }
     // (Frame rate 120, Automatic: FIFO - its queue holds the frame the pacer runs ahead, nvn/objects.c; with MAILBOX a
     // frame queued is replaced by the next and a late one shows late)
@@ -1299,7 +1496,8 @@ static void prerot_release(void) {  // (after g_vk.sc_views are destroyed: the l
 
 // Settings > Video > Output resolution's "Scaling to the screen: Display" (g_settings.out_display): the window images
 // at the final image's lines so the game draws its last pass and menus at that size and the display compositor scales
-// them up. LARECOMP_SWAP_H / LARECOMP_SWAP_AB / LARECOMP_SWAP_B_PREROTATE for in-run tests.
+// them up. LARECOMP_SWAP_H / LARECOMP_SWAP_AB / LARECOMP_SWAP_B_PREROTATE for in-run tests. Not on the start screen: it
+// draws at the window's size, so smaller images showed only its top left corner, the buttons outside.
 static bool swap_ab(void) {
     static int ab = -1;
     if (ab < 0) { const char *e = getenv("LARECOMP_SWAP_AB"); ab = e ? atoi(e) : 0; }
@@ -1312,6 +1510,8 @@ static bool swap_b_now(void) {
     return (SDL_GetTicks() - t0) / 1000 / (Uint64)atoi(getenv("LARECOMP_SWAP_AB")) % 2 == 1;
 }
 static int swap_lines(int screen_h) {
+    extern int g_start_screen;
+    if (g_start_screen) return 0;
     static int env = -1;
     if (env < 0) { const char *e = getenv("LARECOMP_SWAP_H"); env = e ? atoi(e) : 0; }
     if (env > 0) return env;
@@ -1549,8 +1749,8 @@ double vk_display_hz(void) {
 }
 
 // ... and while it's set the window says so (40 or 45 fps content): a system that can switch to a rate where it's even
-// may (a 120 Hz screen that offers 90 for 45); otherwise the system's own choice again. Asked again for a new window
-// (from the background).
+// may (a 120 Hz screen that offers 90 for 45). Frame rate 20 or 30: 60 Hz. Otherwise the system's own choice again.
+// Asked again for a new window (from the background).
 static void android_frame_rate(struct ANativeWindow *aw) {
     static struct ANativeWindow *asked_aw;
     static float asked = -1;
@@ -1558,6 +1758,17 @@ static void android_frame_rate(struct ANativeWindow *aw) {
     // (Frame rate 120: the screen's 120 Hz - HyperOS keeps a game at 60 Hz until it asks, and FIFO then held the frames
     // to 60; hle/framepace.c framepace_120_ok offers 120 only where the screen has it)
     if (fps_mode_now() == 5) want = 120.0f;
+    // (Frame rate 30 or 20, fixed: 60 Hz, which shows both evenly. The POCO F7 Ultra drew 3.64 W with its screen at 120 Hz
+    // against 3.47 at 60, off the charger, Hateno at 30 fps, 2026-12-27. The system decides: HyperOS takes the request and
+    // stays at 120 - 60 and 120 both show 60 evenly - on that phone (HyperOS 4) and on a Redmi Note 12 Pro+ (HyperOS 2);
+    // no other brand tried. 60, not 30: a screen that goes down to 30 Hz would show the touches late. LARECOMP_HZ30=0: not
+    // asked, as before; LARECOMP_AB=<n>:hz30: not asked on side B)
+    if (fps_mode_now() == 1 || fps_mode_now() == 3) {
+        extern int vk_ab(const char *what);
+        static int hz30 = -1;
+        if (hz30 < 0) hz30 = !getenv("LARECOMP_HZ30") || atoi(getenv("LARECOMP_HZ30")) != 0;
+        if (hz30 && vk_ab("hz30") != 1) want = 60.0f;
+    }
     bool fg = false;
     {   // Frame generation on: room on the screen for the frames it makes - the chosen frame rate times its multiplier
         // (60 fps x 2: 120 Hz). Android leaves a game at 60 Hz unless asked, and then a 40-50 fps game left no refresh
@@ -2609,11 +2820,23 @@ void backend_present(NvnTexture *t) {
     if (fps_iv < 0) fps_iv = getenv("LARECOMP_FPS_INTERVAL") ? atof(getenv("LARECOMP_FPS_INTERVAL")) : 2.0;
     if (prev_present > 0 && now - prev_present > max_gap) max_gap = now - prev_present;
     prev_present = now;
+    static double gpu_sum;  // (Android: the GPU's busy time of the frames; 0 frames elsewhere)
+    static int gpu_n;
+    {
+        extern double vk_frame_gpu_ms(void);
+        double gpu = vk_frame_gpu_ms();
+        if (gpu > 0) gpu_sum += gpu, gpu_n++;
+    }
     if (now - last_fps_time >= fps_iv) {
         extern const char *game_level_name(void);
+        extern void menu_time_take(char *out, size_t cap);  // (ui/menu.mm)
+        char menu[96], gpu[32] = "";
+        menu_time_take(menu, sizeof menu);
+        if (gpu_n) snprintf(gpu, sizeof gpu, ", gpu %.1fms a frame", gpu_sum / gpu_n);
+        gpu_sum = 0, gpu_n = 0;
         if (last_fps_time > 0)
-            LOG("[vk] t=%.1f frame %llu %.1f fps max %.0fms level %s (%s)\n", now, (unsigned long long)total_frames,
-                frames / (now - last_fps_time), max_gap * 1000.0, game_level_name(), renderer_stats());
+            LOG("[vk] t=%.1f frame %llu %.1f fps max %.0fms level %s (%s%s%s)\n", now, (unsigned long long)total_frames,
+                frames / (now - last_fps_time), max_gap * 1000.0, game_level_name(), renderer_stats(), gpu, menu);
         max_gap = 0;
         frames = 0;
         last_fps_time = now;
@@ -2631,6 +2854,14 @@ static void quick_exit_handler(void) {
     if (trace < 0) trace = getenv("LARECOMP_VK_TRACE") != NULL;
     if (g_vk.dev) {
         vk_shader_build_report("exit");
+#ifdef __ANDROID__
+        {
+            extern void vk_pipe_manifest_flush(void);
+            extern void vk_shader_pack_flush(void);
+            vk_pipe_manifest_flush();
+            vk_shader_pack_flush();
+        }
+#endif
 #ifndef __ANDROID__
         if (trace) LOG("[vk] exit: waiting for the GPU\n");
         vkDeviceWaitIdle(g_vk.dev);
@@ -2657,13 +2888,13 @@ bool vk_adreno_8xx(const char *name) {
     int n = atoi(a);
     return n >= 800 && n < 900;
 }
-// An Adreno 7xx (the present mode's Automatic: present_mode, #367)
-bool vk_adreno_7xx(const char *name) {
+// An Adreno 7xx or 8xx: the present mode's Automatic is FIFO (present_mode, #367)
+bool vk_fifo_auto(const char *name) {
     const char *a = name ? strstr(name, "Adreno") : NULL;
     if (!a) return false;
     while (*a && (*a < '0' || *a > '9')) a++;
     int n = atoi(a);
-    return n >= 700 && n < 800;
+    return n >= 700 && n < 900;
 }
 // A Turnip path's setting (-1 Automatic, 1 on, 0 off) for this GPU
 bool vk_turnip_path_on(int setting) { return setting < 0 ? vk_adreno_8xx(g_vk.props.deviceName) : setting != 0; }
@@ -2722,9 +2953,10 @@ void nvn_background(bool on);
 // before the game goes on, so the time away is never one of its frames)
 static _Atomic unsigned g_background_count;
 unsigned vk_background_count(void) { return g_background_count; }
+static void pcache_save_background(void);
 static bool SDLCALL background_watch(void *user, SDL_Event *e) {
     (void)user;
-    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) g_background_count++, nvn_background(true);
+    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) g_background_count++, nvn_background(true), pcache_save_background();
     else if (e->type == SDL_EVENT_WILL_ENTER_FOREGROUND) g_background_count++, nvn_background(false);
     return true;
 }
@@ -3088,6 +3320,7 @@ void vk_wait_ready(void) {
 static pthread_mutex_t pcs_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t pcs_cond = PTHREAD_COND_INITIALIZER;
 static bool pcs_req, pcs_up;
+static bool pcs_now;          // (this request: whatever is new, without the waits below)
 static size_t pcs_saved;      // (the cache's size at the last read or save)
 static uint64_t pcs_saved_ms;
 static unsigned pcs_big_mb(void) {
@@ -3098,21 +3331,25 @@ static uint64_t pcs_big_wait_ms(void) {
     const char *e = getenv("LARECOMP_PCACHE_SAVE_BIG_S");
     return (e && *e ? (uint64_t)strtoull(e, NULL, 10) : 150ull) * 1000ull;
 }
-static void pcs_save_if_grown(void) {
+static void pcs_save_if_grown(bool now) {
     if (!g_vk.dev || !g_vk.pcache) return;
     uint64_t t0 = SDL_GetTicks();
     size_t sz = 0;
     if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS) return;
     if (!pcs_saved) pcs_saved = g_pcache_loaded_bytes;
     size_t grown = sz > pcs_saved ? sz - pcs_saved : 0;
-    if (grown <= 65536) return;
-    // (a large cache with little new in it: later, a rewrite is all of it)
-    if (pcs_saved_ms && sz >> 20 >= pcs_big_mb() && grown < (1u << 20) && t0 - pcs_saved_ms < pcs_big_wait_ms()) return;
-    vk_pipeline_cache_save();
+    if (now ? !grown : grown <= 65536) return;
+    // (a large cache with little new in it - under 1 MB, past 64 MB under 1/64 of it: later, a rewrite is all of it)
+    size_t little = sz >> 6 > 1u << 20 ? sz >> 6 : 1u << 20;
+    if (!now && pcs_saved_ms && sz >> 20 >= pcs_big_mb() && grown < little && t0 - pcs_saved_ms < pcs_big_wait_ms()) return;
+    size_t wrote = pcache_save_locked();
+    if (!wrote && sz <= pcache_save_limit()) return;  // (failed: again at the next poll)
+    if (wrote > sz) grown += wrote - sz, sz = wrote;  // (what was made meanwhile went along)
     pcs_saved = sz;
     pcs_saved_ms = SDL_GetTicks();
-    LOG("[vk-cache] saved %zu KB (+%zu KB) in %llu ms (thread %d)\n", sz >> 10, grown >> 10,
-        (unsigned long long)(pcs_saved_ms - t0), (int)pcs_up);
+    if (wrote)
+        LOG("[vk-cache] saved %zu KB (+%zu KB) in %llu ms (thread %d)\n", sz >> 10, grown >> 10,
+            (unsigned long long)(pcs_saved_ms - t0), (int)pcs_up);
 }
 static void *pcache_saver(void *a) {
     (void)a;
@@ -3120,17 +3357,14 @@ static void *pcache_saver(void *a) {
     for (;;) {
         pthread_mutex_lock(&pcs_lock);
         while (!pcs_req) pthread_cond_wait(&pcs_cond, &pcs_lock);
-        pcs_req = false;
+        bool save_now = pcs_now;
+        pcs_req = pcs_now = false;
         pthread_mutex_unlock(&pcs_lock);
-        pcs_save_if_grown();
+        pcs_save_if_grown(save_now);
     }
     return NULL;
 }
-static void pcache_autosave_poll(void) {
-    static uint64_t last;
-    uint64_t now = SDL_GetTicks();
-    if (!g_vk.dev || !g_vk.pcache || now - last <= 30000) return;
-    last = now;
+static void pcs_request(bool now) {
     static int thread_ok = -1;
     if (thread_ok < 0) {
         const char *e = getenv("LARECOMP_PCACHE_SAVE_THREAD");
@@ -3144,12 +3378,26 @@ static void pcache_autosave_poll(void) {
     if (pcs_up) {
         pthread_mutex_lock(&pcs_lock);
         pcs_req = true;
+        pcs_now |= now;
         pthread_cond_signal(&pcs_cond);
         pthread_mutex_unlock(&pcs_lock);
     } else {
-        pcs_save_if_grown();
+        pcs_save_if_grown(now);
     }
 }
+// (background_watch, on this same thread: the app may not come back. The save this asked for in the event loop never ran:
+// SDL gives the background's events to watches only)
+static void pcache_save_background(void) {
+    if (g_vk.dev && g_vk.pcache) pcs_request(true);
+}
+static void pcache_autosave_poll(void) {
+    static uint64_t last;
+    uint64_t now = SDL_GetTicks();
+    if (!g_vk.dev || !g_vk.pcache || now - last <= 30000) return;
+    last = now;
+    pcs_request(false);
+}
+void vk_pcache_flush_if_grown(void) { pcs_save_if_grown(false); }
 #endif
 
 int ui_run(void) {
@@ -3172,7 +3420,6 @@ int ui_run(void) {
             if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND && g_vk.dev) {
                 extern void vk_prewarm_flush_now(void);  // (exec.c, pipeline_prewarm.inc: the learned pipeline list, if it grew)
                 vk_prewarm_flush_now();
-                vk_pipeline_cache_save();  // (may not come back)
             }
 #endif
             if (e.type == SDL_EVENT_QUIT) {

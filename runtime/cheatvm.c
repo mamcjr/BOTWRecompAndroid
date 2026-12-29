@@ -20,6 +20,8 @@
 #ifdef CHEATVM_TEST
 #define LOG(...) fprintf(stderr, __VA_ARGS__)
 #define CHEATVM_ENSURE() ((void)0)
+static bool g_test_code_ok = true;
+#define CODE_OK() g_test_code_ok
 #else
 #include <dirent.h>
 #include <pthread.h>
@@ -30,6 +32,7 @@
 #include "kernel.h"
 #include "paths.h"
 #include "rt.h"
+#define CODE_OK() native_on()
 #endif
 
 #define CV_LOGS 20            // log lines (debug codes, parse notes) per entry
@@ -45,8 +48,9 @@ typedef struct {
     bool usable;
     const char *why;          // (static text, or whybuf)
     char whybuf[128];
+    bool in_text;             // it changes the game's code (cheatvm_mark_code): Native mode only
     int moved;                // 0 as written, 1 moved, 2 moved with pointer offsets unchecked (cheatvm_moved)
-    bool err_logged, pause_logged;
+    bool err_logged, pause_logged, stub_logged;
     unsigned logs;
     uint8_t latch[CHEATVM_WORDS / 8];  // (C4 once-only: the word's key mask matched the last time it ran)
     uint64_t last_r[16];
@@ -190,7 +194,9 @@ static bool parse_words(const char *s, uint32_t *out, int max, int *n) {  // a l
     return true;
 }
 
+static void code_disown(void);
 void cheatvm_unload(void) {
+    code_disown();
     for (int i = 0; i < g_n; i++) free(g_c[i].code);
     memset(g_c, 0, sizeof g_c);
     memset(g_sreg, 0, sizeof g_sreg);
@@ -369,6 +375,99 @@ void cheatvm_relocate(const CheatMove *mv, int nm) {
     }
 }
 
+// ---- the game's code (cheatvm.h). A site: an instruction some cheat changed, with the game's own there. A claim: what one
+// entry wants at a site; the last to write one wins (seq), and its going leaves the one before it in charge.
+typedef struct { uint64_t at; uint32_t orig; } CodeSite;
+typedef struct { uint64_t at, seq; uint32_t want; int owner; } CodeClaim;
+#ifndef CODE_SITES
+#define CODE_SITES 1024
+#define CODE_TICK 512  // instructions one entry may change
+#endif
+#define CODE_CLAIMS (CODE_SITES * 2)
+static CodeSite g_site[CODE_SITES];
+static CodeClaim g_claim[CODE_CLAIMS];
+static int g_nsite, g_nclaim;
+static uint64_t g_seq;
+static bool g_code_told;  // (the host couldn't change the code: said once, tried again each time)
+
+static bool in_code(const CheatHost *h, uint64_t a, uint64_t n) {
+    return h->code_write && a >= h->code_lo && n <= h->code_hi - h->code_lo && a <= h->code_hi - n;
+}
+static bool is_jump(uint32_t w) { return (w & 0x7c000000u) == 0x14000000u; }  // (b, bl)
+// (it reaches code or data by its distance from here: b, bl, adr, adrp, ldr from the code)
+static bool is_relative(uint32_t w) { return is_jump(w) || (w & 0x1f000000u) == 0x10000000u || (w & 0x3b000000u) == 0x18000000u; }
+static int64_t jump_by(uint32_t w) { return ((int64_t)(w & 0x3ffffffu) - (w & 0x2000000u ? 0x4000000 : 0)) * 4; }
+static int site_find(uint64_t at) {
+    for (int i = 0; i < g_nsite; i++) if (g_site[i].at == at) return i;
+    return -1;
+}
+static uint32_t code_mem(uint64_t at) { return __atomic_load_n((const uint32_t *)(uintptr_t)at, __ATOMIC_RELAXED); }
+static const CodeClaim *claim_top(uint64_t at) {
+    const CodeClaim *top = NULL;
+    for (int i = 0; i < g_nclaim; i++) if (g_claim[i].at == at && (!top || g_claim[i].seq > top->seq)) top = &g_claim[i];
+    return top;
+}
+static CodeClaim *claim_of(uint64_t at, int owner) {
+    for (int i = 0; i < g_nclaim; i++) if (g_claim[i].at == at && g_claim[i].owner == owner) return &g_claim[i];
+    return NULL;
+}
+
+// Brings the code to what the claims want (own: to the game's own, the claims kept). The game's instructions first, on
+// their own, so nothing a cheat asks for can keep them out; of these the jumps first, of the cheats' the jumps last (what
+// a jump leads to is there while it is).
+static void code_commit(const CheatHost *h, bool own) {
+    static CheatWord w[CODE_SITES];
+    for (int part = 0; part < 2; part++) {
+        int n = 0;
+        for (int jumps = 1; jumps >= 0; jumps--)
+            for (int i = 0; i < g_nsite; i++) {
+                const CodeClaim *c = own ? NULL : claim_top(g_site[i].at);
+                uint32_t now = code_mem(g_site[i].at), want = c ? c->want : g_site[i].orig;
+                if (now == want || (want == g_site[i].orig) != (part == 0)) continue;
+                if ((part == 0 ? is_jump(now) : !is_jump(want)) == (jumps == 1)) w[n++] = (CheatWord){g_site[i].at, want};
+            }
+        if (n && (!h->code_write || !h->code_write(h->user, w, n)) && !g_code_told) {
+            g_code_told = true;
+            LOG("[cheatvm] the game's code can't be changed now: %d instructions left as they are\n", n);
+        }
+    }
+    int k = 0;
+    for (int i = 0; i < g_nsite; i++)
+        if (claim_top(g_site[i].at) || code_mem(g_site[i].at) != g_site[i].orig) g_site[k++] = g_site[i];
+    g_nsite = k;
+}
+void cheatvm_code_restore(const CheatHost *h) { code_commit(h, true); }
+int cheatvm_code_words(void) {
+    int n = 0;
+    for (int i = 0; i < g_nsite; i++) n += code_mem(g_site[i].at) != g_site[i].orig;
+    return n;
+}
+void cheatvm_code_forget(void) { g_nsite = g_nclaim = 0, g_code_told = false; }
+static void code_disown(void) { g_nclaim = 0; }  // (the entries go: the next tick puts the game's instructions back)
+
+void cheatvm_mark_code(uint64_t text) {
+    for (int i = 0; i < g_n; i++) {
+        Cheat *c = &g_c[i];
+        for (int pc = 0; pc < c->n && c->usable;) {
+            const char *why, *fail = NULL;
+            const uint32_t *p = c->code + pc;
+            int len = insn_len(p, c->n - pc, &why), t = nyb(p[0], 1);
+            Access a = access_of(p);
+            pc += len;
+            bool store = p[0] >> 28 == 0 || p[0] >> 28 == 0xa;
+            uint64_t at = a.kind == AK_FIXED && a.region == 0 ? fixed_get(p, &a) : text;
+            if (!store || at >= text) continue;
+            c->in_text = true;
+            for (int i = 0; p[0] >> 28 == 0 && t >= 4 && !(at & 3) && i < t / 4 && !fail; i++) {
+                uint32_t word = p[t == 8 ? 3 - i : 2];  // (8 bytes: the high half is written first in the file)
+                if (c->moved && is_relative(word)) fail = "it holds an instruction made for the other game version";
+                else if (is_jump(word) && at + 4u * (unsigned)i + (uint64_t)jump_by(word) >= text) fail = "it jumps to a place where no code can run";
+            }
+            if (fail) c->usable = false, c->why = fail;
+        }
+    }
+}
+
 // ---- the VM
 typedef struct {
     Cheat *c;
@@ -376,6 +475,9 @@ typedef struct {
     uint64_t r[16], saved[16];
     int lstart[16];
     uint64_t lcount[16];
+    CheatWord *code;  // [CODE_TICK]: this run's changes to the code, kept only if the entry gets to its end
+    int ncode;
+    const char *code_why;  // why a change to the code was refused
 } Vm;
 
 static bool vm_base(const Vm *v, int m, uint64_t *b) {
@@ -387,14 +489,71 @@ static bool vm_base(const Vm *v, int m, uint64_t *b) {
     return false;
 }
 
+// (an instruction as the cheats have left it so far, in the code yet or not)
+static uint32_t code_word(const Vm *v, uint64_t at) {
+    for (int i = v->ncode - 1; i >= 0; i--) if (v->code[i].addr == at) return v->code[i].word;
+    const CodeClaim *c = claim_top(at);
+    int s = c ? -1 : site_find(at);
+    return c ? c->want : s >= 0 ? g_site[s].orig : code_mem(at);
+}
 static bool vm_read(const Vm *v, uint64_t a, int w, uint64_t *out) {
     if (a + (uint64_t)w < a || !v->h->ok(v->h->user, a, (uint64_t)w, false)) return false;
     uint64_t x = 0;
-    memcpy(&x, (const void *)(uintptr_t)a, (size_t)w);
+    if (in_code(v->h, a, (uint64_t)w))
+        for (int i = 0; i < w; i++) x |= (uint64_t)(code_word(v, (a + (uint64_t)i) & ~3ull) >> ((a + (uint64_t)i) & 3) * 8 & 0xff) << i * 8;
+    else memcpy(&x, (const void *)(uintptr_t)a, (size_t)w);
     *out = x;
     return true;
 }
-static bool vm_write(const Vm *v, uint64_t a, int w, uint64_t x) {
+static bool vm_write_code(Vm *v, uint64_t a, int w, uint64_t x) {
+    for (uint64_t at = a & ~3ull; at < a + (uint64_t)w; at += 4) {
+        uint32_t word = code_word(v, at);
+        // The runtime's own (native.c sends the instruction to a stub outside the game's code: a system call, a fix):
+        // it stays. A cheat that puts the game's instructions back would take it out.
+        int s = site_find(at);
+        uint32_t orig = s >= 0 ? g_site[s].orig : code_mem(at);
+        if (is_jump(orig) && !in_code(v->h, at + (uint64_t)jump_by(orig), 4)) {
+            if (!v->c->stub_logged) LOG("[cheatvm] %s: the instruction at main+%llx is this port's own: left as it is\n", v->c->name,
+                                        (unsigned long long)(at - v->h->main_base));
+            v->c->stub_logged = true;
+            continue;
+        }
+        for (int b = 0; b < 4; b++) {
+            uint64_t p = at + (uint64_t)b;
+            if (p >= a && p < a + (uint64_t)w) word = (word & ~(0xffu << b * 8)) | (uint32_t)(x >> (p - a) * 8 & 0xff) << b * 8;
+        }
+        if (is_jump(word) && !in_code(v->h, at + (uint64_t)jump_by(word), 4)) return v->code_why = "it jumps to a place where no code can run", false;
+        int k = 0;
+        while (k < v->ncode && v->code[k].addr != at) k++;
+        if (k == CODE_TICK) return v->code_why = "it changes more instructions than this port keeps", false;
+        if (k == v->ncode) v->ncode++;
+        v->code[k] = (CheatWord){at, word};
+    }
+    return true;
+}
+static bool code_keep(const Vm *v) {  // (the entry ran to its end: all of its changes, or none if there is no room)
+    int owner = (int)(v->c - g_c), sites = 0, claims = 0;
+    for (int i = 0; i < v->ncode; i++) {
+        bool s = site_find(v->code[i].addr) >= 0;
+        if (!s && code_mem(v->code[i].addr) == v->code[i].word) continue;  // (the game's own instruction: nothing to change)
+        sites += !s, claims += !claim_of(v->code[i].addr, owner);
+    }
+    if (g_nsite + sites > CODE_SITES || g_nclaim + claims > CODE_CLAIMS) return false;
+    if (v->ncode) g_seq++;
+    for (int i = 0; i < v->ncode; i++) {
+        uint64_t at = v->code[i].addr;
+        if (site_find(at) < 0) {
+            if (code_mem(at) == v->code[i].word) continue;
+            g_site[g_nsite++] = (CodeSite){at, code_mem(at)};
+        }
+        CodeClaim *c = claim_of(at, owner);
+        if (!c) c = &g_claim[g_nclaim++];
+        *c = (CodeClaim){at, g_seq, v->code[i].word, owner};
+    }
+    return true;
+}
+static bool vm_write(Vm *v, uint64_t a, int w, uint64_t x) {
+    if (a + (uint64_t)w >= a && in_code(v->h, a, (uint64_t)w)) return vm_write_code(v, a, w, x);
     if (a + (uint64_t)w < a || !v->h->ok(v->h->user, a, (uint64_t)w, true)) return false;
     memcpy((void *)(uintptr_t)a, &x, (size_t)w);
     return true;
@@ -489,7 +648,8 @@ static int skip_loop(const Cheat *c, int pc) {  // the end of the loop that bega
 static void run_cheat(Cheat *c, const CheatHost *h) {
     Vm v;
     memset(&v, 0, sizeof v);
-    v.c = c, v.h = h;
+    static CheatWord code[CODE_TICK];  // (one entry runs at a time)
+    v.c = c, v.h = h, v.code = code;
     for (int i = 0; i < 16; i++) v.lstart[i] = -1;
     int pc = 0, depth = 0, steps = 0, err = 0;
     char msg[160] = "";
@@ -703,6 +863,8 @@ static void run_cheat(Cheat *c, const CheatHost *h) {
         }
     }
 done:
+    if (v.code_why) snprintf(msg, sizeof msg, "%s", v.code_why);
+    if (!err && !code_keep(&v)) err = 1, snprintf(msg, sizeof msg, "the cheats that are on change more instructions than this port keeps");
     memcpy(c->last_r, v.r, sizeof c->last_r);
     if (err && !c->err_logged) {
         c->err_logged = true;
@@ -710,11 +872,15 @@ done:
     }
 }
 
+static bool running(const Cheat *c) { return c->usable && (!c->in_text || CODE_OK()) && (c->master || atomic_load(&c->on)); }
 void cheatvm_tick(const CheatHost *h) {
-    for (int i = 0; i < g_n; i++) {
-        Cheat *c = &g_c[i];
-        if (c->usable && (c->master || atomic_load(&c->on))) run_cheat(c, h);
-    }
+    int k = 0;
+    for (int i = 0; i < g_nclaim; i++)  // (an entry turned off: what it changed goes)
+        if (running(&g_c[g_claim[i].owner])) g_claim[k++] = g_claim[i];
+    g_nclaim = k;
+    for (int i = 0; i < g_n; i++)
+        if (running(&g_c[i])) run_cheat(&g_c[i], h);
+    if (g_nsite) code_commit(h, false);
 }
 
 uint64_t cheatvm_reg(int i, int r) {
@@ -893,6 +1059,7 @@ static bool move_from_other_version(void) {
         int found = 0;
         for (int i = 0; i < no2; i++) cm[i] = (CheatMove){mv[i].from, mv[i].to, mv[i].ok, mv[i].why}, found += mv[i].ok;
         cheatvm_relocate(cm, no2);
+        cheatvm_mark_code(g_nmodules ? g_modules[0].text_size : 0);
         int usable = 0, moved = 0;
         for (int i = 0; i < g_n; i++) usable += g_c[i].usable, moved += g_c[i].moved != 0;
         LOG("[cheatvm] %d entries of %s moved from %s: %d usable (%d of them moved), %d offsets found of %d\n", n, path, bid, usable, moved,
@@ -923,7 +1090,11 @@ static void ensure_load(void) {
         return;
     }
     int n = cheatvm_parse(buf, len);
-    LOG("[cheatvm] %d cheats from %s\n", n - cheatvm_has_master(), g_file);
+    cheatvm_mark_code(g_nmodules ? g_modules[0].text_size : 0);
+    int code = 0;
+    for (int i = 0; i < g_n; i++) code += g_c[i].in_text;
+    LOG("[cheatvm] %d cheats from %s, %d of them change the game's code%s\n", n - cheatvm_has_master(), g_file, code,
+        code && !native_on() ? " (Native game code is off: not run)" : "");
     atomic_store(&g_loaded, true);
     record_signatures(buf, len);
     free(buf);
@@ -959,14 +1130,19 @@ int cheatvm_moved(int i) { CHEATVM_ENSURE(); return i >= 0 && i < cheatvm_count(
 bool cheatvm_usable(int i, const char **why) {
     CHEATVM_ENSURE();
     if (i < 0 || i >= cheatvm_count()) { if (why) *why = ""; return false; }
-    if (why) *why = g_c[pub(i)].why;
-    return g_c[pub(i)].usable;
+    const Cheat *c = &g_c[pub(i)];
+    if (why) *why = c->why;
+    if (c->usable && c->in_text && !CODE_OK()) {
+        if (why) *why = "it changes the game's code, which works only with Native game code (Video), after the game restarts";
+        return false;
+    }
+    return c->usable;
 }
 void cheatvm_set(int i, bool on) {
     CHEATVM_ENSURE();
     if (i < 0 || i >= cheatvm_count()) return;
     Cheat *c = &g_c[pub(i)];
-    if ((on && !c->usable) || atomic_exchange(&c->on, on) == on) return;
+    if ((on && !cheatvm_usable(i, NULL)) || atomic_exchange(&c->on, on) == on) return;
     if (on) c->err_logged = false, c->pause_logged = false, memset(c->latch, 0, sizeof c->latch);
     LOG("[cheatvm] %s %s\n", c->name, on ? "on" : "off");
 }
@@ -995,8 +1171,29 @@ static bool range_ok(void *u, uint64_t a, uint64_t n, bool write) {
     return false;
 }
 
+static bool code_write(void *u, const CheatWord *w, int n) { (void)u; return native_code_write(w, n); }
+static CheatHost host_now(uint64_t heap) {
+    CheatHost h = {g_nmodules ? g_modules[0].base : 0, heap ? HEAP_BASE : 0, input_buttons_now(), NULL, range_ok, 0, 0, NULL};
+    if (g_nmodules && native_on())
+        h.code_lo = g_modules[0].base + g_modules[0].text_off, h.code_hi = h.code_lo + g_modules[0].text_size, h.code_write = code_write;
+    return h;
+}
+static uint64_t g_boot;  // (native_boot_count: a game started anew has its code loaded anew)
+static void new_boot(void) {
+    if (g_boot != native_boot_count()) g_boot = native_boot_count(), cheatvm_code_forget();
+}
+
+void cheatvm_pause(void) {
+    if (!g_nsite) return;
+    pthread_mutex_lock(&g_run);
+    new_boot();
+    CheatHost h = host_now(0);
+    cheatvm_code_restore(&h);
+    pthread_mutex_unlock(&g_run);
+}
+
 void cheatvm_frame(void) {
-    if (!cheatvm_any_on()) return;
+    if (!cheatvm_any_on() && !g_nsite) return;
     g_nrange = 0;
     for (int i = 0; i < g_nmodules && g_nrange < 8; i++) {
         const Module *m = &g_modules[i];
@@ -1010,8 +1207,9 @@ void cheatvm_frame(void) {
     int n = kernel_data_regions(a, s, 128);
     for (int i = 0; i < n && g_nrange < (int)(sizeof g_range / sizeof *g_range); i++)
         if (a[i] >= GUEST_LO && s[i] <= GUEST_HI - a[i]) g_range[g_nrange++] = (Range){a[i], a[i] + s[i], true};
-    CheatHost h = {g_nmodules ? g_modules[0].base : 0, heap ? HEAP_BASE : 0, input_buttons_now(), NULL, range_ok};
+    CheatHost h = host_now(heap);
     pthread_mutex_lock(&g_run);
+    new_boot();
     cheatvm_tick(&h);
     pthread_mutex_unlock(&g_run);
 }

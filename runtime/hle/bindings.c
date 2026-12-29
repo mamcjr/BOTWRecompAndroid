@@ -77,6 +77,7 @@ const char *bind_pad_label(int host, int fam) {
 
 const char *bind_key_label(int sc) {
     if (sc <= 0 || sc >= SDL_SCANCODE_COUNT) return "(none)";
+    if (sc == SDL_SCANCODE_RETURN) return "Enter";  // (SDL's name for it is "Return"; the keypad's is "Keypad Enter")
     const char *n = SDL_GetScancodeName((SDL_Scancode)sc);
     return n && *n ? n : "(unnamed key)";
 }

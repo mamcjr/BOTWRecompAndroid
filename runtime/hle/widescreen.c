@@ -5,9 +5,8 @@
 // (Vert+, expanding fovy in rt_persp_update while fitting the 16:9 UI layout to the width). The HUD's panes nearer
 // the edges move out to the screen's edges (widescreen_hud_shift / widescreen_hud_anchor in vulkan/exec.c; not on 1.6.0: the menus are told apart only on
 // 1.8.2 and 1.9.0, so its HUD stays in the centred 16:9 part). 1.0.0 has no hooks: 16:9 with bars
-// (LARECOMP_WIDESCREEN=1 forces the wide targets there for tests); 1.6.0's two hooks are at tools/patches.py
-// PATCHES_160 (getAspect 0x7001271870, doUpdateMatrix 0x70012718b0; no frustum hook there: the shadow cascades of a
-// narrow Vert+ view keep the 16:9 frustum);
+// (LARECOMP_WIDESCREEN=1 forces the wide targets there for tests); 1.6.0's three hooks are at tools/patches.py
+// PATCHES_160 (getAspect 0x7001271870, doUpdateMatrix 0x70012718b0, the view-frustum builder 0x700139c8d0, #839);
 // LARECOMP_NO_WIDESCREEN=1: never; LARECOMP_NARROW_HOR_MINUS=1: keep original vertical FOV in narrow mode.
 // How the main camera was found (2026-10-23): LARECOMP_FIND_PROJ (vulkan/exec.c) found its projection in the G-buffer
 // vertex shaders' first constant buffer (0x920 bytes, P at +0x70: fovy 50 degrees, 16:9, near 1, far 25000), from a
@@ -119,7 +118,7 @@ static _Atomic uintptr_t g_persp_vtables[PERSP_VTABLES];
 static uint64_t log_seen[256];
 static int log_nseen, log_vert_n, log_wide_n;
 
-static _Atomic uint64_t minimap_frame, talk_frame, band_frame, scope_frame, map_frame, menu_last;
+static _Atomic uint64_t minimap_frame, talk_frame, band_frame, scope_frame, map_frame, menu_last, picker_frame;
 
 RT_ON_RESET(widescreen_reset) {
     atomic_store_explicit(&g_wide, 1.0f, memory_order_relaxed);
@@ -133,6 +132,7 @@ RT_ON_RESET(widescreen_reset) {
     atomic_store_explicit(&scope_frame, 0, memory_order_release);
     atomic_store_explicit(&map_frame, 0, memory_order_release);
     atomic_store_explicit(&menu_last, 0, memory_order_release);
+    atomic_store_explicit(&picker_frame, 0, memory_order_release);
     pthread_mutex_lock(&vert_mu);
     memset(seen_vert, 0, sizeof seen_vert);
     vert_tick = 0;
@@ -341,7 +341,7 @@ uint32_t rt_persp_aspect(uint64_t proj) {
 
 // Effective vertical FOV (radians) matching the reshaped projection matrix (mFovyTan at +0xAC), while leaving
 // stored mAngle (+0xA0) untouched so camera blends reading getFovy() cannot creep. Called after the virtual
-// getFovy() call in the view-frustum builder (1.8.2: 0x7000e7d0b4, 1.9.0: 0x7000f90da4); non-PerspectiveProjection
+// getFovy() call in the view-frustum builder (1.6.0: 0x700139c8d0, 1.8.2: 0x7000e7d0b4, 1.9.0: 0x7000f90da4); non-PerspectiveProjection
 // subclasses keep orig_s0.
 uint32_t rt_persp_fovy(uint64_t proj, uint32_t orig_s0) {
     float shape = load_shape();
@@ -429,6 +429,27 @@ void widescreen_talk_seen(void) {
     atomic_store_explicit(&talk_frame, renderer_present_count(), memory_order_release);
 }
 
+// The game's pickers (the rune wheel; the weapon, shield and arrow ones) over the world, or closed a few frames ago: for
+// the game they are a menu, and the world stands still behind them, but its HUD stays on screen, the minimap's disc still
+// drawn - the pause, the inventory and the map hide it. Taken for a menu, the minimap fell from the top right back to its
+// usual place, and the HUD in from the screen's edges, each time a rune or a weapon was picked. Closed, the
+// dimming over the world fades for some frames more: a pane as wide as the screen, which is a loading screen's otherwise
+// (widescreen_band_seen). LARECOMP_PICKER_IS_MENU=1: the old way.
+static bool picker_up(uint64_t now) {
+    if (g_game_version < 182 || framepace_on_title() || ENV("LARECOMP_PICKER_IS_MENU")) return false;
+    bool disc = frame_recent(now, atomic_load_explicit(&minimap_frame, memory_order_acquire), 1), menu = framepace_in_menu();
+    if (menu ? !disc : !frame_recent(now, atomic_load_explicit(&picker_frame, memory_order_acquire), 3)) return false;
+    if (menu || (disc && frame_recent(now, atomic_load_explicit(&band_frame, memory_order_acquire), 1)))
+        atomic_store_explicit(&picker_frame, now, memory_order_release);
+    return true;
+}
+bool widescreen_picker(void) {  // (vulkan/exec.c scissor_rect: no menu to keep in the 16:9 part)
+    extern uint64_t renderer_present_count(void);
+    return picker_up(renderer_present_count());
+}
+// Their own pieces - a row of squares above the middle, its title, its numbers - are centred: they stay where they are
+static bool picker_piece(float x, float y) { return y > 40.0f && y < 170.0f && fabsf(x) < 440.0f; }
+
 // The minimap group up at the top right while the on-screen controls are up (ui/touch_controls.mm touch_hud_top: their
 // buttons sat over it) and the player is in the world with the minimap on screen: a pane of the game's 1280x720 layouts in
 // its lower right (x > 290, y -140 to -315: the minimap, the time, temperature and noise meters, the Sheikah Sensor;
@@ -452,7 +473,7 @@ float widescreen_hud_top(float x, float y) {
     extern bool rt_in_beast(void);
     uint64_t tf = atomic_load_explicit(&talk_frame, memory_order_acquire);
     bool holo = rt_in_beast() && !frame_recent(now, tf, 30);
-    int why = !in_world() ? 1 : framepace_in_menu() ? 2 : !frame_recent(now, mf, 3) && !holo ? 3 : 0;
+    int why = picker_up(now) ? 0 : !in_world() ? 1 : framepace_in_menu() ? 2 : !frame_recent(now, mf, 3) && !holo ? 3 : 0;
     if (ENV("LARECOMP_LOG_HUDTOP")) {  // (a test: each change of the group's place, and why)
         static int last = -1;
         if (why != last) {
@@ -480,10 +501,10 @@ void widescreen_band_seen(void) {
 static float hud_anchor_wide(float x, float y, float row, float wide) {
     extern uint64_t renderer_present_count(void);
     if (g_game_version < 182) return 0;  // (1.6.0: no menu detection, the HUD stays where the layout camera puts it)
-    if (!isfinite(wide) || wide < NARROW_MIN || wide >= 0.999f || !ui_centred_wide(wide) || !in_world()) return 0;
-    if (widescreen_in_menu()) return 0;
+    if (!isfinite(wide) || wide < NARROW_MIN || wide >= 0.999f || !ui_centred_wide(wide)) return 0;
     uint64_t now = renderer_present_count();
-    if (frame_recent(now, atomic_load_explicit(&band_frame, memory_order_acquire), 3)) return 0;
+    if (!picker_up(now) && (!in_world() || widescreen_in_menu() ||
+                            frame_recent(now, atomic_load_explicit(&band_frame, memory_order_acquire), 3))) return 0;
     if (frame_recent(now, atomic_load_explicit(&talk_frame, memory_order_acquire), 3)) return 0;
     if (frame_recent(now, atomic_load_explicit(&scope_frame, memory_order_acquire), 3)) return 0;
     float e = 360.0f * (1.0f / wide - 1.0f);
@@ -501,9 +522,12 @@ float widescreen_hud_anchor_text(float x, float y) { return hud_anchor_wide(x, y
 static float hud_shift_wide(float x, float y, float row, float wide) {
     extern uint64_t renderer_present_count(void);
     if (g_game_version < 182) return 0;  // (as hud_anchor_wide)
-    if (!ui_centred_wide(wide) || wide < 0.999f || widescreen_in_menu() || !in_world()) return 0;
+    if (!ui_centred_wide(wide) || wide < 0.999f) return 0;
     uint64_t now = renderer_present_count();
-    if (frame_recent(now, atomic_load_explicit(&band_frame, memory_order_acquire), 3)) return 0;
+    if (picker_up(now)) {
+        if (picker_piece(x, y)) return 0;
+    } else if (widescreen_in_menu() || !in_world() ||
+               frame_recent(now, atomic_load_explicit(&band_frame, memory_order_acquire), 3)) return 0;
     // A talk's box on screen: nothing moves out. Its ends (+-284) and the name, and its answers (boxes at 450, texts from
     // 352) split from it (#200); and the windows a talk opens - the stable's horse list and its card, the mane and saddle
     // lists - are pieces whose centres sit at different x, moved by different amounts: the card's background left its

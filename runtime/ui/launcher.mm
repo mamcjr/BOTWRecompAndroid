@@ -33,6 +33,10 @@
 #include "option_rows.h"
 #include "ui_theme.h"
 #include "osk.h"
+#ifdef __ANDROID__
+#include "../benchmark.h"
+#include "benchmark_ui.h"
+#endif
 #ifdef __APPLE__
 #include "imgui_impl_metal.h"
 #else
@@ -54,6 +58,9 @@ extern "C" {
 #include "romfs_build.h"
 #include "settings.h"
 #include "input_bind.h"
+#ifdef __ANDROID__
+#include "nvn/vulkan/romfs_precompile.h"
+#endif
 int game_version_of_build(const uint8_t id[8]);  // runtime/loader.c: 100, 160, 182; 0 another one
 void controls_bindings_draw(float scale);  // ui/controls_ui.mm
 void ui_window_init(void);
@@ -723,7 +730,7 @@ static bool android_copy_document(const std::string &uri, const std::string &dst
 // (BOTWRecompAndroidActivity pickLogFolder / openLog), where a file manager can open it - Android/data/ is out of its reach
 extern "C" void android_log_file(bool on);
 extern "C" bool vk_adreno_8xx(const char *name);  // (Driver compatibility's Automatic: runtime/nvn/vulkan/device.c)
-extern "C" bool vk_adreno_7xx(const char *name);  // (the present mode's Automatic, #367)
+extern "C" bool vk_fifo_auto(const char *name);  // (the present mode's Automatic, #367)
 extern "C" bool vk_turnip_heap_on(int setting);
 extern "C" bool vk_turnip_heap_ram_off(void);  // (an Adreno 6xx with 8 GB or less: #520)
 extern "C" bool vk_lrz_at_start(void);
@@ -2037,11 +2044,11 @@ static void prelaunch_tab(float sc) {
                        "Turnip's early depth test, a little faster. Off can fix missing or broken drawing on "
                        "some Adreno GPUs. Automatic: on for Adreno 8xx GPUs, off for the others. Applies when "
                        "BOTWRecompAndroid restarts.");
-        changed |= tri("Wait for the screen (FIFO)", &g_settings.present_fifo, vk_adreno_7xx(vk_gpu_name()),  // (settings.h present_fifo, vulkan/device.c present_mode)
+        changed |= tri("Wait for the screen (FIFO)", &g_settings.present_fifo, vk_fifo_auto(vk_gpu_name()),  // (settings.h present_fifo, vulkan/device.c present_mode)
                        "On: each finished frame waits for the screen to show it. Off: a newer frame replaces "
                        "one still waiting, a little smoother. Turn it on if the picture freezes for seconds "
-                       "while the sound and the game go on. Automatic: on for Adreno 7xx GPUs, off for the "
-                       "others. Applies when the game starts.");
+                       "while the sound and the game go on. Automatic: on for Adreno 7xx and 8xx "
+                       "GPUs, off for the others. Applies when the game starts.");
         {   // 16-bit depth (settings.h depth16, vulkan/textures.c depth16): -1 Automatic, 0 D16, 1 D32, 2 D24
             static const char *const depths[] = {"Automatic", "D16", "D32", "D24"};
             int idx = g_settings.depth16 + 1;
@@ -2736,6 +2743,10 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
 }
 #endif
 
+#ifdef __ANDROID__
+static bool g_files_ready;
+extern "C" bool launcher_files_ready(void) { return g_files_ready; }  // (ui/benchmark_ui.mm)
+#endif
 extern "C" void launcher_run(const char *root) {
     g_root = root;
     g_start_screen = 1;
@@ -2832,6 +2843,9 @@ extern "C" void launcher_run(const char *root) {
     load_background(dev);
     Page page = status.empty() ? MAIN : SETUP;
     bool play = false;
+#ifdef __ANDROID__
+    if (benchmark_returned() && page == MAIN) page = SETTINGS, g_tab_request_ext = 0;  // (its report, on the Video page)
+#endif
     // LARECOMP_LAUNCHER_SHOT=<frame>[:<page>] (test): save build/launcher.png at that frame and exit; page: settings[:<tab>] / askdelete / setup
     long shot_at = getenv("LARECOMP_LAUNCHER_SHOT") ? atol(getenv("LARECOMP_LAUNCHER_SHOT")) : 0, frame = 0;
     if (shot_at) {
@@ -2938,6 +2952,10 @@ extern "C" void launcher_run(const char *root) {
             if (status.empty() && !g_switching_to && !failed) { load_background(dev); if (!dlc_mixed_in(g_root, true)) page = MAIN; }
         }
         was_busy = busy;
+#ifdef __ANDROID__
+        g_files_ready = status.empty() && !busy && !g_switching_to;
+        if (benchmark_pending() && g_files_ready) play = true;  // (Settings > Video > Benchmark)
+#endif
         banner_upload(dev);
 
 #ifdef __APPLE__
@@ -3527,6 +3545,108 @@ extern "C" void launcher_run(const char *root) {
     }
     // play: hand the window to the game
     settings_save();
+#ifdef __ANDROID__
+    if (vk_precompile_enabled(false) && vk_precompile_begin(g_root.c_str())) {
+        bool detached = false;
+        while (!detached) {
+            SDL_Event ev;
+            while (SDL_PollEvent(&ev)) {
+                ImGui_ImplSDL3_ProcessEvent(&ev);
+                if (ev.type == SDL_EVENT_QUIT) {
+                    vk_precompile_stop_and_drain();
+                    exit(0);
+                }
+                if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN &&
+                    (ev.gbutton.button == SDL_GAMEPAD_BUTTON_EAST || ev.gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH)) {
+                    vk_precompile_detach_to_background();
+                    detached = true;
+                }
+            }
+            PrecompileProgress pr;
+            vk_precompile_get_progress(&pr);
+            if (pr.done || detached) break;
+            const char *skip_e = getenv("LARECOMP_PRECOMPILE_SKIP_MS");
+            uint32_t skip_ms = (skip_e && *skip_e) ? (uint32_t)strtoul(skip_e, NULL, 10) : 0u;
+            if (skip_ms && pr.elapsed_ms >= skip_ms) {
+                vk_precompile_detach_to_background();
+                detached = true;
+                break;
+            }
+
+            static const float clear_col[4] = {0.04f, 0.05f, 0.06f, 1.0f};
+            if (!vk_frame_begin(clear_col)) { SDL_Delay(16); continue; }
+            vk_imgui_backend_init();
+            ImGui_ImplVulkan_NewFrame();
+            ImGui_ImplSDL3_NewFrame();
+            ImGui::NewFrame();
+
+            ImVec2 ds = io.DisplaySize;
+            float s = ds.y / 720.0f;
+            ImGui::GetIO().FontGlobalScale = s * 0.5f;
+            ImDrawList *bg = ImGui::GetBackgroundDrawList();
+            if (g_bg) {
+                float ia = (float)g_bg_w / g_bg_h, wa = ds.x / ds.y;
+                ImVec2 uv0(0, 0), uv1(1, 1);
+                if (wa > ia) { float v = ia / wa; uv0.y = (1 - v) / 2; uv1.y = 1 - uv0.y; }
+                else { float u = wa / ia; uv0.x = (1 - u) / 2; uv1.x = 1 - uv0.x; }
+                bg->AddImage(BG_TEXID, ImVec2(0, 0), ds, uv0, uv1);
+            }
+            bg->AddRectFilled(ImVec2(0, 0), ds, IM_COL32(8, 12, 18, 200));
+
+            ImVec2 card(560 * s, 260 * s);
+            ImGui::SetNextWindowPos(ImVec2((ds.x - card.x) * 0.5f, (ds.y - card.y) * 0.5f));
+            ImGui::SetNextWindowSize(card);
+            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.08f, 0.11f, 0.13f, 0.94f));
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.84f, 0.78f, 0.58f, 0.45f));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.5f * s);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(28 * s, 24 * s));
+            ImGui::Begin("##precompile", NULL,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+            ImGui::PushFont(g_font_menu);
+            ImGui::TextColored(ImVec4(0.95f, 0.88f, 0.64f, 1.0f), "%s", tr("Preparing shaders"));
+            ImGui::PopFont();
+            ImGui::PushFont(g_font_small);
+            const char *stage_lbl = tr("Scanning shader archives...");
+            if (pr.stage == PRECOMPILE_STAGE_CORE_SHADERS) stage_lbl = tr("Compiling core shaders...");
+            else if (pr.stage == PRECOMPILE_STAGE_EFFECT_SHADERS) stage_lbl = tr("Compiling effect shaders...");
+            else if (pr.stage == PRECOMPILE_STAGE_PIPELINES) stage_lbl = tr("Warming graphics pipelines...");
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(0.76f, 0.84f, 0.80f, 1.0f), "%s", stage_lbl);
+            ImGui::Spacing();
+
+            float frac = 0.0f;
+            if (pr.stage == PRECOMPILE_STAGE_PIPELINES && pr.pipes_total > 0)
+                frac = (float)pr.pipes_done / (float)pr.pipes_total;
+            else if (pr.shaders_total > 0)
+                frac = (float)pr.shaders_done / (float)pr.shaders_total;
+            if (frac < 0.0f) frac = 0.0f;
+            if (frac > 1.0f) frac = 1.0f;
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.85f, 0.75f, 0.44f, 1.0f));
+            ImGui::ProgressBar(frac, ImVec2(-1.0f, 18 * s), "");
+            ImGui::PopStyleColor();
+            ImGui::Spacing();
+            ImGui::Text("%s %u / %u    %s %u / %u",
+                        tr("Shaders:"), pr.shaders_done, pr.shaders_total,
+                        tr("Pipelines:"), pr.pipes_done, pr.pipes_total);
+            ImGui::Spacing();
+            ImGui::Spacing();
+            if (ImGui::Button(tr("Skip / Run in Background"), ImVec2(-1.0f, 44 * s))) {
+                vk_precompile_detach_to_background();
+                detached = true;
+            }
+            ImGui::PopFont();
+            ImGui::End();
+            ImGui::PopStyleVar(2);
+            ImGui::PopStyleColor(2);
+
+            ImGui::Render();
+            if (vk_rendering_active())
+                ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), (VkCommandBuffer)vk_frame_cmd());
+            vk_frame_end(NULL);
+            SDL_Delay(16);
+        }
+    }
+#endif
 #ifdef __APPLE__
     ImGui_ImplMetal_Shutdown();
 #else

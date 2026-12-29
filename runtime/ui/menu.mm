@@ -19,6 +19,10 @@
 #include "imgui_internal.h"  // (NavCursorVisible)
 #include "osk.h"
 #include "coop_menu.h"
+#ifdef __ANDROID__
+#include "../benchmark.h"
+#include "benchmark_ui.h"
+#endif
 extern "C" bool coop_draw_pending(void);  // (ui/coop_draw.mm: co-op names over heads, map arrows)
 extern "C" void coop_draw_overlay(void);
 #ifdef __APPLE__
@@ -95,6 +99,9 @@ extern "C" void menu_request_close(void) { set_open(false); }  // (ui/touch_cont
 #endif
 static void set_open(bool open) {
     if (open == g_open.load()) return;
+#ifdef __ANDROID__
+    if (open && benchmark_running()) return;  // (Video > Benchmark: only its own Stop)
+#endif
     g_open.store(open);
     input_reset();  // nothing held while the menu had focus leaks into the game
     bind_capture_cancel();
@@ -168,7 +175,11 @@ static std::atomic<int> g_kbd{0};  // 1 open, 2 confirmed, 3 cancelled
 static std::atomic<bool> g_last_pad{false};
 static char g_kbd_text[96];
 static int g_kbd_max = 8;
+#ifdef __ANDROID__
+static bool capturing() { return g_open.load() || g_kbd.load() == 1 || benchmark_running(); }  // (a benchmark: the player's controls are off)
+#else
 static bool capturing() { return g_open.load() || g_kbd.load() == 1; }
+#endif
 // The game gets no input while this is true (runtime/hle/input.c): menu or name entry up.
 extern "C" bool menu_input_captured(void) { return capturing(); }
 
@@ -183,6 +194,18 @@ bool menu_handle_event(const SDL_Event *e) {
                 e->type == SDL_EVENT_FINGER_DOWN || e->type == SDL_EVENT_FINGER_UP ? e->tfinger.x : e->button.x,
                 e->type == SDL_EVENT_FINGER_DOWN || e->type == SDL_EVENT_FINGER_UP ? e->tfinger.y : e->button.y, (int)g_open.load());
     }
+#ifdef __ANDROID__
+    if (benchmark_running()) {  // (a finger on its Stop goes on to ImGui below; the buttons that open the menu ask to stop it)
+        if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat &&
+            (e->key.scancode == SDL_SCANCODE_AC_BACK || e->key.scancode == SDL_SCANCODE_ESCAPE || e->key.scancode == SDL_SCANCODE_F1))
+            benchmark_back_pressed();
+        if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && (e->gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH || e->gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE))
+            benchmark_back_pressed();
+        if (e->type == SDL_EVENT_KEY_DOWN || e->type == SDL_EVENT_KEY_UP || e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
+            e->type == SDL_EVENT_GAMEPAD_BUTTON_UP || e->type == SDL_EVENT_GAMEPAD_AXIS_MOTION)
+            return true;
+    }
+#endif
     if (g_open.load() && bind_capture_event(e)) return true;  // Controls tab waiting for a new binding: it takes the press
     if (e->type == SDL_EVENT_KEY_DOWN) g_last_pad = false;
     if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) g_last_pad = true;
@@ -355,6 +378,9 @@ static ImFont *g_font, *g_font_big;
 ImFont *g_overlay_font;  // the performance overlay's (Android's Roboto, as Swap2-Native's): ui/perf_overlay.mm
 static ImFont *g_menu_font, *g_menu_font_big;  // the menu window (Baloo 2); everything else keeps g_font
 static int g_tab, g_tab_request = -2;  // (-2: no request; -1 is the Prelaunch tab)
+// ids (test hooks: LARECOMP_MENU_TAB) as in LAS Recomp, whose game-specific tabs (2-7) are gone
+static const char *const tab_names[] = {"Video", "Audio", "", "", "", "", "", "", "Controls", "Quit", "Mods", "Multiplayer",
+                                        "Cheats"};
 static int g_focus_tab = -99;  // put the nav cursor on this tab next frame (-100: the selected one; -99: none)
 static int g_focus_frames;
 
@@ -604,8 +630,13 @@ extern "C" double output_scale_dynamic_factor(void);
 extern "C" bool vk_present_scaled(void);  // (vulkan/exec.c: the last present scaled the final image up - Scaling filter)
 #endif
 
-static void tab_display(void) {
+static void tab_display(bool in_game) {
     float scale = ImGui::GetFontSize() / 34;
+#ifdef __ANDROID__
+    if (benchmark_page(scale, in_game)) return;  // (the benchmark's report, until it is closed)
+#else
+    (void)in_game;
+#endif
     opt_begin("##video", scale);
     opt_page("Video", "Adjust the picture and the performance on your device.");
     opt_section("Display");
@@ -626,6 +657,7 @@ static void tab_display(void) {
     }
 #endif
 #ifdef __ANDROID__
+    benchmark_rows(in_game);
     opt_toggle("Show FPS", &g_settings.show_fps, false,
                "Shows the performance overlay: the frame rate and how the phone is doing. Drag it with a finger to move it; "
                "double-tap it to switch detailed / compact / frame rate only.");
@@ -634,7 +666,7 @@ static void tab_display(void) {
     static bool overlay_open;
     if (g_settings.show_fps) {  // (ui/perf_overlay.mm; LASRecompAndroid's, with Swap2-Native's overlay's settings)
         opt_indent(1);
-        if (opt_action("Overlay settings", overlay_open ? "Hide" : "Show",
+        if (opt_action("Overlay settings", tr(overlay_open ? "Hide" : "Show"),
                        "The overlay's style, size, opacity and background, and what it shows."))
             overlay_open = !overlay_open;
     }
@@ -753,12 +785,15 @@ static void tab_display(void) {
             static const int fl_mode[] = {0, 2, 1};  // (settings.h gpu_floor: 0 off, 1 on, 2 auto)
             int gi = 0;
             for (int i = 0; i < 3; i++) if (fl_mode[i] == g_settings.gpu_floor) gi = i;
-            if (opt_choice("GPU clock floor", &gi, fl, 3, 0,
-                           "Keeps the GPU's clock up so a frame doesn't cost more GPU time because the clock had dropped "
+            char fld[1600];
+            snprintf(fld, sizeof fld, "%s %s", tr("Keeps the GPU's clock up so a frame doesn't cost more GPU time because the clock had dropped "
                            "while the GPU idled between frames. Auto: only while frames miss their deadline. On: always "
                            "while the game runs. Off (default): the GPU's own governor - the clock is what heats the phone "
                            "and drains the battery, so On and Auto cost both. Applies at once. Adreno GPUs with the "
-                           "Turnip driver."))
+                           "Turnip driver."),
+                     tr("With Frame rate at 20 or 30 fps, On works as Auto: the GPU has time to spare there, and keeping its "
+                        "clock up only drained the battery faster."));
+            if (opt_choice("GPU clock floor", &gi, fl, 3, 0, fld))
                 g_settings.gpu_floor = fl_mode[gi];
         }
         if (sixty)
@@ -774,7 +809,7 @@ static void tab_display(void) {
     {   // Effects (settings.h; vulkan/effects.h): the game's post effects, each one drawn or left out. Folded by default
         static bool fx_open;
         opt_indent(1);
-        if (opt_action("Effects", fx_open ? "Hide" : "Show",
+        if (opt_action("Effects", tr(fx_open ? "Hide" : "Show"),
                        "The game's light and blur effects, each one on or off: turned off, it isn't drawn - a plainer "
                        "picture for less GPU work. For phones that can't keep up, Mali ones above all. Applies at once."))
             fx_open = !fx_open;
@@ -1167,8 +1202,8 @@ static void tab_cheats(void) {
     for (int i = 0; i < cheatvm_count(); i++) {
         const char *why = "";
         bool usable = cheatvm_usable(i, &why), v = cheatvm_on(i);
-        char d[200] = "";
-        if (!usable) snprintf(d, sizeof d, tr("Can't run: %s"), why), opt_disable_next();
+        char d[400] = "";
+        if (!usable) snprintf(d, sizeof d, tr("Can't run: %s"), tr(why)), opt_disable_next();
         else if (cheatvm_moved(i) == 2) snprintf(d, sizeof d, "%s", tr("Moved: the offsets inside objects it reaches through pointers were not checked."));
         ImGui::PushID(i);
         if (i18n_want_glyphs(cheatvm_name(i))) g_fonts_again = true;  // (its letters: the fonts have only the menu's, #791)
@@ -1257,8 +1292,8 @@ static void tab_about(void) {
         for (int i = 1; i < N_LANGUAGES; i++) names[i] = g_language_names[i];
         if (opt_choice("Language", &g_settings.language, names, N_LANGUAGES, 0,
                        "The game's text language, as its own system setting, and the app's menus' too (Auto: the phone's). "
-                       "The game's text changes when the game restarts (Quit -> Title screen, then Play); the menus when "
-                       "the app starts again."))
+                       "The game's text changes when the game restarts (Quit -> Return to start, then Play); the menus "
+                       "when the app starts again."))
             settings_save();
     }
     opt_section("Controls");
@@ -1454,7 +1489,7 @@ extern "C" void mods_tab_draw(float scale);  // ui/mods_tab.mm
 static void settings_page(int id, float scale, bool in_game, void (*prelaunch)(float)) {
     switch (id) {
     case -1: prelaunch(scale); break;
-    case 0: tab_display(); break;
+    case 0: tab_display(in_game); break;
     case 1: tab_audio(); break;
     case 8: tab_about(); break;
     case 9: tab_quit(scale, in_game); break;
@@ -1477,9 +1512,6 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
     Tab tabs[10];
     int ntabs = 0;
     if (prelaunch) tabs[ntabs++] = {"Prelaunch", -1, true};
-    // ids (test hooks: LARECOMP_MENU_TAB) as in LAS Recomp, whose game-specific tabs (2-7) are gone
-    static const char *names[] = {"Video", "Audio", "", "", "", "", "", "", "Controls", "Quit", "Mods", "Multiplayer",
-                                  "Cheats"};
 #ifdef __ANDROID__
     static const int order[] = {0, 1, 8, 10, 11, 12, 9};  // Video, Audio, Controls, Mods (runtime/mods.c), Multiplayer, Cheats, Quit
 #else
@@ -1491,7 +1523,7 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
 #ifdef __ANDROID__
             if (i == 11 && !coop_menu_available()) continue;  // (co-op: 1.9.0 only)
 #endif
-            tabs[ntabs++] = {names[i], i, true};
+            tabs[ntabs++] = {tab_names[i], i, true};
         }
 #ifdef __ANDROID__
     // The BOTW Mobile UI v2.1 frame (design/mobile-menu-v2, ui/ui_theme.h): the Great Plateau art under its gradient
@@ -1660,7 +1692,7 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
             float nw = text_size(F_APP, note).x;
             text(wdl, F_APP, ImVec2(A.x + (W - nw) * 0.5f, foot_y + (foot_h - size(F_APP)) * 0.5f), col::footer_note, note);
         }
-        if (g_tab == 0 || g_tab == 1) {
+        if ((g_tab == 0 && !benchmark_page_shown()) || g_tab == 1) {
             ImVec2 rs = button_size("Restore defaults", B_SUBTLE);
             ImGui::SetCursorScreenPos(ImVec2(B.x - fx - rs.x, by));
             if (button("Restore defaults", B_SUBTLE)) ImGui::OpenPopup("##restore");
@@ -1787,6 +1819,64 @@ void menu_tabs_draw(float scale, ImFont *font, ImFont *font_big, bool in_game, v
     g_font = f0, g_font_big = f1;
 }
 
+// The open menu in the log (#822: "slow while the menu is open", and the log told neither when it was open nor what it cost).
+// Render thread. A line when it opens; then one per page, when the page changes or the menu closes, with the game's frames
+// in it (not the generated ones), the longest gap between two and the CPU time menu_render took.
+#ifndef __APPLE__
+extern "C" bool vk_present_generated(void);  // runtime/nvn/vulkan/device.c
+#endif
+static struct {
+    int page;  // tab_names' index; -1: closed
+    uint64_t from, last, gap, draw, worst;  // (ns)
+    int frames, draws;
+    uint64_t iv_draw, iv_worst;  // since menu_time_take
+    int iv_draws, iv_page;  // (the page last drawn: the menu may have closed since)
+} mt = {-1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+
+static const char *mt_name(int page) { return page >= 0 && page < IM_ARRAYSIZE(tab_names) ? tab_names[page] : "?"; }
+
+static void menu_time_frame(bool open, uint64_t start) {
+    if (!open && mt.page < 0) return;
+    bool generated = false;
+#ifndef __APPLE__
+    generated = vk_present_generated();
+#endif
+    if (!generated && mt.page >= 0) {  // (this frame ends the gap since the one before, also the first one with the menu closed)
+        if (start - mt.last > mt.gap) mt.gap = start - mt.last;
+        mt.last = start;
+        mt.frames++;
+    }
+    int page = open ? g_tab : -1;
+    if (page != mt.page && !generated) {
+        if (mt.page >= 0) {
+            double s = (double)(start - mt.from) / 1e9;
+            LOG("[menu] %s: %.1f s, %d frames, %.1f fps, max %.0fms, its CPU time %.2fms a frame, max %.1fms%s\n", mt_name(mt.page), s,
+                mt.frames, s > 0 ? mt.frames / s : 0, (double)mt.gap / 1e6, mt.draws ? (double)mt.draw / 1e6 / mt.draws : 0,
+                (double)mt.worst / 1e6, open ? "" : "; closed");
+        } else LOG("[menu] open\n");
+        mt.page = page, mt.from = mt.last = start, mt.gap = mt.draw = mt.worst = 0, mt.frames = mt.draws = 0;
+    }
+    if (!open) return;
+    uint64_t t = SDL_GetTicksNS() - start;
+    mt.draw += t, mt.iv_draw += t, mt.draws++, mt.iv_draws++, mt.iv_page = page;
+    if (t > mt.worst) mt.worst = t;
+    if (t > mt.iv_worst) mt.iv_worst = t;
+}
+
+// Render thread: ", menu ..." for the renderer's line every 2 s ("" when the menu wasn't open since the last call)
+extern "C" void menu_time_take(char *out, size_t cap) {
+    out[0] = 0;
+    if (mt.iv_draws) snprintf(out, cap, ", menu %s %.2fms max %.1fms", mt_name(mt.iv_page),
+                               (double)mt.iv_draw / 1e6 / mt.iv_draws, (double)mt.iv_worst / 1e6);
+    mt.iv_draw = mt.iv_worst = 0, mt.iv_draws = 0;
+}
+
+struct MenuTime {  // (menu_render has several ways out)
+    bool open;
+    uint64_t start;
+    ~MenuTime() { menu_time_frame(open, start); }
+};
+
 #ifdef __APPLE__
 void menu_render(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> target) {
     const double tw = target.width, th = target.height;
@@ -1795,6 +1885,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     const double tw = target_w, th = target_h;
 #endif
     bool open = g_open.load();
+    MenuTime timed = {open, SDL_GetTicksNS()};
     // (the game looks for an amiibo - the amiibo rune out: the menu isn't opened by itself, it covered the rune's aiming;
     // a second tap on the power - ui/touch_controls.mm - opens it on the amiibo picker)
     bool kbd = g_kbd.load() == 1;
@@ -1803,7 +1894,12 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
 #else
     bool touch = false;
 #endif
-    if (!open && !kbd && !g_settings.show_fps && !touch && !coop_draw_pending()) {
+#ifdef __ANDROID__
+    bool bench = benchmark_running();
+#else
+    bool bench = false;
+#endif
+    if (!open && !kbd && !g_settings.show_fps && !touch && !bench && !coop_draw_pending()) {
         if (g_inited) { pthread_mutex_lock(&q_lock); q_events.clear(); pthread_mutex_unlock(&q_lock); }
         return;
     }
@@ -1883,6 +1979,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     {   // (on top of the game, under the menu: hidden while it is open)
         touch_controls_draw(io.DisplaySize, g_font_big ? g_font_big : ImGui::GetFont());
     }
+    if (bench) benchmark_overlay_draw();
 #endif
     if (!open && !kbd) coop_draw_overlay();  // (the other players' names and map arrows, under the menu)
     if (open) {

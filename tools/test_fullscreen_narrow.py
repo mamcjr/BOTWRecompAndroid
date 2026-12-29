@@ -442,6 +442,39 @@ int main(int argc, char **argv) {
     widescreen_talk_seen();  eqf(widescreen_hud_anchor(-574, 320), 0.0f); frame += 4;
     menu = true; eqf(widescreen_hud_anchor(-574, 320), 0.0f); menu = false; frame += 31; scene = frame;
 
+    /* A rune / weapon picker over the world: a menu for the game, but the minimap's disc is still drawn - the HUD and the
+       minimap group stay where they are, through its dimming's fade too; a menu page (no disc) moves them back */
+    for (int g = 0; g < 2; g++) {
+        boot(g ? 1.25f : 0.9f, ASPECT_UNLOCKED);
+        proj[fvi] = orig_fovy; proj[ai] = base;
+        rt_persp_update((uint64_t)(uintptr_t)proj);
+        touch = true; frame += 31; scene = frame; widescreen_minimap_seen();
+        float ax = widescreen_hud_anchor(-574, 320), sx = widescreen_hud_shift(-574, 320), mx2 = widescreen_hud_shift(510, -240);
+        if (g) assert(sx < -150.0f && mx2 > 150.0f);
+        else eqf(ax, 40.0f);
+        for (int i = 0; i < 60; i++) {  /* open for 45 frames, the world still; then the dimming fades for 10 */
+            frame++; menu = i < 45;
+            if (!menu) scene = frame;
+            eqf(widescreen_hud_top(510, -240), 490.0f);
+            eqf(widescreen_hud_anchor(-574, 320), ax); eqf(widescreen_hud_shift(-574, 320), sx);
+            eqf(widescreen_hud_shift(510, -240), mx2);
+            if (i < 55) { eqf(widescreen_hud_shift(-376, 96), 0.0f); eqf(widescreen_hud_shift_text(326, 66), 0.0f); }
+            assert(widescreen_picker() == (i < 59));
+            widescreen_minimap_seen();
+            if (i < 55) widescreen_band_seen();
+        }
+        if (g) assert(widescreen_hud_shift(-376, 96) < -150.0f);  /* (an enemy's bar there, once it's closed) */
+        frame++; menu = true; frame++;  /* (the inventory: the disc not drawn again) */
+        assert(!widescreen_picker()); eqf(widescreen_hud_top(510, -240), 0.0f);
+        eqf(widescreen_hud_anchor(-574, 320), 0.0f); eqf(widescreen_hud_shift(-574, 320), 0.0f);
+        menu = false; frame += 31; scene = frame; widescreen_band_seen(); widescreen_minimap_seen();  /* (a load's end) */
+        eqf(widescreen_hud_shift(-574, 320), 0.0f); eqf(widescreen_hud_anchor(-574, 320), 0.0f);
+        touch = false; frame += 31; scene = frame;
+    }
+    boot(0.9f, ASPECT_UNLOCKED);
+    proj[fvi] = orig_fovy; proj[ai] = base;
+    rt_persp_update((uint64_t)(uintptr_t)proj);
+
     /* LARECOMP_NO_SCOPE_BARS=1 keeps widescreen_cropped() false during scope */
     setenv("LARECOMP_NO_SCOPE_BARS", "1", 1);
     widescreen_scope_seen();
@@ -675,6 +708,13 @@ int main(int argc, char **argv) {
     init_f_defaults(f, -base); f[15] = 2.0f; f[3] = 0.5f;
     assert(run_cbuf(f, 64, &target));
     eqf(copied[0], 1.0f / 1.25f); eqf(copied[3], 0.5f / 1.25f);
+    /* A picker's HUD isn't clipped to the 16:9 part, a menu page's is */
+    target.width = 1920; target.height = 1080; pass_w = 2400; pass_h = 1080; vp_sx = 1.25f; vp_sy = 1.0f; vp_ox = 0; vp_oy = 0;
+    st.scissor[0][0] = 0; st.scissor[0][1] = 0; st.scissor[0][2] = 1920; st.scissor[0][3] = 1080;
+    g_off_layout = true; menu = true; widescreen_minimap_seen();
+    sr = run_scissor_blocks(); assert(sr.offset.x == 0 && sr.extent.width == 2400);
+    frame += 2; sr = run_scissor_blocks(); assert(abs(sr.offset.x - 240) <= 1 && abs((int)sr.extent.width - 1920) <= 2);
+    g_off_layout = false; menu = false; frame += 31; scene = frame;
     menu = true; widescreen_map_seen();
     assert(!widescreen_cropped());
     target.width = 1920; target.height = 1080; pass_w = 2400; pass_h = 1080; vp_sx = 1.25f; vp_sy = 1.0f; vp_ox = 0; vp_oy = 0;

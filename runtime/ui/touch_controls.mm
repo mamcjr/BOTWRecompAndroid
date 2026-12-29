@@ -119,8 +119,8 @@ typedef struct { float x, y, r; int bit; const char *label; bool rect; float w, 
 static pthread_mutex_t t_lock = PTHREAD_MUTEX_INITIALIZER;
 // (icon gestures: sx / sy where the finger landed, t0 when, wheel: the power held into the rune wheel)
 // (cam: a finger that turns the camera by its travel, latched as it lands: touch_cam_live. slid: on the shield, it parried;
-// on the bow or a throw with motion controls on, it has moved enough to aim as well)
-static struct { SDL_FingerID id; int ctl; float x, y, dx, dy, sx, sy; uint64_t t0; bool wheel, cam, slid; } fingers[10];
+// on the bow or a throw with motion controls on, it swipes, and aims while it does: swipe_step, ax to rest_ms)
+static struct { SDL_FingerID id; int ctl; float x, y, dx, dy, sx, sy; uint64_t t0; bool wheel, cam, slid; float ax, ay; uint64_t a_ms, rest_ms; } fingers[10];
 static uint64_t pulse_until[16];  // (icon layout) button bits still held after a short tap, until then (ms)
 static uint64_t keep_icons_until;  // (icon layout) kept through a game menu until then (ms): mode_check
 // Shield surfing (the game's: shield up, jump, then A in the air): the shield button tapped twice and held - the
@@ -385,15 +385,18 @@ static bool aiming;  // (icon layout) a gesture finger tilts the right stick
 static bool cam_busy;  // (icon layout) a picker or the rune wheel has the right stick: no finger turns the camera
 
 // The rune wheel in steps: the game's moves one rune a tilt of the right stick, and a tilt that followed the finger
-// overshot. Each WHEEL_STEP of the screen's width the power's finger slides sideways is one short tilt that way.
+// overshot. Each WHEEL_STEP of the screen's width the finger slides sideways is one short tilt that way: the finger that holds
+// the wheel open, or another on the right half while there is one (as the game's pickers: recompute).
 #define WHEEL_STEP 0.06f
 #define FLICK_MS 110   // (a step's tilt, then that much more upright before the next)
 static float wheel_base;  // (the finger's x as of the last step)
+static bool wheel_right;  // (that finger is the right half's)
 static int wheel_pending, flick_dir;
 static uint64_t flick_until, flick_gap_until;
-static void wheel_steps(float x, bool start, uint64_t now) {  // (t_lock held) -> g_touch_rx / ry
+static void wheel_steps(float x, bool right, bool start, uint64_t now) {  // (t_lock held) -> g_touch_rx / ry
     float step = WHEEL_STEP * disp_w;
-    if (start) wheel_base = x, wheel_pending = 0;
+    if (start) wheel_pending = 0;
+    if (start || right != wheel_right) wheel_base = x, wheel_right = right;  // (the other finger: from where it is; the steps due stay)
     while (x - wheel_base >= step) wheel_pending++, wheel_base += step;
     while (wheel_base - x >= step) wheel_pending--, wheel_base -= step;
     if (now >= flick_gap_until && wheel_pending) {
@@ -586,6 +589,26 @@ static void event_frame(void) {  // once a presented frame
     event_hidden = quiet && now - clear_ms > EVENT_WAIT_MS && now >= event_show_until;
 }
 
+// With motion controls on the phone aims the bow and a throw, and the finger that holds them only while it swipes. The
+// game leaves its motion aiming out while the right stick is in use, so a thumb that creeps or trembles as the phone turns
+// must not aim (#877: 2.5 mm since it landed were enough, until it lifted, and the gyroscope seemed to stop). (ax, ay) goes
+// after the finger, SWIPE_MS behind: how far it trails is the finger's speed. Over SWIPE_START the finger aims - without the
+// direct camera, a stick tilted by that much: recompute -, and under SWIPE_REST for SWIPE_REST_MS the phone does again.
+#define SWIPE_MS 120.0f
+#define SWIPE_START 0.035f  // (of the screen's height: about 2.5 mm on a phone, so some 20 mm a second)
+#define SWIPE_REST 0.007f
+#define SWIPE_REST_MS 150
+static bool aim_holds(int c) { return c == C_ICON + I_BOW || c == C_ICON + I_R; }
+static void swipe_step(int f, float px, float py, uint64_t now) {  // (t_lock held; px, py: where the finger was since the last)
+    auto &g = fingers[f];
+    float k = 1 - expf(-(float)(now - g.a_ms) / SWIPE_MS);
+    g.a_ms = now;
+    g.ax += (px - g.ax) * k, g.ay += (py - g.ay) * k;
+    float far = hypotf(g.x - g.ax, g.y - g.ay);
+    if (far > disp_h * (g.slid ? SWIPE_REST : SWIPE_START)) g.slid = true, g.rest_ms = now;
+    else if (g.slid && now - g.rest_ms >= SWIPE_REST_MS) g.slid = false;
+}
+
 static void recompute(void) {  // (t_lock held; also once a frame: the power's hold, the taps' pulses)
     uint64_t b = 0, now = SDL_GetTicks();
     int aim = -1;  // (icon layout) the finger whose drag tilts the right stick: the bow, throw, weapon, shield
@@ -615,8 +638,8 @@ static void recompute(void) {  // (t_lock held; also once a frame: the power's h
             if (k == I_PUSH) wheel_start = !fingers[i].wheel, fingers[i].wheel = true, wheel = i;
             else aim = pick = i;
         }
-        // (with motion controls on the phone aims, and the finger too once it slides)
-        if ((k == I_BOW || k == I_R) && (!g_settings.motion || fingers[i].slid)) {
+        if (aim_holds(c) && g_settings.motion) swipe_step(i, fingers[i].x, fingers[i].y, now);
+        if (aim_holds(c) && (!g_settings.motion || fingers[i].slid)) {
             if (fingers[i].cam) cam_hold = true;  // (its travel: the motion event)
             else aim = i;
         }
@@ -634,7 +657,9 @@ static void recompute(void) {  // (t_lock held; also once a frame: the power's h
     cam_busy = goal || wheel >= 0 || pick >= 0;
     touch_cam_hold(cam_hold && !cam_busy);
     if (goal) { aiming = true; return; }
-    if (wheel >= 0) { wheel_steps(fingers[wheel].x, wheel_start, now); aiming = true; return; }
+    // (the wheel: by a finger on the right half where there is one - with the d-pad always on screen, touch_dpad, the left thumb
+    // holds it open and the right one picked nothing - else by the finger that holds it)
+    if (wheel >= 0) { wheel_steps(stick[1].on ? stick[1].kx : fingers[wheel].x, stick[1].on, wheel_start, now); aiming = true; return; }
     // Another finger on the right half (the camera's) while one holds a control: the game's pickers (weapon, shield)
     // take its drag as a held stick, from where it landed - the camera's speed-driven tilt picked nothing; with the
     // bow or a throw it keeps turning the camera (drag_frame)
@@ -642,9 +667,11 @@ static void recompute(void) {  // (t_lock held; also once a frame: the power's h
     bool picker = ak == I_WEAPON || ak == I_SHIELD || ak == I_ARROWS || ak == I_MLEFT || ak == I_MRIGHT;
     float ox = 0, oy = 0;  // (the drag that tilts it)
     if (aim >= 0 && stick[1].on && picker) ox = stick[1].kx - stick[1].cx, oy = stick[1].ky - stick[1].cy;
+    else if (aim >= 0 && !stick[1].on && !picker && g_settings.motion) ox = fingers[aim].x - fingers[aim].ax, oy = fingers[aim].y - fingers[aim].ay;
     else if (aim >= 0 && !stick[1].on) ox = fingers[aim].x - fingers[aim].sx, oy = fingers[aim].y - fingers[aim].sy;
     else aim = -1;
     if (aim >= 0) {  // the drag from where the finger landed: full at 70% of a stick's radius, past a small dead zone
+        // (with motion controls on, the bow's and a throw's speed: swipe_step)
         // (the bow and a throw: full at 1.3 stick radii, over touch_aim_sens - 0.7 turned the aim too fast; the pickers: 0.7)
         float sens = g_settings.touch_aim_sens > 0.1f ? g_settings.touch_aim_sens : 1.0f;
         float R = stick_radius() * (picker ? 0.7f : 1.3f / sens), dx = ox / R, dy = oy / R;
@@ -877,7 +904,7 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
         if (k >= 0 && icons_on) pos_of2(k, &cx, &cy);
         else if (k >= 0) pos_of(k, &cx, &cy);
         else cx = x, cy = y;
-        fingers[nfingers] = {e->tfinger.fingerID, ctl, x, y, cx - x, cy - y, x, y, SDL_GetTicks(), false, false, false};
+        fingers[nfingers] = {e->tfinger.fingerID, ctl, x, y, cx - x, cy - y, x, y, SDL_GetTicks(), false, false, false, x, y, SDL_GetTicks(), 0};
         // (the camera by its travel: a drag on the right half, and the bow's and the throw's)
         if (!editing && touch_cam_live())
             fingers[nfingers].cam = (ctl == C_RSTICK && drag_camera()) || ctl == C_ICON + I_BOW || ctl == C_ICON + I_R;
@@ -919,13 +946,10 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                 fingers[f].sx = x, fingers[f].sy = y, fingers[f].slid = true;
             }
         }
-        if ((fingers[f].ctl == C_ICON + I_BOW || fingers[f].ctl == C_ICON + I_R) && g_settings.motion && !fingers[f].slid && !editing) {
-            float dx = x - fingers[f].sx, dy = y - fingers[f].sy, r = radius2(I_BOW) * 0.5f;  // (a thumb at rest moves a little)
-            if (dx * dx + dy * dy > r * r) fingers[f].slid = true, fingers[f].sx = x, fingers[f].sy = y;
-        }
+        if (aim_holds(fingers[f].ctl) && g_settings.motion && !editing) swipe_step(f, px, py, SDL_GetTicks());
         if (fingers[f].cam && !editing && !cam_busy) {  // (its travel turns the camera: cam_drag)
             bool aims = fingers[f].ctl != C_RSTICK;
-            // (motion controls on and the finger still, or a finger on the camera: those aim)
+            // (motion controls on and the finger doesn't swipe, or a finger on the camera: those aim)
             if (!aims || ((!g_settings.motion || fingers[f].slid) && !stick[1].on)) cam_drag(x - px, y - py, aims);
         }
         if (fingers[f].ctl == C_RSTICK && drag_camera()) {  // (its travel: drag_frame turns it into the tilt)

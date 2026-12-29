@@ -152,10 +152,11 @@ const char *settings_menu_language(void) {
             }
             SDL_free(loc);
         }
-        static const char *const own[] = {"pt", "es", "fr", "de", "it", "nl", "ru", "ja", "ko"};
+        static const char *const own[] = {"pt", "es", "fr", "de", "it", "nl", "ru", "ja", "ko", "id"};
         lang = "en";
         for (size_t i = 0; i < sizeof own / sizeof *own; i++)
             if (!strcmp(l, own[i])) lang = own[i];
+        if (!strcmp(l, "in")) lang = "id";  // (older Android reports Indonesian as "in")
         if (!strcmp(l, "zh"))  // (Taiwan, Hong Kong, Macau: traditional characters)
             lang = !strcmp(country, "TW") || !strcmp(country, "HK") || !strcmp(country, "MO") || !strcmp(country, "Hant")
                        ? "zh-Hant" : "zh-Hans";
@@ -428,7 +429,8 @@ void settings_load(void) {
 #endif
         else if (!strcmp(key, "resolution")) {
             int n = atoi(val);
-            g_settings.res_mode = !strcmp(val, "dynamic") ? RES_DYNAMIC : (!strcmp(val, "75%") || !strcmp(val, "67%")) ? RES_Q75 :
+            g_settings.res_mode = !strcmp(val, "dynamic") ? RES_DYNAMIC : !strcmp(val, "100%") ? RES_MATCH :  // (typed by hand: it ran as 4x)
+                                  (!strcmp(val, "75%") || !strcmp(val, "67%")) ? RES_Q75 :
                                   !strcmp(val, "50%") ? RES_Q50 : !strcmp(val, "25%") ? RES_Q25 :
                                   (n >= 1 && n <= 4) ? n : n > 4 ? 4 : RES_MATCH;  // (5x-8x were removed)
         }

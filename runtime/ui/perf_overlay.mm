@@ -225,11 +225,20 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
     int items = g_settings.overlay_items;
     // (switched off, it keeps nothing: switched on again, the frames missed meanwhile start it over)
     float low1v = items & OVERLAY_LOW1 ? low1_update(now, menu_open) : NAN;
+    // Only frames the overlay sees in a row count: after the menu, a time in the background or a restart of the game the
+    // count starts over. (Its clock went on under the menu: closing it showed a few frames over all that time, 5 fps
+    // for half a second in a game at 30, #822.) Until then it keeps the last reading.
+    static unsigned last_bg, last_reboots;
+    unsigned bg = vk_background_count(), reboots = rt_reboot_count();
+    if (menu_open || bg != last_bg || reboots != last_reboots) t0 = next_ns = 0, frames = 0;
+    if (reboots != last_reboots) shown = game_fps = NAN;
+    last_bg = bg, last_reboots = reboots;
     if (menu_open) return;
     frames++;
     if (now >= next_ns) {
         uint64_t g = renderer_present_count();
-        if (t0) {
+        bool timed = t0 != 0;
+        if (timed) {
             double dt = (now - t0) / 1e9;
             shown = (float)(frames / dt);
             game_fps = (float)((g - game0) / dt);
@@ -242,7 +251,7 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
         read_caps();
         fg = vk_framegen_status(NULL);
         bool gen = fg == 1 || fg == 2;
-        float fps = gen ? game_fps : shown;
+        float fps = !timed ? NAN : gen ? game_fps : shown;
         if (last_sample && now - last_sample > 2000000000ull) hcount = hnext = 0;  // (hidden a while: a new history)
         last_sample = now;
         hist[0][hnext] = items & OVERLAY_FPS ? fps : NAN;

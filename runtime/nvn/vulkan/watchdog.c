@@ -91,6 +91,7 @@ static const char *const stage_name[WD_STAGES] = {
     [WD_G_DRAIN] = "waiting for the render thread to empty its queue",
     [WD_G_SYNCWAIT] = "nvnSyncWait",
     [WD_R_BC_DECODE] = "waiting for parallel BC texture decode",
+    [WD_R_PACK_IO] = "reading from indexed shader/texture pack cache",
 };
 
 static const char *name(uint32_t s) { return s < WD_STAGES && stage_name[s] ? stage_name[s] : "?"; }
@@ -236,6 +237,11 @@ void vk_wd_job_note(int s, uint64_t what) {
 }
 void vk_wd_job_end(int s) {
     if (s >= 0) atomic_store_explicit(&jobs[s].since, 0, memory_order_release);
+}
+void vk_wd_job_resume(int s) {  // (the same job, its time from here: after one stood in line for the driver - vk_compile_lock.h)
+    if (s < 0) return;
+    atomic_store_explicit(&jobs[s].logged, 0, memory_order_relaxed);
+    atomic_store_explicit(&jobs[s].since, plat_now_ns(), memory_order_release);
 }
 
 #define JOB_FRAMES 24

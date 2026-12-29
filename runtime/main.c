@@ -274,6 +274,15 @@ int main(int argc, char **argv) {
             launcher_run(root);
         }
 #ifdef __ANDROID__
+        else {
+            extern bool vk_precompile_enabled(bool headless);
+            extern void ui_window_init(void);
+            extern void vk_precompile_run_headless(const char *root);
+            if (vk_precompile_enabled(true)) {
+                ui_window_init();
+                vk_precompile_run_headless(root);
+            }
+        }
         { extern void plat_game_running(bool on); plat_game_running(true); }  // (GameKeepAlive: not the start screen)
 #endif
         boot(root);
@@ -282,6 +291,7 @@ int main(int argc, char **argv) {
         teardown();
 #ifdef __ANDROID__
         { extern void plat_game_running(bool on); plat_game_running(false); }
+        { extern bool benchmark_over(void); if (benchmark_over()) kind = RT_REBOOT_TITLE; }  // (Video > Benchmark: its report is there)
 #endif
         title = kind == RT_REBOOT_TITLE;
     }
