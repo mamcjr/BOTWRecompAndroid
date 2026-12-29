@@ -14,7 +14,7 @@ O projeto parte do motor do **[LAS Recomp](https://github.com/peiikai/LASRecomp)
 > [!WARNING]
 > **Beta.** Testado principalmente em um celular (POCO F7 Ultra, Adreno 830, driver Mesa Turnip). O desempenho e a
 > compatibilidade variam entre aparelhos; espere bugs, sobretudo em GPUs ainda não testadas fisicamente. Veja as
-> [notas da 0.9.4-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.9.4-beta) e as
+> [notas da 0.9.5-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.9.5-beta) e as
 > [notas de desenvolvimento](docs/BOTW-PORT.md).
 
 ## Plataforma suportada
@@ -206,6 +206,12 @@ Windows, Linux e macOS podem continuar sendo usados como ambientes de desenvolvi
   novo uma vez**; o modo Nativo não precisa.
 - **0.9.4:** a tela inicial volta a aparecer inteira com **Ampliação para a tela** em **Tela**: os botões ficavam fora
   da tela (#873). Atualizar da 0.9.3 não compila o código do jogo nem prepara os shaders de novo.
+- **0.9.5:** um **Benchmark** em Vídeo mede o seu celular com as suas configurações e mostra um relatório (#880). As
+  Xclipse rodam mais rápido com o driver RADV e têm sombras do sol suaves (#751, #863, de @brLFC). O co-op funciona com
+  o Savage Wind Co-op 0.6.0 a 0.7.9 no PC, ainda sem teste com um PC de verdade nas 0.7.x (#828, #883). Corrigidos: o
+  giroscópio que parava ao mirar com o arco (#877), a imagem que congelava nas Adreno 8xx (#878) e o minimapa que se
+  mexia ao escolher uma runa (#879). Os shaders são preparados de novo uma vez; o código do jogo não é compilado de novo
+  para quem vem da 0.9.3 ou da 0.9.4.
 - **Problemas conhecidos:** a grama baixa só aparece de perto; reflexos da água podem acompanhar a câmera; o fundo
   do menu de pausa pode ficar preto no driver padrão da Qualcomm; no driver da Arm para Mali mais novo que o r32 e nas
   Xclipse, partes do Link podem sumir por alguns segundos no primeiro golpe que ele leva.
