@@ -2554,6 +2554,8 @@ const char *renderer_stats(void) {
     }
 #endif
     int compiles = atomic_exchange(&stat_compiles, 0);
+    compiles_before += (uint64_t)compiles;
+    skipped_before += stat_skipped;
     char roaa_buf[96] = "";
     if (g_vk.classic_roaa) {
         uint64_t m1rp = 0, m2m = 0, m2u = 0;
