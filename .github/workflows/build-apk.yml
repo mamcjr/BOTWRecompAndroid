@@ -1,0 +1,48 @@
+name: Compila APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [claude/apk-italiano]
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Strumenti Android
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;30.0.16248370" "cmake;3.30.4" "platforms;android-36"
+          echo "ANDROID_NDK=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_LINUX=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
+
+      - name: Librerie
+        run: |
+          bash android/deps/build_deps.sh
+          bash android/deps/build_ffmpeg.sh
+          bash android/deps/build_gen_deps.sh
+
+      - name: APK
+        working-directory: android/botwrecompandroid
+        run: bash ./gradlew assembleStandardRelease --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BOTWRecompAndroid-ita
+          path: android/botwrecompandroid/app/build/outputs/apk/standard/release/*.apk
+          if-no-files-found: error
