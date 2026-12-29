@@ -1095,7 +1095,7 @@ static void test_v125(void) {
     memcpy(&got, w, sizeof got);
     got.version = COOP_VERSION_OWN;
     CHECK(got.aim_flags == COOP_AIM_ON && packet_valid(&got));
-    // a blue fire (112): the flag cleared; another flag bit: refused, as the PC does
+    // a blue fire (112: a Hateno lantern): its flag kept; another flag bit: refused, as the PC does
     CoopEvent e;
     memset(&e, 0, sizeof e);
     e.id = 1, e.type = COOP_EV_FIRE, e.len = sizeof(CoopFire);
@@ -1104,10 +1104,10 @@ static void test_v125(void) {
     CHECK(pc_event_in(0, &e));
     CoopFire fo;
     memcpy(&fo, e.data, sizeof fo);
-    CHECK(fo.flags == 0 && fo.on == 1 && coop_fire_ok(&fo));
+    CHECK(fo.flags == COOP_FIRE_BLUE && fo.on == 1 && coop_fire_ok(&fo));
     f.flags = 2;
     memcpy(e.data, &f, sizeof f);
-    CHECK(!pc_event_in(0, &e));
+    CHECK(!pc_event_in(0, &e) && !coop_fire_ok(&f));
     // drops (124): TREE alone is an ordinary item here; LIVE (still on its tree) is ignored
     PeerDrop pd;
     memset(&pd, 0, sizeof pd);
@@ -1151,6 +1151,73 @@ static void test_v125(void) {
 
 // (HITKIND, 126) enemy flag bits 21..31 from a PC (or a phone): the kind and power of the sender's player's hit, kept with
 // their flag; without the flag, kind / power bits are dropped; bit 20 (NOTICED, not ours) is never kept
+// A weapon's bonus and durability behind its name (the PC's 0.7.6 WEAPONBONUS, 0.7.7 WEAPONLIFE): the PC's bytes, both ways
+static void test_bonus(void) {
+    // Weapon_Sword_024 with attack up +12 (yellow), 34.56 durability, as the PC's wb_pack writes them
+    static const unsigned char want[] = {0xb1, 0x01, 0x80, 12, 0, 0, 0, 0, /* sum */ 0xd1, 0x80, 0x0d, 0x00, /* sum */ 0};
+    CoopBonus in = {1u | COOP_BONUS_GREAT, 12, 3456}, out[COOP_BONUS_MAX];
+    char name[64];
+    memset(name, 0x77, sizeof name);
+    snprintf(name, sizeof name, "Weapon_Sword_024");
+    CHECK(coop_bonus_unpack(name, sizeof name, out) == 0);  // (leftovers behind the name: not a block)
+    CHECK(coop_bonus_pack(name, sizeof name, &in, 1) == 1 && !strcmp(name, "Weapon_Sword_024"));
+    const unsigned char *b = (const unsigned char *)name + 17;
+    unsigned char s1 = 0x5a, s2 = 0x5a;
+    for (int i = 0; i < 7; i++) s1 = (unsigned char)(s1 * 31 + want[i]);
+    for (int i = 8; i < 12; i++) s2 = (unsigned char)(s2 * 31 + want[i]);
+    CHECK(!memcmp(b, want, 7) && b[7] == s1 && !memcmp(b + 8, want + 8, 4) && b[12] == s2);
+    for (size_t i = 17 + 13; i < sizeof name; i++) CHECK(name[i] == 0);
+    CHECK(coop_bonus_unpack(name, sizeof name, out) == 1 && out[0].kind == in.kind && out[0].value == 12 && out[0].life == 3456);
+    // any byte changed: the plain weapon, or the bonus without its durability, never another bonus
+    for (int i = 0; i < 13; i++) {
+        char bad[64];
+        memcpy(bad, name, sizeof bad);
+        bad[17 + i] ^= 0x10;
+        int n = coop_bonus_unpack(bad, sizeof bad, out);
+        CHECK(n == 0 || (n == 1 && i >= 8 && out[0].kind == in.kind && out[0].value == 12 && !out[0].life));
+    }
+    // plain weapons (durability only) after those with a bonus; five fit as four
+    CoopBonus many[5] = {{0, 0, 700}, {2, 9, 800}, {0, 0, 0}, {0x100, 5, 900}, {0, 0, 1000}};
+    snprintf(name, sizeof name, "Weapon_Bow_001");
+    CHECK(coop_bonus_pack(name, sizeof name, many, 5) == 2 && coop_bonus_unpack(name, sizeof name, out) == 4);
+    CHECK(out[0].kind == 2 && out[0].life == 800 && out[1].kind == 0x100 && out[1].life == 900 && !out[2].kind && out[2].life == 700 && !out[3].life);
+    // no room: a name that fills the field, one with two bytes left; nothing written past the end
+    char tight[24];
+    memset(tight, 'x', sizeof tight), memcpy(tight, "Weapon_", 7), tight[20] = 0, tight[23] = 'y';
+    CHECK(coop_bonus_pack(tight, 23, &in, 1) == 0 && tight[23] == 'y' && coop_bonus_unpack(tight, 23, out) == 0);
+    memset(tight, 'x', sizeof tight);
+    CHECK(coop_bonus_pack(tight, sizeof tight, &in, 1) == 0 && coop_bonus_unpack(tight, sizeof tight, out) == 0);
+    // not a weapon, a kind we do not know, an amount out of range
+    CoopBonus odd = {0, 0, 0};
+    snprintf(name, sizeof name, "Item_Fruit_A");
+    coop_bonus_pack(name, sizeof name, &in, 1);
+    CHECK(coop_bonus_unpack(name, sizeof name, out) == 0);
+    odd.kind = 0x200;
+    CHECK(!coop_bonus_ok(&odd));
+    odd.kind = 1, odd.value = -1;
+    CHECK(!coop_bonus_ok(&odd));
+    odd.value = 1000001;
+    CHECK(!coop_bonus_ok(&odd));
+    // a drop to the PC and back keeps it, and the name is still a good one (what an older version looks at)
+    CoopDrop d;
+    memset(&d, 0, sizeof d);
+    d.id = 0x80000007u, d.area = 1, d.pos[1] = 2, d.life = 2300;
+    snprintf(d.name, sizeof d.name, "Weapon_Shield_022");
+    CoopBonus drop = {0x100 | COOP_BONUS_GREAT, 27, 0};
+    CHECK(coop_bonus_pack(d.name, sizeof d.name, &drop, 1) == 1 && coop_drop_ok(&d));
+    const void *data = &d;
+    int len = sizeof d;
+    uint8_t pad[COOP_EVENT_DATA];
+    CHECK(pc_event_out(0, 0, COOP_EV_DROP, &data, &len, pad) && len == PC_DROP_BYTES);
+    CoopEvent e;
+    memset(&e, 0, sizeof e);
+    e.id = 3, e.type = COOP_EV_DROP, e.len = (uint16_t)len;
+    memcpy(e.data, data, (size_t)len);
+    CHECK(pc_event_in(0, &e));
+    CoopDrop back;
+    memcpy(&back, e.data, sizeof back);
+    CHECK(coop_bonus_unpack(back.name, sizeof back.name, out) == 1 && out[0].kind == drop.kind && out[0].value == 27);
+}
 static void test_hitkind(void) {
     CoopEnemyPacket ep;
     memset(&ep, 0, sizeof ep);
@@ -1191,6 +1258,7 @@ int main(void) {
     test_v128();
     test_v129();
     test_hitkind();
+    test_bonus();
     printf("%d checks, %d failed\n", checks, fails);
     printf(fails ? "FAIL\n" : "PASS\n");
     return fails ? 1 : 0;

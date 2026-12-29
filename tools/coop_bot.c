@@ -18,6 +18,7 @@
 //     -A AS      the AS the bot sends while it runs them (default Walk: they walk the circle facing their way)
 //     -k N       the bot "hits" every loaded enemy for N each 5 s (the phone's enemies lose that life and die)
 //     -T HOUR    the host's hour (0..24) for the phone's clock; -W TYPE the host's weather (0..8)
+//     COOP_HOST_AT=x,y,z (environment): it stands there, in the overworld; COOP_HOST_AWAY=m,s: goes m metres away and back every s seconds
 //   With -H or joined as a guest, shared chests, items and progress (runtime/coop_share.inc), one phone is enough:
 //     -w FILE    records every world event (EV_WORLD: a flag that turned on and where; EV_ITEM: items that came with it) the
 //                phone sends, appended to FILE (raw type, length, data), and prints it
@@ -968,6 +969,9 @@ int main(int argc, char **argv) {
                     for (int k = 0; k < 8; k++) crc = crc >> 1 ^ (0xedb88320u & -(crc & 1));
                 }
                 r.area = ~crc, r.yaw = 0, r.speed = 0;
+                float away, every;  // COOP_HOST_AWAY "m,s": it goes that many metres north and comes back, every s seconds
+                const char *aw = getenv("COOP_HOST_AWAY");
+                if (aw && sscanf(aw, "%f,%f", &away, &every) == 2 && every > 0 && (int)((now_s() - start) / every) % 2) r.pos[2] -= away;
             }
             if (moon_at > 0) {
                 double mt = now_s() - start;

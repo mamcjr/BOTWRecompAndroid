@@ -771,9 +771,10 @@ typedef struct {
     uint32_t area;   // crc of the sender's area, not 0
     float pos[3];    // the object; finite, |x| <= 100000
     uint8_t on;      // 1 lit, 0 put out
-    uint8_t flags;   // 0 (reserved)
+    uint8_t flags;   // COOP_FIRE_BLUE or 0 (a phone of 0.9.4-beta or older refuses the event with it: only sent for the lanterns)
     uint8_t pad[2];  // 0
 } CoopFire;
+#define COOP_FIRE_BLUE 0x01  // (the PC's protocol 112) lit with a blue flame (the Hateno lanterns)
 bool coop_fire_ok(const CoopFire *e);  // (the receiver's validation; tests)
 // (protocol 83, coop-grassfire) Grass caught fire in the sender's game away from any fire it already had (a new fire,
 // not its spread; runtime/coop/grassfire.inc): the other games set their grass there on fire with the game's own grass
@@ -967,8 +968,20 @@ typedef struct {
 } CoopEvWorld;
 typedef struct {
     int32_t count;
-    char name[64];
+    char name[64];  // (a weapon: its bonus and durability behind the NUL, coop_bonus_pack)
 } CoopEvItem;
+// The bonus of a weapon, bow or shield (attack up, durability up, critical hit, long throw...) and its durability travel in the
+// unused bytes behind the name's NUL of an EV_ITEM or a drop (Savage Wind Co-op 0.7.6 / 0.7.7, WEAPONBONUS / WEAPONLIFE): no
+// layout change, and an older version, PC or phone, does not look there and gives the plain weapon as it always did.
+#define COOP_BONUS_KINDS 0x1ffu       // one bit each: 0 attack, 1 durability, 2 critical, 3 long throw, 4 spread, 5 zoom, 6 quick, 7 surf, 8 guard
+#define COOP_BONUS_GREAT 0x80000000u  // the stronger, yellow one
+#define COOP_BONUS_MAX 4              // in one message
+#define COOP_BONUS_LIFE_MAX 0xfffffe
+typedef struct { uint32_t kind; int32_t value; int32_t life; } CoopBonus;  // kind 0: a plain one; life: durability x 100, 0 not known
+bool coop_bonus_ok(const CoopBonus *b);
+// Puts the weapons behind the name in dst (cap: the whole field), as many as fit; what was there is cleared. How many bonuses went.
+int coop_bonus_pack(char *dst, size_t cap, const CoopBonus *all, int count);
+int coop_bonus_unpack(const char *src, size_t cap, CoopBonus out[COOP_BONUS_MAX]);  // how many (0: none, or not a valid block)
 // Protocol 99: addressed shrine events.
 #define COOP_EV_SHRINE_RIDE 37
 #define COOP_EV_SHRINE_DOOR 38

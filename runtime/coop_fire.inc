@@ -13,7 +13,9 @@
 // Fire objects (SAVAGEWIND_COOP_FIRE=0: off). Every one of these actors has a chemical component (actor vfunc +0x308, like the
 // puzzle torches of coop_switches.inc, which are left to it): FireWood / SignalFireWood (AI FireWood), FireWoodFromBundle (what a
 // lit bundle turns into), Obj_FireWoodBundle, Item_CookSet* (the pot's fire is its own chemical), FidObj / FldObj / TwnObj torch
-// stands. The chemical's element state: byte +0xc0 (current) / +0xc1 (requested), 2 = fire; extinguish 0x70010f1f44 acts when one
+// stands, and the 47 blue-flame lanterns on the way to the two labs, 18 in Hateno and 29 in Akkala
+// (SAVAGEWIND_COOP_FIRELANTERN=0: not these; see cfire_lantern).
+// The chemical's element state: byte +0xc0 (current) / +0xc1 (requested), 2 = fire; extinguish 0x70010f1f44 acts when one
 // of them is 2; ignite 0x70010f1ab4(chm, blue, 2, 0, 1, 0) lights a burnable chemical (bit 0 of *(chm+0x20)+0x1f0).
 // A fire object whose state changes in our game by itself (flint, a fire arrow, a torch, rain, wind...) is sent (map HashId, or
 // the position for run-time ones); the other games light / put out their own copy with the same calls, at any distance: an event
@@ -79,9 +81,22 @@ static bool cgf_code_ok(void) {
 static bool cfire_fn_ok(uint64_t fn) { return fn >= G(0x7000000000ull) && fn < G(0x7003000000ull); }
 
 // ---- fire objects
+// The blue-flame lanterns of Hateno and Akkala: each keeps its light in a saved flag, "MainField_TwnObj_AncientCandlePoleRoofOff_A_01_" and its
+// HashId. One lit by another player gets its flag here at once, so it is lit here too when it loads, however far away we are now.
+// (The game draws a lantern whose flag is set as lit, but its chemical only burns once Link is a few metres away: that is the
+// save's light, not the player's, and is not sent.)
+#define CFIRE_LANTERN_FLAG "MainField_TwnObj_AncientCandlePoleRoofOff_A_01_%u"
+static int cfire_lantern_c = -1;
+static bool cfire_lantern(const char *n) { return strstr(n, "AncientCandlePole") && cop_on("SAVAGEWIND_COOP_FIRELANTERN", &cfire_lantern_c); }
+static bool cfire_lantern_saved(uint32_t hash) {
+    char flag[80];
+    snprintf(flag, sizeof flag, CFIRE_LANTERN_FLAG, hash);
+    return gdt_get_bool(flag) == 1;
+}
 static bool cfire_name(const char *n) {
-    if (csw_is_torch(n) || !strncmp(n, "Dm_", 3) || !strncmp(n, "Weapon_", 7) || strstr(n, "Die") || strstr(n, "AreaTag")) return false;
-    if (strstr(n, "FireWood") || !strncmp(n, "Item_CookSet", 12)) return true;
+    if (csw_is_torch(n) || !strncmp(n, "Dm_", 3) || !strncmp(n, "Weapon_", 7) || strstr(n, "Die") || strstr(n, "AreaTag") ||
+        strstr(n, "_Far")) return false;  // (_Far: the distant copy, never the real fire)
+    if (strstr(n, "FireWood") || !strncmp(n, "Item_CookSet", 12) || cfire_lantern(n)) return true;
     return (!strncmp(n, "FidObj_", 7) || !strncmp(n, "FldObj_", 7) || !strncmp(n, "TwnObj_", 7)) && strstr(n, "Torch");
 }
 static int cfire_want(const char *n) { return cfire_name(n) ? 0 : -1; }
@@ -90,11 +105,11 @@ static struct CFire {
     uint32_t unit_id, hash;
     char name[48];
     float pos[3];
-    bool on, seen;
+    bool on, seen, blue, saved;  // (saved: a lantern whose flag was set at the last scan)
     uint64_t found_ns, injected_ns;
 } cfires[CFIRE_MAX];
 static int cfire_n;
-static struct { uint32_t hash, area; float pos[3]; bool want; uint8_t tries; uint64_t until_ns, try_ns; } cfire_pend[CFIRE_PEND];
+static struct { uint32_t hash, area; float pos[3]; bool want, blue, flag_done; uint8_t tries; uint64_t until_ns, try_ns; } cfire_pend[CFIRE_PEND];
 static uint64_t cfire_area_since, cfire_next_ns;
 static uint32_t cfire_gen;
 static Cpu *cfire_cur;
@@ -110,15 +125,16 @@ static uint64_t cfire_chem(Cpu *c, uint64_t a) {
     return in_window(chm) && in_window(chm + 0x198) ? chm : 0;
 }
 static bool cfire_burning(uint64_t chm) { return chm && (LD8(chm + 0xc0) == 2 || LD8(chm + 0xc1) == 2); }
+static bool cfire_blue(uint64_t chm) { return chm && (LD32(chm + 0xc) & (1u << 20)); }  // (its state word: the blue flame's effects)
 static bool cfire_alive(const struct CFire *f) { return cop_alive(f->actor, f->unit, f->unit_id) && in_window(f->actor + 0x1000); }
 // Light (on) / put out our copy with the game's own chemical calls; false: it has no chemical / is not burnable
-static bool cfire_set(Cpu *c, uint64_t chm, bool on) {
+static bool cfire_set(Cpu *c, uint64_t chm, bool on, bool blue) {
     if (!chm) return false;
     Cpu saved = *c;
     if (on) {
         uint64_t p = LD64(chm + 0x20);
         if (!in_window(p) || !in_window(p + 0x1f8) || !(LD32(p + 0x1f0) & 1) || (LD8(chm + 0xbe) & 1)) return false;
-        c->x[0] = chm, c->x[1] = (LD32(p + 0x1f0) & (1u << 21)) != 0;  // (the native blue-fire input)
+        c->x[0] = chm, c->x[1] = blue || (LD32(p + 0x1f0) & (1u << 21)) != 0;  // (the native blue-fire input)
         c->x[2] = 2, c->x[3] = 0, c->x[4] = 1, c->x[5] = 0;
         guest_call(c, G(CFIRE_A_IGNITE));
     } else {
@@ -140,7 +156,8 @@ static void cfire_seen(uint64_t a, const char *name) {
     f->actor = a, f->unit = LD64(a + PROC_UNIT), f->unit_id = uid, f->hash = actor_hash(c, a), f->seen = true;
     snprintf(f->name, sizeof f->name, "%s", name);
     f->pos[0] = cop_f(a + ACTOR_MTX + 12), f->pos[1] = cop_f(a + ACTOR_MTX + 28), f->pos[2] = cop_f(a + ACTOR_MTX + 44);
-    f->on = cfire_burning(chm);
+    f->on = cfire_burning(chm), f->blue = f->on && cfire_blue(chm);
+    f->saved = cfire_lantern(name) && cfire_lantern_saved(f->hash);
     f->found_ns = now;
     // A run-time fire (no HashId) already burning when it appears is a bundle that was just lit here (it becomes
     // FireWoodFromBundle) - unless we lit it for another player (an event near it is pending / just applied).
@@ -158,9 +175,10 @@ static void cfire_send(struct CFire *f, uint32_t area) {
     CoopFire e;
     memset(&e, 0, sizeof e);
     e.hash = f->hash, e.area = area, e.on = f->on;
+    if (f->on && f->blue && cfire_lantern(f->name)) e.flags = COOP_FIRE_BLUE;  // (only these: an older phone refuses the flag)
     memcpy(e.pos, f->pos, 12);
     bool ok = coop_fire_ok(&e) && coop_net_send_event(COOP_EV_FIRE, &e, sizeof e);
-    LOG("[coop] fire: %s %u %s here at %.1f %.1f %.1f: %s\n", f->name, f->hash, f->on ? "lit" : "put out", f->pos[0], f->pos[1], f->pos[2],
+    LOG("[coop] fire: %s %u %s here at %.1f %.1f %.1f: %s\n", f->name, f->hash, f->on ? (f->blue ? "lit (blue)" : "lit") : "put out", f->pos[0], f->pos[1], f->pos[2],
         ok ? "sent" : "NOT sent (no peer / queue full)");
 }
 static struct CFire *cfire_match(uint32_t hash, const float pos[3]) {
@@ -187,6 +205,14 @@ static void cfire_pending(Cpu *c, uint32_t here, uint64_t now) {
             continue;
         }
         if (cfire_pend[k].area != here) continue;
+        if (cfire_pend[k].want && cfire_pend[k].blue && cfire_pend[k].hash && !cfire_pend[k].flag_done) {
+            char flag[80];
+            snprintf(flag, sizeof flag, CFIRE_LANTERN_FLAG, cfire_pend[k].hash);
+            cfire_pend[k].flag_done = true;
+            if (cop_on("SAVAGEWIND_COOP_FIRELANTERN", &cfire_lantern_c) && gdt_get_bool(flag) == 0)  // (-1: not one of them)
+                LOG("[coop] fire: lantern %u lit by another player: its saved flag %s\n", cfire_pend[k].hash,
+                    gdt_set_bool(c, flag, true) ? "set here" : "REFUSED");
+        }
         struct CFire *f = cfire_match(cfire_pend[k].hash, cfire_pend[k].pos);
         if (!f) continue;
         bool cur = cfire_burning(cfire_chem(c, f->actor));
@@ -204,8 +230,9 @@ static void cfire_pending(Cpu *c, uint32_t here, uint64_t now) {
         }
         cfire_pend[k].tries++, cfire_pend[k].try_ns = now;
         f->injected_ns = now;
-        bool ok = cfire_set(c, cfire_chem(c, f->actor), cfire_pend[k].want);
-        LOG("[coop] fire: %s %u: another player's fire %s here%s\n", f->name, f->hash, cfire_pend[k].want ? "lit" : "put out",
+        bool ok = cfire_set(c, cfire_chem(c, f->actor), cfire_pend[k].want, cfire_pend[k].blue);
+        LOG("[coop] fire: %s %u: another player's fire %s here%s\n", f->name, f->hash,
+            cfire_pend[k].want ? (cfire_pend[k].blue ? "lit (blue)" : "lit") : "put out",
             ok ? "" : " (FAILED: no burnable chemical)");
         if (!ok) cfire_pend[k].until_ns = 0;
     }
@@ -226,11 +253,12 @@ static void cfire_scan(Cpu *c, uint32_t here, uint64_t now) {
         }
         uint64_t chm = cfire_chem(c, f->actor);
         if (!chm) continue;
-        bool cur = cfire_burning(chm);
-        if (cur == f->on) continue;
-        f->on = cur;
-        bool ours = now - f->injected_ns > CFIRE_ECHO_NS && now - f->found_ns > CFIRE_SETTLE_NS;
-        LOG("[coop] fire: %s %u now %s%s\n", f->name, f->hash, cur ? "burning" : "out", ours ? " (here)" : "");
+        bool cur = cfire_burning(chm), blue = cur && cfire_blue(chm), saved = f->saved;
+        f->saved = cfire_lantern(f->name) && cfire_lantern_saved(f->hash);
+        if (cur == f->on && (blue == f->blue || !cfire_lantern(f->name))) continue;  // (a lantern's colour can come a scan later)
+        f->on = cur, f->blue = blue;
+        bool ours = now - f->injected_ns > CFIRE_ECHO_NS && now - f->found_ns > CFIRE_SETTLE_NS && !(cur && saved);
+        LOG("[coop] fire: %s %u now %s%s\n", f->name, f->hash, cur ? (blue ? "burning blue" : "burning") : "out", ours ? " (here)" : "");
         if (ours) cfire_send(f, here);
     }
     cfire_pending(c, here, now);
@@ -396,10 +424,11 @@ static void cfire_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int
                 if (cfire_pend[i].until_ns < cfire_pend[k].until_ns) k = i;
         }
         cfire_pend[k].hash = e.hash, cfire_pend[k].area = e.area, cfire_pend[k].want = e.on, cfire_pend[k].tries = 0;
+        cfire_pend[k].blue = e.on && (e.flags & COOP_FIRE_BLUE), cfire_pend[k].flag_done = false;
         memcpy(cfire_pend[k].pos, e.pos, 12);
         cfire_pend[k].try_ns = 0, cfire_pend[k].until_ns = now + (e.hash ? CFIRE_WAIT_NS : CFIRE_WAIT_RT_NS);
         LOG("[coop] fire: player %d's %u at %.1f %.1f %.1f is %s (applied when it is here)\n", origin, e.hash, e.pos[0], e.pos[1], e.pos[2],
-            e.on ? "lit" : "out");
+            e.on ? (cfire_pend[k].blue ? "lit (blue)" : "lit") : "out");
     } else if (type == COOP_EV_GRASSFIRE) {
         if (!cgf_on() || !cgf_code_ok() || len != (int)sizeof(CoopGrassFire)) return;
         CoopGrassFire e;
