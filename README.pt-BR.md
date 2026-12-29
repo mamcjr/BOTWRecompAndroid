@@ -231,7 +231,7 @@ Desde a **0.2.12-beta**, enquanto você joga no mundo, os controles de toque mos
 - **Leque de runas:** toque no poder para usar a runa; segure para abrir um leque com as suas runas e solte sobre a que
   quiser.
 - **Gestos:**
-  - **Arco e arremessar:** segure e arraste o mesmo dedo para mirar (com o controle por movimento ligado, mova o celular); a sensibilidade fica em Controles.
+  - **Arco e arremessar:** segure e arraste o mesmo dedo para mirar (com o controle por movimento ligado, mova o celular; um deslize rápido do dedo também mira, até ele descansar); a sensibilidade fica em Controles.
     Enquanto segura, um ✕ cancela o tiro ou o arremesso; com o arco puxado, um botão de flechas troca as flechas.
   - **Parry:** deslize o dedo sobre o escudo erguido.
   - **Magnésis e câmera:** com a Magnésis selecionada, uma cruz direcional move o objeto; com a runa da câmera, um
