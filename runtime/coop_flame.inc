@@ -22,8 +22,8 @@
 // weapon's ElinkUser (PUPPET_ELINK: Sword_* / Lsword_* / Spear_* from the real actor's ActorLink). Without that overlay change
 // nothing shows here; the log says so once ("the weapon puppet has no effect set"). The sender half and the contact lighting
 // work without it (the contact lighting needs the puppet's matrix only).
-// Differences: the contact lighting uses cfire_set, which lights with the weapon's own blue-fire input (the reference passes
-// the sender's colour). The flame colour: SAVAGEWIND_COOP_FLAMEKIND=0 shows red always.
+// The contact lighting gives our weapon the other's colour (a blue flame stays blue: it lights the Hateno lanterns). The flame
+// colour shown: SAVAGEWIND_COOP_FLAMEKIND=0 shows red always.
 // Not ported: the dev commands (`coop fire held ...`).
 // More than two players: per figure (up to FIGURES). Rules: nothing is sent or applied while a save loads (load_on); a load or a
 // new puppet drops the handles (the effects went with the scene); no actor is made or deleted here; 1.9.0 only (cfire_code_ok:
@@ -109,7 +109,7 @@ static float flame_tip_delta(const Held *w, uint64_t puppet, const char *source,
     return delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
 }
 // (our weapon in hand touches the other player's burning tip: it catches, as in the game with a torch)
-static void flame_contact(Cpu *c, FlameFig *a, uint64_t puppet, const CoopGear *g, uint64_t now) {
+static void flame_contact(Cpu *c, FlameFig *a, uint64_t puppet, const CoopGear *g, bool blue, uint64_t now) {
     static int on = -1;
     const Held *w = &held[COOP_GEAR_WEAPON];
     if (!avx_sw("SAVAGEWIND_COOP_TORCHLIGHT", &on) || !flame_tx.hand || !held_alive(w) || now < a->contact_ns) return;
@@ -121,7 +121,7 @@ static void flame_contact(Cpu *c, FlameFig *a, uint64_t puppet, const CoopGear *
     // (the native contact path 0x70010f0a48 starts from a neutral chemical state and checks water and suppression)
     if (!chm || LD8(chm + 0xc0) || LD8(chm + 0xc1) || LDF32(chm + 0x190) > 0.75f || LDF32(chm + 0x18c) > 0.0f ||
         (LDF32(chm + 0xd0) > 0.2f && LD8(chm + 0xd4) != 2)) return;
-    if (cfire_set(c, chm, true) && cfire_burning(chm))
+    if (cfire_set(c, chm, true, blue) && cfire_burning(chm))
         LOG("[coop] flame: contact lit our %s %s at %.3f m\n", w->name, flame_kind_name(flame_held_kind(chm)), sqrtf(d2));
 }
 // (net_frame, per figure, after gear_frame; rs is the player's fresh state)
@@ -145,7 +145,7 @@ static void flame_frame(Cpu *c, int f, const CoopState *rs, uint64_t pinfo) {
     uint64_t puppet = p->o.actor, now = plat_now_ns();
     if (colour < 0) colour = avx_sw("SAVAGEWIND_COOP_FLAMEKIND", &colour) ? 1 : 0;
     int native = rs->flags & COOP_FLAG_BLUE_FIRE ? FLAME_BLUE : FLAME_RED;
-    flame_contact(c, a, puppet, g, now);
+    flame_contact(c, a, puppet, g, native == FLAME_BLUE, now);
     int kind = colour ? native : FLAME_RED;
     uint32_t id = LD32(puppet + PROC_ID);
     if (a->kind != kind || a->actor != puppet || a->id != id || (a->playing && !avx_live(a->h))) flame_stop(c, a);

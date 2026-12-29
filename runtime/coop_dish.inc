@@ -303,6 +303,16 @@ static void dish_call(Cpu *cpu, uint64_t fn, uint64_t x0, uint64_t x1) {
     *cpu = saved;
 }
 
+// (coop_bonus.inc) A pouch entry's durability written as the game does it: under the pouch's lock, then the pouch saved
+static bool pouch_life_set(Cpu *c, uint64_t item, int32_t life) {
+    uint64_t mgr = LD64(G(A_POUCH_MGR));
+    if (!in_window(mgr) || !dish_code_ok()) return false;
+    dish_call(c, DISH_A_LOCK, mgr + 0x28, 0);
+    ST32(item + 0x20, (uint32_t)life);
+    dish_call(c, DISH_A_SAVE, mgr, mgr + 0x68);
+    dish_call(c, DISH_A_UNLOCK, mgr + 0x28, 0);
+    return true;
+}
 static bool dish_read(uint64_t item, CoopDish *out) {
     if (!in_window(item) || !in_window(item + 0xa8) || LD32(item + 0x18) != 8 || !LD8(item + 0x25) || LD32(item + 0x20) != 1)
         return false;

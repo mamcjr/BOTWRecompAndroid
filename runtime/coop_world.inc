@@ -181,7 +181,24 @@ static void weather_publish(Cpu *c, CoopState *s) {
     s->weather = weather_published = type + 1;
 }
 
-// (guest) The host's weather here, refreshed every frame while it is fresh
+// (guest) Is the host near enough for its weather to be ours? Upstream's WEATHERNEAR (SavageWind-Coop 0.7.8): a guest far away
+// keeps its own region's weather (no rain on Death Mountain because the host stands in Faron, no blue flame put out in Hateno).
+// Followed within 300 m, let go past 360 m. SAVAGEWIND_COOP_WEATHERNEAR=0: at any distance, as before;
+// SAVAGEWIND_COOP_WEATHERNEAR_M=<m>: another distance.
+static bool weather_host_near(const CoopState *host, bool following, float *dist) {
+    static int on = -1;
+    static float lim;
+    if (on < 0) {
+        const char *e = getenv("SAVAGEWIND_COOP_WEATHERNEAR"), *m = getenv("SAVAGEWIND_COOP_WEATHERNEAR_M");
+        on = !(e && !strcmp(e, "0")), lim = m && atof(m) > 0 ? (float)atof(m) : 300.0f;
+    }
+    if (!on) return true;
+    float me[3];
+    if (!(host->flags & COOP_FLAG_IN_WORLD) || host->area != local_area() || !player_pos(me)) return false;
+    *dist = hypotf(me[0] - host->pos[0], me[2] - host->pos[2]);
+    return *dist <= (following ? lim * 1.2f : lim);
+}
+// (guest) The host's weather here, refreshed every frame while it is fresh and the host is near
 static void weather_frame(Cpu *c) {
     static int off = -1;
     if (coop_net_is_host() || env_off_once("LARECOMP_COOP_NO_WEATHER", &off)) return;
@@ -190,8 +207,9 @@ static void weather_frame(Cpu *c) {
     double age;
     uint64_t session;
     uint8_t want = 0;
+    float dist = -1;
     if (wm && !LD8(wm + WORLD_WEATHER_DEMO) && in_overworld() && coop_net_get_host(&host, &age, &session) && age < 1.0 &&
-        host.weather && host.weather <= COOP_WEATHER_TYPES)
+        host.weather && host.weather <= COOP_WEATHER_TYPES && weather_host_near(&host, weather_followed != 0, &dist))
         want = weather_for_local_temperature(c, wm, host.weather - 1) + 1;
     if (want) {
         *(volatile uint8_t *)(uintptr_t)(wm + WORLD_WEATHER_TYPE) = want - 1;
@@ -201,7 +219,8 @@ static void weather_frame(Cpu *c) {
             LOG("[coop] weather: the host's type %u here as %u (climate %u)\n", host.weather - 1, want - 1,
                 LD32(wm + WORLD_CLIMATE));
     } else if (weather_followed) {
-        LOG("[coop] weather: the host's released\n");
+        if (dist >= 0) LOG("[coop] weather: the host's released (%.0f m away: ours again)\n", dist);
+        else LOG("[coop] weather: the host's released\n");
     }
     weather_followed = want;
     weather_source = want ? host.weather : 0;

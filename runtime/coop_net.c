@@ -812,7 +812,7 @@ static CoopSocket sock = COOP_BAD_SOCKET;
 //    speed vel[3] (m/s, finite, |x| <= 60), the spin angvel[3] (int16, rad/s * 256, |x| <= 32512) and pad2 (0).
 // What 0.4.0 .. 0.6.2 (protocols 112..125) added, all optional for a peer that never sends it:
 //  - the state packet's aim_flags bit 8 (123 BOLTWARN: a storm warns the sender's gear): cleared here;
-//  - the fire event's flags bit 1 (112: a blue flame, the Hateno lanterns): cleared (ours are lit the usual colour);
+//  - the fire event's flags bit 1 (112: a blue flame, the Hateno lanterns): taken as it is;
 //  - drop flags 4 TREE / 8 LIVE (124: fruit fallen from a tree / still on it): TREE cleared (a normal item), LIVE ignored;
 //  - name packet: share_opts bit 0x80 (118 HOSTSAVE) and host options 2 bits 0x40 LIVEWORLD / 0x80 LWHITS_OFF (117): masks 0xff;
 //  - reliable events 47 ENEMY_WEAPON (116 WEAPONSYNC) and 55 ENEMY_WEAPON_REST (126 EWLOOSE): ours too (the same numbers and
@@ -862,7 +862,6 @@ _Static_assert(sizeof(CoopDrop) == 80 && sizeof(CoopThrowFly) == 92, "event size
 #define PC_EV_NEW_FIRST 44
 #define PC_EV_NEW_LAST 59
 #define PC_AIM_BOLTWARN 8u
-#define PC_FIRE_BLUE 1u
 #define PC_DROP_F_TREE 4u
 #define PC_DROP_F_LIVE 8u
 static CoopPcSeen pc_seen[COOP_MAX_PLAYERS];  // translated traffic, by direct connection
@@ -1124,11 +1123,10 @@ static bool pc_event_in(int link, CoopEvent *e) {
     if (type == COOP_EV_FIRE && e->len == sizeof(CoopFire)) {  // (112: the blue flame of the Hateno lanterns)
         CoopFire f;
         memcpy(&f, e->data, sizeof f);
-        if (f.flags & ~PC_FIRE_BLUE) return false;
+        if (f.flags & ~COOP_FIRE_BLUE) return false;
         if (f.flags) pc_seen[link].blue_fire++;
-        f.flags = 0;
-        memcpy(e->data, &f, sizeof f);
-    }    if (type == COOP_EV_DROP && e->len == PC_DROP_BYTES) {
+    }
+    if (type == COOP_EV_DROP && e->len == PC_DROP_BYTES) {
         PcDrop d;
         memcpy(&d, e->data, sizeof d);
         if (d.flags & (PC_DROP_F_TREE | PC_DROP_F_LIVE)) pc_seen[link].tree_drops++;
@@ -2250,7 +2248,7 @@ bool coop_fauna_gone_ok(const CoopFaunaGone *e) {
     return true;
 }
 bool coop_fire_ok(const CoopFire *e) {
-    if (!e->area || e->on > 1 || e->flags || e->pad[0] || e->pad[1]) return false;
+    if (!e->area || e->on > 1 || (e->flags & ~COOP_FIRE_BLUE) || e->pad[0] || e->pad[1]) return false;
     for (int k = 0; k < 3; k++)
         if (!isfinite(e->pos[k]) || fabsf(e->pos[k]) > 100000.0f) return false;
     return true;
@@ -2354,6 +2352,86 @@ bool coop_areafx_ok(const CoopAreaFx *e) {
         if (!isfinite(e->pos[i]) || fabsf(e->pos[i]) > 100000 || !isfinite(e->dir[i]) || fabsf(e->dir[i]) > 1.5f) return false;
     return isfinite(e->radius) && e->radius >= 0 && e->radius <= 20;
 }
+// ---- a weapon's bonus behind its name (ported from SavageWind-Coop's runtime/coop/weaponbonus.inc, MIT: the same bytes).
+// Block 1: 0xb0 | n, n x (u16 kind, its bit 15 the yellow one; s32 amount), checksum. Block 2: 0xd0 | m, m x 3-byte durability
+// (0xffffff: not known), checksum; the first n of them belong to the bonuses, the others are plain weapons. Both optional.
+bool coop_bonus_ok(const CoopBonus *b) {
+    return (b->kind & COOP_BONUS_KINDS) && !(b->kind & ~(COOP_BONUS_KINDS | COOP_BONUS_GREAT)) && b->value >= 0 && b->value <= 1000000;
+}
+static uint8_t bonus_sum(const uint8_t *p, size_t n) {
+    uint8_t s = 0x5a;
+    while (n--) s = (uint8_t)(s * 31 + *p++);
+    return s;
+}
+int coop_bonus_pack(char *dst, size_t cap, const CoopBonus *all, int count) {
+    CoopBonus b[2 * COOP_BONUS_MAX];
+    int n = 0, m = 0;
+    for (int i = 0; i < count && m < 2 * COOP_BONUS_MAX; i++)
+        if (all[i].kind) b[m++] = all[i];
+    n = m;
+    for (int i = 0; i < count && m < 2 * COOP_BONUS_MAX; i++)
+        if (!all[i].kind) b[m++] = all[i];
+    size_t at = strnlen(dst, cap) + 1;
+    if (at >= cap) return 0;
+    memset(dst + at, 0, cap - at);
+    int had = n;
+    if (n > COOP_BONUS_MAX) n = COOP_BONUS_MAX;
+    while (n > 0 && at + 2 + 6 * (size_t)n > cap) n--;
+    if (n < had) m = n;  // (bonuses left out: no plain ones either, the order would be lost)
+    uint8_t *p = (uint8_t *)dst + at;
+    if (n > 0) {
+        p[0] = (uint8_t)(0xb0 | n);
+        for (int i = 0; i < n; i++) {
+            uint16_t k = (uint16_t)((b[i].kind & COOP_BONUS_KINDS) | (b[i].kind >> 31 << 15));
+            memcpy(p + 1 + 6 * i, &k, 2);
+            memcpy(p + 3 + 6 * i, &b[i].value, 4);
+        }
+        p[1 + 6 * n] = bonus_sum(p, 1 + 6 * (size_t)n);
+        at += 2 + 6 * (size_t)n;
+    }
+    if (m > COOP_BONUS_MAX) m = COOP_BONUS_MAX;
+    while (m > 0 && at + 2 + 3 * (size_t)m > cap) m--;
+    bool known = false;
+    for (int i = 0; i < m; i++) known |= b[i].life > 0;
+    if (!known) return n;
+    p = (uint8_t *)dst + at;
+    p[0] = (uint8_t)(0xd0 | m);
+    for (int i = 0; i < m; i++) {
+        uint32_t l = b[i].life > 0 && b[i].life <= COOP_BONUS_LIFE_MAX ? (uint32_t)b[i].life : 0xffffffu;
+        p[1 + 3 * i] = (uint8_t)l, p[2 + 3 * i] = (uint8_t)(l >> 8), p[3 + 3 * i] = (uint8_t)(l >> 16);
+    }
+    p[1 + 3 * m] = bonus_sum(p, 1 + 3 * (size_t)m);
+    return n;
+}
+int coop_bonus_unpack(const char *src, size_t cap, CoopBonus out[COOP_BONUS_MAX]) {
+    size_t at = strnlen(src, cap) + 1;
+    if (at >= cap || strncmp(src, "Weapon_", 7)) return 0;
+    const uint8_t *p = (const uint8_t *)src + at;
+    int n = p[0] & 0xf;
+    if ((p[0] & 0xf0) == 0xd0) n = 0;  // (plain weapons only)
+    else if ((p[0] & 0xf0) != 0xb0 || n < 1 || n > COOP_BONUS_MAX || at + 2 + 6 * (size_t)n > cap) return 0;
+    else if (p[1 + 6 * n] != bonus_sum(p, 1 + 6 * (size_t)n)) return 0;
+    for (int i = 0; i < n; i++) {
+        uint16_t k;
+        memcpy(&k, p + 1 + 6 * i, 2);
+        memcpy(&out[i].value, p + 3 + 6 * i, 4);
+        out[i].kind = (k & 0x7fffu) | ((uint32_t)(k >> 15) << 31);
+        out[i].life = 0;
+        if (!coop_bonus_ok(&out[i])) return 0;
+    }
+    if (n) at += 2 + 6 * (size_t)n;
+    p = (const uint8_t *)src + at;
+    if (at + 2 > cap || (p[0] & 0xf0) != 0xd0) return n;
+    int m = p[0] & 0xf;
+    if (m < 1 || m > COOP_BONUS_MAX || at + 2 + 3 * (size_t)m > cap || p[1 + 3 * m] != bonus_sum(p, 1 + 3 * (size_t)m)) return n;
+    for (int i = 0; i < m; i++) {
+        if (i >= n) out[i].kind = 0, out[i].value = 0;
+        int32_t l = p[1 + 3 * i] | p[2 + 3 * i] << 8 | p[3 + 3 * i] << 16;
+        out[i].life = l > 0 && l <= COOP_BONUS_LIFE_MAX ? l : 0;
+    }
+    return m > n ? m : n;
+}
+
 bool coop_drop_ok(const CoopDrop *d) {
     if (!(d->id & COOP_DROP_ID) || d->life < -1 || d->life > 10000000 || !isfinite(d->yaw) || fabsf(d->yaw) > 720)
         return false;

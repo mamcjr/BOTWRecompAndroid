@@ -35,8 +35,6 @@
 #define A_GDT_SET_BOOL_EX 0x7000bc162cull
 #define A_GDT_SET_S32_EX 0x7000d3b46cull
 #define GDT_S32_VALUE 0x18  // (the reference's: +0x18 value, +0x1c name crc32; s32 flags: count +0x18, ptrs +0x20)
-#define A_POUCH_MGR 0x7001e18570ull
-#define A_POUCH_ADD 0x7000e81250ull
 #define A_PICKUP_WIN 0x7000e7aee0ull  // (SafeString *name): the small "got item" panel on the left
 #define A_SCREEN_MGR 0x7001e374b8ull
 #define EV_WORLD COOP_EV_WORLD
@@ -888,15 +886,13 @@ static void chest_unlock(uint64_t chest) {
     ST8(chest + ENEMY_FLAGS, (uint8_t)(LD8(chest + ENEMY_FLAGS) & ~ENEMY_SKIP_AI));
 }
 
-// An item shared by the other player into our pouch (the game's pouch add), kept out of our own pouch diff.
-static void give_shared_item(Cpu *c, const char *name, int count) {
-    uint64_t s = world_safestring(name);
-    if (!s) return;
+// An item shared by the other player into our pouch (the game's pouch add), kept out of our own pouch diff. A weapon: the first
+// bn with their bonus and durability (coop_bonus.inc; one that does not fit is put down as a plain one).
+static void give_shared_item(Cpu *c, const char *name, int count, const CoopBonus *b, int bn) {
+    if (!world_safestring(name)) return;
     int32_t had = pouch_count_of(name);
-    Cpu saved = *c;
-    c->x[0] = s, c->x[1] = (uint64_t)count;
-    guest_call(c, G(A_POUCH_ADD));
-    *c = saved;
+    pouch_add(c, name, count, b, bn);
+    bonus_sync(name);
     int32_t now_has = pouch_count_of(name);
     // Our own pouch diff must not count it: when an acquisition of ours is open at the same time, it took the received
     // item as ours and sent it back, and the other game's acquisition sent that one back again (the reference's two-game
@@ -1148,6 +1144,8 @@ static void share_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int
     } else if (type == EV_ITEM && len == (int)sizeof(EvItem)) {
         EvItem it;
         memcpy(&it, data, sizeof it);
+        CoopBonus bonus[COOP_BONUS_MAX];
+        int bonus_n = bonus_take(it.name, sizeof it.name, bonus);
         it.name[sizeof it.name - 1] = 0;
         if (!peer_w[origin].taken || it.count <= 0 || it.count > 999) return;
         if (!strcmp(it.name, COOP_ITEM_RUPEES) || !strcmp(it.name, COOP_ITEM_SMALLKEY)) {  // (not pouch items: their own count)
@@ -1171,7 +1169,7 @@ static void share_event(Cpu *c, uint16_t type, const uint8_t *data, int len, int
             return;
         }
         int32_t had = pouch_count_of(it.name);
-        give_shared_item(c, it.name, it.count);
+        give_shared_item(c, it.name, it.count, bonus, bonus_n);
         if (peer_w[origin].chest && pouch_count_of(it.name) != had && share_sw("SAVAGEWIND_COOP_GETDEMO")) getdemo_push(it.name);
     }
 }
@@ -1252,7 +1250,8 @@ static void share_reset(void) {
     memset(&chest_mine, 0, sizeof chest_mine), memset(&orb_wait, 0, sizeof orb_wait);
     memset(applied, 0, sizeof applied);
     getdemo_n = 0;
-    world_mem = pickup_win_mem = 0;
+    world_mem = pickup_win_mem = bonus_mem = 0;
+    bonus_prev.n = 0;
     share_world_since = local_chest_open_ns = 0;
     memset(peer_w, 0, sizeof peer_w);
     chest_early_sent_crc = 0;
@@ -1298,7 +1297,7 @@ static void share_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
             int give = orb_wait.count - got_own;
             LOG("[coop] shared spirit orb x%d: our own scene gave %d meanwhile: %d given now\n", orb_wait.count, got_own,
                 give > 0 ? give : 0);
-            if (give > 0) give_shared_item(c, "Obj_DungeonClearSeal", give);
+            if (give > 0) give_shared_item(c, "Obj_DungeonClearSeal", give, NULL, 0);
             orb_wait.count = 0;
         }
     }
@@ -1358,6 +1357,8 @@ static void share_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
     // Pouch: what came in since the last look (only counted while an acquisition is open).
     static struct PouchCount cur[POUCH_MAX];
     int cn = pouch_read(cur);
+    static struct BonusSnap weapons;  // (the same moment's weapons with their bonuses)
+    if (cn >= 0) bonus_snap(&weapons);
     chest_mine_pouch(now, cur, cn);
     if (cn >= 0 && pouch_prev_n >= 0 && acq.open) {
         for (int i = 0; i < cn; i++) {
@@ -1373,6 +1374,7 @@ static void share_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
                 acq.items[acq.n++].count = 0;
             }
             acq.items[k].count += cur[i].count - before;
+            bonus_note_gain(acq.items[k].name, sizeof acq.items[k].name, &weapons);
             acq.last_item_ns = now;
         }
     }
@@ -1407,7 +1409,7 @@ static void share_frame(Cpu *c, uint64_t pinfo, const float me[3]) {
     if (framepace_in_event()) event_end_ns = now;
     bool scene_recent = now - event_end_ns < 2000000000ull;
     if (cn >= 0 && (acq.open || !scene_recent || pouch_prev_n < 0))
-        memcpy(pouch_prev, cur, sizeof *cur * (size_t)cn), pouch_prev_n = cn;
+        memcpy(pouch_prev, cur, sizeof *cur * (size_t)cn), pouch_prev_n = cn, bonus_prev = weapons;
     if (!wallet_ok) rupee_prev = -1;
     else if (acq.open || !scene_recent || rupee_prev < 0 || wallet < rupee_prev) rupee_prev = wallet;  // (less: spent)
     {  // (SMALLKEY) our map's key count, diffed like the wallet (a chest's key comes in its opening scene)
