@@ -1,6 +1,21 @@
 # Built-in benchmark diagnostics
 
-`LARECOMP_BENCHMARK=<scene file>` enables the harness; without it the counters, clocks and trace allocations are disabled. Scenes use scratch saves and scratch settings. `tools/benchmark-scenes.txt` documents the scene format; `tools/benchmark-scenes-extended.txt` is a 12-scene set of loaded places, described in `tools/benchmark-scenes-extended.md`.
+## From the menu
+
+Settings > Video > Benchmark (Android, game version 1.9.0) runs the same sequence for the player, with the settings they have at that moment, frame rate limit and frame generation included. `runtime/benchmark.h` is its interface and `runtime/ui/benchmark_ui.mm` its screens.
+
+- The places are in `assets/benchmark/scenes.txt`: Hateno Village, Zora's Domain and Hyrule Field, a 40 s window each. The camera goes round once in the warm-up, which prepares the shaders the turn needs, and once in the window.
+- The save is made on the phone (`runtime/bench_save.c`) from the initial values in the player's own `Pack/Bootup.pack` plus the short list in `assets/benchmark/save.txt`, so the APK carries nothing of the game's. The run mounts it from `benchmark/save`; the player's saves are neither read nor written.
+- The player's controls are off. The strip over the game shows the place, the step and a Stop button; the back button, Esc or B stops it when pressed twice.
+- It ends on the start screen with the report on the Video page. "Copy result" gives it as text. `benchmark/report.json` and `report.csv` keep the last run; the traces and `frames.csv` are not written.
+- A change of the frame rate target in the window doesn't fail the place: the heat lowering it is part of what the player gets. Going to the background starts the place's warm-up again.
+- Multiplayer has to be off.
+
+`tools/test_bench_save.c` checks the generated save on a computer with an extracted 1.9.0 RomFS.
+
+## From a scene file
+
+`LARECOMP_BENCHMARK=<scene file>` enables the harness; without it the counters, clocks and trace allocations are disabled. Scenes use scratch saves and scratch settings. `tools/benchmark-scenes.txt` documents the scene format; a scene can also have `turn = 360` (the camera goes round once in the warm-up and once in the window; 0, 360 or 720, either way) and `title = <the place's name>`; `tools/benchmark-scenes-extended.txt` is a 12-scene set of loaded places, described in `tools/benchmark-scenes-extended.md`.
 
 Set `target_fps = 120` before the first `[scene]` to test throughput. Accepted values are 30 (default), 60 and 120. The harness writes this target to its scratch settings and records it in `passport.pass` as `cap30`, `cap60` or `cap120`. An effective target change during the measurement, including a thermal or display fallback, invalidates that repeat. A lower measured frame rate with an unchanged target is a valid result.
 

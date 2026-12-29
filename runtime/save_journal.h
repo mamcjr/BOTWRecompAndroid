@@ -30,6 +30,9 @@ bool sj_before_rename(SaveJournal *j, const char *from, const char *to);
 // Commit: everything the window touched is on storage, then the journal is dropped. false: nothing was dropped (the
 // journal stays; the next Commit tries again), the save's own files are as written either way.
 bool sj_commit(SaveJournal *j);
+// The game was stopped inside this process (a reboot): a window still open is treated as a crash's, so the next mount's
+// sj_recover rolls it back. No file of a save may be open for writing any more.
+void sj_abandon_all(void);
 // A window's changes are in the journal (nothing committed yet)
 bool sj_active(const SaveJournal *j);
 

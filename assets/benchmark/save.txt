@@ -1,0 +1,45 @@
+# The benchmark's own save (Video > Benchmark): what it has that a new game's save hasn't (runtime/bench_save.c). Each
+# scene then puts its place, time and full hearts in (runtime/hle/benchmark.c).
+
+[game_data.sav]
+# the opening is over and the Shrine of Resurrection's doors are open
+IsPlayed_Demo000_0 = 1
+IsPlayed_Demo102_0 = 1
+IsPlayed_Demo103_0 = 1
+IsPlayed_Demo700_0 = 1
+IsPlayed_Demo701_0 = 1
+OP_DRC = 1
+Open_FirstDoor = 1
+Open_Door = 1
+Open_StartPoint = 1
+PortableUnit_PowerOn = 1
+IsGet_PortableUnit = 1
+climateFirst = 1
+# the main quest is under way: before it the game stops the clock at 11:00
+FindDungeon_Activated = 1
+# the paraglider: without it the game takes Link back to the Great Plateau
+IsGet_PlayerStole2 = 1
+IsGet_Obj_DRStone_Get = 1
+PorchItem[0] = "Armor_043_Upper"
+PorchItem_EquipFlag[0] = 1
+PorchItem[1] = "Armor_043_Lower"
+PorchItem_EquipFlag[1] = 1
+PorchItem[2] = "Obj_DRStone_Get"
+PorchItem_Value1[2] = 1
+PorchItem[3] = "PlayerStole2"
+PorchItem_Value1[3] = 1
+IsGet_Armor_043_Upper = 1
+IsGet_Armor_043_Lower = 1
+# the quests the game gives by itself in the first world it loads (the DLC's, the free updates'): given already. Their
+# titles went across the screen one after another through the whole first place, and only on phones with the DLC
+TreasureHunt_Aoc1_RunAutoOrder = 1
+TreasureHunt_Aoc2_RunAutoOrder = 1
+TreasureHunt_CollaboEquip_RunAutoOrder = 1
+# 30 hearts: nothing around can end a run
+MaxHartValue = 120
+CurrentHart = 120
+
+[caption.sav]
+IsSaveByAuto = 1
+SaveLocationName = "HopesPlateau"
+SaveDistrictName = "MapArea_CentralHyrule"
