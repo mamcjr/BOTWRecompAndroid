@@ -33,6 +33,10 @@
 #include "option_rows.h"
 #include "ui_theme.h"
 #include "osk.h"
+#ifdef __ANDROID__
+#include "../benchmark.h"
+#include "benchmark_ui.h"
+#endif
 #ifdef __APPLE__
 #include "imgui_impl_metal.h"
 #else
@@ -2739,6 +2743,10 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
 }
 #endif
 
+#ifdef __ANDROID__
+static bool g_files_ready;
+extern "C" bool launcher_files_ready(void) { return g_files_ready; }  // (ui/benchmark_ui.mm)
+#endif
 extern "C" void launcher_run(const char *root) {
     g_root = root;
     g_start_screen = 1;
@@ -2835,6 +2843,9 @@ extern "C" void launcher_run(const char *root) {
     load_background(dev);
     Page page = status.empty() ? MAIN : SETUP;
     bool play = false;
+#ifdef __ANDROID__
+    if (benchmark_returned() && page == MAIN) page = SETTINGS, g_tab_request_ext = 0;  // (its report, on the Video page)
+#endif
     // LARECOMP_LAUNCHER_SHOT=<frame>[:<page>] (test): save build/launcher.png at that frame and exit; page: settings[:<tab>] / askdelete / setup
     long shot_at = getenv("LARECOMP_LAUNCHER_SHOT") ? atol(getenv("LARECOMP_LAUNCHER_SHOT")) : 0, frame = 0;
     if (shot_at) {
@@ -2941,6 +2952,10 @@ extern "C" void launcher_run(const char *root) {
             if (status.empty() && !g_switching_to && !failed) { load_background(dev); if (!dlc_mixed_in(g_root, true)) page = MAIN; }
         }
         was_busy = busy;
+#ifdef __ANDROID__
+        g_files_ready = status.empty() && !busy && !g_switching_to;
+        if (benchmark_pending() && g_files_ready) play = true;  // (Settings > Video > Benchmark)
+#endif
         banner_upload(dev);
 
 #ifdef __APPLE__

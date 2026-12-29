@@ -88,6 +88,7 @@ static double now_s(void) { return plat_now_ns() * 1e-9; }
 
 // ---- -V / -v: the runtime around coop_session.c
 static bool reboot_asked, save_busy;
+bool g_benchmark;
 bool fs_save_lock(void) { return !save_busy; }
 void fs_save_unlock(void) {}
 bool fs_save_pending(void) { return save_busy; }

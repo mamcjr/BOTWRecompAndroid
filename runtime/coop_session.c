@@ -669,14 +669,14 @@ static void net_forget(void) {
 }
 void coop_session_boot(void) {
     paths_init();
-    const char *bench = getenv("LARECOMP_BENCHMARK");
+    extern bool g_benchmark;  // (hle/benchmark.c: a benchmark is on - its save, no co-op)
     pthread_mutex_lock(&turn);  // (a turn of the worker going on ends first)
     pthread_mutex_lock(&m);
     bool was = active, asked = enter_asked;
     enter_asked = want_enter = want_cancel = want_leave = false;
     pthread_mutex_unlock(&m);
     bool now_active = false;
-    if (rt_game_version() == 190 && !(bench && *bench)) {
+    if (rt_game_version() == 190 && !g_benchmark) {
         bool have = ini_load(&ini), pending = coop_save_session_pending(session_dir);
         bool go_on = pending && have && rt_coop_wanted() && ((ini.state == INI_ENTERING && asked) || (ini.state == INI_IN && was));
         if (go_on) {

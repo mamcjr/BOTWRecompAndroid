@@ -291,6 +291,7 @@ int main(int argc, char **argv) {
         teardown();
 #ifdef __ANDROID__
         { extern void plat_game_running(bool on); plat_game_running(false); }
+        { extern bool benchmark_over(void); if (benchmark_over()) kind = RT_REBOOT_TITLE; }  // (Video > Benchmark: its report is there)
 #endif
         title = kind == RT_REBOOT_TITLE;
     }
