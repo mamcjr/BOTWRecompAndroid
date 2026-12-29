@@ -14,7 +14,7 @@ O projeto parte do motor do **[LAS Recomp](https://github.com/peiikai/LASRecomp)
 > [!WARNING]
 > **Beta.** Testado principalmente em um celular (POCO F7 Ultra, Adreno 830, driver Mesa Turnip). O desempenho e a
 > compatibilidade variam entre aparelhos; espere bugs, sobretudo em GPUs ainda não testadas fisicamente. Veja as
-> [notas da 0.9.3-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.9.3-beta) e as
+> [notas da 0.9.4-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.9.4-beta) e as
 > [notas de desenvolvimento](docs/BOTW-PORT.md).
 
 ## Plataforma suportada
@@ -204,6 +204,8 @@ Windows, Linux e macOS podem continuar sendo usados como ambientes de desenvolvi
   energia à toa (#860). Menus em indonésio (#843). Nas Adreno, no PanVK e no driver da Arm para Mali até o r32, partes
   do Link não somem mais quando ele leva um golpe. **No modo Recompilado, o app pede para compilar o código do jogo de
   novo uma vez**; o modo Nativo não precisa.
+- **0.9.4:** a tela inicial volta a aparecer inteira com **Ampliação para a tela** em **Tela**: os botões ficavam fora
+  da tela (#873). Atualizar da 0.9.3 não compila o código do jogo nem prepara os shaders de novo.
 - **Problemas conhecidos:** a grama baixa só aparece de perto; reflexos da água podem acompanhar a câmera; o fundo
   do menu de pausa pode ficar preto no driver padrão da Qualcomm; no driver da Arm para Mali mais novo que o r32 e nas
   Xclipse, partes do Link podem sumir por alguns segundos no primeiro golpe que ele leva.
