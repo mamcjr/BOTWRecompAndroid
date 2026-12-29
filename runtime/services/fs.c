@@ -1202,7 +1202,7 @@ static void fs_save_reset(void) {  // (a reboot: no game thread writes any more;
     save_game_written = false;
     pthread_mutex_unlock(&save_mutex);
 }
-RT_ON_RESET(fs_save_on_reset) { fs_save_reset(); }
+RT_ON_RESET(fs_save_on_reset) { fs_save_reset(); sj_abandon_all(); }  // (a save cut short is undone at the next mount)
 uint32_t fs_save_commits(uint64_t *ns) {
     pthread_mutex_lock(&save_mutex);
     uint32_t n = save_commits;
