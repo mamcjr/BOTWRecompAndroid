@@ -1773,3 +1773,5 @@
  "spento"},
 {"Open it in game with F1 or Esc, or on a controller with the %s (or %s together).",
  "Aprilo in gioco con F1 o Esc, oppure sul controller con %s (o %s insieme)."},
+{"Allow access to all files for BOTWRecompAndroid, then choose the folder again. Or set Game files to Copy them.",
+ "Consenti a BOTWRecompAndroid l'accesso a tutti i file, poi scegli di nuovo la cartella. Oppure in File del gioco scegli Copiarli."},

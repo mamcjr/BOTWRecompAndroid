@@ -306,6 +306,10 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (waitingFilesAccess) {  // (back from Android's page: the folder picker opens by itself once it's allowed)
+            waitingFilesAccess = false;
+            if (allFilesAccess()) pickGameFolderInPlace();
+        }
         stats.post(report);
         if (watchMap != null) watchMap.resume();
         if (coopVoiceRoom != null) coopVoiceRoom.foreground(true);
@@ -499,9 +503,12 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     // Game files used in place (Game Files > Game files: Use them in place): the native side reads the picked romfs/ by
     // its path (runtime/services/fs.c, romfs.link), which Android allows only with the access to all files. Without it,
     // the system's page for it opens and the setup waits for the folder to be chosen again.
+    private static volatile boolean waitingFilesAccess;
+
     public static void pickGameFolderInPlace() {
         if (android.os.Build.VERSION.SDK_INT >= 30 && !android.os.Environment.isExternalStorageManager()) {
             self.runOnUiThread(() -> {
+                waitingFilesAccess = true;
                 try {
                     self.startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
                             Uri.parse("package:" + self.getPackageName())));

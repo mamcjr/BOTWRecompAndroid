@@ -22,6 +22,12 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      # La stessa chiave di firma a ogni compilazione: gli APK si aggiornano senza disinstallare
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: debug-keystore-v1
+
       - name: Strumenti Android
         run: |
           sudo apt-get update
