@@ -858,9 +858,9 @@ _Static_assert(sizeof(CoopDrop) == 80 && sizeof(CoopThrowFly) == 92, "event size
 #define PC_EV_SHAREDINV 40
 #define PC_EV_KOROK 43
 // (0.4 .. 0.6: 44 BULLET, 45 VITALS, 46 GONE, 47 ENEMY_WEAPON, 48 HOSTSAVE, 49 DROPBOLT, 50 PING, 51 STORYREQ, 52 TREE_LIVE,
-// 54 FRUIT, 55 ENEMY_WEAPON_REST (126), 56 BEAST_WP (129): none here either)
+// 54 FRUIT, 55 ENEMY_WEAPON_REST (126), 56 BEAST_WP (129), 57 DRAGON, 58 FOODBUFF, 59 UPGRADES_OPT (0.7.8.1 .. 0.7.8.3, still 129): none here either)
 #define PC_EV_NEW_FIRST 44
-#define PC_EV_NEW_LAST 56
+#define PC_EV_NEW_LAST 59
 #define PC_AIM_BOLTWARN 8u
 #define PC_FIRE_BLUE 1u
 #define PC_DROP_F_TREE 4u
@@ -1120,7 +1120,7 @@ static bool pc_event_in(int link, CoopEvent *e) {
     if (type >= PC_EV_SHAREDINV && type <= PC_EV_KOROK) return pc_seen[link].ignored_events++, false;  // (40..43: see above)
     // (47 ENEMY_WEAPON, 55 ENEMY_WEAPON_REST: ours too, the same layout: taken as they are)
     if (type == COOP_EV_ENEMY_WEAPON || type == COOP_EV_ENEMY_WEAPON_REST) return true;
-    if (type >= PC_EV_NEW_FIRST && type <= PC_EV_NEW_LAST) return pc_seen[link].ignored_events++, false;  // (44..56: 0.4 .. 0.7.1)
+    if (type >= PC_EV_NEW_FIRST && type <= PC_EV_NEW_LAST) return pc_seen[link].ignored_events++, false;  // (44..59: 0.4 .. 0.7.9)
     if (type == COOP_EV_FIRE && e->len == sizeof(CoopFire)) {  // (112: the blue flame of the Hateno lanterns)
         CoopFire f;
         memcpy(&f, e->data, sizeof f);

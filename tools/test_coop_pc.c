@@ -511,17 +511,17 @@ static void test_events(void) {
         e2 = e, e2.type = 38, e2.len = 16;
         CoopEvent keep38 = e2;
         CHECK(pc_event_in(0, &e2) && !memcmp(&e2, &keep38, sizeof e2));
-        // (0.4 .. 0.7.1: 44..56 are the PC's, ignored but 47 / 55, ours too (taken unchanged); 57 is nobody's yet and
+        // (0.4 .. 0.7.9: 44..59 are the PC's, ignored but 47 / 55, ours too (taken unchanged); 60 is nobody's yet and
         // passes unchanged)
-        for (int t = 44; t <= 56; t++) {
+        for (int t = 44; t <= 59; t++) {
             e2 = e, e2.type = (uint16_t)t, e2.len = 16;
             CoopEvent keep = e2;
             if (t == COOP_EV_ENEMY_WEAPON || t == COOP_EV_ENEMY_WEAPON_REST) CHECK(pc_event_in(0, &e2) && !memcmp(&e2, &keep, sizeof e2));
             else CHECK(!pc_event_in(0, &e2));
         }
-        e2 = e, e2.type = 57, e2.len = 16;
-        CoopEvent keep57 = e2;
-        CHECK(pc_event_in(0, &e2) && !memcmp(&e2, &keep57, sizeof e2));
+        e2 = e, e2.type = 60, e2.len = 16;
+        CoopEvent keep60 = e2;
+        CHECK(pc_event_in(0, &e2) && !memcmp(&e2, &keep60, sizeof e2));
     }
     // an ordinary event (a map mark) passes unchanged
     e2 = e, e2.type = COOP_EV_MAPMARK, e2.len = 24;
@@ -1055,7 +1055,14 @@ static void test_v129(void) {
         CHECK(!pc_event_in(host, &e));
         coop_net_pc_seen(&n1);
         CHECK(n1.ignored_events == n0.ignored_events + 1);
-        e.type = 57;  // (nobody's yet: not counted as one of theirs)
+        for (int t = 57; t <= 59; t++) {  // (0.7.8.1 .. 0.7.8.3, still 129: a sky dragon, a food effect, the upgrades option)
+            e.type = (uint16_t)t, e.len = t == 59 ? 1 : 16;
+            coop_net_pc_seen(&n0);
+            CHECK(!pc_event_in(host, &e));
+            coop_net_pc_seen(&n1);
+            CHECK(n1.ignored_events == n0.ignored_events + 1);
+        }
+        e.type = 60, e.len = 16;  // (nobody's yet: not counted as one of theirs)
         coop_net_pc_seen(&n0);
         pc_event_in(host, &e);
         coop_net_pc_seen(&n1);
