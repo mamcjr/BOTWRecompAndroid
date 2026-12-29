@@ -219,7 +219,7 @@ icons read from your game files. The game's menus keep the classic buttons.
   rune (1.6.0, 1.8.2 and 1.9.0).
 - **Rune fan:** tap power to use the rune; hold it to open a fan of your runes and let go over the one you want.
 - **Gestures:**
-  - **Bow and throw:** hold and drag the same finger to aim (with motion controls on, move the phone instead); its sensitivity is in Controls.
+  - **Bow and throw:** hold and drag the same finger to aim (with motion controls on, move the phone; a quick swipe of the finger aims too, until it rests); its sensitivity is in Controls.
     While you hold them, a ✕ cancels the shot or the throw; with the bow drawn, an arrow button picks the arrows.
   - **Parry:** slide the finger on the held shield.
   - **Magnesis and the camera:** with Magnesis selected, a d-pad cross moves the object; with the camera rune, a − button
