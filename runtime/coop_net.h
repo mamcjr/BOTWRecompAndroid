@@ -270,10 +270,10 @@ const char *coop_net_room_code(void);  // current host code for display, empty f
 int coop_net_local_join_port(void);  // host port reachable at 127.0.0.1, or 0
 bool coop_net_split_room(void);  // room created on demand for split screen
 const char *coop_net_error(void);  // the last start failure ("" none)
-// (BOTWRecompAndroid, 2026-12-04; 2026-12-11) PC compatibility mode: play with a PC running Savage Wind Co-op 0.6.x (protocol 125 .. 128, answered in the PC's own; 0.5.8.2 and older are not spoken). On when
+// (BOTWRecompAndroid, 2026-12-04; 2026-12-11) PC compatibility mode: play with a PC running Savage Wind Co-op 0.6 or 0.7 (protocol 125 .. 129, answered in the PC's own; 0.5.8.2 and older are not spoken). On when
 // the next coop_net_start is after coop_net_set_pc_mode(true) (the menu's "Play with PC") or with SAVAGEWIND_COOP_PC=1. Then:
-// protocol 125 .. 128, plain datagrams, IPv4, two players, no LAN beacon / name refusal / invite codes / STUN / host's world, and
-// held items, name packets, armor names and events 10 / 27 / 30 / 39 / 40..55 are translated at the edges (coop_net.c, pc_out / pc_in).
+// protocol 125 .. 129, plain datagrams, IPv4, two players, no LAN beacon / name refusal / invite codes / STUN / host's world, and
+// held items, name packets, armor names and events 10 / 27 / 30 / 39 / 40..56 are translated at the edges (coop_net.c, pc_out / pc_in).
 // SAVAGEWIND_COOP_PC_QUIRKS=1 (with PC mode; tools/coop_bot -P, tests): also send what only a PC sends (a held item's rotation,
 // a look index, the host options, an armor dye).
 void coop_net_set_pc_mode(bool on);
