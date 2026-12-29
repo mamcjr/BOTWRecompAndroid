@@ -14,7 +14,7 @@ It is built on the engine of **[LAS Recomp](https://github.com/peiikai/LASRecomp
 > [!WARNING]
 > **Beta.** Tested primarily on one phone (POCO F7 Ultra, Adreno 830, Mesa Turnip driver). Performance and compatibility
 > vary by device; expect bugs, especially on GPUs that have not been tested on physical hardware. See the
-> [0.9.4-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.9.4-beta) and the
+> [0.9.5-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.9.5-beta) and the
 > [development notes](docs/BOTW-PORT.md) (in Portuguese).
 
 ## Supported platform
@@ -195,6 +195,11 @@ Windows, Linux or macOS may still be used as development hosts with the Android 
   **In Recompiled mode the app asks to build the game code again once**; Native mode doesn't need it.
 - **0.9.4:** The start screen is whole again with **Scaling to the screen** on **Display**: its buttons were outside the
   screen (#873). Updating from 0.9.3 doesn't build the game code or prepare the shaders again.
+- **0.9.5:** A **Benchmark** in Video measures your phone with your own settings and shows a report (#880). Xclipse GPUs
+  run faster with the RADV driver and have soft sun shadows (#751, #863, by @brLFC). Co-op works with Savage Wind Co-op
+  0.6.0 to 0.7.9 on a PC, not tested with a real PC on 0.7.x yet (#828, #883). Fixed: the gyroscope that stopped while
+  aiming the bow (#877), the picture that froze on Adreno 8xx (#878) and the minimap that moved when you picked a rune
+  (#879). The shaders are prepared again once; the game code isn't built again when you come from 0.9.3 or 0.9.4.
 - **Known issues:** short grass appears only up close; water reflections can move with the camera; the pause menu
   background can be black on Qualcomm's stock driver; on Arm's own Mali driver newer than r32 and on Xclipse, parts of
   Link may vanish for a few seconds the first time he takes a hit.
