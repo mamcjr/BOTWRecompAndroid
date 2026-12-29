@@ -8,6 +8,7 @@
 #include "../settings.h"
 #include "../framepace.h"
 #include "nvn.h"
+#include "hit_variant.h"
 #include "vulkan/panvk_cs_hangs.h"
 #include "vulkan/watchdog.h"
 
@@ -1445,6 +1446,8 @@ static void set_shaders(Cpu *c, int stride) {
     memset(p->stages, 0, sizeof p->stages);
     p->stage_mask = 0;
     p->backend = NULL;
+    p->is_hit = 0;
+    __atomic_store_n(&p->hit_known, 0, __ATOMIC_RELEASE);
     for (int i = 0; i < n; i++) {
         uint64_t code = *(uint64_t *)(data + i * stride);
         const uint8_t *control = (const uint8_t *)(uintptr_t) * (uint64_t *)(data + i * stride + 8);
@@ -1470,6 +1473,10 @@ static void set_shaders(Cpu *c, int stride) {
         if (stage == 5) vk_compute_note(&p->stages[5]);
 #endif
     }
+#ifdef __ANDROID__
+    static __thread NvnHitPrev last[2];
+    nvn_note_hit_variant(last, p, A(0));
+#endif
     RET(1);
 }
 

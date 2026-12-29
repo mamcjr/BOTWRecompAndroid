@@ -692,7 +692,33 @@ na GPU só com 7 GB ou mais de RAM, #83), 05cb1b6 (giroscópio do celular com co
   a página vizinha nas laterais. Ferramentas: `LARECOMP_LOG_MENUCLIP`, `LARECOMP_LOG_PANEFIX`.
 - Tela preta com o driver padrão da Qualcomm.
 - Menus a 60 fps, como as cutscenes.
-- Só no nativo: o Link pisca ao levar o primeiro golpe.
+- ~~O Link pisca ao levar o primeiro golpe~~ (2026-12-28: Adreno, PanVK e o driver da Arm até o r32; a causa é do
+  renderizador, não do nativo): no golpe o jogo troca os programas de todas as malhas dele pelos do clarão vermelho,
+  nunca desenhados até ali. São 21, de 10 a 230 ms cada um no driver, e os draws são pulados enquanto isso: partes do
+  corpo sumiam por 22 quadros na primeira vez, e ele inteiro por 2 quadros com tudo já no cache. O jogo entrega essas
+  variantes ao carregar o modelo, e a do golpe é a segunda depois da normal, com o mesmo vertex shader
+  (`runtime/nvn/hit_variant.h`): agora são feitas logo que a malha aparece, na fila de prioridade baixa
+  (`runtime/nvn/vulkan/hit_warm.inc`, `LARECOMP_HIT_WARM`). No Mali-G68 com o PanVK ele sumia por 5 quadros (uns 0,4
+  s) e não some mais; essas variantes esperam só 640 MB livres, porque o aparelho de 8 GB joga com 1,0 GB e a trava
+  comum (1280) não deixava nenhuma ser feita. No driver da Arm até o r32 também ficou ligado (Mali-G68 r32p1). Ele
+  compila devagar: uma de cada vez, só com as threads livres, as do Link ficavam prontas de 22 a 43 s depois de entrar
+  no mundo, e um terço dos golpes medidos veio antes dos 36 s. Ali as do Link e dos inimigos entram na fila normal,
+  oito por vez, e o que falta na tela continua indo para o começo dela (`build_bump`). Com o cache de pipelines vazio,
+  no mesmo save: 7 partidas, 7 golpes, todos com ele inteiro, as variantes dele pedidas até 11 s, e a cena já pronta
+  quando a tela clareia (3 vídeos); os últimos draws pulados dela, detalhes do chão, terminam em 19,5 s em vez de 14 s
+  (medianas). Sem a mudança ele sumia inteiro em todos os golpes. Postas na frente da fila (10 partidas, 10 golpes
+  inteiros), a cena ainda se completava por 1,5 a 6 s depois de a tela clarear. A trava que veio do TOTKDroid #258
+  fica no código, desligada: um pipeline por vez no driver, porque o compilador dele pode cair com vários ao mesmo
+  tempo (`runtime/nvn/vulkan/vk_compile_lock.h`, `LARECOMP_COMPILE_LOCK=1`). O BOTW nunca caiu ali nas nossas
+  partidas, com ou sem ela, e com ela a primeira entrada mostrava silhuetas pretas e brancas por uns 13 s, a cena se
+  completava em 21 s em vez de 14 s e 4 de 28 golpes, aos 16 a 19 s, ainda saíam com partes faltando. Com a trava, a
+  tela inicial também compila os 39 shaders de computação dos efeitos (as partículas; `effect_compute_fn` em
+  `runtime/nvn/vulkan/romfs_precompile.c`, `LARECOMP_EFFECT_COMPUTE`), de 2 a 4 s cada: sem isso o jogo parava por até
+  2,9 s atrás de um deles, e o preparo do zero passa de 117 s para 181 a 218 s. Falta: o driver da Arm mais novo que o
+  r32 (desligado: não temos aparelho, e um shader que trava o compilador, como na Mali-G925 r49p1, prenderia a fila;
+  `LARECOMP_HIT_WARM=1` liga para testar); a Xclipse (não testada), e as variantes transparentes do Link quando a
+  câmera encosta nele, com ou sem golpe (outros alvos e outro estado: 13 a 34 quadros sem ele na primeira vez).
+  `LARECOMP_LOG_SKIPS=1` mostra cada draw pulado.
 - A grama que só carrega de perto: devolver as máscaras de densidade (512x512 e 256x256) à CPU.
 
 **Issues novas (2026-10-28):**
