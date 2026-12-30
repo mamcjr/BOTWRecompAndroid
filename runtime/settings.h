@@ -5,6 +5,7 @@
 enum { OVERLAY_FPS = 1, OVERLAY_THROTTLE = 2, OVERLAY_GPU = 4, OVERLAY_CPU = 8, OVERLAY_BATTERY = 16, OVERLAY_MEMORY = 32,
        OVERLAY_ALL = 63, OVERLAY_LOW1 = 64, OVERLAY_POWER = 128 /* the battery's watts: off by default too */ };
 #include <stdbool.h>
+#include <stddef.h>
 
 // Settings.out_lines: the choices besides Auto and the screen's own
 static inline bool out_lines_ok(int n) {
@@ -187,6 +188,19 @@ bool framepace_120_ok(void);
 void framepace_thermal_sample(int thermal, float headroom);  // (once a second, from the activity: platform/android.c)
 void settings_load(void);
 void settings_save(void);
+#ifdef __ANDROID__
+// Export / import (settings.c): the classes of the ini's keys, and results
+enum { SETTINGS_LAYOUT, SETTINGS_SHARED, SETTINGS_KEPT };
+enum { SETTINGS_IO_OK, SETTINGS_IO_NOT_OURS, SETTINGS_IO_TOO_BIG, SETTINGS_IO_READ, SETTINGS_IO_WRITE };
+#define SETTINGS_IMPORT_MAX (64 * 1024)
+int settings_key_class(const char *key);
+char *settings_export_text(size_t *n);
+int settings_import_check(const char *text, size_t n);
+// layout_only: the touch buttons alone. A copy of the settings before is kept first (settings_undo_import)
+int settings_import(const char *text, size_t n, bool layout_only);
+bool settings_undo_available(void);
+int settings_undo_import(void);
+#endif
 bool settings_migrate_pad_gyro_axes(int *out_prev);
 void settings_set_pad_gyro_axes(int val);
 // The menu's RESTORE DEFAULTS: the Video and Audio options back to the defaults (the language, the controls, the touch

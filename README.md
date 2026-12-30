@@ -237,6 +237,8 @@ icons read from your game files. The game's menus keep the classic buttons.
   button opens the scope.
 - **Your own layout:** in **Controls**, edit the action layout or the classic one. Drag the buttons, and select one to
   make it bigger or smaller with **−** and **+**.
+- **Keep or share it:** **Files > Settings** exports your settings, button bindings and touch layout as a file, and imports
+  one: everything, or only the touch layout. **Controls > Import touch layout** does it during the game too.
 
 ![Rune fan](docs/images/touch-controls-overhaul-runes.jpg)
 

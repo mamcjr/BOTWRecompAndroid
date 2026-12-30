@@ -932,6 +932,167 @@ extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidAc
     pthread_mutex_unlock(&g_lock);
 }
 
+// Settings export / import (Files > Settings, Controls > Touch layout; runtime/settings.c): the activity reads and
+// writes the picked file, the values are applied here, on the thread that draws the menu - never on the activity's
+extern "C" void touch_layout_replaced(void);  // ui/touch_controls.mm
+static std::string g_cfg_msg;                 // (g_lock) the last one's result, shown where it was asked for
+static std::string g_cfg_in, g_cfg_out;       // (g_lock) the picked file's bytes, not yet applied; the export's text
+static bool g_cfg_failed, g_cfg_busy, g_cfg_have_in;
+static bool g_cfg_layout;                     // (g_lock) asked on the Controls page: the buttons, with no question
+static bool g_cfg_ask;                        // "everything or the buttons?" is up, about g_cfg_file (draw thread only)
+static std::string g_cfg_file;
+static int g_cfg_undo = -1;                   // (draw thread) 1: there is an import to undo, 0: none, -1: look
+
+static void cfg_say(const std::string &msg, bool failed) {
+    pthread_mutex_lock(&g_lock);
+    g_cfg_msg = msg, g_cfg_failed = failed, g_cfg_busy = false;
+    pthread_mutex_unlock(&g_lock);
+}
+
+// an import's or undo's result (settings.h SETTINGS_IO_*)
+static void cfg_result(int r, const char *ok) {
+    static const char *const why[] = {"", "That isn't a settings file of this app.",
+                                      "That file is too big to be a settings file.", "Couldn't read that file.",
+                                      "Couldn't write the settings."};
+    cfg_say(tr(r == SETTINGS_IO_OK ? ok : why[r]), r != SETTINGS_IO_OK);
+}
+
+static void cfg_apply(const std::string &file, bool layout_only) {
+    bind_capture_cancel();
+    int r = settings_import(file.data(), file.size(), layout_only);
+    touch_layout_replaced();
+    g_cfg_undo = -1;
+    cfg_result(r, layout_only ? "Touch layout imported." : "Settings imported.");
+}
+
+// A file picked from this page: the buttons applied at once (the Controls page), else the question asked
+static void cfg_take(bool layout_page) {
+    std::string file;
+    pthread_mutex_lock(&g_lock);
+    bool take = g_cfg_have_in && g_cfg_layout == layout_page;
+    if (take) file.swap(g_cfg_in), g_cfg_have_in = false;
+    pthread_mutex_unlock(&g_lock);
+    if (!take) return;
+    int r = settings_import_check(file.data(), file.size());
+    if (r != SETTINGS_IO_OK) cfg_result(r, "");
+    else if (layout_page) cfg_apply(file, true);
+    else g_cfg_file.swap(file), g_cfg_ask = true, cfg_say("", false);
+}
+
+static void cfg_pick(const char *method, bool layout_page, const std::string &out = "") {
+    pthread_mutex_lock(&g_lock);
+    g_cfg_busy = true, g_cfg_have_in = false, g_cfg_layout = layout_page, g_cfg_msg.clear(), g_cfg_out = out;
+    pthread_mutex_unlock(&g_lock);
+    android_call(method);
+}
+
+static void cfg_export(void) {
+    size_t n = 0;
+    char *text = settings_export_text(&n);
+    if (text) cfg_pick("pickSettingsExport", false, std::string(text, n));
+    else cfg_say(tr("Couldn't write the file."), true);
+    free(text);
+}
+
+static void cfg_rows(void) {  // Files > Settings
+    cfg_take(false);
+    pthread_mutex_lock(&g_lock);
+    std::string msg = g_cfg_layout ? "" : g_cfg_msg;
+    bool failed = g_cfg_failed, busy = g_cfg_busy;
+    pthread_mutex_unlock(&g_lock);
+    if (busy) opt_disable_next();
+    if (opt_button("Export settings", "Saves your settings, button bindings and touch layout as a file where you "
+                   "choose, to keep or share. Co-op names and addresses, mods and driver options are left out.", "Export"))
+        cfg_export();
+    if (busy) opt_disable_next();
+    if (opt_button("Import settings", "Takes a file exported here (or a botwrecompandroid.ini): everything, or only "
+                   "the touch buttons. The settings you have now are kept and can be brought back.", "Import"))
+        cfg_pick("pickSettingsImport", false);
+    if (g_cfg_undo < 0) g_cfg_undo = settings_undo_available();
+    if (g_cfg_undo > 0) {
+        if (busy) opt_disable_next();
+        if (opt_button("Undo the last import", "Brings back the settings from before the last import.", "Undo")) {
+            bind_capture_cancel();
+            int r = settings_undo_import();
+            touch_layout_replaced();
+            g_cfg_undo = -1;
+            cfg_result(r, "Import undone.");
+        }
+    }
+    opt_group_end();
+    if (!msg.empty()) ui::notice(msg.c_str(), failed);
+
+    if (g_cfg_ask && !ImGui::IsPopupOpen("##cfg_import")) ImGui::OpenPopup("##cfg_import");
+    if (!ui::modal_begin("##cfg_import")) return;
+    ui::modal_title("Import settings");
+    ui::modal_body("What should be brought from this file? The settings you have now are kept, so the import can be "
+                   "undone.");
+    int pick = 0;  // -1 cancel, 1 everything, 2 the buttons
+    ui::actions_begin();
+    ui::actions_next("Cancel", ui::B_SECONDARY);
+    if (ui::button("Cancel", ui::B_SECONDARY)) pick = -1;
+    ui::actions_next("Only the touch layout", ui::B_SECONDARY);
+    if (ui::button("Only the touch layout", ui::B_SECONDARY)) pick = 2;
+    ui::actions_next("Everything", ui::B_PRIMARY);
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+    if (ui::button("Everything", ui::B_PRIMARY)) pick = 1;
+    ui::actions_end();
+    if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) pick = -1;
+    if (pick) {
+        if (pick > 0) cfg_apply(g_cfg_file, pick == 2);
+        g_cfg_ask = false, g_cfg_file.clear();
+        ImGui::CloseCurrentPopup();
+    }
+    ui::modal_end();
+}
+
+extern "C" void settings_io_touch_row(void) {  // Controls > Touch layout (ui/controls_ui.mm)
+    cfg_take(true);
+    pthread_mutex_lock(&g_lock);
+    std::string msg = g_cfg_layout ? g_cfg_msg : "";
+    bool busy = g_cfg_busy;
+    pthread_mutex_unlock(&g_lock);
+    std::string desc = tr("Takes only the touch buttons from a settings file: their places, sizes and opacity. "
+                          "Nothing else changes.");
+    if (!msg.empty()) desc += "\n\n" + msg;
+    if (busy) opt_disable_next();
+    if (opt_button("Import touch layout", desc.c_str(), "Import")) cfg_pick("pickSettingsImport", true);
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeSettingsText(
+        JNIEnv *env, jclass) {
+    pthread_mutex_lock(&g_lock);
+    std::string out = g_cfg_out;
+    pthread_mutex_unlock(&g_lock);
+    jbyteArray a = env->NewByteArray((jsize)out.size());
+    if (a) env->SetByteArrayRegion(a, 0, (jsize)out.size(), (const jbyte *)out.data());
+    return a;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeSettingsRead(
+        JNIEnv *env, jclass, jbyteArray data) {
+    std::string in((size_t)env->GetArrayLength(data), '\0');
+    env->GetByteArrayRegion(data, 0, (jsize)in.size(), (jbyte *)&in[0]);
+    pthread_mutex_lock(&g_lock);
+    g_cfg_in.swap(in), g_cfg_have_in = true, g_cfg_busy = false;
+    pthread_mutex_unlock(&g_lock);
+}
+
+// 0 exported (detail: the file's name), 1 cancelled, 2 couldn't read, 3 couldn't write
+extern "C" JNIEXPORT void JNICALL
+Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeSettingsDone(
+        JNIEnv *env, jclass, jint result, jstring detail) {
+    const char *t = env->GetStringUTFChars(detail, NULL);
+    char msg[600] = "";
+    if (result == 0) snprintf(msg, sizeof msg, tr("Settings exported to %s."), t ? t : "");
+    else if (result == 2) snprintf(msg, sizeof msg, "%s", tr("Couldn't read that file."));
+    else if (result == 3) snprintf(msg, sizeof msg, "%s", tr("Couldn't write the file."));
+    if (t) env->ReleaseStringUTFChars(detail, t);
+    cfg_say(msg, result >= 2);
+}
+
 // The game version of the picked main module's first bytes (game_version_of_build: 0 = not one this app runs)
 extern "C" JNIEXPORT jint JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeGameVersion(JNIEnv *env, jclass, jbyteArray head) {
     if (env->GetArrayLength(head) < 0x48) return 0;
@@ -2199,6 +2360,8 @@ static void prelaunch_tab(float sc) {
         opt_group_end();
         if (!msg.empty()) ui::notice(msg.c_str(), failed);
     }
+    opt_section("Settings");
+    cfg_rows();
     opt_section("DLC");
     {
         pthread_mutex_lock(&g_lock);

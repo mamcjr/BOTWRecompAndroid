@@ -250,6 +250,9 @@ Desde a **0.2.12-beta**, enquanto você joga no mundo, os controles de toque mos
   Sheikah Slate abre a luneta.
 - **Seu próprio layout:** em **Controles**, edite o layout de ação ou o clássico. Arraste os botões, e selecione um
   para aumentá-lo ou diminuí-lo com **−** e **+**.
+- **Guarde ou compartilhe:** **Arquivos > Configurações** exporta suas configurações, o mapeamento dos botões e o layout
+  touch num arquivo, e importa um: tudo, ou só o layout touch. **Controles > Importar layout touch** também funciona
+  durante o jogo.
 
 ![Leque de runas](docs/images/touch-controls-overhaul-runes.jpg)
 
