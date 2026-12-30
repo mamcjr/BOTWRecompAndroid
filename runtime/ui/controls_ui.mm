@@ -53,6 +53,7 @@ static bool pct_row(const char *label, float *v, int lo, int hi, const char *des
     return true;  // (saved when the menu closes: not on every step of a drag)
 }
 
+extern "C" void settings_io_touch_row(void);  // ui/launcher.mm
 extern "C" void controller_search(void);  // ui/launcher.mm (#642)
 extern "C" int controller_search_state(const char **android, const char **game);
 extern "C" void controller_open_bluetooth_settings(void);
@@ -101,6 +102,7 @@ static void touch_layout_draw(void) {
     if (ui::confirm("##touch_reset", "Reset the layout?", "Only the touch controls' positions and sizes go back to the "
                     "defaults.", "Reset") == 1)
         touch_layout_reset();
+    settings_io_touch_row();
     pct_row("Button size", &g_settings.touch_scale, 60, 160, NULL);
     pct_row("Opacity", &g_settings.touch_opacity, 20, 100, NULL);
     // FPS-style play (ui/touch_controls.mm drag_frame): the camera by dragging, the sticks hidden, larger areas

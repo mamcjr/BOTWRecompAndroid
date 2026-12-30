@@ -46,6 +46,7 @@ void input_raw_pad_detach(int dev);
 bool input_raw_pad_key(int dev, int keycode, bool down);  // false: not a key of the layout (or no such device)
 void input_raw_pad_axes(int dev, float lx, float ly, float rx, float ry, float lt, float rt, float hx, float hy);
 void bind_reset(int dev);
+void bind_defaults(void);  // both, with no message on the Controls page (a settings import)
 bool bind_is_default(int dev);
 bool bind_is_default_slot(int dev, int slot);
 

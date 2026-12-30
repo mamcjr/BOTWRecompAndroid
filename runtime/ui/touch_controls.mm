@@ -797,6 +797,14 @@ extern "C" void touch_layout_reset(void) {
     settings_save();
 }
 
+// The layout was replaced under the editor's feet (a settings import): drop what is being edited, so Done can't write
+// the old one back, and the held buttons with their old places
+extern "C" void touch_layout_replaced(void) {
+    editing = false;
+    edit_sel = -1;
+    release_all();
+}
+
 extern "C" bool touch_controls_visible(void) {
     // a controller connected before the game started (its ADDED event went to the start screen): checked here too,
     // a few times a second

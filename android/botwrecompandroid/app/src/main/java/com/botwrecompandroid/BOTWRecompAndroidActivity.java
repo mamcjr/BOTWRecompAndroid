@@ -222,7 +222,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     private static final int REQ_GAME = 0x4c41, REQ_DRIVER = 0x4c42, REQ_MOD = 0x4c46, REQ_LOG = 0x4c47,
             REQ_DRIVER_RECOVER = 0x4c48, REQ_SAVE_IN = 0x4c49, REQ_SAVE_OUT = 0x4c4a, REQ_SAVE_IN_TREE = 0x4c4c,
             REQ_DLC = 0x4c4d, REQ_LSFG = 0x4c4e, REQ_BNP = 0x4c50,
-            REQ_CHEAT = 0x4c51;
+            REQ_CHEAT = 0x4c51, REQ_SETTINGS_IN = 0x4c52, REQ_SETTINGS_OUT = 0x4c53;
     private static native void nativeLsfgImported(int result, String detail);  // (0 imported, 1 cancelled, 2 failed)
     private native String nativeBuildDlc(String[] paths, long[] sizes);
     private static native void nativeDlcDone(int result, String detail);
@@ -647,6 +647,15 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             }, "saves").start();
             return;
         }
+        if (req == REQ_SETTINGS_IN || req == REQ_SETTINGS_OUT) {
+            Uri u = result == Activity.RESULT_OK && data != null ? data.getData() : null;
+            if (u == null) nativeSettingsDone(SETTINGS_CANCELLED, "");
+            else new Thread(() -> {
+                if (req == REQ_SETTINGS_IN) readSettings(u);
+                else writeSettings(u);
+            }, "settings").start();
+            return;
+        }
         if (req == REQ_LSFG) {
             Uri f = result == Activity.RESULT_OK && data != null ? data.getData() : null;
             if (f == null) nativeLsfgImported(1, "");
@@ -881,6 +890,77 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     }
 
     public static void pickSaveImportFolder() { pick(REQ_SAVE_IN_TREE, () -> new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)); }
+
+    // ---- settings and the touch layout as a file (Files > Settings, Controls > Touch layout; runtime/ui/launcher.mm):
+    // the text is made and applied natively, here it only goes to and from the picked document
+    private static native byte[] nativeSettingsText();
+    private static native void nativeSettingsRead(byte[] data);
+    private static native void nativeSettingsDone(int result, String detail);
+    private static final int SETTINGS_EXPORTED = 0, SETTINGS_CANCELLED = 1, SETTINGS_NO_READ = 2, SETTINGS_NO_WRITE = 3;
+    private static final int SETTINGS_MAX = 64 * 1024;  // (settings.h SETTINGS_IMPORT_MAX)
+
+    public static void pickSettingsExport() {
+        self.runOnUiThread(() -> {
+            try {
+                Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("application/octet-stream");  // (text/plain would add ".txt" to the name)
+                String day = new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.ROOT).format(new java.util.Date());
+                i.putExtra(Intent.EXTRA_TITLE, "BOTWRecomp-settings-" + day + ".ini");
+                self.startActivityForResult(i, REQ_SETTINGS_OUT);
+            } catch (Exception e) {
+                Log.e(TAG, "settings picker", e);
+                nativeSettingsDone(SETTINGS_NO_WRITE, "");
+            }
+        });
+    }
+
+    public static void pickSettingsImport() {
+        self.runOnUiThread(() -> {
+            try {
+                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("*/*");  // (.ini has no type of its own)
+                self.startActivityForResult(i, REQ_SETTINGS_IN);
+            } catch (Exception e) {
+                Log.e(TAG, "settings picker", e);
+                nativeSettingsDone(SETTINGS_NO_READ, "");
+            }
+        });
+    }
+
+    private void readSettings(Uri u) {
+        try (InputStream in = getContentResolver().openInputStream(u)) {
+            if (in == null) throw new IOException("can't open the file");
+            byte[] buf = new byte[SETTINGS_MAX + 1];  // (one over: the native side says it is too big)
+            int n = 0;
+            for (int r; n < buf.length && (r = in.read(buf, n, buf.length - n)) >= 0; ) n += r;
+            nativeSettingsRead(Arrays.copyOf(buf, n));
+        } catch (Exception e) {
+            Log.w(TAG, "settings import", e);
+            nativeSettingsDone(SETTINGS_NO_READ, "");
+        }
+    }
+
+    private void writeSettings(Uri u) {
+        try {
+            byte[] text = nativeSettingsText();
+            if (text == null || text.length == 0) throw new IOException("nothing to write");
+            try (OutputStream o = getContentResolver().openOutputStream(u, "wt")) {
+                if (o == null) throw new IOException("can't write there");
+                o.write(text);
+            }
+            String name = u.getLastPathSegment();
+            try (Cursor c = getContentResolver().query(u, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                if (c != null && c.moveToFirst()) name = c.getString(0);
+            } catch (Exception ignored) {
+            }
+            nativeSettingsDone(SETTINGS_EXPORTED, name != null ? name : "");
+        } catch (Exception e) {
+            Log.e(TAG, "settings export", e);
+            nativeSettingsDone(SETTINGS_NO_WRITE, "");
+        }
+    }
 
     public static void pickSaveExport() {
         pick(REQ_SAVE_OUT, () -> {

@@ -94,6 +94,11 @@ int bind_label_family(void) {
 
 static void result(int kind, int dev, int slot, int other);
 
+void bind_defaults(void) {
+    memcpy(g_bind_pad, k_def_pad, sizeof g_bind_pad);
+    memcpy(g_bind_key, k_def_key, sizeof g_bind_key);
+}
+
 void bind_reset(int dev) {
     if (dev == BIND_DEV_PAD) memcpy(g_bind_pad, k_def_pad, sizeof g_bind_pad);
     else memcpy(g_bind_key, k_def_key, sizeof g_bind_key);
