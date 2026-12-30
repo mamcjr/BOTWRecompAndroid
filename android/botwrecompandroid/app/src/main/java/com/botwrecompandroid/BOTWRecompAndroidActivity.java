@@ -212,8 +212,10 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     // A .bnp (BCML mod) unpacked into dir (runtime/bnp.h bnp_unpack): "" done, else why not (English, for the menu)
     private static native String nativeBnpUnpack(String bnp, String dir);
     // The cheat file import's outcome: "1|" imported, "3|<backup name>" imported over an old file (kept as that backup),
-    // "0|<why>" failed, "2|" cancelled (#735, #728)
+    // "0|<why>" failed, "2|" cancelled (#735, #728), "4|<version>" another game version's file, not imported (#887)
     private static native void nativeCheatImportDone(String message);
+    // The name of a cheat file picked: "" fine, else the answer (another game version's file)
+    private static native String nativeCheatNameCheck(String name);
     private static native void nativeLogFolderPicked(String name);
     private static native void nativeLogSync();
 
@@ -2175,7 +2177,8 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
 
     // A cheat file (Atmosphere's .txt) for the Cheats tab (#735, #728): where the app's folder can't be written to by the
     // user (HarmonyOS, some phones), the picked file is copied to `target` (<data root>/cheats/<build id>.txt: the file
-    // runtime/cheatvm.c loads). An old file there is kept as <target>.bak. Answers nativeCheatImportDone.
+    // runtime/cheatvm.c loads). An old file there is kept as <target>.bak. Answers nativeCheatImportDone. A file named
+    // after another game version's build ID is refused (#887).
     private static String cheatTarget;
 
     public static void importCheat(String target) {
@@ -2199,6 +2202,16 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         File tmp = null;
         try {
             if (cheatTarget == null) throw new IOException("Could not open the file picker.");
+            String name = null;
+            try (Cursor c = getContentResolver().query(f, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                if (c != null && c.moveToFirst()) name = c.getString(0);
+            } catch (Exception ignored) {  // (no name: imported as before)
+            }
+            String other = name != null ? nativeCheatNameCheck(name) : "";
+            if (!other.isEmpty()) {
+                nativeCheatImportDone(other);
+                return;
+            }
             byte[] buf;
             try (InputStream in = getContentResolver().openInputStream(f)) {
                 if (in == null) throw new IOException("Could not open the file.");

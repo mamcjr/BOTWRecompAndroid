@@ -888,6 +888,18 @@ uint64_t cheatvm_reg(int i, int r) {
     return k < g_n && r >= 0 && r < 16 ? g_c[k].last_r[r] : 0;
 }
 
+// The build id a file's name starts with ("0123456789ABCDEF.txt", or a browser's "0123456789ABCDEF (1).txt"). false: it
+// starts with no 16 to 64 hex digits that stand on their own.
+bool cheatvm_name_build(const char *file_name, char out[17]) {
+    out[0] = 0;
+    size_t n = 0;
+    while (isxdigit((unsigned char)file_name[n])) n++;
+    if (n < 16 || n > 64 || isalnum((unsigned char)file_name[n])) return false;
+    for (int i = 0; i < 16; i++) out[i] = (char)tolower((unsigned char)file_name[i]);
+    out[16] = 0;
+    return true;
+}
+
 // ---- the runtime's side: which file, and the game's memory
 #ifndef CHEATVM_TEST
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
@@ -1117,6 +1129,18 @@ bool cheatvm_loaded(void) { CHEATVM_ENSURE(); return atomic_load(&g_loaded); }
 const char *cheatvm_folder(void) { CHEATVM_ENSURE(); return g_folder; }
 const char *cheatvm_build_id(void) { CHEATVM_ENSURE(); return g_bid; }
 const char *cheatvm_file(void) { CHEATVM_ENSURE(); return g_file; }
+int cheatvm_other_version(const char *file_name) {
+    CHEATVM_ENSURE();
+    char bid[17];
+    if (!g_bid[0] || !cheatvm_name_build(file_name, bid) || !strcmp(bid, g_bid)) return -1;
+    uint8_t id[8];
+    for (int i = 0; i < 8; i++) {
+        unsigned b = 0;
+        sscanf(bid + 2 * i, "%2x", &b);
+        id[i] = (uint8_t)b;
+    }
+    return game_version_of_build(id);
+}
 const char *cheatvm_moved_from(void) { CHEATVM_ENSURE(); return g_moved_from; }
 #else
 bool cheatvm_loaded(void) { return g_n > 0; }

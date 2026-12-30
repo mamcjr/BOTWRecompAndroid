@@ -78,7 +78,8 @@ static void import_mod(bool bnp) {
 // ---- Import cheat file, the Cheats tab's button (#735, #728): where the app's folder can't be written to by the user
 // (HarmonyOS, some phones), BOTWRecompAndroidActivity.importCheat opens the system file picker and copies the picked
 // Atmosphere .txt to the file runtime/cheatvm.c loads. Its answer, nativeCheatImportDone: "1|" imported, "3|<backup>"
-// imported over an old file, "0|<why>" failed, "2|" cancelled. The page reads the file again (on its own thread).
+// imported over an old file, "0|<why>" failed, "2|" cancelled, "4|<version>" not imported: it is another game version's
+// ("4|": a build we don't know). The page reads the file again (on its own thread).
 static std::string g_cheat_msg;
 static bool g_cheat_busy, g_cheat_reload;
 
@@ -91,6 +92,19 @@ extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidAc
     g_cheat_reload = g_cheat_msg[0] == '1' || g_cheat_msg[0] == '3';
     pthread_mutex_unlock(&g_lock);
     if (text) env->ReleaseStringUTFChars(message, text);
+}
+
+// The picked file's name, before anything is copied: "" fine (or the name doesn't say), else the answer for the above. The
+// file goes in under this version's build ID, so another version's codes would run here and change the wrong places.
+extern "C" JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeCheatNameCheck(JNIEnv *env, jclass,
+                                                                                                             jstring name) {
+    const char *n = name ? env->GetStringUTFChars(name, NULL) : NULL;
+    int v = n ? cheatvm_other_version(n) : -1;
+    char r[24] = "";
+    if (v > 0) snprintf(r, sizeof r, "4|%d.%d.%d", v / 100, v / 10 % 10, v % 10);
+    else if (!v) snprintf(r, sizeof r, "4|");
+    if (n) env->ReleaseStringUTFChars(name, n);
+    return env->NewStringUTF(r);
 }
 
 static void import_cheat(void) {
@@ -137,8 +151,9 @@ extern "C" void cheats_import_draw(void) {
     ui::actions_end();
     ImGui::Dummy(ImVec2(0, 12 * ui::k));
     {
-        const char *help = tr("Pick a cheat file (.txt, the Atmosphere format). It is copied into the cheats folder under this "
-                              "game version's build ID, and the list above updates at once. An old file is kept as a .bak copy.");
+        const char *help = tr("Pick a cheat file made for this game version (.txt, the Atmosphere format). It is copied into the "
+                              "cheats folder under this game version's build ID, and the list above updates at once. An old "
+                              "file is kept as a .bak copy.");
         float w = ImGui::GetContentRegionAvail().x;
         float h = ui::text(ImGui::GetWindowDrawList(), ui::F_HELP, ImGui::GetCursorScreenPos(), ui::col::text_secondary, help, w, 1.5f);
         ImGui::Dummy(ImVec2(w, h + 18 * ui::k));
@@ -151,8 +166,17 @@ extern "C" void cheats_import_draw(void) {
             snprintf(line, sizeof line, tr("Cheat file imported. The old file was kept as %s in the cheats folder. The list is "
                                            "updated, every cheat is off."), msg.c_str() + 2);
         else if (msg[0] == '2') snprintf(line, sizeof line, "%s", tr("Import cancelled."));
+        else if (msg[0] == '4' && msg.size() > 2) {
+            int v = rt_game_version();
+            char here[24];
+            snprintf(here, sizeof here, "%d.%d.%d", v / 100, v / 10 % 10, v % 10);
+            snprintf(line, sizeof line, tr("Not imported: this cheat file is for game version %s and you are playing %s. Its "
+                                           "codes would change the wrong places in the game."), msg.c_str() + 2, here);
+        } else if (msg[0] == '4')
+            snprintf(line, sizeof line, tr("Not imported: this cheat file is named after another build of the game. The one for "
+                                           "the version you are playing is named %s.txt."), cheatvm_build_id());
         else snprintf(line, sizeof line, tr("Import failed: %s"), tr(msg.c_str() + 2));
-        ui::notice(line, msg[0] == '0');
+        ui::notice(line, msg[0] == '0' || msg[0] == '4');
     }
 }
 
