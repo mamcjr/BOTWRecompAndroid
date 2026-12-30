@@ -1,6 +1,6 @@
 // Unit tests of the PC compatibility mode inside runtime/coop_net.c (included, like test_coop_net_units.c): packets built the way
 // Savage Wind Co-op 0.3.5 builds them are accepted in PC mode and turned into ours (0.6.2, protocol 125: the same structs, the
-// additions in test_v125; 0.6.3, protocol 126, in test_v126; 0.6.7 / 0.6.9, protocols 127 / 128, in test_v128); ours, sent in PC mode, pass the
+// additions in test_v125; 0.6.3, protocol 126, in test_v126; 0.6.7 / 0.6.9, protocols 127 / 128, in test_v128; 0.7.1, protocol 129, in test_v129); ours, sent in PC mode, pass the
 // PC's validators (copied below from SavageWind-Coop 0.3.5, runtime/coop_net.c / coop_net.h, git 980c6a2); and with
 // PC mode off nothing changes. Run under sanitizers (tools/test_coop_pc.sh).
 #include "../runtime/coop_net.c"
@@ -150,7 +150,7 @@ static void test_version(void) {
     pc_mode = false;
     CHECK(COOP_VERSION_OWN == 104);
     pc_mode = true;
-    CHECK(COOP_VERSION_PC == 128 && COOP_VERSION_PC_RUPEES == 127 && COOP_VERSION_PC_EWLOOSE == 126 && COOP_VERSION_PC_OLD == 125);
+    CHECK(COOP_VERSION_PC == 129 && COOP_VERSION_PC_SMALLKEY == 128 && COOP_VERSION_PC_RUPEES == 127 && COOP_VERSION_PC_EWLOOSE == 126 && COOP_VERSION_PC_OLD == 125);
     pc_mode = false;
 }
 
@@ -511,17 +511,17 @@ static void test_events(void) {
         e2 = e, e2.type = 38, e2.len = 16;
         CoopEvent keep38 = e2;
         CHECK(pc_event_in(0, &e2) && !memcmp(&e2, &keep38, sizeof e2));
-        // (0.4 .. 0.6.3: 44..55 are the PC's, ignored but 47 / 55, ours too (taken unchanged); 56 is nobody's yet and
+        // (0.4 .. 0.7.9: 44..59 are the PC's, ignored but 47 / 55, ours too (taken unchanged); 60 is nobody's yet and
         // passes unchanged)
-        for (int t = 44; t <= 55; t++) {
+        for (int t = 44; t <= 59; t++) {
             e2 = e, e2.type = (uint16_t)t, e2.len = 16;
             CoopEvent keep = e2;
             if (t == COOP_EV_ENEMY_WEAPON || t == COOP_EV_ENEMY_WEAPON_REST) CHECK(pc_event_in(0, &e2) && !memcmp(&e2, &keep, sizeof e2));
             else CHECK(!pc_event_in(0, &e2));
         }
-        e2 = e, e2.type = 56, e2.len = 16;
-        CoopEvent keep55 = e2;
-        CHECK(pc_event_in(0, &e2) && !memcmp(&e2, &keep55, sizeof e2));
+        e2 = e, e2.type = 60, e2.len = 16;
+        CoopEvent keep60 = e2;
+        CHECK(pc_event_in(0, &e2) && !memcmp(&e2, &keep60, sizeof e2));
     }
     // an ordinary event (a map mark) passes unchanged
     e2 = e, e2.type = COOP_EV_MAPMARK, e2.len = 24;
@@ -891,15 +891,16 @@ static void test_v126(void) {
     from.sin_family = AF_INET, from.sin_addr.s_addr = htonl(0x0a000002), from.sin_port = htons(47000);
     pc_mode = true, host_mode = false;
     // every PC version is the PC dialect; their neighbours are not
+    CHECK(dialect_allowed(129, COOP_MAGIC, (int)sizeof(CoopPacket), &from, -1));
     CHECK(dialect_allowed(128, COOP_MAGIC, (int)sizeof(CoopPacket), &from, -1));
     CHECK(dialect_allowed(127, COOP_MAGIC, (int)sizeof(CoopPacket), &from, -1));
     CHECK(dialect_allowed(126, COOP_MAGIC, (int)sizeof(CoopPacket), &from, -1));
     CHECK(dialect_allowed(125, COOP_MAGIC, (int)sizeof(CoopPacket), &from, -1));
     CHECK(!dialect_allowed(124, COOP_MAGIC, (int)sizeof(CoopPacket), &from, -1));
-    CHECK(!dialect_allowed(129, COOP_MAGIC, (int)sizeof(CoopPacket), &from, -1));
+    CHECK(!dialect_allowed(130, COOP_MAGIC, (int)sizeof(CoopPacket), &from, -1));
     CHECK(!dialect_allowed(COOP_VERSION_OWN, COOP_MAGIC, (int)sizeof(CoopPacket), &from, -1));
     // a state packet in either version is taken by pc_in
-    for (int v = 125; v <= 128; v++) {
+    for (int v = 125; v <= 129; v++) {
         CoopPacket pcp;
         memset(&pcp, 0, sizeof pcp);
         pcp.magic = COOP_MAGIC, pcp.version = (uint8_t)v, pcp.session = 9, pcp.area = 1, pcp.flags = COOP_FLAG_IN_WORLD;
@@ -911,16 +912,16 @@ static void test_v126(void) {
         memcpy(&got, w, sizeof got);
         CHECK(got.aim_flags == COOP_AIM_ON);  // (translated: BOLTWARN cleared)
     }
-    // a guest's first datagrams to a PC host: 128, 127, 126 and 125 in turn; then the version the host answered in
+    // a guest's first datagrams to a PC host: 129 .. 125 in turn; then the version the host answered in
     memset(pc_ver, 0, sizeof pc_ver), pc_ver_last = 0;
     {
-        bool seen[4] = {0};
-        for (int i = 0; i < 4; i++) {
+        bool seen[5] = {0};
+        for (int i = 0; i < 5; i++) {
             uint8_t v = pc_version_to(&from);
             CHECK(PC_VERSION(v));
             if (PC_VERSION(v)) seen[v - COOP_VERSION_PC_OLD] = true;
         }
-        CHECK(seen[0] && seen[1] && seen[2] && seen[3]);
+        CHECK(seen[0] && seen[1] && seen[2] && seen[3] && seen[4]);
     }
     pc_ver[0] = 125;
     for (int i = 0; i < 4; i++) CHECK(pc_version_to(&from) == 125);
@@ -933,7 +934,7 @@ static void test_v126(void) {
     pc_ver_last = 126;
     CHECK(pc_version_to(&from) == 126);
     pc_ver_last = 0;
-    for (int i = 0; i < 3; i++) CHECK(pc_version_to(&from) == COOP_VERSION_PC);  // (nothing heard: 128, no turns)
+    for (int i = 0; i < 3; i++) CHECK(pc_version_to(&from) == COOP_VERSION_PC);  // (nothing heard: 129, no turns)
     host_mode = false, pc_mode = true;
     memset(pc_ver, 0, sizeof pc_ver), pc_ver_last = 0;
     // EWLOOSE: event 55, the 68-byte CoopEnemyWeaponRest, taken as it is (ours too)
@@ -979,19 +980,19 @@ static void test_v126(void) {
         w.slot = 0, memcpy(w.name, "Item_Apple", 10);
         CHECK(!coop_enemy_weapon_ok(&w));
     }
-    // "SWCK" chunks in 125 .. 128 are joined; 129 is not ours
+    // "SWCK" chunks in 125 .. 129 are joined; 130 is not ours
     {
         unsigned char big[1300], c0[16 + 650], c1[16 + 650];
         for (int i = 0; i < (int)sizeof big; i++) big[i] = (unsigned char)i;
         memcpy(big, "XXXX", 4);
-        for (int v = 125; v <= 129; v++) {
+        for (int v = 125; v <= 130; v++) {
             PcFragHdr h = {PC_FRAG_MAGIC, (uint8_t)v, 0, 2, 0, (uint16_t)(80 + v), sizeof big, 650};
             memcpy(c0, &h, 16), memcpy(c0 + 16, big, 650);
             h.part_idx = 1;
             memcpy(c1, &h, 16), memcpy(c1 + 16, big + 650, 650);
             uint32_t j0 = pc_frag_joined;
             bool took = pc_chunk_in(c0, sizeof c0, from) && pc_chunk_in(c1, sizeof c1, from);
-            CHECK(v == 129 ? !took && pc_frag_joined == j0 : took && pc_frag_joined == j0 + 1);
+            CHECK(v == 130 ? !took && pc_frag_joined == j0 : took && pc_frag_joined == j0 + 1);
         }
     }
     pc_mode = false;
@@ -1005,7 +1006,7 @@ static void test_v128(void) {
     uint8_t pad[COOP_EVENT_DATA];
     CoopEvItem rupees = {500, COOP_ITEM_RUPEES}, key = {1, COOP_ITEM_SMALLKEY}, apple = {2, "Item_Apple"};
     struct { uint8_t ver; bool rupees, key; } want[] = {{0, false, false}, {125, false, false}, {126, false, false},
-                                                       {127, true, false}, {128, true, true}};
+                                                       {127, true, false}, {128, true, true}, {129, true, true}};
     for (size_t i = 0; i < sizeof want / sizeof *want; i++) {
         pc_ver[0] = want[i].ver;
         const void *data = &rupees;
@@ -1040,6 +1041,44 @@ static void test_v128(void) {
     CHECK(strlen(COOP_ITEM_RUPEES) < sizeof rupees.name && strlen(COOP_ITEM_SMALLKEY) < sizeof key.name);
 }
 
+// (2026-12-23) Savage Wind Co-op 0.7.1 (129 BEASTWP): one more reliable event, 56 (Dark Beast Ganon's weak points, 16 bytes), that
+// we have no use for: acknowledged and ignored, from a PC of any version. A PC guest's entry may also carry the host-only
+// enemy flag bit 8 since 0.7.0 (it is in an event or a pause): not kept.
+static void test_v129(void) {
+    for (int host = 0; host < 2; host++) {
+        pc_mode = !host, host_mode = host;
+        CoopEvent e;
+        memset(&e, 0, sizeof e);
+        e.id = 4, e.type = 56, e.len = 16, e.data[0] = 1, e.data[4] = 7, e.data[8] = 7, e.data[12] = 1;
+        CoopPcSeen n0, n1;
+        coop_net_pc_seen(&n0);
+        CHECK(!pc_event_in(host, &e));
+        coop_net_pc_seen(&n1);
+        CHECK(n1.ignored_events == n0.ignored_events + 1);
+        for (int t = 57; t <= 59; t++) {  // (0.7.8.1 .. 0.7.8.3, still 129: a sky dragon, a food effect, the upgrades option)
+            e.type = (uint16_t)t, e.len = t == 59 ? 1 : 16;
+            coop_net_pc_seen(&n0);
+            CHECK(!pc_event_in(host, &e));
+            coop_net_pc_seen(&n1);
+            CHECK(n1.ignored_events == n0.ignored_events + 1);
+        }
+        e.type = 60, e.len = 16;  // (nobody's yet: not counted as one of theirs)
+        coop_net_pc_seen(&n0);
+        pc_event_in(host, &e);
+        coop_net_pc_seen(&n1);
+        CHECK(n1.ignored_events == n0.ignored_events);
+    }
+    host_mode = true, pc_mode = false;
+    memset(&wl[1], 0, sizeof wl[1]);
+    CoopEnemyPacket ep;
+    memset(&ep, 0, sizeof ep);
+    ep.magic = COOP_ENEMY_MAGIC, ep.version = COOP_VERSION_OWN, ep.count = 1, ep.seq = 1;
+    ep.e[0].hash = 0x1234, ep.e[0].flags = COOP_ENEMY_LOADED | 0x100u;
+    take_remote_enemies(1, &ep);
+    CHECK(wl[1].n == 1 && wl[1].en[0].hash == 0x1234 && wl[1].en[0].flags == COOP_ENEMY_LOADED);
+    memset(&wl[1], 0, sizeof wl[1]);
+    host_mode = false;
+}
 static void test_v125(void) {
     pc_mode = true, host_mode = false;
     CoopPcSeen n0, n1;
@@ -1056,7 +1095,7 @@ static void test_v125(void) {
     memcpy(&got, w, sizeof got);
     got.version = COOP_VERSION_OWN;
     CHECK(got.aim_flags == COOP_AIM_ON && packet_valid(&got));
-    // a blue fire (112): the flag cleared; another flag bit: refused, as the PC does
+    // a blue fire (112: a Hateno lantern): its flag kept; another flag bit: refused, as the PC does
     CoopEvent e;
     memset(&e, 0, sizeof e);
     e.id = 1, e.type = COOP_EV_FIRE, e.len = sizeof(CoopFire);
@@ -1065,10 +1104,10 @@ static void test_v125(void) {
     CHECK(pc_event_in(0, &e));
     CoopFire fo;
     memcpy(&fo, e.data, sizeof fo);
-    CHECK(fo.flags == 0 && fo.on == 1 && coop_fire_ok(&fo));
+    CHECK(fo.flags == COOP_FIRE_BLUE && fo.on == 1 && coop_fire_ok(&fo));
     f.flags = 2;
     memcpy(e.data, &f, sizeof f);
-    CHECK(!pc_event_in(0, &e));
+    CHECK(!pc_event_in(0, &e) && !coop_fire_ok(&f));
     // drops (124): TREE alone is an ordinary item here; LIVE (still on its tree) is ignored
     PeerDrop pd;
     memset(&pd, 0, sizeof pd);
@@ -1112,6 +1151,73 @@ static void test_v125(void) {
 
 // (HITKIND, 126) enemy flag bits 21..31 from a PC (or a phone): the kind and power of the sender's player's hit, kept with
 // their flag; without the flag, kind / power bits are dropped; bit 20 (NOTICED, not ours) is never kept
+// A weapon's bonus and durability behind its name (the PC's 0.7.6 WEAPONBONUS, 0.7.7 WEAPONLIFE): the PC's bytes, both ways
+static void test_bonus(void) {
+    // Weapon_Sword_024 with attack up +12 (yellow), 34.56 durability, as the PC's wb_pack writes them
+    static const unsigned char want[] = {0xb1, 0x01, 0x80, 12, 0, 0, 0, 0, /* sum */ 0xd1, 0x80, 0x0d, 0x00, /* sum */ 0};
+    CoopBonus in = {1u | COOP_BONUS_GREAT, 12, 3456}, out[COOP_BONUS_MAX];
+    char name[64];
+    memset(name, 0x77, sizeof name);
+    snprintf(name, sizeof name, "Weapon_Sword_024");
+    CHECK(coop_bonus_unpack(name, sizeof name, out) == 0);  // (leftovers behind the name: not a block)
+    CHECK(coop_bonus_pack(name, sizeof name, &in, 1) == 1 && !strcmp(name, "Weapon_Sword_024"));
+    const unsigned char *b = (const unsigned char *)name + 17;
+    unsigned char s1 = 0x5a, s2 = 0x5a;
+    for (int i = 0; i < 7; i++) s1 = (unsigned char)(s1 * 31 + want[i]);
+    for (int i = 8; i < 12; i++) s2 = (unsigned char)(s2 * 31 + want[i]);
+    CHECK(!memcmp(b, want, 7) && b[7] == s1 && !memcmp(b + 8, want + 8, 4) && b[12] == s2);
+    for (size_t i = 17 + 13; i < sizeof name; i++) CHECK(name[i] == 0);
+    CHECK(coop_bonus_unpack(name, sizeof name, out) == 1 && out[0].kind == in.kind && out[0].value == 12 && out[0].life == 3456);
+    // any byte changed: the plain weapon, or the bonus without its durability, never another bonus
+    for (int i = 0; i < 13; i++) {
+        char bad[64];
+        memcpy(bad, name, sizeof bad);
+        bad[17 + i] ^= 0x10;
+        int n = coop_bonus_unpack(bad, sizeof bad, out);
+        CHECK(n == 0 || (n == 1 && i >= 8 && out[0].kind == in.kind && out[0].value == 12 && !out[0].life));
+    }
+    // plain weapons (durability only) after those with a bonus; five fit as four
+    CoopBonus many[5] = {{0, 0, 700}, {2, 9, 800}, {0, 0, 0}, {0x100, 5, 900}, {0, 0, 1000}};
+    snprintf(name, sizeof name, "Weapon_Bow_001");
+    CHECK(coop_bonus_pack(name, sizeof name, many, 5) == 2 && coop_bonus_unpack(name, sizeof name, out) == 4);
+    CHECK(out[0].kind == 2 && out[0].life == 800 && out[1].kind == 0x100 && out[1].life == 900 && !out[2].kind && out[2].life == 700 && !out[3].life);
+    // no room: a name that fills the field, one with two bytes left; nothing written past the end
+    char tight[24];
+    memset(tight, 'x', sizeof tight), memcpy(tight, "Weapon_", 7), tight[20] = 0, tight[23] = 'y';
+    CHECK(coop_bonus_pack(tight, 23, &in, 1) == 0 && tight[23] == 'y' && coop_bonus_unpack(tight, 23, out) == 0);
+    memset(tight, 'x', sizeof tight);
+    CHECK(coop_bonus_pack(tight, sizeof tight, &in, 1) == 0 && coop_bonus_unpack(tight, sizeof tight, out) == 0);
+    // not a weapon, a kind we do not know, an amount out of range
+    CoopBonus odd = {0, 0, 0};
+    snprintf(name, sizeof name, "Item_Fruit_A");
+    coop_bonus_pack(name, sizeof name, &in, 1);
+    CHECK(coop_bonus_unpack(name, sizeof name, out) == 0);
+    odd.kind = 0x200;
+    CHECK(!coop_bonus_ok(&odd));
+    odd.kind = 1, odd.value = -1;
+    CHECK(!coop_bonus_ok(&odd));
+    odd.value = 1000001;
+    CHECK(!coop_bonus_ok(&odd));
+    // a drop to the PC and back keeps it, and the name is still a good one (what an older version looks at)
+    CoopDrop d;
+    memset(&d, 0, sizeof d);
+    d.id = 0x80000007u, d.area = 1, d.pos[1] = 2, d.life = 2300;
+    snprintf(d.name, sizeof d.name, "Weapon_Shield_022");
+    CoopBonus drop = {0x100 | COOP_BONUS_GREAT, 27, 0};
+    CHECK(coop_bonus_pack(d.name, sizeof d.name, &drop, 1) == 1 && coop_drop_ok(&d));
+    const void *data = &d;
+    int len = sizeof d;
+    uint8_t pad[COOP_EVENT_DATA];
+    CHECK(pc_event_out(0, 0, COOP_EV_DROP, &data, &len, pad) && len == PC_DROP_BYTES);
+    CoopEvent e;
+    memset(&e, 0, sizeof e);
+    e.id = 3, e.type = COOP_EV_DROP, e.len = (uint16_t)len;
+    memcpy(e.data, data, (size_t)len);
+    CHECK(pc_event_in(0, &e));
+    CoopDrop back;
+    memcpy(&back, e.data, sizeof back);
+    CHECK(coop_bonus_unpack(back.name, sizeof back.name, out) == 1 && out[0].kind == drop.kind && out[0].value == 27);
+}
 static void test_hitkind(void) {
     CoopEnemyPacket ep;
     memset(&ep, 0, sizeof ep);
@@ -1150,7 +1256,9 @@ int main(void) {
     test_v125();
     test_v126();
     test_v128();
+    test_v129();
     test_hitkind();
+    test_bonus();
     printf("%d checks, %d failed\n", checks, fails);
     printf(fails ? "FAIL\n" : "PASS\n");
     return fails ? 1 : 0;

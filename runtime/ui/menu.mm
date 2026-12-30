@@ -20,6 +20,10 @@
 #include "imgui_internal.h"  // (NavCursorVisible)
 #include "osk.h"
 #include "coop_menu.h"
+#ifdef __ANDROID__
+#include "../benchmark.h"
+#include "benchmark_ui.h"
+#endif
 extern "C" bool coop_draw_pending(void);  // (ui/coop_draw.mm: co-op names over heads, map arrows)
 extern "C" void coop_draw_overlay(void);
 #ifdef __APPLE__
@@ -99,6 +103,9 @@ extern "C" void menu_request_close(void) { set_open(false); }  // (ui/touch_cont
 #endif
 static void set_open(bool open) {
     if (open == g_open.load()) return;
+#ifdef __ANDROID__
+    if (open && benchmark_running()) return;  // (Video > Benchmark: only its own Stop)
+#endif
     g_open.store(open);
     input_reset();  // nothing held while the menu had focus leaks into the game
     bind_capture_cancel();
@@ -172,7 +179,11 @@ static std::atomic<int> g_kbd{0};  // 1 open, 2 confirmed, 3 cancelled
 static std::atomic<bool> g_last_pad{false};
 static char g_kbd_text[96];
 static int g_kbd_max = 8;
+#ifdef __ANDROID__
+static bool capturing() { return g_open.load() || g_kbd.load() == 1 || benchmark_running(); }  // (a benchmark: the player's controls are off)
+#else
 static bool capturing() { return g_open.load() || g_kbd.load() == 1; }
+#endif
 // The game gets no input while this is true (runtime/hle/input.c): menu or name entry up.
 extern "C" bool menu_input_captured(void) { return capturing(); }
 
@@ -187,6 +198,18 @@ bool menu_handle_event(const SDL_Event *e) {
                 e->type == SDL_EVENT_FINGER_DOWN || e->type == SDL_EVENT_FINGER_UP ? e->tfinger.x : e->button.x,
                 e->type == SDL_EVENT_FINGER_DOWN || e->type == SDL_EVENT_FINGER_UP ? e->tfinger.y : e->button.y, (int)g_open.load());
     }
+#ifdef __ANDROID__
+    if (benchmark_running()) {  // (a finger on its Stop goes on to ImGui below; the buttons that open the menu ask to stop it)
+        if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat &&
+            (e->key.scancode == SDL_SCANCODE_AC_BACK || e->key.scancode == SDL_SCANCODE_ESCAPE || e->key.scancode == SDL_SCANCODE_F1))
+            benchmark_back_pressed();
+        if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && (e->gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH || e->gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE))
+            benchmark_back_pressed();
+        if (e->type == SDL_EVENT_KEY_DOWN || e->type == SDL_EVENT_KEY_UP || e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
+            e->type == SDL_EVENT_GAMEPAD_BUTTON_UP || e->type == SDL_EVENT_GAMEPAD_AXIS_MOTION)
+            return true;
+    }
+#endif
     if (g_open.load() && bind_capture_event(e)) return true;  // Controls tab waiting for a new binding: it takes the press
     if (e->type == SDL_EVENT_KEY_DOWN) g_last_pad = false;
     if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) g_last_pad = true;
@@ -611,8 +634,13 @@ extern "C" double output_scale_dynamic_factor(void);
 extern "C" bool vk_present_scaled(void);  // (vulkan/exec.c: the last present scaled the final image up - Scaling filter)
 #endif
 
-static void tab_display(void) {
+static void tab_display(bool in_game) {
     float scale = ImGui::GetFontSize() / 34;
+#ifdef __ANDROID__
+    if (benchmark_page(scale, in_game)) return;  // (the benchmark's report, until it is closed)
+#else
+    (void)in_game;
+#endif
     opt_begin("##video", scale);
     opt_page("Video", "Adjust the picture and the performance on your device.");
     opt_section("Display");
@@ -637,6 +665,7 @@ static void tab_display(void) {
     }
 #endif
 #ifdef __ANDROID__
+    benchmark_rows(in_game);
     opt_toggle("Show FPS", &g_settings.show_fps, false,
                "Shows the performance overlay: the frame rate and how the phone is doing. Drag it with a finger to move it; "
                "double-tap it to switch detailed / compact / frame rate only.");
@@ -1468,7 +1497,7 @@ extern "C" void mods_tab_draw(float scale);  // ui/mods_tab.mm
 static void settings_page(int id, float scale, bool in_game, void (*prelaunch)(float)) {
     switch (id) {
     case -1: prelaunch(scale); break;
-    case 0: tab_display(); break;
+    case 0: tab_display(in_game); break;
     case 1: tab_audio(); break;
     case 8: tab_about(); break;
     case 9: tab_quit(scale, in_game); break;
@@ -1671,7 +1700,7 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
             float nw = text_size(F_APP, note).x;
             text(wdl, F_APP, ImVec2(A.x + (W - nw) * 0.5f, foot_y + (foot_h - size(F_APP)) * 0.5f), col::footer_note, note);
         }
-        if (g_tab == 0 || g_tab == 1) {
+        if ((g_tab == 0 && !benchmark_page_shown()) || g_tab == 1) {
             ImVec2 rs = button_size("Restore defaults", B_SUBTLE);
             ImGui::SetCursorScreenPos(ImVec2(B.x - fx - rs.x, by));
             if (button("Restore defaults", B_SUBTLE)) ImGui::OpenPopup("##restore");
@@ -1876,7 +1905,12 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
 #else
     bool touch = false;
 #endif
-    if (!open && !kbd && !g_settings.show_fps && !touch && !coop_draw_pending()) {
+#ifdef __ANDROID__
+    bool bench = benchmark_running();
+#else
+    bool bench = false;
+#endif
+    if (!open && !kbd && !g_settings.show_fps && !touch && !bench && !coop_draw_pending()) {
         if (g_inited) { pthread_mutex_lock(&q_lock); q_events.clear(); pthread_mutex_unlock(&q_lock); }
         return;
     }
@@ -1957,6 +1991,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     {   // (on top of the game, under the menu: hidden while it is open)
         touch_controls_draw(io.DisplaySize, g_font_big ? g_font_big : ImGui::GetFont());
     }
+    if (bench) benchmark_overlay_draw();
 #endif
     if (!open && !kbd) coop_draw_overlay();  // (the other players' names and map arrows, under the menu)
     if (open) {

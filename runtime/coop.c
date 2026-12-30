@@ -1219,6 +1219,7 @@ static void figure_animate(Cpu *c, int f, bool resync) {
 #include "coop_water.inc"
 #include "coop_objects.inc"
 #include "coop_runes.inc"
+#include "coop_bonus.inc"
 #include "coop_share.inc"
 #include "coop_marks.inc"
 #include "coop_horse.inc"

@@ -8,6 +8,7 @@
 #include <sys/wait.h>
 #include <time.h>
 
+bool g_benchmark;
 static uint64_t fake_ns;  // (0: the real clock)
 uint64_t plat_now_ns(void) {
     struct timespec t;

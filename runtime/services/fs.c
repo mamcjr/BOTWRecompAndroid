@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "../benchmark.h"
 #include "../benchmark_perf.h"
 #include "../mods.h"
 #include "../hle.h"
@@ -1202,7 +1203,7 @@ static void fs_save_reset(void) {  // (a reboot: no game thread writes any more;
     save_game_written = false;
     pthread_mutex_unlock(&save_mutex);
 }
-RT_ON_RESET(fs_save_on_reset) { fs_save_reset(); }
+RT_ON_RESET(fs_save_on_reset) { fs_save_reset(); sj_abandon_all(); }  // (a save cut short is undone at the next mount)
 uint32_t fs_save_commits(uint64_t *ns) {
     pthread_mutex_lock(&save_mutex);
     uint32_t n = save_commits;
@@ -1505,8 +1506,10 @@ static Service *open_host_fs(const char *sub) {
     if (getenv("LARECOMP_SAVE_DIR")) g_save_dir = getenv("LARECOMP_SAVE_DIR");  // test runs use a scratch copy
     snprintf(fs->root, sizeof fs->root, "%s/%s", g_save_dir, sub);
     fs->save = strcmp(sub, "sdcard") != 0;
+    const char *bench = fs->save ? benchmark_save_dir() : NULL;  // (Video > Benchmark: its own save, never the player's)
+    if (bench) snprintf(fs->root, sizeof fs->root, "%s/%s", bench, sub);
     // Co-op: in another player's world the game plays the session's save, not the player's own (coop_session.c)
-    const char *session = !strcmp(sub, "save_0") ? coop_session_save_dir() : NULL;
+    const char *session = !bench && !strcmp(sub, "save_0") ? coop_session_save_dir() : NULL;
     if (session) {
         snprintf(fs->root, sizeof fs->root, "%s/%s", session, sub);
         LOG("[fs] co-op session: the game's save is %s\n", fs->root);
@@ -1517,7 +1520,7 @@ static Service *open_host_fs(const char *sub) {
         sj_recover(fs->sj);
         pthread_mutex_unlock(&save_mutex);
     }
-    if (!session) {   // LARECOMP_SAVE_SEED=<save folder>: a save that doesn't exist yet starts as a copy of that one's (another game
+    if (!session && !bench) {   // LARECOMP_SAVE_SEED=<save folder>: a save that doesn't exist yet starts as a copy of that one's (another game
         // version's data root starting from the player's saves - android/run_v160.sh)
         const char *seed = getenv("LARECOMP_SAVE_SEED");
         struct stat sb;
@@ -1529,7 +1532,7 @@ static Service *open_host_fs(const char *sub) {
             LOG("[fs] save %s started as a copy of %s\n", fs->root, from);
         }
     }
-    if (!session) {   // LARECOMP_SAVE_REPLACE=<save folder>: this save becomes a copy of that one's, the one it was kept beside it as
+    if (!session && !bench) {   // LARECOMP_SAVE_REPLACE=<save folder>: this save becomes a copy of that one's, the one it was kept beside it as
         // <save>.before-replace[-n] (a test save made the player's own: adb can't write the app's folders on Android)
         // (once a run: the game opens its save again and again)
         static bool replaced;

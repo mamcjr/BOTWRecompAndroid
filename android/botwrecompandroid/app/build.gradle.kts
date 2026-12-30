@@ -28,8 +28,8 @@ android {
         applicationId = "com.botwrecomp.android"
         minSdk = 30
         targetSdk = 36
-        versionCode = 73
-        versionName = "0.9.4-beta"
+        versionCode = 74
+        versionName = "0.9.5-beta"
         ndk {
             abiFilters += "arm64-v8a"
         }
@@ -157,9 +157,11 @@ val prepareBotwRecompAndroid by tasks.registering {
     val karla = listOf("Regular", "Medium", "Text", "SemiBold", "Bold").map { repo.resolve("third_party/fonts/Karla/Karla-$it.ttf") }
     val uiIcons = repo.resolve("assets/artwork/ui-icons-v2@3x.png")
     val sheikahIcons = repo.resolve("assets/artwork/ui-icons-sheikah-v3@3x.png")  // (the approved illustrated icons, v3)
+    val benchmark = listOf("scenes", "save").map { repo.resolve("assets/benchmark/$it.txt") }  // (Video > Benchmark)
     val libs = listOf("libSDL3.so", "libshaderc_shared.so", "libavcodec.so", "libavformat.so", "libavutil.so", "libswscale.so")
     inputs.files(smaa, font, icon, background, touchSkin, touchActions, uiIcons, sheikahIcons)
     inputs.files(karla)
+    inputs.files(benchmark)
     inputs.files(libs.map { deps.resolve("lib/$it") }.filter { it.exists() })
     if (deps.resolve("gen").exists()) inputs.dir(deps.resolve("gen"))  // (the game code's builder, below)
     inputs.files(listOf("tools/gen.py", "tools/lifter.py", "tools/analyze.py", "tools/nso.py", "tools/passes.py", "tools/patches.py",
@@ -187,6 +189,7 @@ val prepareBotwRecompAndroid by tasks.registering {
         for (f in karla) f.copyTo(out.resolve("assets/res/${f.name}"), overwrite = true)
         uiIcons.copyTo(out.resolve("assets/res/ui-icons@3x.png"), overwrite = true)
         sheikahIcons.copyTo(out.resolve("assets/res/ui-icons-sheikah@3x.png"), overwrite = true)
+        for (f in benchmark) f.copyTo(out.resolve("assets/res/benchmark-${f.name}"), overwrite = true)
         icon.copyTo(out.resolve("res/mipmap-xxxhdpi/ic_launcher.png"), overwrite = true)
         // the game code's builder (docs/las/ANDROID-PORT.md, Fase 6; android/deps/build_gen_deps.sh): its programs and
         // libraries as native libraries (Android runs binaries only from nativeLibraryDir), the rest as assets/gen

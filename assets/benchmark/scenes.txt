@@ -1,0 +1,38 @@
+# The places of Settings > Video > Benchmark (runtime/hle/benchmark.c says what each key is). In each one the camera goes
+# round once while it warms up, and once more while it measures.
+format = 1
+repeats = 1
+warmup_s = 12
+calm_s = 4
+warmup_max_s = 60
+window_s = 40
+
+[scene]
+name = hateno-village
+title = Hateno Village
+pos = 3381.9 243 2209.3
+time = 180
+weather = 0
+yaw = -60
+pitch = 0
+turn = 360
+
+[scene]
+name = zoras-domain
+title = Zora's Domain
+pos = 3296.97 245.36 -452.76
+time = 150
+weather = 3
+yaw = 180
+pitch = 0
+turn = 360
+
+[scene]
+name = hyrule-field
+title = Hyrule Field
+pos = 42 133.9 1037
+time = 180
+weather = 0
+yaw = -150
+pitch = 0
+turn = 360

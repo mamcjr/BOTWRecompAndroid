@@ -1262,9 +1262,9 @@ static void create_device(void) {
     VmaVulkanFunctions vf = {.vkGetInstanceProcAddr = vkGetInstanceProcAddr, .vkGetDeviceProcAddr = vkGetDeviceProcAddr};
     ai.pVulkanFunctions = &vf;  // (VMA_DYNAMIC_VULKAN_FUNCTIONS: from the driver volk loaded)
     {   // Low RAM (exec.c vk_low_ram): 32 MB blocks, not VMA's 256 MB - a block taken whole for a few textures (the GPU
-        // memory went from 96 to 480 MB at once on a 4 GB tablet's title screen)
-        extern bool vk_low_ram(void);
-        if (vk_low_ram()) ai.preferredLargeHeapBlockSize = 32ull << 20;
+        // memory went from 96 to 480 MB at once on a 4 GB tablet's title screen). And phones with up to 8 GB: exec.c.
+        extern bool vk_small_blocks(void);
+        if (vk_small_blocks()) ai.preferredLargeHeapBlockSize = 32ull << 20;
     }
 #endif
     VK_CHECK(vmaCreateAllocator(&ai, &g_vk.vma));
@@ -1440,14 +1440,15 @@ static VkPresentModeKHR present_mode(void) {
     // a throttled / captured / busy compositor slowed the whole game (4-21 fps with the GPU mostly idle; mailbox:
     // 60). No tearing. LARECOMP_VK_PRESENT=fifo|immediate|mailbox to choose.
     // Android: the start screen's "Wait for the screen (FIFO)" (g_settings.present_fifo); its Automatic is FIFO on
-    // Adreno 7xx, where with MAILBOX the picture froze for seconds at a time while the game ran on and its audio
-    // played (#367, Adreno 730: FIFO ended it).
+    // Adreno 7xx and 8xx (vk_fifo_auto), where with MAILBOX the picture froze for seconds at a time while the game ran
+    // on and its audio played (#367, Adreno 730; an Adreno 830 on HyperOS 4, 2026-12-29: up to 54 s, SurfaceFlinger
+    // logging "Buffer processing hung ... due to QTI frame early check"). FIFO ended it on both.
     const char *e = getenv("LARECOMP_VK_PRESENT");
     bool fifo = false;
 #ifdef __ANDROID__
     if (!e) {
-        extern bool vk_adreno_7xx(const char *name);
-        fifo = g_settings.present_fifo < 0 ? vk_adreno_7xx(g_vk.props.deviceName) : g_settings.present_fifo != 0;
+        extern bool vk_fifo_auto(const char *name);
+        fifo = g_settings.present_fifo < 0 ? vk_fifo_auto(g_vk.props.deviceName) : g_settings.present_fifo != 0;
     }
     // (Frame rate 120, Automatic: FIFO - its queue holds the frame the pacer runs ahead, nvn/objects.c; with MAILBOX a
     // frame queued is replaced by the next and a late one shows late)
@@ -1868,9 +1869,9 @@ void vk_frame_end(const char *shot_path);
 #ifdef __ANDROID__
 static void late_flush(void);
 #endif
-// Acquire the next window image and begin rendering into it (cleared to `clear`). Returns false when there is
-// nothing to draw into (minimised window).
-static bool frame_begin_timed(const float clear[4], uint64_t render_start) {
+// Acquire the next window image; nothing is drawn into it yet (window_begin). Returns false when there is nothing to
+// draw into (minimised window).
+static bool frame_acquire(uint64_t render_start) {
     cur_frame.ok = false;
 #ifdef __ANDROID__
     late_flush();
@@ -1950,52 +1951,50 @@ static bool frame_begin_timed(const float clear[4], uint64_t render_start) {
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { LOG("[vk] acquire failed: %d\n", r); return false; }
     cur_frame.acquired = acquire_sem[slot];
     slot_seq[slot] = vk_pending_seq();
+    image_barrier(vk_cmd(), g_vk.sc_images[cur_frame.image], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    cur_frame.ok = true;
+    return true;
+}
+
+// Begin rendering into the window image acquired: cleared to `clear`, or (NULL) left as it is, for a first draw that
+// covers all of it.
+static bool window_begin(const float *clear) {
     VkCommandBuffer cb = vk_cmd();
-    image_barrier(cb, g_vk.sc_images[cur_frame.image], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = g_vk.sc_views[cur_frame.image],
                                     .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                    .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-                                    .clearValue.color.float32 = {clear[0], clear[1], clear[2], clear[3]}};
+                                    .loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                                    .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    if (clear) memcpy(ca.clearValue.color.float32, clear, sizeof ca.clearValue.color.float32);
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, g_vk.sc_extent}, .layerCount = 1,
                           .colorAttachmentCount = 1, .pColorAttachments = &ca};
     if (!vk_begin_rendering(cb, &ri, &g_vk.sc_format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) {
 #ifdef __ANDROID__
-        s->render = 0;
+        cur_frame.stages.render = 0;
 #endif
-        cur_frame.ok = true;
-        vk_frame_end(NULL);
         return false;
     }
     VkViewport vp = {0, 0, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height, 0, 1};
     VkRect2D sc = {{0, 0}, g_vk.sc_extent};
     vkCmdSetViewport(cb, 0, 1, &vp);
     vkCmdSetScissor(cb, 0, 1, &sc);
-    cur_frame.ok = true;
     return true;
 }
 
+// Acquire the next window image and begin rendering into it (cleared to `clear`). Returns false when there is
+// nothing to draw into (minimised window).
 bool vk_frame_begin(const float clear[4]) {
-    return frame_begin_timed(clear, 0);
+    if (!frame_acquire(0)) return false;
+    if (window_begin(clear)) return true;
+    vk_frame_end(NULL);
+    return false;
 }
 
-// Passes of their own between vk_frame_begin and vk_frame_end (exec.c post passes): end the window image's
-// rendering, and begin it again keeping what was drawn.
-void vk_frame_suspend(void) {
-    if (cur_frame.ok) vk_end_rendering(vk_cmd());
-}
-void vk_frame_resume(void) {
-    if (!cur_frame.ok) return;
-    VkCommandBuffer cb = vk_cmd();
-    VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = g_vk.sc_views[cur_frame.image],
-                                    .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                    .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
-    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, g_vk.sc_extent}, .layerCount = 1,
-                          .colorAttachmentCount = 1, .pColorAttachments = &ca};
-    if (!vk_begin_rendering(cb, &ri, &g_vk.sc_format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) return;
-    VkViewport vp = {0, 0, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height, 0, 1};
-    VkRect2D sc = {{0, 0}, g_vk.sc_extent};
-    vkCmdSetViewport(cb, 0, 1, &vp);
-    vkCmdSetScissor(cb, 0, 1, &sc);
+// The game's image on its way to the window (exec.c vk_present_draw), its post passes recorded: only now does the
+// rendering into the window image begin. Begun before them it was cleared and stored whole, then loaded back to be drawn
+// over. covered: the draw that follows writes every pixel of it (else it starts black).
+void vk_frame_open(bool covered) {
+    static const float black[4] = {0, 0, 0, 1};
+    if (cur_frame.ok) window_begin(covered ? NULL : black);
 }
 
 VkExtent2D vk_frame_extent(void) { return g_vk.sc_extent; }
@@ -2389,7 +2388,6 @@ void backend_present(NvnTexture *t) {
     }
     vk_bc_shadows_resolve(NULL, NULL, NULL, 0);  // (BC textures drawn into: decoded, as before anything outside a pass)
 #endif
-    static const float black[4] = {0, 0, 0, 1};
 #ifdef __ANDROID__
     // Frame generation (lsfg/lsfg_present.c, Video > Frame generation): the frames between the previous game frame and
     // this one, each presented as a frame of its own through the same upscaler and overlay - placed as the last game
@@ -2409,7 +2407,7 @@ void backend_present(NvnTexture *t) {
         if (nfg && ng && vk_nfg_after()) after = gen[0], after_hold = hold, ng = 0;  // (extrapolated: shown after the game's)
         uint64_t base = plat_now_ns();
         for (int g = 0; g < ng; g++) {
-            if (!vk_frame_begin(black)) { ng = g; break; }
+            if (!frame_acquire(0)) { ng = g; break; }
             VkCommandBuffer cb = vk_cmd();
             vk_present_draw(cb, gen[g], fg_place.vx, fg_place.vy, fg_place.vw, fg_place.vh, fg_place.pv);
             g_drawing_generated = true;
@@ -2423,9 +2421,9 @@ void backend_present(NvnTexture *t) {
 #endif
     uint64_t t0 = SDL_GetTicksNS();
 #ifdef __ANDROID__
-    bool have = frame_begin_timed(black, render_start);
+    bool have = frame_acquire(render_start);
 #else
-    bool have = vk_frame_begin(black);
+    bool have = frame_acquire(0);
 #endif
     uint64_t nd = SDL_GetTicksNS() - t0;
     if (nd > 30000000) {
@@ -2509,7 +2507,7 @@ void backend_present(NvnTexture *t) {
         if (shot && getenv("LARECOMP_EXIT_AFTER_SHOT")) { fflush(stderr); _exit(0); }
 #ifdef __ANDROID__
         if (after) vk_nfg_record();  // (its GPU work, behind the game's frame)
-        if (after && vk_frame_begin(black)) {  // S2NFG's frame, half the game's interval after the game's own
+        if (after && frame_acquire(0)) {  // S2NFG's frame, half the game's interval after the game's own
             cb = vk_cmd();
             vk_present_draw(cb, after, fg_place.vx, fg_place.vy, fg_place.vw, fg_place.vh, fg_place.pv);
             g_drawing_generated = true;
@@ -2876,13 +2874,13 @@ bool vk_adreno_8xx(const char *name) {
     int n = atoi(a);
     return n >= 800 && n < 900;
 }
-// An Adreno 7xx (the present mode's Automatic: present_mode, #367)
-bool vk_adreno_7xx(const char *name) {
+// An Adreno 7xx or 8xx: the present mode's Automatic is FIFO (present_mode, #367)
+bool vk_fifo_auto(const char *name) {
     const char *a = name ? strstr(name, "Adreno") : NULL;
     if (!a) return false;
     while (*a && (*a < '0' || *a > '9')) a++;
     int n = atoi(a);
-    return n >= 700 && n < 800;
+    return n >= 700 && n < 900;
 }
 // A Turnip path's setting (-1 Automatic, 1 on, 0 off) for this GPU
 bool vk_turnip_path_on(int setting) { return setting < 0 ? vk_adreno_8xx(g_vk.props.deviceName) : setting != 0; }

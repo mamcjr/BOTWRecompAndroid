@@ -283,6 +283,13 @@ bool sj_commit(SaveJournal *j) {
 }
 
 // ------------------------------------------------------------------ recovery
+void sj_abandon_all(void) {
+    pthread_mutex_lock(&list_lock);
+    for (SaveJournal *j = list; j; j = j->next)
+        if (j->active) { sj_log("%s: the game was stopped before its Commit\n", j->root); forget(j); }
+    pthread_mutex_unlock(&list_lock);
+}
+
 int sj_recover(SaveJournal *j) {
     if (j->active) return 0;
     int result = 0;

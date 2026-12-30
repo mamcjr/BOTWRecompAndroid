@@ -4,6 +4,10 @@
 // and <scene file>.out/ gets report.json, report.csv and frames.csv. Without the variable none of this runs.
 // tools/benchmark-scenes.txt is a set to start from.
 //
+// Settings > Video > Benchmark (runtime/benchmark.h) runs the same sequence over the APK's own scenes
+// (assets/benchmark/scenes.txt), from a save made for it on the phone (runtime/bench_save.h) and with the player's
+// settings as they are; it ends on the start screen with a report instead of closing the app.
+//
 // The scene file:
 //   format = 1
 //   repeats = 3
@@ -20,6 +24,8 @@
 //   weather = 0
 //   yaw = 40
 //   pitch = 0
+//   turn = 360          (optional: the camera goes round once during the window, and once in the warm-up before it)
+//   title = Great Plateau  (optional: the place's name in the report the player sees)
 #include <errno.h>
 #include <dirent.h>
 #include <math.h>
@@ -31,9 +37,12 @@
 #include <sys/system_properties.h>
 #include <unistd.h>
 
+#include "../bench_save.h"
+#include "../benchmark.h"
 #include "../benchmark_perf.h"
 #include "../hle.h"
 #include "../framepace.h"
+#include "../paths.h"
 #include "../rt.h"
 #include "../settings.h"
 #include "benchmark_commit.h"
@@ -83,19 +92,25 @@
 #define CAM_TOLERANCE 0.5      // degrees, the stick stops there
 #define TIME_TOLERANCE 0.5     // of the time (0..360) before the warm-up: the game took the scene's
 #define CAM_DRIFT 2.0          // degrees, the window's end against the target
+#define TURN_LAG 20.0          // ... after a turn: the camera follows it from behind, and the ground can tilt it
 #define TIME_DRIFT 0.01        // of the held time, at the window's end
 static int target_fps = 30;
 
 bool g_benchmark;
 
-typedef struct { char name[32]; float pos[3], time, yaw, pitch; int weather; } Scene;
+#define MAX_ROUTE 32
+typedef struct {
+    char name[32], title[48]; float pos[3], time, yaw, pitch, turn; int weather;
+    float route[MAX_ROUTE][2], run, reach;  // (Link runs laps through these points: "route" or "run", run_steer below)
+    int nroute;
+} Scene;
 typedef struct { double p50, p95, p99; } Pct;
 typedef struct { float batt_temp, batt_pct, watts, soc_temp, headroom; int thermal, plugged; } Power;
 typedef struct {
     int scene, repeat;
     bool ok;
     char step[24], why[120];
-    double load_s, camera_s, warmup_s, fps, low1, low01, hz_start, hz_end, cam_err, moved;
+    double load_s, camera_s, warmup_s, fps, fps_min, fps_max, low1, low01, hz_start, hz_end, cam_err, moved;
     double y_settle, y_start, y_end;  // Link's height after the settle, at the window's start and end
     Pct frame, gpu, cpu, game, render;
     BenchStats trace;
@@ -123,6 +138,14 @@ static float (*win)[5];  // period, busy, game, render, GPU: ms a frame (-1: not
 static int win_cap;
 static volatile int win_n;
 static volatile bool win_on;
+
+// A run from the menu (runtime/benchmark.h). menu_run: from its first boot until main.c has torn its last game down
+static _Atomic bool menu_asked, menu_run, menu_ended;
+static BenchReport report;
+static pthread_mutex_t end_lock = PTHREAD_MUTEX_INITIALIZER;  // (a stop against the next scene's reboot)
+static void menu_begin(void);
+static void menu_end(int status, const char *why);
+static void menu_add(const Result *r);
 
 // ------------------------------------------------------------------ the report
 static double median(double *v, int n) {
@@ -237,9 +260,9 @@ static void write_report(const char *status) {
             json_str(f, "reason", r->why, r->frames ? "," : i + 1 < nresults ? "},\n" : "}\n");
             if (!r->frames) continue;
         }
-        fprintf(f, "\"load_s\":%.1f,\"camera_s\":%.1f,\"warmup_s\":%.1f,\"frames\":%d,\"fps\":%.2f,\"low_1pct_fps\":%.2f,\"low_01pct_fps\":%.2f,\"over_50ms\":%d,",
-                r->load_s, r->camera_s, r->warmup_s, r->frames, r->fps, r->low1, r->low01, r->over50);
-        bench_trace_json(f, &r->trace);
+        fprintf(f, "\"load_s\":%.1f,\"camera_s\":%.1f,\"warmup_s\":%.1f,\"frames\":%d,\"fps\":%.2f,\"fps_min_1s\":%.2f,\"fps_max_1s\":%.2f,\"low_1pct_fps\":%.2f,\"low_01pct_fps\":%.2f,\"over_50ms\":%d,",
+                r->load_s, r->camera_s, r->warmup_s, r->frames, r->fps, r->fps_min, r->fps_max, r->low1, r->low01, r->over50);
+        if (!menu_run) bench_trace_json(f, &r->trace);
         json_pct(f, "game_period_ms", &r->frame);
         json_pct(f, "frame_ms", &r->frame);
         json_pct(f, "gpu_ms", &r->gpu);
@@ -308,6 +331,7 @@ static bool parse_scenes(const char *path, char *err, size_t nerr) {
             if (s && have != HAVE_ALL) { snprintf(err, nerr, "scene %s: a key is missing (line %d)", s->name, n); ok = false; break; }
             if (nscenes == MAX_SCENES) { snprintf(err, nerr, "more than %d scenes", MAX_SCENES); ok = false; break; }
             s = &scenes[nscenes++];
+            *s = (Scene){0};
             have = 0;
             continue;
         }
@@ -359,6 +383,21 @@ static bool parse_scenes(const char *path, char *err, size_t nerr) {
             s->pitch = (float)atof(val);
             ok = fabsf(s->pitch) <= 360;
             have |= HAVE_PITCH;
+        } else if (!strcmp(key, "turn")) {  // (whole turns: the window ends on the scene's own angle)
+            s->turn = (float)atof(val);
+            ok = s->turn == 0 || fabsf(s->turn) == 360 || fabsf(s->turn) == 720;
+        } else if (!strcmp(key, "title")) {
+            ok = snprintf(s->title, sizeof s->title, "%s", val) < (int)sizeof s->title;
+        } else if (!strcmp(key, "run")) {  // (optional) laps on a circle of this radius around pos, 12 points
+            s->run = (float)atof(val);
+            ok = s->run >= 3 && s->run <= 200;
+        } else if (!strcmp(key, "route")) {  // (optional) laps through these points, "x z, x z, ..."; more lines: more points
+            ok = strlen(val) < sizeof val - 1;  // (a longer line was cut)
+            for (const char *c = val; ok && c && *c;) {
+                float *q = s->nroute < MAX_ROUTE ? s->route[s->nroute++] : NULL;
+                ok = q && sscanf(c, " %f %f", &q[0], &q[1]) == 2 && isfinite(q[0]) && isfinite(q[1]);
+                if ((c = strchr(c, ','))) c++;
+            }
         } else {
             ok = false;
         }
@@ -372,6 +411,21 @@ static bool parse_scenes(const char *path, char *err, size_t nerr) {
         warmup_max_s > 1800 || window_s < 5 || window_s > 600) {
         snprintf(err, nerr, "repeats 1-%d, warmup_s and calm_s 0-600, warmup_max_s up to 1800 and not under warmup_s, window_s 5-600", MAX_REPEATS);
         return false;
+    }
+    for (Scene *q = scenes; q < scenes + nscenes; q++) {
+        if (q->nroute == 1 || (q->nroute && q->run > 0)) {
+            snprintf(err, nerr, "scene %s: route needs two points or more, and no run", q->name);
+            return false;
+        }
+        if (q->turn && (q->nroute || q->run > 0)) {  // (both steer the camera)
+            snprintf(err, nerr, "scene %s: turn is for a scene without route or run", q->name);
+            return false;
+        }
+        for (; q->run > 0 && q->nroute < 12; q->nroute++) {
+            double a = 2 * M_PI * q->nroute / 12;
+            q->route[q->nroute][0] = q->pos[0] + (float)(q->run * sin(a)), q->route[q->nroute][1] = q->pos[2] + (float)(q->run * cos(a));
+        }
+        for (int i = 0; i < q->nroute; i++) q->reach = fmaxf(q->reach, hypotf(q->route[i][0] - q->pos[0], q->route[i][1] - q->pos[2]));
     }
     if (thermal_max < -1 || thermal_max > 6 || thermal_wait_s < 1 || thermal_wait_s > 3600) {
         snprintf(err, nerr, "thermal_max -1 (disabled) or 0-6; thermal_wait_s 1-3600"); return false;
@@ -465,6 +519,7 @@ static bool prepare_save(const Scene *s, char *why, size_t nwhy) {
 
 // ------------------------------------------------------------------ start, and each boot
 static void stop_run(const char *status, const char *message) {
+    if (menu_run) { menu_end(BENCH_FAILED, message); return; }
     nscenes = 0;
     write_report(status);
     FATAL("Benchmark: %s\n", message);
@@ -520,7 +575,7 @@ static volatile bool hold_time, hold_weather;
 static volatile bool time_written;
 static enum { S_COOL, S_TITLE, S_ARRIVE, S_SETTLE, S_CAMERA, S_WARMUP, S_WINDOW, S_MEASURED, S_DONE } state;
 static uint64_t boot_t, phase_t, press_t, event_t, warm_t, calm_t, warm_dirty;
-static int good;
+static int good, npress;
 static uint64_t skipped_t0, compiles_t0, building_t0;
 static double hz_start, load_s, camera_s, warm_s;
 static float pos0[3];
@@ -568,7 +623,8 @@ void benchmark_reboot_poll(void) {
 
 // In boot(), the game's code loaded, none of it running: the scene's save goes in place
 void benchmark_boot(void) {
-    if (!g_benchmark) return;
+    if (menu_asked) menu_begin();
+    if (!g_benchmark || menu_ended) return;
     atomic_store(&reboot_deadline, 0);
     if (g_game_version != 190) {
         char m[100];
@@ -578,7 +634,7 @@ void benchmark_boot(void) {
     for (;;) {
         char why[120] = "";
         hold_time = hold_weather = win_on = false;
-        time_mgr = 0, state = thermal_max < 0 ? S_TITLE : S_COOL, boot_t = phase_t = press_t = event_t = 0, good = 0;
+        time_mgr = 0, state = thermal_max < 0 ? S_TITLE : S_COOL, boot_t = phase_t = press_t = event_t = 0, good = npress = 0;
         if (prepare_save(&scenes[cur_scene], why, sizeof why)) break;
         Result *r = &results[nresults++];
         *r = (Result){.scene = cur_scene, .repeat = cur_repeat};
@@ -587,8 +643,9 @@ void benchmark_boot(void) {
         LOG("[benchmark] %s, repeat %d: harness_error at save: %s\n", scenes[cur_scene].name, cur_repeat, why);
         next_or_exit();
     }
+    if (menu_ended) return;
     LOG("[benchmark] scene %s, repeat %d: from a scratch copy of %s\n", scenes[cur_scene].name, cur_repeat, source);
-    bench_trace_begin(target_fps);
+    if (!menu_run) bench_trace_begin(target_fps);
     previous_long = false;
     cooling_s = 0; cool_poll = 0; thermal_before = thermal_after = -1;
     set_step(thermal_max < 0 ? "title" : "cooling");
@@ -645,7 +702,7 @@ void benchmark_frame(double period, double busy, double game, double render, dou
     if (previous_long) gpu = -1;
     previous_long = long_frame;
     if (long_frame || gpu <= 0) gpu = -1;
-    bench_trace_frame(cur_step, win_on, period, busy, game, render, gpu);
+    if (!menu_run) bench_trace_frame(cur_step, win_on, period, busy, game, render, gpu);
     if (!win_on || win_n >= win_cap) return;
     float *r = win[win_n];
     r[0] = (float)period, r[1] = (float)busy, r[2] = (float)game, r[3] = (float)render, r[4] = (float)gpu;
@@ -680,9 +737,10 @@ static double low_fps(double share) {
 static void next_or_exit(void) {
     if (++cur_scene == nscenes) cur_scene = 0, cur_repeat++;
     if (cur_repeat < repeats) return;
-    cur_scene = 0;
+    cur_scene = menu_run ? nscenes - 1 : 0;  // (the strip over the game goes on naming the last place)
     write_report("done");
     LOG("[benchmark] done: %s/report.json\n", out_dir);
+    if (menu_run) { menu_end(BENCH_DONE, ""); return; }
     exit(0);  // (the pipeline cache is kept: device.c quick_exit_handler)
 }
 
@@ -692,7 +750,7 @@ static void end_scene(Result *r, bool ok, const char *step, const char *why) {
         r = &results[nresults];
         *r = (Result){.scene = cur_scene, .repeat = cur_repeat};
     }
-    if (!r->frames) bench_trace_finish(out_dir, scenes[cur_scene].name, cur_repeat, &r->trace);
+    if (!r->frames && !menu_run) bench_trace_finish(out_dir, scenes[cur_scene].name, cur_repeat, &r->trace);
     r->cooling_s = cooling_s; r->thermal_before = thermal_before; r->thermal_after = thermal_after;
     nresults++;
     r->ok = ok;
@@ -705,11 +763,14 @@ static void end_scene(Result *r, bool ok, const char *step, const char *why) {
             r->frame.p99, (unsigned long long)r->skipped_building, (unsigned long long)r->compiles);
     }
     state = S_DONE;
+    if (menu_run) menu_add(r);
     next_or_exit();  // (the last one ends here)
-    atomic_store(&reboot_deadline, plat_now_ns() + 60000000000ull);
+    if (!menu_run) atomic_store(&reboot_deadline, plat_now_ns() + 60000000000ull);
     cur_step = "reboot";
-    write_report("running");
-    rt_request_reboot(RT_REBOOT_GAME);
+    if (!menu_ended) write_report("running");
+    pthread_mutex_lock(&end_lock);
+    if (!menu_ended) rt_request_reboot(RT_REBOOT_GAME);
+    pthread_mutex_unlock(&end_lock);
 }
 
 extern uint64_t vk_skipped_total(void), vk_compiles_total(void), vk_skipped_building_total(void), vk_spirv_misses(void);
@@ -727,6 +788,16 @@ static Result *measure(void) {
         r->over50 += win[i][0] > 50;
     }
     r->fps = sum > 0 ? 1000.0 * win_n / sum : 0;
+    r->fps_min = r->fps_max = r->fps;
+    double ms = 0;  // (second by second; the rest of the last one doesn't count)
+    for (int i = 0, k = 0, seconds = 0; i < win_n; i++) {
+        ms += win[i][0], k++;
+        if (ms < 1000) continue;
+        double fps = 1000.0 * k / ms;
+        if (!seconds++) r->fps_min = r->fps_max = fps;
+        r->fps_min = fmin(r->fps_min, fps), r->fps_max = fmax(r->fps_max, fps);
+        ms = 0, k = 0;
+    }
     r->cpu = percentiles(1);
     r->game = percentiles(2);
     r->render = percentiles(3);
@@ -736,7 +807,7 @@ static Result *measure(void) {
     r->skipped_building = vk_skipped_building_total() - building_t0;
     r->hz_end = vk_display_hz();
     read_power(&r->end);
-    bench_trace_finish(out_dir, scenes[cur_scene].name, cur_repeat, &r->trace);
+    if (!menu_run) bench_trace_finish(out_dir, scenes[cur_scene].name, cur_repeat, &r->trace);
     return r;
 }
 
@@ -744,6 +815,11 @@ static Result *measure(void) {
 // Y_TOLERANCE, the reason for a harness_error at "position"
 static bool off_scene(const char *when, const float *p, const Scene *s, char *why, size_t n) {
     double away = hypot(p[0] - s->pos[0], p[2] - s->pos[2]);
+    if (s->nroute && state != S_CAMERA && state != S_SETTLE) {  // (on his laps: only a warp or a long fall)
+        if (away < s->reach + 30 && fabs(p[1] - s->pos[1]) < 40) return false;
+        snprintf(why, n, "Link off his route %s, at %.1f %.1f %.1f", when, p[0], p[1], p[2]);
+        return true;
+    }
     if (away > MOVE_TOLERANCE) {
         snprintf(why, n, "Link taken %.0f units away from the scene %s, to %.1f %.1f %.1f", away, when, p[0], p[1], p[2]);
         return true;
@@ -753,14 +829,294 @@ static bool off_scene(const char *when, const float *p, const Scene *s, char *wh
     return true;
 }
 
+// The stick that follows a turn, ey degrees behind it: no rest near it as in S_CAMERA, so the camera doesn't stop and go
+static int32_t turn_stick(double ey) {
+    return fabs(ey) < 0.1 ? 0 : -(int32_t)copysign(fmin(32767, 5000 + fabs(ey) * 700), ey);
+}
+
+// ------------------------------------------------------------------ a run from the menu (runtime/benchmark.h)
+extern unsigned vk_background_count(void);
+static float *pool[3];  // every measured frame of the run: from one to the next, its work, the GPU's (ms)
+static int npool, pool_cap;
+static uint64_t run_t0, shown_ns;
+static _Atomic uint32_t shown;
+static uint32_t shown_t0;
+static double win_shown;
+static int win_limit;  // (0: none, or the heat had lowered it: a higher Frame rate would not help)
+bool framepace_thermal_capped(void);  // hle/framepace.c
+
+// The sensors once a second, on a thread of its own: reading them can take a few ms, which isn't the game's to lose
+static pthread_mutex_t heat_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { bool on; float soc0, soc_max, batt0, batt_max; double watts; int nwatts, thermal_max; } heat;
+static struct { float pct0, pct1; bool plugged; } power_run;
+static _Atomic int run_no;
+static void *heat_thread(void *arg) {
+    int id = (int)(intptr_t)arg;
+    while (menu_run && !menu_ended && run_no == id) {
+        PlatDeviceStats s;
+        plat_device_stats(&s);
+        pthread_mutex_lock(&heat_lock);
+        if (power_run.pct0 < 0) power_run.pct0 = s.batt_pct;
+        power_run.pct1 = s.batt_pct;
+        power_run.plugged |= s.plugged != 0;
+        if (heat.on) {
+            if (heat.soc0 < 0) heat.soc0 = s.soc_temp_c;
+            if (heat.batt0 < 0) heat.batt0 = s.batt_temp_c;
+            heat.soc_max = fmaxf(heat.soc_max, s.soc_temp_c), heat.batt_max = fmaxf(heat.batt_max, s.batt_temp_c);
+            if (s.thermal > heat.thermal_max) heat.thermal_max = s.thermal;
+            if (!s.plugged && s.watts > 0.05f && s.watts < 100) heat.watts += s.watts, heat.nwatts++;
+        }
+        pthread_mutex_unlock(&heat_lock);
+        usleep(1000000);
+    }
+    return NULL;
+}
+
+static void menu_window(bool start) {
+    pthread_mutex_lock(&heat_lock);
+    if (start) memset(&heat, 0, sizeof heat), heat.soc0 = heat.soc_max = heat.batt0 = heat.batt_max = -1, heat.thermal_max = -1;
+    heat.on = start;
+    pthread_mutex_unlock(&heat_lock);
+    if (start) {
+        target_fps = framepace_target();  // (report.json says it)
+        win_limit = framepace_thermal_capped() ? 0 : target_fps;
+        shown_t0 = shown, shown_ns = plat_now_ns();
+        return;
+    }
+    double s = (plat_now_ns() - shown_ns) / 1e9;
+    win_shown = s > 0 ? (shown - shown_t0) / s : 0;
+}
+
+static float at_share(const float *sorted, int n, int percent) { return n ? sorted[(int64_t)(n - 1) * percent / 100] : -1; }
+static double slowest(const float *sorted, int n, double share) {
+    int k = (int)fmax(1, ceil(n * share));
+    double sum = 0;
+    for (int i = n - k; i >= 0 && i < n; i++) sum += sorted[i];
+    return sum > 0 ? 1000.0 * k / sum : 0;
+}
+
+// A place done: into the report, its frames into the run's
+static void menu_add(const Result *r) {
+    pthread_mutex_lock(&end_lock);
+    if (menu_ended || report.n == BENCH_PLACES) { pthread_mutex_unlock(&end_lock); return; }
+    const Scene *s = &scenes[r->scene];
+    BenchPlace *p = &report.place[report.n++];
+    *p = (BenchPlace){.ok = r->ok, .gpu = -1, .cpu = -1, .soc_start = -1, .soc_max = -1, .batt_start = -1, .batt_max = -1, .watts = -1, .thermal_max = -1};
+    snprintf(p->name, sizeof p->name, "%s", s->name);
+    snprintf(p->title, sizeof p->title, "%s", s->title[0] ? s->title : s->name);
+    snprintf(p->why, sizeof p->why, "%s", r->why);
+    if (r->ok) {
+        double ms = 0;
+        for (int i = 0; i < win_n; i++) ms += win[i][0];
+        p->seconds = ms / 1000, p->frames = win_n;
+        p->fps = r->fps, p->fps_min = r->fps_min, p->fps_max = r->fps_max, p->low1 = r->low1, p->low01 = r->low01;
+        p->p50 = r->frame.p50, p->p95 = r->frame.p95, p->p99 = r->frame.p99;
+        p->gpu = r->gpu.p50, p->cpu = r->cpu.p50;
+        for (int i = 0; i < win_n; i++) p->stutters += win[i][0] > 2 * r->frame.p50;
+        p->compiles = (int)r->compiles, p->limit = win_limit;
+        if (g_settings.lsfg && win_shown > r->fps * 1.05) p->shown = win_shown;
+        pthread_mutex_lock(&heat_lock);
+        p->soc_start = heat.soc0, p->soc_max = heat.soc_max, p->batt_start = heat.batt0, p->batt_max = heat.batt_max;
+        p->thermal_max = heat.thermal_max;
+        if (heat.nwatts) p->watts = (float)(heat.watts / heat.nwatts);
+        pthread_mutex_unlock(&heat_lock);
+        report.ok++;
+        if (npool + win_n > pool_cap) {
+            int cap = npool + win_n + 8192;
+            float *q[3] = {NULL};
+            bool ok = true;
+            for (int i = 0; i < 3; i++)
+                if ((q[i] = realloc(pool[i], sizeof(float) * (size_t)cap))) pool[i] = q[i];
+                else ok = false;
+            if (ok) pool_cap = cap;
+        }
+        for (int i = 0; i < win_n && npool < pool_cap; i++, npool++)
+            pool[0][npool] = win[i][0], pool[1][npool] = win[i][1], pool[2][npool] = win[i][4];
+    }
+    pthread_mutex_unlock(&end_lock);
+}
+
+static void menu_sum(void) {  // report.all
+    BenchPlace *a = &report.all;
+    *a = (BenchPlace){.ok = report.ok > 0, .gpu = -1, .cpu = -1, .soc_start = -1, .soc_max = -1, .batt_start = -1, .batt_max = -1, .watts = -1, .thermal_max = -1};
+    double watts = 0, watt_s = 0, images = 0;
+    for (int i = 0; i < report.n; i++) {
+        const BenchPlace *p = &report.place[i];
+        if (!p->ok) continue;
+        a->fps_min = a->seconds > 0 ? fmin(a->fps_min, p->fps_min) : p->fps_min;
+        a->fps_max = fmax(a->fps_max, p->fps_max);
+        a->seconds += p->seconds, a->frames += p->frames, a->stutters += p->stutters, a->compiles += p->compiles;
+        if (p->limit > a->limit) a->limit = p->limit;
+        if (a->soc_start < 0) a->soc_start = p->soc_start;
+        if (a->batt_start < 0) a->batt_start = p->batt_start;
+        a->soc_max = fmaxf(a->soc_max, p->soc_max), a->batt_max = fmaxf(a->batt_max, p->batt_max);
+        if (p->thermal_max > a->thermal_max) a->thermal_max = p->thermal_max;
+        if (p->watts >= 0) watts += p->watts * p->seconds, watt_s += p->seconds;
+        images += (p->shown > 0 ? p->shown : p->fps) * p->seconds;
+    }
+    if (watt_s > 0) a->watts = (float)(watts / watt_s);
+    if (a->seconds <= 0 || !npool) return;
+    a->fps = a->frames / a->seconds;
+    if (images / a->seconds > a->fps * 1.05) a->shown = images / a->seconds;
+    int n[3];
+    for (int c = 0; c < 3; c++) {  // (-1: not known, out)
+        n[c] = 0;
+        for (int i = 0; i < npool; i++) if (pool[c][i] >= 0) pool[c][n[c]++] = pool[c][i];
+        qsort(pool[c], (size_t)n[c], sizeof(float), cmp_float);
+    }
+    a->p50 = at_share(pool[0], n[0], 50), a->p95 = at_share(pool[0], n[0], 95), a->p99 = at_share(pool[0], n[0], 99);
+    a->low1 = slowest(pool[0], n[0], 0.01), a->low01 = slowest(pool[0], n[0], 0.001);
+    a->cpu = at_share(pool[1], n[1], 50), a->gpu = at_share(pool[2], n[2], 50);
+}
+
+// The run is over (from any thread): the report, then the start screen
+static void menu_end(int status, const char *why) {
+    pthread_mutex_lock(&end_lock);
+    if (menu_run && !menu_ended) {
+        win_on = hold_time = hold_weather = false;
+        report.status = status;
+        snprintf(report.why, sizeof report.why, "%s", why);
+        report.took_s = (plat_now_ns() - run_t0) / 1e9;
+        pthread_mutex_lock(&heat_lock);
+        report.batt_start = power_run.pct0, report.batt_end = power_run.pct1, report.plugged = power_run.plugged;
+        pthread_mutex_unlock(&heat_lock);
+        menu_sum();
+        report.id = run_no;
+        menu_ended = true;
+        state = S_DONE;
+        LOG("[benchmark] the menu's run ended (%s%s%s): %d of %d places, %.1f fps, 1%% low %.1f\n",
+            status == BENCH_DONE ? "done" : status == BENCH_STOPPED ? "stopped" : "failed", *why ? ": " : "", why, report.ok, report.of, report.all.fps, report.all.low1);
+        rt_request_reboot(RT_REBOOT_TITLE);
+    }
+    pthread_mutex_unlock(&end_lock);
+}
+
+static uint8_t *read_rom(void *ud, const char *path, size_t *n) {
+    extern uint8_t *fs_romfs_original(const char *path, size_t *size);
+    (void)ud;
+    return fs_romfs_original(path, n);
+}
+
+// The run's first boot: the APK's scenes, and the save they start from
+static void menu_begin(void) {
+    char path[1200], err[300] = "", *list = NULL;
+    menu_asked = false, menu_ended = false;
+    menu_run = true, g_benchmark = true;
+    report = (BenchReport){.batt_start = -1, .batt_end = -1};
+    run_no++;
+    power_run.pct0 = power_run.pct1 = -1, power_run.plugged = false;
+    npool = 0, run_t0 = plat_now_ns();
+    nscenes = nresults = cur_scene = cur_repeat = 0, repeats = 1, thermal_max = -1;
+    cache_at_start = "unknown";
+    snprintf(out_dir, sizeof out_dir, "benchmark");
+    snprintf(source, sizeof source, "benchmark/base");
+    mkdir(out_dir, 0755);
+    if (!rt_resource("benchmark-scenes.txt", "assets/benchmark/scenes.txt", path, sizeof path)) { menu_end(BENCH_FAILED, "the app's scene list is missing"); return; }
+    if (!parse_scenes(path, err, sizeof err)) { menu_end(BENCH_FAILED, err); return; }
+    report.of = nscenes;
+    if (rt_resource("benchmark-save.txt", "assets/benchmark/save.txt", path, sizeof path)) {
+        FILE *f = fopen(path, "rb");
+        if (f && (list = calloc(1, 65536)) && fread(list, 1, 65535, f) == 0) free(list), list = NULL;
+        if (f) fclose(f);
+    }
+    if (!list) { menu_end(BENCH_FAILED, "the app's save list is missing"); return; }
+    plat_remove_tree(source);
+    bool made = bench_save_make(list, read_rom, NULL, source, (uint64_t)time(NULL), err, sizeof err);
+    free(list);
+    if (!made) { menu_end(BENCH_FAILED, err); return; }
+    LOG("[benchmark] from the menu: %d places, its save made in %.1f s\n", nscenes, (plat_now_ns() - run_t0) / 1e9);
+    pthread_t t;
+    if (!pthread_create(&t, NULL, heat_thread, (void *)(intptr_t)run_no)) pthread_detach(t);
+}
+
+const char *benchmark_unavailable(void) {
+    if (g_benchmark && !menu_run) return "A benchmark is running.";
+    if (rt_game_version() != 190) return "Needs game version 1.9.0.";
+    if (g_settings.coop_enabled) return "Turn Multiplayer off first.";
+    return NULL;
+}
+void benchmark_start(void) { if (!menu_run) menu_asked = true; }
+bool benchmark_pending(void) { return menu_asked; }
+bool benchmark_running(void) { return menu_run; }
+void benchmark_stop(void) { menu_end(BENCH_STOPPED, ""); }
+void benchmark_image_shown(void) { shown++; }
+const BenchReport *benchmark_report(void) { return &report; }
+const char *benchmark_save_dir(void) { return menu_run ? "benchmark/save" : NULL; }
+bool benchmark_over(void) {
+    if (!menu_run || !menu_ended) return false;
+    menu_run = false, g_benchmark = false;
+    plat_remove_tree("benchmark/save"), plat_remove_tree(source);
+    return true;
+}
+
+void benchmark_progress(BenchProgress *out) {
+    int i = cur_scene < nscenes ? cur_scene : 0, st = state;
+    *out = (BenchProgress){.at = i + 1, .of = nscenes, .title = nscenes ? scenes[i].title : "", .left_s = -1};
+    out->step = menu_ended ? "Finishing" : st == S_TITLE || st == S_DONE || st == S_COOL ? "Loading"
+              : st == S_WARMUP ? "Warming up" : st == S_WINDOW || st == S_MEASURED ? "Measuring" : "Getting ready";
+    if (st == S_WINDOW && !menu_ended) out->left_s = (int)fmax(0, ceil(window_s - (plat_now_ns() - phase_t) / 1e9));
+}
+
+// A scene with a route: Link runs it in laps and the camera turns to where he goes, as in play. A still picture never has
+// what that costs: places coming into view, other materials, shaders not built yet. The stick is relative to the camera.
+// Stopped by something for 1.5 s he jumps; stopped again, he lets go (a wall he climbs) and takes the next point.
+static struct { int next, laps, blocked, stops; uint64_t check_t, press_t, log_t; uint64_t press; float from[2], last[2]; double metres; } run;
+static void run_steer(const Scene *s, const float *pos, double yaw, double pitch, uint64_t t, uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
+    extern uint64_t renderer_present_count(void);
+    double step = hypot(pos[0] - run.last[0], pos[2] - run.last[1]);
+    if (step < 5) run.metres += step;
+    run.last[0] = pos[0], run.last[1] = pos[2];
+    double dx = s->route[run.next][0] - pos[0], dz = s->route[run.next][1] - pos[2];
+    bool there = hypot(dx, dz) < 2.5;
+    if (!run.check_t) run.check_t = t, run.from[0] = pos[0], run.from[1] = pos[2];
+    if (t - run.check_t >= 1500000000ull) {
+        bool stopped = hypot(pos[0] - run.from[0], pos[2] - run.from[1]) < 1.0;
+        if (stopped) run.stops++, run.press_t = t, run.press = ++run.blocked < 2 ? 1u << 2 : 1u << 1;  // (X, then B)
+        if (run.blocked >= 2) there = true;
+        if (!stopped || there) run.blocked = 0;
+        run.check_t = t, run.from[0] = pos[0], run.from[1] = pos[2];
+    }
+    if (there) {
+        if (++run.next == s->nroute) run.next = 0, run.laps++;
+        dx = s->route[run.next][0] - pos[0], dz = s->route[run.next][1] - pos[2];
+    }
+    double off = wrap180(atan2(dx, dz) * 180 / M_PI - yaw), ep = s->pitch - pitch;
+    *lx = -(int32_t)(sin(off * M_PI / 180) * 32767);
+    *ly = (int32_t)(cos(off * M_PI / 180) * 32767);
+    if (fabs(off) > 4) *rx = -(int32_t)copysign(fmin(24000, 5000 + fabs(off) * 500), off);
+    if (fabs(ep) > 3) *ry = (int32_t)copysign(fmin(32767, 11000 + fabs(ep) * 1500), ep);
+    if (run.press_t && t - run.press_t < 150000000ull) *b = run.press;
+    if (t - run.log_t >= 250000000ull) {
+        run.log_t = t;
+        LOG("[benchmark] run %llu frame %llu at %.1f %.1f %.1f yaw %.0f to %d lap %d, %.0f m, stopped %d times\n", (unsigned long long)t,
+            (unsigned long long)renderer_present_count(), pos[0], pos[1], pos[2], yaw, run.next, run.laps, run.metres, run.stops);
+    }
+}
+
 void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
     extern bool widescreen_world_play(void);
     extern bool framepace_in_event(void);
+    extern const char *fs_aoc_image(void);
     *b = 0, *lx = *ly = *rx = *ry = 0;
-    if (state == S_DONE || !nscenes) return;
+    if (state == S_DONE || !nscenes || menu_ended) return;
     const Scene *s = &scenes[cur_scene];
     uint64_t t = plat_now_ns();
     if (!boot_t) boot_t = t;
+    if (menu_run) {  // (the app was in the background: the time there isn't the game's, and a window it cut starts over)
+        static unsigned away;
+        unsigned n = vk_background_count();
+        if (n != away) {
+            away = n;
+            boot_t = t;
+            if (phase_t) phase_t = t;
+            if (event_t) event_t = t;
+            if (state == S_WARMUP || state == S_WINDOW || state == S_MEASURED) {
+                win_on = false, warm_t = calm_t = t;
+                state = S_WARMUP;
+                set_step("warmup");
+            }
+        }
+    }
     double since = (t - phase_t) / 1e9;
     uint64_t pi = read_ptr(GA(PLAYER_INFO)), w = read_ptr(GA(WORLD_MGR));
     float pos[3] = {0, 0, 0};
@@ -768,7 +1124,8 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
     bool title = framepace_on_title(), world = widescreen_world_play(), event = framepace_in_event();
     double yaw = 0, pitch = 0, ey = 0, ep = 0;
     bool angles = cam_angles(&yaw, &pitch);
-    if (angles) ey = wrap180(s->yaw - yaw), ep = s->pitch - pitch;
+    double round = !s->turn ? 0 : state == S_WARMUP && warmup_s ? since / warmup_s : state == S_WINDOW ? since / window_s : 0;
+    if (angles) ey = wrap180(s->yaw + s->turn * fmin(1, round) - yaw), ep = s->pitch - pitch;
     static int trace = -1;
     if (trace < 0) trace = getenv("LARECOMP_LOG_BENCHMARK") ? 1 : 0;
     static uint64_t trace_t;
@@ -797,8 +1154,10 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
         break;
     }
     case S_TITLE:  // A on the title screen (Continue) until the game has loaded; the count starts at the first in-world frame
-        if (title && t - press_t > 2000000000ull) press_t = t;
-        if (title && t - press_t < 330000000ull) *b = 1;
+        // (with the DLC, a save that hasn't seen it - the menu's own never has - opens "Downloaded extra content" there,
+        // and only B closes that: the third press of every six. Not in turns: B also leaves the list of saves A opens)
+        if (title && t - press_t > 2000000000ull) press_t = t, npress++;
+        if (title && t - press_t < 330000000ull) *b = menu_run && npress % 6 == 3 && fs_aoc_image() ? 2 : 1;
         if (!title && world && !event && fabs(pos[0]) + fabs(pos[2]) > 1) {
             load_s = (t - boot_t) / 1e9;
             phase_t = t;
@@ -859,6 +1218,8 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
             camera_s = since;
             phase_t = warm_t = calm_t = t;
             warm_dirty = vk_skipped_building_total() + vk_compiles_total();
+            memset(&run, 0, sizeof run);
+            run.last[0] = pos[0], run.last[1] = pos[2];
             state = S_WARMUP;
             set_step("warmup");
         } else if (since > TIMEOUT_CAMERA_S) {
@@ -878,10 +1239,14 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
             break;
         }
         event_t = 0;
+        if (s->turn && angles) *rx = turn_stick(ey);
+        if (s->nroute && angles) run_steer(s, pos, yaw, pitch, t, b, lx, ly, rx, ry);
         uint64_t dirty = vk_skipped_building_total() + vk_compiles_total();
         if (dirty != warm_dirty) warm_dirty = dirty, calm_t = t;
         warm_s = (t - warm_t) / 1e9;
-        if ((since >= warmup_s && (t - calm_t) / 1e9 >= calm_s) || warm_s >= warmup_max_s) {
+        // (round, and on the scene's angle again; a device too slow to hold the angle starts all the same)
+        bool back = !s->turn || (since >= warmup_s && fabs(ey) < 1) || warm_s >= warmup_max_s + 15;
+        if (back && ((since >= warmup_s && (t - calm_t) / 1e9 >= calm_s) || warm_s >= warmup_max_s)) {
             extern double vk_display_hz(void);
             if (off_scene("at the window's start", pos, s, why, sizeof why)) { end_scene(NULL, false, "position", why); break; }
             int cap = window_s * 130 + 64;  // (more than the panel's 120 Hz could present)
@@ -889,7 +1254,7 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
                 free(win), free(g_sort);
                 win = malloc(sizeof(float[5]) * (size_t)cap);
                 g_sort = malloc(sizeof(float) * (size_t)cap);
-                if (!win || !g_sort) stop_run("out_of_memory", "cannot allocate the measurement window");
+                if (!win || !g_sort) { win_cap = 0; stop_run("out_of_memory", "cannot allocate the measurement window"); break; }
                 win_cap = cap;
             }
             memcpy(pos0, pos, sizeof pos0);
@@ -900,7 +1265,9 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
             building_t0 = vk_skipped_building_total();
             if (!strcmp(cache_at_start, "unknown")) cache_at_start = vk_spirv_misses() ? "cold" : "warm";
             render_cpu_start = render_cpu_ns();
+            if (menu_run) menu_window(true);
             win_n = 0, win_on = true;
+            run.metres = 0, run.stops = 0;
             phase_t = plat_now_ns();
             state = S_WINDOW;
         }
@@ -909,31 +1276,41 @@ void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t
     case S_WINDOW: {
         const char *bad = event ? "an event started" : !world ? "left the world" : NULL;
         char mismatch[96];
-        if (!bad) {
+        if (s->turn && angles) *rx = turn_stick(ey);
+        if (!bad && !menu_run) {  // (from the menu the limit is the player's, and it's theirs to change, with the heat too)
             int current = framepace_target();
             if (current != target_fps) {
                 snprintf(mismatch, sizeof mismatch, "expected a %d fps target, got %d", target_fps, current);
                 bad = mismatch;
             }
         }
+        if (!bad && s->nroute && angles) run_steer(s, pos, yaw, pitch, t, b, lx, ly, rx, ry);
         if (bad) end_scene(NULL, false, "window", bad);
-        else if (since >= window_s) { win_on = false; state = S_MEASURED; phase_t = t; set_step("drain"); }
+        else if (since >= window_s) {
+            win_on = false;
+            if (menu_run) menu_window(false);
+            state = S_MEASURED; phase_t = t; set_step("drain");
+        }
         break;
     }
     case S_MEASURED: {
         if (since < 1) break;  // drain delayed display-timing feedback for the window
         if (!win_n) { end_scene(NULL, false, "window", "no frames recorded"); break; }
         Result *r = measure();
-        r->cam_err = hypot(ey, ep);
-        r->moved = hypot(pos[0] - pos0[0], pos[2] - pos0[2]);
+        r->cam_err = s->nroute ? 0 : hypot(ey, ep);
+        r->moved = s->nroute ? run.metres : hypot(pos[0] - pos0[0], pos[2] - pos0[2]);
         r->y_settle = y_settle, r->y_start = pos0[1], r->y_end = pos[1];
         char why[120];
         bool off_y = off_scene("at the window's end", pos, s, why, sizeof why);
         double drift = fabs(RDF(time_mgr + TM_TIME) - s->time);
         if (!angles) end_scene(r, false, "check", "the camera can't be read");
         else if (off_y) end_scene(r, false, "position", why);
-        else if (r->moved > MOVE_TOLERANCE) end_scene(r, false, "check", "Link moved in the window");
-        else if (r->cam_err > CAM_DRIFT) end_scene(r, false, "check", "the camera drifted in the window");
+        else if (s->nroute && r->moved < 2.0 * window_s) {
+            snprintf(why, sizeof why, "Link ran only %.0f m, stopped %d times", r->moved, run.stops);
+            end_scene(r, false, "check", why);
+        }
+        else if (!s->nroute && r->moved > MOVE_TOLERANCE) end_scene(r, false, "check", "Link moved in the window");
+        else if (r->cam_err > (s->turn ? TURN_LAG : CAM_DRIFT)) end_scene(r, false, "check", "the camera drifted in the window");
         else if (drift > TIME_DRIFT) end_scene(r, false, "check", "the time of day didn't hold");
         else if (!w || RD8(w + W_WEATHER) != (uint8_t)s->weather) end_scene(r, false, "check", "the weather didn't hold");
         else end_scene(r, true, "", "");

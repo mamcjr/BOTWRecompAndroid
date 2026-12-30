@@ -56,6 +56,7 @@ struct Drop {
     uint32_t id, pid;
     int32_t life;              // weapons: durability seen last
     int32_t life_want;         // a copy: the original's durability, written for its first frames (-1: none)
+    CoopBonus bonus_want;      // ... and its bonus (kind 0: none; coop_bonus.inc)
     unsigned life_frames;
     uint64_t actor, unit;
     bool ours, confirmed, sent, flying, resting, held_last;
@@ -706,6 +707,8 @@ static void drops_event(Cpu *c, uint16_t type, const uint8_t *data, int len) {
     struct Drop *x = drop_new(a, e.name, false, now);
     x->id = e.id, x->confirmed = x->sent = true;
     if (!strncmp(e.name, "Weapon_", 7) && e.life >= 0) x->life_want = e.life;
+    CoopBonus bonus[COOP_BONUS_MAX];
+    if (bonus_take(e.name, sizeof e.name, bonus)) x->bonus_want = bonus[0];
     LOG("[coop] drops: the other player dropped %s (id %08x, durability %d%s): made here at %.1f %.1f %.1f (actor %llx, "
         "%.0f m from us)\n", e.name, e.id, e.life,
         e.flags & COOP_DROP_F_MOVING ? ", still falling there" : "", at[0], at[1], at[2], (unsigned long long)a, dist);
@@ -841,9 +844,10 @@ static void drops_frame(Cpu *c) {
         // A copy's durability: written for its first 60 frames (the actor's first update sets the item's default).
         if (alive && d->life_want >= 0 && d->life_frames < 60) {
             ST32(d->actor + DROP_LIFE_OFS, (uint32_t)d->life_want);
+            if (d->bonus_want.kind) bonus_actor_set(d->actor, &d->bonus_want);
             if (++d->life_frames == 60)
-                LOG("[coop] drops: copy of %s: durability %d after 60 frames (wanted %d)\n", d->name,
-                    (int)LD32(d->actor + DROP_LIFE_OFS), d->life_want);
+                LOG("[coop] drops: copy of %s: durability %d after 60 frames (wanted %d), bonus %08x\n", d->name,
+                    (int)LD32(d->actor + DROP_LIFE_OFS), d->life_want, LD32(d->actor + ACTOR_BONUS_KIND));
         }
         if (alive && !strncmp(d->name, "Weapon_", 7)) d->life = (int32_t)LD32(d->actor + DROP_LIFE_OFS);
         if (!alive || on_us) {
@@ -922,6 +926,8 @@ static void drops_frame(Cpu *c) {
         if (e.life < -1 || e.life > 10000000) e.life = -1;
         e.flags = send_upd ? COOP_DROP_F_UPDATE : d->resting && !paused ? 0 : COOP_DROP_F_MOVING;
         snprintf(e.name, sizeof e.name, "%s", d->name);
+        CoopBonus bonus;
+        if (bonus_actor_get(d->actor, d->name, &bonus)) coop_bonus_pack(e.name, sizeof e.name, &bonus, 1);
         bool ok = coop_drop_ok(&e) && coop_net_send_event(COOP_EV_DROP, &e, sizeof e);
         if (ok) {
             if (send_upd) d->updates++;

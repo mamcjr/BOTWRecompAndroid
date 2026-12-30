@@ -34,7 +34,7 @@ static void put(const char *rel, size_t size, unsigned seed, bool create) {  // 
 // A listing of the tree: every path with its size and a checksum, in name order
 static int cmp(const struct dirent **a, const struct dirent **b) { return strcmp((*a)->d_name, (*b)->d_name); }
 static void dump(const char *dir, const char *rel, char *out, size_t cap) {
-    struct dirent **list;
+    struct dirent **list = NULL;  // (a missing folder: left as it is)
     int n = scandir(dir, &list, NULL, (int (*)(const struct dirent **, const struct dirent **))cmp);
     for (int i = 0; i < n; i++) {
         const char *nm = list[i]->d_name;
@@ -308,6 +308,30 @@ int main(int argc, char **argv) {
         CHECK(!sj_active(c));
         CHECK(stat(jd, &sb) != 0);
     }
+
+    printf("== 10. the game stopped inside the process in the middle of a save (a reboot): the next mount undoes it\n");
+    reset();
+    before = keep_state();
+    {
+        SaveJournal *c = sj_open(root);
+        uint32_t epoch = sj_epoch(c);
+        j_write(c, "game_data.sav", 200000, 90);
+        j_create(c, "half.sav", 100, 91);
+        CHECK(sj_active(c));
+        CHECK(sj_recover(c) == 0);  // (still the game's window)
+        sj_abandon_all();
+        CHECK(!sj_active(c));
+        CHECK(sj_epoch(c) != epoch);
+        CHECK(sj_open(root) == c && sj_recover(c) == 1);
+        CHECK(!strcmp(state(), before));
+        CHECK(stat(jd, &sb) != 0);
+        j_write(c, "game_data.sav", 1000, 92);  // (and the next save is an ordinary one)
+        CHECK(sj_commit(c));
+        sj_abandon_all();
+        CHECK(sj_recover(c) == 0);
+        CHECK(strcmp(state(), before));
+    }
+    free(before);
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

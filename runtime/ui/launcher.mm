@@ -34,6 +34,10 @@
 #include "ui_span.h"
 #include "ui_theme.h"
 #include "osk.h"
+#ifdef __ANDROID__
+#include "../benchmark.h"
+#include "benchmark_ui.h"
+#endif
 #ifdef __APPLE__
 #include "imgui_impl_metal.h"
 #else
@@ -727,7 +731,7 @@ static bool android_copy_document(const std::string &uri, const std::string &dst
 // (BOTWRecompAndroidActivity pickLogFolder / openLog), where a file manager can open it - Android/data/ is out of its reach
 extern "C" void android_log_file(bool on);
 extern "C" bool vk_adreno_8xx(const char *name);  // (Driver compatibility's Automatic: runtime/nvn/vulkan/device.c)
-extern "C" bool vk_adreno_7xx(const char *name);  // (the present mode's Automatic, #367)
+extern "C" bool vk_fifo_auto(const char *name);  // (the present mode's Automatic, #367)
 extern "C" bool vk_turnip_heap_on(int setting);
 extern "C" bool vk_turnip_heap_ram_off(void);  // (an Adreno 6xx with 8 GB or less: #520)
 extern "C" bool vk_lrz_at_start(void);
@@ -2041,11 +2045,11 @@ static void prelaunch_tab(float sc) {
                        "Turnip's early depth test, a little faster. Off can fix missing or broken drawing on "
                        "some Adreno GPUs. Automatic: on for Adreno 8xx GPUs, off for the others. Applies when "
                        "BOTWRecompAndroid restarts.");
-        changed |= tri("Wait for the screen (FIFO)", &g_settings.present_fifo, vk_adreno_7xx(vk_gpu_name()),  // (settings.h present_fifo, vulkan/device.c present_mode)
+        changed |= tri("Wait for the screen (FIFO)", &g_settings.present_fifo, vk_fifo_auto(vk_gpu_name()),  // (settings.h present_fifo, vulkan/device.c present_mode)
                        "On: each finished frame waits for the screen to show it. Off: a newer frame replaces "
                        "one still waiting, a little smoother. Turn it on if the picture freezes for seconds "
-                       "while the sound and the game go on. Automatic: on for Adreno 7xx GPUs, off for the "
-                       "others. Applies when the game starts.");
+                       "while the sound and the game go on. Automatic: on for Adreno 7xx and 8xx "
+                       "GPUs, off for the others. Applies when the game starts.");
         {   // 16-bit depth (settings.h depth16, vulkan/textures.c depth16): -1 Automatic, 0 D16, 1 D32, 2 D24
             static const char *const depths[] = {"Automatic", "D16", "D32", "D24"};
             int idx = g_settings.depth16 + 1;
@@ -2740,6 +2744,10 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
 }
 #endif
 
+#ifdef __ANDROID__
+static bool g_files_ready;
+extern "C" bool launcher_files_ready(void) { return g_files_ready; }  // (ui/benchmark_ui.mm)
+#endif
 extern "C" void launcher_run(const char *root) {
     g_root = root;
     g_start_screen = 1;
@@ -2836,6 +2844,9 @@ extern "C" void launcher_run(const char *root) {
     load_background(dev);
     Page page = status.empty() ? MAIN : SETUP;
     bool play = false;
+#ifdef __ANDROID__
+    if (benchmark_returned() && page == MAIN) page = SETTINGS, g_tab_request_ext = 0;  // (its report, on the Video page)
+#endif
     // LARECOMP_LAUNCHER_SHOT=<frame>[:<page>] (test): save build/launcher.png at that frame and exit; page: settings[:<tab>] / askdelete / setup
     long shot_at = getenv("LARECOMP_LAUNCHER_SHOT") ? atol(getenv("LARECOMP_LAUNCHER_SHOT")) : 0, frame = 0;
     if (shot_at) {
@@ -2942,6 +2953,10 @@ extern "C" void launcher_run(const char *root) {
             if (status.empty() && !g_switching_to && !failed) { load_background(dev); if (!dlc_mixed_in(g_root, true)) page = MAIN; }
         }
         was_busy = busy;
+#ifdef __ANDROID__
+        g_files_ready = status.empty() && !busy && !g_switching_to;
+        if (benchmark_pending() && g_files_ready) play = true;  // (Settings > Video > Benchmark)
+#endif
         banner_upload(dev);
 
 #ifdef __APPLE__

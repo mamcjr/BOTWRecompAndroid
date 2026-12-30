@@ -14,7 +14,7 @@ It is built on the engine of **[LAS Recomp](https://github.com/peiikai/LASRecomp
 > [!WARNING]
 > **Beta.** Tested primarily on one phone (POCO F7 Ultra, Adreno 830, Mesa Turnip driver). Performance and compatibility
 > vary by device; expect bugs, especially on GPUs that have not been tested on physical hardware. See the
-> [0.9.4-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.9.4-beta) and the
+> [0.9.5-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.9.5-beta) and the
 > [development notes](docs/BOTW-PORT.md) (in Portuguese).
 
 ## Supported platform
@@ -195,6 +195,11 @@ Windows, Linux or macOS may still be used as development hosts with the Android 
   **In Recompiled mode the app asks to build the game code again once**; Native mode doesn't need it.
 - **0.9.4:** The start screen is whole again with **Scaling to the screen** on **Display**: its buttons were outside the
   screen (#873). Updating from 0.9.3 doesn't build the game code or prepare the shaders again.
+- **0.9.5:** A **Benchmark** in Video measures your phone with your own settings and shows a report (#880). Xclipse GPUs
+  run faster with the RADV driver and have soft sun shadows (#751, #863, by @brLFC). Co-op works with Savage Wind Co-op
+  0.6.0 to 0.7.9 on a PC, not tested with a real PC on 0.7.x yet (#828, #883). Fixed: the gyroscope that stopped while
+  aiming the bow (#877), the picture that froze on Adreno 8xx (#878) and the minimap that moved when you picked a rune
+  (#879). The shaders are prepared again once; the game code isn't built again when you come from 0.9.3 or 0.9.4.
 - **Known issues:** short grass appears only up close; water reflections can move with the camera; the pause menu
   background can be black on Qualcomm's stock driver; on Arm's own Mali driver newer than r32 and on Xclipse, parts of
   Link may vanish for a few seconds the first time he takes a hit.
@@ -219,7 +224,7 @@ icons read from your game files. The game's menus keep the classic buttons.
   rune (1.6.0, 1.8.2 and 1.9.0).
 - **Rune fan:** tap power to use the rune; hold it to open a fan of your runes and let go over the one you want.
 - **Gestures:**
-  - **Bow and throw:** hold and drag the same finger to aim (with motion controls on, move the phone instead); its sensitivity is in Controls.
+  - **Bow and throw:** hold and drag the same finger to aim (with motion controls on, move the phone; a quick swipe of the finger aims too, until it rests); its sensitivity is in Controls.
     While you hold them, a ✕ cancels the shot or the throw; with the bow drawn, an arrow button picks the arrows.
   - **Parry:** slide the finger on the held shield.
   - **Magnesis and the camera:** with Magnesis selected, a d-pad cross moves the object; with the camera rune, a − button
@@ -303,8 +308,8 @@ everyone in the room, PCs included. It goes up when someone joins, keeping the d
 back down until the room ends.
 
 **With a PC:** up to four players on the same Wi-Fi, using game version 1.9.0 on every device. On PC, use
-[Savage Wind](https://github.com/Revivedx/SavageWindRecomp) 0.7.1-beta.1 with
-[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.6.9.1 (0.6.0 to 0.6.9 also connect; 0.5.8.2 and older no longer do).
+[Savage Wind](https://github.com/Revivedx/SavageWindRecomp) 0.7.3-beta.1 with
+[SavageWind-Coop](https://github.com/Jaumjvrs/SavageWind-Coop) 0.7.9 (0.6.0 to 0.7.8 also connect, each with the Savage Wind version it asks for; 0.5.8.2 and older no longer do).
 
 1. **Phone hosts:** load a save, go to **Settings > Multiplayer > Create room**, then enter the displayed address and
    room code in the PC's Co-op menu. Leave the field blank to generate a code. Phones can join from the room list or

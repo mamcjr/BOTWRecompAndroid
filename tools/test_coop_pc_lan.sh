@@ -25,7 +25,7 @@ sleep 2
 SAVAGEWIND_COOP_PC=1 "$BOT" 127.0.0.1:$PORT -c $CODE -n Phone -a /tmp/pc_phone.rec -t 12 >/tmp/pc_phone.log 2>&1
 kill $HP 2>/dev/null; wait 2>/dev/null
 has /tmp/pc_phone.log "we are player 1" && check "phone joined a PC host as player 1" ok || check "phone joined a PC host as player 1" no
-has /tmp/pc_phone.log "copying player 0: state" && check "phone hears the PC host's state packets (held rotation, version 128)" ok || check "phone hears the PC host's state packets" no
+has /tmp/pc_phone.log "copying player 0: state" && check "phone hears the PC host's state packets (held rotation, version 129)" ok || check "phone hears the PC host's state packets" no
 has /tmp/pc_phone.log "PC: pc mode 1, names: 0=PcHost" && check "phone has the PC host's name (name packet with look index, respawn, share options and pad2)" ok || check "phone has the PC host's name" no
 atleast1 "$(num /tmp/pc_phone.log 'look bits')" && check "look index seen and stripped" ok || check "look bit seen and stripped" no
 atleast1 "$(num /tmp/pc_phone.log 'held rotations')" && check "held-item rotation seen and converted" ok || check "held-item rotation seen and converted" no
@@ -57,7 +57,7 @@ atleast1 "$(num /tmp/pc2_phone.log 'remote enemies')" && check "phone host: the 
 [ "$(num /tmp/pc2_pc.log 'revive events ignored')" = 0 ] && check "the phone host sends no event 39" ok || check "the phone host sends no event 39" no
 has /tmp/pc2_pc.log "event 10 (80 bytes)" && check "the phone's 80-byte drop arrives at the PC side (112 bytes on the wire)" ok || check "the phone's 80-byte drop arrives" no
 
-# ---- 2b. a PC of Savage Wind Co-op 0.6.0 .. 0.6.2 (protocol 125 only, as strict as it) hosts; the phone (128 first, the others in turn) joins
+# ---- 2b. a PC of Savage Wind Co-op 0.6.0 .. 0.6.2 (protocol 125 only, as strict as it) hosts; the phone (129 first, the others in turn) joins
 PORT=47613
 SAVAGEWIND_COOP_PC_QUIRKS=1 SAVAGEWIND_COOP_PC_ONLY=125 "$BOT" -H $PORT -P -c $CODE -n OldPc -t 12 >/tmp/pc125_host.log 2>&1 &
 HP=$!
@@ -74,6 +74,17 @@ SAVAGEWIND_COOP_PC_QUIRKS=1 SAVAGEWIND_COOP_PC_ONLY=125 "$BOT" 127.0.0.1:$PORT -
 kill $HP 2>/dev/null; wait 2>/dev/null
 has /tmp/pc125h_pc.log "we are player 1" && has /tmp/pc125h_phone.log "PC player 1 speaks protocol 125" && check "a 125-only PC guest joined the phone's room" ok || check "a 125-only PC guest joined the phone's room" no
 
+# ---- 2d. a PC of Savage Wind Co-op 0.6.9 .. 0.7.0 (protocol 128 only) hosts; the phone joins
+PORT=47616
+SAVAGEWIND_COOP_PC_QUIRKS=1 SAVAGEWIND_COOP_PC_ONLY=128 "$BOT" -H $PORT -P -c $CODE -n Pc128 -t 12 >/tmp/pc128_host.log 2>&1 &
+HP=$!
+sleep 2
+SAVAGEWIND_COOP_PC=1 "$BOT" 127.0.0.1:$PORT -c $CODE -n Phone -t 8 >/tmp/pc128_phone.log 2>&1
+kill $HP 2>/dev/null; wait 2>/dev/null
+has /tmp/pc128_phone.log "we are player 1" && has /tmp/pc128_phone.log "PC host 0 speaks protocol 128" && check "phone joined a 128-only PC host and answers it in 128" ok || check "phone joined a 128-only PC host" no
+# the runs above without PC_ONLY: the newest, 129
+has /tmp/pc_phone.log "PC host 0 speaks protocol 129" && has /tmp/pc2_phone.log "PC player 1 speaks protocol 129" && check "the newest PC is answered in 129, as host and as guest" ok || check "the newest PC is answered in 129" no
+
 # ---- 3. a room without the PC mode on the phone's side: the PC's protocol 111 is not understood (the old behaviour, unchanged)
 PORT=47613
 "$BOT" -H $PORT -P -c $CODE -n PcHost -t 8 >/tmp/pc3_host.log 2>&1 &
@@ -81,5 +92,5 @@ HP=$!
 sleep 2
 "$BOT" 127.0.0.1:$PORT -c $CODE -n Phone -t 6 >/tmp/pc3_phone.log 2>&1
 kill $HP 2>/dev/null; wait 2>/dev/null
-has /tmp/pc3_phone.log "we are player -1" && ! has /tmp/pc3_phone.log "we are player 1" && check "without PC mode the phone does not hear a PC (protocol 128 != 104)" ok || check "without PC mode the phone does not hear a PC" no
+has /tmp/pc3_phone.log "we are player -1" && ! has /tmp/pc3_phone.log "we are player 1" && check "without PC mode the phone does not hear a PC (protocol 129 != 104)" ok || check "without PC mode the phone does not hear a PC" no
 exit $fail

@@ -18,6 +18,7 @@
 //     -A AS      the AS the bot sends while it runs them (default Walk: they walk the circle facing their way)
 //     -k N       the bot "hits" every loaded enemy for N each 5 s (the phone's enemies lose that life and die)
 //     -T HOUR    the host's hour (0..24) for the phone's clock; -W TYPE the host's weather (0..8)
+//     COOP_HOST_AT=x,y,z (environment): it stands there, in the overworld; COOP_HOST_AWAY=m,s: goes m metres away and back every s seconds
 //   With -H or joined as a guest, shared chests, items and progress (runtime/coop_share.inc), one phone is enough:
 //     -w FILE    records every world event (EV_WORLD: a flag that turned on and where; EV_ITEM: items that came with it) the
 //                phone sends, appended to FILE (raw type, length, data), and prints it
@@ -25,7 +26,7 @@
 //                (same area): the phone sets the flag, opens the chest and gets the items. -w and -p can be used together.
 //     -a FILE    records every reliable event the phone sends (any type) with its time; -b FILE plays them back as the bot's own,
 //                at the same pace, 5 s after it connected (a fresh start of the same save sees what it did done by the other)
-//   coop_bot ... -P: speaks a PC's Savage Wind Co-op 0.6.9 (protocol 128; SAVAGEWIND_COOP_PC_ONLY=125..127 an older one) as the PC would, as a stand-in PC peer for a phone in
+//   coop_bot ... -P: speaks a PC's Savage Wind Co-op 0.7.1 (protocol 129; SAVAGEWIND_COOP_PC_ONLY=125..128 an older one) as the PC would, as a stand-in PC peer for a phone in
 //     PC mode (tools/test_coop_pc_lan.sh): version 111, plain datagrams, held items with a rotation, the name packet's
 //     look nibble / enemy life / death mode / respawn / share options, event 39 = revive, events 40..43, 112-byte drops. Works as
 //     guest or with -H.
@@ -88,6 +89,7 @@ static double now_s(void) { return plat_now_ns() * 1e-9; }
 
 // ---- -V / -v: the runtime around coop_session.c
 static bool reboot_asked, save_busy;
+bool g_benchmark;
 bool fs_save_lock(void) { return !save_busy; }
 void fs_save_unlock(void) {}
 bool fs_save_pending(void) { return save_busy; }
@@ -967,6 +969,9 @@ int main(int argc, char **argv) {
                     for (int k = 0; k < 8; k++) crc = crc >> 1 ^ (0xedb88320u & -(crc & 1));
                 }
                 r.area = ~crc, r.yaw = 0, r.speed = 0;
+                float away, every;  // COOP_HOST_AWAY "m,s": it goes that many metres north and comes back, every s seconds
+                const char *aw = getenv("COOP_HOST_AWAY");
+                if (aw && sscanf(aw, "%f,%f", &away, &every) == 2 && every > 0 && (int)((now_s() - start) / every) % 2) r.pos[2] -= away;
             }
             if (moon_at > 0) {
                 double mt = now_s() - start;
