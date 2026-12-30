@@ -416,6 +416,21 @@ int main(int argc, char **argv) {
         cheatvm_tick(&h);
         check("master: runs without being on, the toggle does not", m32(0x10) == 0x11111111 && m32(0x14) == 0);
     }
+    // ---- the build a file is named after (the import refuses another version's, #887)
+    {
+        char b[17];
+        check("name: 16 hex digits, any case", cheatvm_name_build("8E9978D50bdd20b4.txt", b) && !strcmp(b, "8e9978d50bdd20b4"));
+        check("name: the whole id, 32 or 64 digits",
+              cheatvm_name_build("8E9978D50BDD20B40000000000000000.txt", b) && !strcmp(b, "8e9978d50bdd20b4") &&
+              cheatvm_name_build("8E9978D50BDD20B4000000000000000000000000000000000000000000000000.txt", b) && !strcmp(b, "8e9978d50bdd20b4"));
+        check("name: a second download", cheatvm_name_build("8E9978D50BDD20B4 (1).txt", b) && cheatvm_name_build("8E9978D50BDD20B4", b));
+        check("name: says nothing", !cheatvm_name_build("cheats.txt", b) && !cheatvm_name_build("", b) && !b[0] &&
+              !cheatvm_name_build("8E9978D50BDD20B.txt", b) && !cheatvm_name_build("8E9978D50BDD20B4x.txt", b) &&
+              !cheatvm_name_build("botw 8E9978D50BDD20B4.txt", b));
+        char l[80];
+        memset(l, 'a', 65), strcpy(l + 65, ".txt");
+        check("name: more digits than an id has", !cheatvm_name_build(l, b));
+    }
     // ---- limits
     {
         char *big = malloc(1 << 20);

@@ -1163,7 +1163,8 @@ static void tab_audio(void) {
     opt_end();
 }
 
-// Cheats (runtime/cheats.h, coop_cheats.inc): 1.9.0 only, in game only, off at every start and in a co-op room
+// Cheats (runtime/cheats.h, coop_cheats.inc: 1.9.0 only) and the cheat file (runtime/cheatvm.c: any version): in game
+// only, off at every start and in a co-op room
 extern "C" bool coop_net_on(void);
 #ifdef __ANDROID__
 extern "C" void cheats_import_draw(void);
@@ -1519,7 +1520,9 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
 #endif
     for (int i : order)  // (Quit: in game only - the start screen has its own QUIT)
         if (i != 9 || !prelaunch) {
-            if (i == 12 && (prelaunch || !in_game || !(rt_cheats_available() || cheatvm_loaded()))) continue;  // (cheats: in game; the built-in ones 1.9.0 only, a cheat file any version)
+            // (cheats: in game. The built-in ones are 1.9.0 only, a cheat file is for any version - also before there is
+            // one: the page has the button that imports it, #887. Without a build id nothing names the file)
+            if (i == 12 && (prelaunch || !in_game || !(rt_cheats_available() || cheatvm_build_id()[0]))) continue;
 #ifdef __ANDROID__
             if (i == 11 && !coop_menu_available()) continue;  // (co-op: 1.9.0 only)
 #endif
