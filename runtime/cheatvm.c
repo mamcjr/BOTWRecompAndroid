@@ -273,18 +273,45 @@ bool cheatvm_has_master(void) { return g_n && g_c[0].master; }
 enum { AK_NONE, AK_FIXED, AK_REG, AK_PTR };
 typedef struct { int kind, region, hi; } Access;
 
-static Access access_of(const uint32_t *p) {
+// Registers some instruction of the entry may leave at other than 0 (a bit each). Every run starts with all of them at 0,
+// so an address that adds one of the others is a fixed number: "040B0000 <offset> <value>", R11 never written, is how
+// many cheat files write to the code (#887).
+static unsigned regs_set(const Cheat *c) {
+    unsigned set = 0;
+    for (int pc = 0; pc < c->n;) {
+        const char *why;
+        const uint32_t *p = c->code + pc;
+        uint32_t w = p[0];
+        int len = insn_len(p, c->n - pc, &why);
+        if (!len) return 0xffff;
+        pc += len;
+        switch (w >> 28) {
+        case 0x3: case 0x4: case 0x5: case 0x7: case 0x9: set |= 1u << nyb(w, 3); break;
+        case 0x6: case 0xa: if (nyb(w, 4)) set |= 1u << nyb(w, 3); break;
+        case 0xc:
+            if (w >> 24 == 0xc1 && nyb(w, 6) == 0) set |= 1u << nyb(w, 3);
+            if (w >> 24 == 0xc2 && nyb(w, 2) == 0) set |= w & 0xffff;
+            if (w >> 24 == 0xc3) set |= 1u << nyb(w, 7);
+            break;
+        }
+    }
+    return set;
+}
+
+// (set: regs_set of the entry p is in)
+static Access access_of(const uint32_t *p, unsigned set) {
     uint32_t w = p[0];
     int x;
+    #define ADDS(r) ((set >> nyb(w, r) & 1) ? AK_REG : AK_FIXED)
     switch (w >> 28) {
-    case 0x0: return (Access){nyb(w, 3) ? AK_REG : AK_FIXED, nyb(w, 2), 8};
-    case 0x1: return (Access){nyb(w, 4) == 1 ? AK_REG : AK_FIXED, nyb(w, 2), 8};
-    case 0x5: x = nyb(w, 4); return (Access){x == 0 ? AK_FIXED : x == 3 ? AK_REG : AK_PTR, nyb(w, 2), 8};
+    case 0x0: return (Access){nyb(w, 3) ? ADDS(3) : AK_FIXED, nyb(w, 2), 8};
+    case 0x1: return (Access){nyb(w, 4) == 1 ? ADDS(5) : AK_FIXED, nyb(w, 2), 8};
+    case 0x5: x = nyb(w, 4); return (Access){x == 0 ? AK_FIXED : x == 3 ? ADDS(5) : AK_PTR, nyb(w, 2), 8};
     case 0x6: return (Access){AK_PTR, -1, 0};
     case 0xa:
         x = nyb(w, 5);
         if (x <= 2) return (Access){AK_PTR, -1, 0};
-        return (Access){x == 4 ? AK_FIXED : AK_REG, nyb(w, 6), 4};
+        return (Access){x == 4 ? AK_FIXED : x == 5 ? ADDS(3) : AK_REG, nyb(w, 6), 4};
     case 0xc:
         if ((w >> 24) != 0xc0) break;
         x = nyb(w, 5);
@@ -294,6 +321,7 @@ static Access access_of(const uint32_t *p) {
         x = nyb(w, 5);
         return x > 3 ? (Access){AK_NONE, -1, 0} : (Access){x == 0 ? AK_FIXED : x == 1 ? AK_REG : AK_PTR, nyb(w, 6), 4};
     }
+    #undef ADDS
     return (Access){AK_NONE, -1, 0};
 }
 
@@ -316,11 +344,12 @@ int cheatvm_main_offsets(uint64_t *out, int max) {
     int n = 0;
     for (int i = 0; i < g_n; i++) {
         const Cheat *c = &g_c[i];
+        unsigned set = regs_set(c);
         for (int pc = 0; pc < c->n;) {
             const char *why;
             int len = insn_len(c->code + pc, c->n - pc, &why);
             if (!len) break;
-            Access a = access_of(c->code + pc);
+            Access a = access_of(c->code + pc, set);
             if (a.kind == AK_FIXED && a.region == 0 && n < max) out[n++] = fixed_get(c->code + pc, &a);
             pc += len;
         }
@@ -337,13 +366,14 @@ void cheatvm_relocate(const CheatMove *mv, int nm) {
         Cheat *c = &g_c[i];
         if (!c->usable) continue;
         int mapped = 0, accesses = 0;
+        unsigned set = regs_set(c);
         bool ptr = false;
         const char *fail = NULL;
         uint64_t fail_at = 0;
         for (int pc = 0; pc < c->n && !fail;) {
             const char *why;
             int len = insn_len(c->code + pc, c->n - pc, &why);
-            Access a = access_of(c->code + pc);
+            Access a = access_of(c->code + pc, set);
             if (a.kind != AK_NONE) accesses++;
             if (a.kind == AK_PTR || a.kind == AK_REG) ptr = true;
             if (a.kind == AK_FIXED && (a.region == 1 || a.region == 4)) {
@@ -448,11 +478,12 @@ static void code_disown(void) { g_nclaim = 0; }  // (the entries go: the next ti
 void cheatvm_mark_code(uint64_t text) {
     for (int i = 0; i < g_n; i++) {
         Cheat *c = &g_c[i];
+        unsigned set = regs_set(c);
         for (int pc = 0; pc < c->n && c->usable;) {
             const char *why, *fail = NULL;
             const uint32_t *p = c->code + pc;
             int len = insn_len(p, c->n - pc, &why), t = nyb(p[0], 1);
-            Access a = access_of(p);
+            Access a = access_of(p, set);
             pc += len;
             bool store = p[0] >> 28 == 0 || p[0] >> 28 == 0xa;
             uint64_t at = a.kind == AK_FIXED && a.region == 0 ? fixed_get(p, &a) : text;
