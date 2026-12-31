@@ -68,4 +68,14 @@
     <string name="coop_voice_muted_by_host">Host membisukan mikrofon Anda</string>
     <string name="coop_voice_share_invite">Bagikan undangan suara pribadi</string>
     <string name="coop_voice_no_response">Tidak ada respons suara. Minta undangan baru dan biarkan kedua game tetap terbuka.</string>
+    <string name="watch_map_title">Peta di jam tangan</string>
+    <string name="watch_map_share">Bagikan posisi dan penanda ke jam tangan</string>
+    <string name="watch_map_code">Kode koneksi (tempel di pengaturan aplikasi Recomp Mapa di Zepp):\n%1$s</string>
+    <string name="watch_map_letterbox">Game dalam 16:9 (bilah di kiri-kanan)</string>
+    <string name="watch_map_area">Area peta mini dalam %: kiri, atas, kanan, bawah.\nBiarkan peta mini tetap terlihat; menu juga ikut terekam.</string>
+    <string name="watch_map_area_error">Gunakan empat nilai dari 0 hingga 100, dengan kiri &lt; kanan dan atas &lt; bawah.</string>
+    <string name="watch_map_copy_code">Salin kode</string>
+    <string name="watch_map_copied">Kode disalin</string>
+    <string name="watch_map_save">Simpan</string>
+    <string name="watch_map_port_failed">Tidak bisa membuka koneksi jam tangan (port 18880).</string>
 </resources>

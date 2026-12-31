@@ -192,9 +192,10 @@ bool i18n_want_glyphs(const char *text) {
 enum { SCRIPT_CJK, SCRIPT_CYR };
 // The phone font for a script (checked once with ImGui's reader: variable CFF2 fonts it can't read): its path and its
 // face in a collection; false: none
-static bool script_font(int script, const char *code, const char **path, int *fno) {
+static bool script_font(int script, const char *code, const char **path, int *fno, float *box) {
     static int chosen[2] = {-2, -2};
     static const char *chosen_path[2];
+    static float chosen_box[2];  // its ascent + descent in ems: ImGui's size for an em of 1
     if (chosen[script] == -2) {
         chosen[script] = -1;
         bool cjk = script == SCRIPT_CJK;
@@ -229,6 +230,9 @@ static bool script_font(int script, const char *code, const char **path, int *fn
             if (off >= 0 && stbtt_InitFont(&info, data.data(), off) && stbtt_FindGlyphIndex(&info, probe) != 0) {
                 chosen[script] = fn;
                 chosen_path[script] = list[i];
+                int up, down, gap;
+                stbtt_GetFontVMetrics(&info, &up, &down, &gap);
+                chosen_box[script] = (float)(up - down) * stbtt_ScaleForMappingEmToPixels(&info, 1);
             } else {
                 fprintf(stderr, "[ui] menus in %s: %s can't be used\n", code, list[i]);
             }
@@ -238,11 +242,12 @@ static bool script_font(int script, const char *code, const char **path, int *fn
     }
     *path = chosen_path[script];
     *fno = chosen[script];
+    *box = chosen_box[script];
     return chosen[script] >= 0;
 }
 #endif
 
-void i18n_merge_fonts(ImFontAtlas *atlas, float size_px) {
+void i18n_merge_fonts(ImFontAtlas *atlas, float size_px, float em_px) {
 #ifdef __ANDROID__
     // The shipped Baloo 2 has Latin only: Russian, Japanese, Korean and Chinese come from the phone's own fonts, merged
     // into the font just added, with the glyphs the menu language's table and the letters seen use (a few hundred, not
@@ -257,16 +262,20 @@ void i18n_merge_fonts(ImFontAtlas *atlas, float size_px) {
     for (int script : {SCRIPT_CJK, SCRIPT_CYR}) {  // (a letter in both: the first font's)
         const char *path;
         int fno;
-        if (!(script == SCRIPT_CJK ? cjk : cyr) || !script_font(script, code, &path, &fno)) continue;
+        float box;
+        if (!(script == SCRIPT_CJK ? cjk : cyr) || !script_font(script, code, &path, &fno, &box)) continue;
         ImFontConfig cfg;
         cfg.MergeMode = true;
         cfg.FontNo = fno;
         cfg.OversampleH = 1;  // (big CJK glyph sets: half the atlas of the default 2)
         cfg.PixelSnapH = true;
-        // (Baloo 2 runs small for its size: the system fonts at ~60% of it match its letters' height)
-        atlas->AddFontFromFileTTF(path, size_px * 0.6f, &cfg, ranges);
+        // (Baloo 2 runs small for its size: the system fonts at ~60% of it match its letters' height. Karla doesn't, at
+        // 60% its Russian, Japanese, Korean and Chinese were a size too small to read (#892): there Roboto's capitals
+        // and small letters are Karla's at 0.89 of its em, ideographs sit well with them at 0.92)
+        float px = em_px > 0 && box > 0 ? em_px * (script == SCRIPT_CJK ? 0.92f : 0.89f) * box : size_px * 0.6f;
+        atlas->AddFontFromFileTTF(path, px, &cfg, ranges);
     }
 #else
-    (void)atlas, (void)size_px;
+    (void)atlas, (void)size_px, (void)em_px;
 #endif
 }

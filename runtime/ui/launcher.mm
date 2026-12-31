@@ -3392,7 +3392,7 @@ extern "C" void launcher_run(const char *root) {
                                                : "Copies the game files BOTWRecompAndroid needs and recompiles the game from them. "
                                                  "This only needs to be done once and may take a while. Your own files aren't changed.");
                 if (!job.empty()) ex_d += "\n\n" + std::string(tr(job.c_str())) + (job_hint.empty() ? "" : ".\n" + std::string(tr(job_hint.c_str())));
-                if (failed && !job_detail.empty()) ex_d += "\n(" + job_detail + ")";
+                if (failed && !job_detail.empty()) ex_d += "\n(" + std::string(tr(job_detail.c_str())) + ")";
 
                 // the controller's cursor starts on the first row (not the X), a few frames while the window lays out
                 static int seen_frame = -10, focus_first;  // (not drawn last frame: the window has just opened)
@@ -3493,7 +3493,7 @@ extern "C" void launcher_run(const char *root) {
                     ImGui::Dummy(ImVec2(0, 14 * ui::k));
                     std::string line = tr(job_line.c_str());
                     if (failed && !job_hint.empty()) line += "\n" + std::string(tr(job_hint.c_str()));  // (what to do next)
-                    if (failed && !job_detail.empty()) line += "\n(" + job_detail + ")";  // (its cause)
+                    if (failed && !job_detail.empty()) line += "\n(" + std::string(tr(job_detail.c_str())) + ")";  // (its cause: only what the player does about it is translated)
                     ui::notice(line.c_str(), failed);
                 }
                 opt_end();

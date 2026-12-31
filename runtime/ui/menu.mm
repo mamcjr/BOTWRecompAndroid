@@ -495,6 +495,7 @@ static void fonts_build(ImGuiIO &io, bool again) {
         io.Fonts->Clear();
         g_font = g_font_big = g_menu_font = g_menu_font_big = io.Fonts->AddFontDefault();
     } else io.Fonts->ClearInputData();  // (free per-face font file buffers once the atlas is built: CJK .ttc is ~20 MB each)
+    fprintf(stderr, "[ui] the menu's font atlas: %d x %d\n", io.Fonts->TexWidth, io.Fonts->TexHeight);
 }
 
 #ifdef __APPLE__
@@ -1957,6 +1958,8 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     ImGui_ImplMetal_NewFrame(rp);
 #else
     ImGui_ImplVulkan_NewFrame();
+    // (the font atlas is in the GPU's texture now: its two copies in RAM, 5 bytes a pixel, were kept for good)
+    if (io.Fonts->TexID && io.Fonts->TexPixelsRGBA32) io.Fonts->ClearTexData();
 #endif
     ImGui::NewFrame();
 
