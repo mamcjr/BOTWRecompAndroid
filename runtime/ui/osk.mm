@@ -13,6 +13,7 @@
 
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "i18n.h"
 #include "osk.h"
 
 static struct {
@@ -128,14 +129,16 @@ int osk_keys(char *text, size_t cap, int max_chars, bool appearing, float scale,
     }
     if (ImGui::Button(upper ? "abc" : "ABC", ImVec2(k * 2, k))) upper = !upper;
     ImGui::SameLine();
-    if (ImGui::Button("Space", ImVec2(k * 3, k)) && len > 0) add(' ');
+    // (at least so wide: a translated word may need more)
+    auto word = [&](const char *t, float w) { return ImGui::Button(t, ImVec2(fmaxf(w, ImGui::CalcTextSize(t).x + k * 0.4f), k)); };
+    if (word(tr("Space"), k * 3) && len > 0) add(' ');
     ImGui::SameLine();
-    if (ImGui::Button("Delete", ImVec2(k * 2, k))) del();
+    if (word(tr("Delete"), k * 2)) del();
     ImGui::SameLine();
-    if (ImGui::Button("Cancel", ImVec2(k * 2, k))) r = -1;
+    if (word(tr("Cancel"), k * 2)) r = -1;
     ImGui::SameLine();
-    if (ImGui::Button("OK", ImVec2(k * 2, k))) r = 1;
-    ImGui::TextDisabled("A  type      B  delete      Start / +  OK      (%d / %d)", len, max_chars);
+    if (word(tr("OK"), k * 2)) r = 1;
+    ImGui::TextDisabled(tr("A  type      B  delete      Start / +  OK      (%d / %d)"), len, max_chars);
     return r;
 }
 
@@ -173,7 +176,7 @@ void osk_draw(ImFont *big, float scale) {
         return;
     }
     ImGui::PushFont(big);
-    ImGui::TextColored(ImVec4(0.93f, 0.76f, 0.33f, 1), "%s", s.title);
+    ImGui::TextColored(ImVec4(0.93f, 0.76f, 0.33f, 1), "%s", tr(s.title));
     ImGui::PopFont();
     int max = (int)(s.size < sizeof s.text ? s.size : sizeof s.text) - 1;
     int r = cancel ? -1 : osk_keys(s.text, sizeof s.text, max, s.appearing, scale, big);

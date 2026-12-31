@@ -68,4 +68,14 @@
     <string name="coop_voice_muted_by_host">O anfitrião silenciou seu microfone</string>
     <string name="coop_voice_share_invite">Compartilhar convite privado de voz</string>
     <string name="coop_voice_no_response">Sem resposta no chat. Peça um novo convite e mantenha os dois jogos abertos.</string>
+    <string name="watch_map_title">Mapa no relógio</string>
+    <string name="watch_map_share">Compartilhar posição e marcadores com o relógio</string>
+    <string name="watch_map_code">Código de conexão (cole nas configurações do app Recomp Mapa no Zepp):\n%1$s</string>
+    <string name="watch_map_letterbox">Jogo em proporção 16:9 (com barras laterais)</string>
+    <string name="watch_map_area">Área do minimapa em %: esquerda, topo, direita, base.\nMantenha o minimapa visível; menus também aparecem na captura.</string>
+    <string name="watch_map_area_error">Use quatro valores de 0 a 100, com esquerda &lt; direita e topo &lt; base.</string>
+    <string name="watch_map_copy_code">Copiar código</string>
+    <string name="watch_map_copied">Código copiado</string>
+    <string name="watch_map_save">Salvar</string>
+    <string name="watch_map_port_failed">Não foi possível abrir a conexão do relógio (porta 18880).</string>
 </resources>
