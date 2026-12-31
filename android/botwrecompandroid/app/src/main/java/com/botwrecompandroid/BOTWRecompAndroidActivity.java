@@ -369,6 +369,9 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         super.onRequestPermissionsResult(requestCode, permissions, results);
     }
 
+    private static volatile boolean sysfsVoltageDenied = false;
+    private static final BatteryPowerEstimator powerEstimator = new BatteryPowerEstimator();
+
     // Battery temperature, charge and power draw, and Android's thermal state (runtime/platform/android.c).
     private void reportDeviceStats() {
         try {
@@ -381,10 +384,25 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
                 int level = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1), scale = b.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
                 if (level >= 0 && scale > 0) pct = level * 100f / scale;
                 int mv = b.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0);
+                long sysfsV = -1L;
+                if (BatteryPowerEstimator.needsSysfsVoltage(mv) && !sysfsVoltageDenied) {
+                    sysfsV = BatteryPowerEstimator.readSysfsLong("/sys/class/power_supply/battery/voltage_now");
+                    if (sysfsV == BatteryPowerEstimator.SYSFS_DENIED) {
+                        sysfsVoltageDenied = true;
+                        sysfsV = -1L;
+                    }
+                }
                 BatteryManager bm = getSystemService(BatteryManager.class);
-                long now = bm != null ? Math.abs(bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)) : 0;
-                if (now > 0 && now < 20000) now *= 1000;  // (some devices report mA instead of uA)
-                watts = now * (float) mv / 1e9f;
+                long now = bm != null ? bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) : Long.MIN_VALUE;
+                // Only query CURRENT_AVERAGE while current units are unlatched to avoid an extra 1 Hz Binder IPC.
+                long avg = (bm != null && !powerEstimator.isUnitLatched())
+                        ? bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE)
+                        : Long.MIN_VALUE;
+                watts = powerEstimator.estimateWatts(plugged, mv, sysfsV, now, avg);
+                String vLog = powerEstimator.consumeVoltageLog();
+                if (vLog != null) Log.i(TAG, vLog);
+                String lLog = powerEstimator.consumeLatchLog();
+                if (lLog != null) Log.i(TAG, lLog);
             }
             PowerManager pm = getSystemService(PowerManager.class);
             int thermal = pm != null ? pm.getCurrentThermalStatus() : -1;
