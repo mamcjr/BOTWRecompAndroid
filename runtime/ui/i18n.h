@@ -11,8 +11,9 @@ const char *tr(const char *en);
 // In capitals (section titles, row labels): ASCII, the accented Latin-1 letters and Cyrillic in UTF-8 (á -> Á, я -> Я)
 std::string ui_upper(const char *s);
 // After a menu font is added to atlas: the letters it lacks for the menu language (Cyrillic, Japanese, Korean, Chinese)
-// merged into it from the phone's own fonts, at about the same height (size_px: the font's own)
-void i18n_merge_fonts(ImFontAtlas *atlas, float size_px);
+// merged into it from the phone's own fonts, at about the same height (size_px: the font's own; em_px: its em, for Karla
+// - 0 for Baloo 2)
+void i18n_merge_fonts(ImFontAtlas *atlas, float size_px, float em_px = 0);
 // Letters a menu is about to draw that its fonts were built without (a cheat file's names, #791): kept for the next build
 // of its atlas, their script's phone font merged too. true: something new - the atlas needs building again (Android)
 bool i18n_want_glyphs(const char *text);
