@@ -177,7 +177,27 @@ static void test_code(void) {
     check("code: Recompiled: unusable, with the reason", !cheatvm_usable(0, &why) && strstr(why, "Native game code"));
     cheatvm_set(0, true), code_tick(0);
     check("code: Recompiled: can't be turned on", !cheatvm_on(0) && m32(0x100) == 0x11110100);
+
+    // (#887) an address that adds a register: a fixed one when nothing in the entry writes the register (it is 0)
+#define ADDS "[never]\n040B0000 00000100 D503201F\n[store]\n40000000 00000000 D503201F\nA40B0500 00000104\n" \
+             "[written]\n400B0000 00000000 00000900\n040B0000 00000100 0000002A\n[restored]\nC10B0000\n040B0000 00000100 D503201F\n"
+    code_load(ADDS);
+    check("code: Recompiled: a register never written: unusable, with the reason",
+          !cheatvm_usable(0, &why) && strstr(why, "Native game code") && !cheatvm_usable(1, &why) && strstr(why, "Native game code"));
+    cheatvm_set(0, true), cheatvm_set(2, true), code_tick(0);
+    check("code: Recompiled: one the entry writes: runs, off the code", !cheatvm_on(0) && cheatvm_usable(2, &why) && m32(0xa00) == 0x2a);
+    check("code: a register the entry may have restored isn't taken for 0", cheatvm_usable(3, &why));
     g_test_code_ok = true;
+    code_load(ADDS);
+    uint64_t offs[8];
+    check("code: a register never written: its address is one to look for", cheatvm_main_offsets(offs, 8) == 2 && offs[0] == 0x100 && offs[1] == 0x104);
+    cheatvm_set(0, true), cheatvm_set(1, true), code_tick(0);
+    check("code: and it writes there", m32(0x100) == NOP && m32(0x104) == NOP);
+    cheatvm_set(0, false), code_tick(0);
+    check("code: off undoes it", m32(0x100) == 0x11110100 && m32(0x104) == NOP);
+    code_load("[never]\n040B0000 00000100 D503201F\n");
+    cheatvm_relocate(&mv, 1), cheatvm_mark_code(0x800), cheatvm_set(0, true), code_tick(0);
+    check("code: and it moves to another version", cheatvm_moved(0) == 1 && m32(0x100) == 0x11110100 && m32(0x140) == NOP);
     cheatvm_code_forget();
 }
 
