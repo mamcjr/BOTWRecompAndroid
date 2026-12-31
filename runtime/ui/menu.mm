@@ -499,6 +499,7 @@ static void fonts_build(ImGuiIO &io, bool again) {
         io.Fonts->Clear();
         g_font = g_font_big = g_menu_font = g_menu_font_big = io.Fonts->AddFontDefault();
     } else io.Fonts->ClearInputData();  // (free per-face font file buffers once the atlas is built: CJK .ttc is ~20 MB each)
+    fprintf(stderr, "[ui] the menu's font atlas: %d x %d\n", io.Fonts->TexWidth, io.Fonts->TexHeight);
 }
 
 #ifdef __APPLE__
@@ -1171,7 +1172,8 @@ static void tab_audio(void) {
     opt_end();
 }
 
-// Cheats (runtime/cheats.h, coop_cheats.inc): 1.9.0 only, in game only, off at every start and in a co-op room
+// Cheats (runtime/cheats.h, coop_cheats.inc: 1.9.0 only) and the cheat file (runtime/cheatvm.c: any version): in game
+// only, off at every start and in a co-op room
 extern "C" bool coop_net_on(void);
 #ifdef __ANDROID__
 extern "C" void cheats_import_draw(void);
@@ -1527,7 +1529,9 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
 #endif
     for (int i : order)  // (Quit: in game only - the start screen has its own QUIT)
         if (i != 9 || !prelaunch) {
-            if (i == 12 && (prelaunch || !in_game || !(rt_cheats_available() || cheatvm_loaded()))) continue;  // (cheats: in game; the built-in ones 1.9.0 only, a cheat file any version)
+            // (cheats: in game. The built-in ones are 1.9.0 only, a cheat file is for any version - also before there is
+            // one: the page has the button that imports it, #887. Without a build id nothing names the file)
+            if (i == 12 && (prelaunch || !in_game || !(rt_cheats_available() || cheatvm_build_id()[0]))) continue;
 #ifdef __ANDROID__
             if (i == 11 && !coop_menu_available()) continue;  // (co-op: 1.9.0 only)
 #endif
@@ -1966,6 +1970,8 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     ImGui_ImplMetal_NewFrame(rp);
 #else
     ImGui_ImplVulkan_NewFrame();
+    // (the font atlas is in the GPU's texture now: its two copies in RAM, 5 bytes a pixel, were kept for good)
+    if (io.Fonts->TexID && io.Fonts->TexPixelsRGBA32) io.Fonts->ClearTexData();
 #endif
     ImGui::NewFrame();
 

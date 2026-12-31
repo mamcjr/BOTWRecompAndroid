@@ -14,7 +14,7 @@ It is built on the engine of **[LAS Recomp](https://github.com/peiikai/LASRecomp
 > [!WARNING]
 > **Beta.** Tested primarily on one phone (POCO F7 Ultra, Adreno 830, Mesa Turnip driver). Performance and compatibility
 > vary by device; expect bugs, especially on GPUs that have not been tested on physical hardware. See the
-> [0.9.5-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.9.5-beta) and the
+> [0.9.6-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.9.6-beta) and the
 > [development notes](docs/BOTW-PORT.md) (in Portuguese).
 
 ## Supported platform
@@ -200,6 +200,11 @@ Windows, Linux or macOS may still be used as development hosts with the Android 
   0.6.0 to 0.7.9 on a PC, not tested with a real PC on 0.7.x yet (#828, #883). Fixed: the gyroscope that stopped while
   aiming the bow (#877), the picture that froze on Adreno 8xx (#878) and the minimap that moved when you picked a rune
   (#879). The shaders are prepared again once; the game code isn't built again when you come from 0.9.3 or 0.9.4.
+- **0.9.6:** The settings and the touch layout can be exported to a file and imported again, on the same phone or another
+  (#888). The menus are fully translated in the 12 other languages, and Russian, Japanese, Korean and Chinese letters are
+  no longer too small (#892, Italian mostly by @sempakf139-eng). The Cheats page appears on every version of the game, and
+  a cheat file made for another version is refused (#887). With Shadows off, it no longer rains inside stables and houses
+  (#893). Updating from 0.9.5 doesn't build the game code or prepare the shaders again.
 - **Known issues:** short grass appears only up close; water reflections can move with the camera; the pause menu
   background can be black on Qualcomm's stock driver; on Arm's own Mali driver newer than r32 and on Xclipse, parts of
   Link may vanish for a few seconds the first time he takes a hit.
@@ -237,6 +242,8 @@ icons read from your game files. The game's menus keep the classic buttons.
   button opens the scope.
 - **Your own layout:** in **Controls**, edit the action layout or the classic one. Drag the buttons, and select one to
   make it bigger or smaller with **−** and **+**.
+- **Keep or share it:** **Files > Settings** exports your settings, button bindings and touch layout as a file, and imports
+  one: everything, or only the touch layout. **Controls > Import touch layout** does it during the game too.
 
 ![Rune fan](docs/images/touch-controls-overhaul-runes.jpg)
 

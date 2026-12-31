@@ -304,19 +304,17 @@ void settings_reset_defaults(void) {
     pthread_mutex_unlock(&g_settings_lock);
 }
 
-void settings_load(void) {
-    static bool loaded;
-    if (!g_have_defaults) g_defaults = g_settings, g_have_defaults = true;
-    if (loaded) return;
-    loaded = true;
-    FILE *f = fopen(SETTINGS_FILE, "r");
-    if (!f) return;
 #ifdef __ANDROID__
-    char line[1200];  // (touch_layout: 24 numbers; mods_order)
+#define SETTINGS_LINE 1200  // (touch_layout: 24 numbers; mods_order)
 #else
-    char line[256];
+#define SETTINGS_LINE 256
 #endif
-    bool tip_key = false, aspect_key = false, output_key = false, pad_gyro_axes_rev_key = false;
+
+typedef struct { bool tip_key, aspect_key, output_key, pad_gyro_axes_rev_key; } SettingsSeen;  // (keys the file had)
+
+// The file's lines into g_settings and the bindings (settings_load's, and an import's)
+static void settings_parse(FILE *f, SettingsSeen *seen) {
+    char line[SETTINGS_LINE];
     while (fgets(line, sizeof line, f)) {
         char key[64];
 #ifdef __ANDROID__
@@ -343,7 +341,8 @@ void settings_load(void) {
         else if (!strcmp(key, "motion_source")) g_settings.motion_source = atoi(val) >= 0 && atoi(val) <= 2 ? atoi(val) : 0;
         else if (!strcmp(key, "motion_flat")) g_settings.motion_flat = atoi(val) != 0;
         else if (!strcmp(key, "pad_gyro_axes")) g_settings.pad_gyro_axes = atoi(val) >= 0 && atoi(val) <= 3 ? atoi(val) : 0;
-        else if (!strcmp(key, "pad_gyro_axes_rev")) g_settings.pad_gyro_axes_rev = atoi(val), pad_gyro_axes_rev_key = true;
+        else if (!strcmp(key, "pad_gyro_axes_rev")) g_settings.pad_gyro_axes_rev = atoi(val),
+            seen->pad_gyro_axes_rev_key = true;
         else if (!strcmp(key, "frame_generation")) g_settings.lsfg = atoi(val) != 0;
         else if (!strcmp(key, "frame_generation_engine")) g_settings.fg_engine = !strcmp(val, "s2nfg") ? FG_S2NFG : FG_LSFG;
         else if (!strcmp(key, "frame_generation_mult")) g_settings.lsfg_mult = atoi(val);
@@ -451,14 +450,14 @@ void settings_load(void) {
         else if (!strcmp(key, "output")) {  // ("auto", "screen", or the final image's lines: 1080 / 900 / 720 / 540)
             int n = atoi(val);
             g_settings.out_lines = !strcmp(val, "auto") ? OUT_AUTO : out_lines_ok(n) ? n : 0;
-            output_key = true;
+            seen->output_key = true;
         }
         else if (!strcmp(key, "output_scaling")) g_settings.out_display = !strcmp(val, "display");
         else if (!strcmp(key, "scaling_filter"))  // (absent or unknown: bilinear, the present's own before the setting)
             g_settings.scale_filter = !strcmp(val, "nearest") ? SCALE_FILTER_NEAREST : !strcmp(val, "bicubic") ? SCALE_FILTER_BICUBIC
                                     : !strcmp(val, "fsr1") ? SCALE_FILTER_FSR1 : SCALE_FILTER_BILINEAR;
-        else if (!strcmp(key, "output_resolution") && !output_key) {  // (0.1.11 and before: "screen" was only the default,
-            int n = atoi(val);                                         // written by every save - read as Auto now)
+        else if (!strcmp(key, "output_resolution") && !seen->output_key) {
+            int n = atoi(val);  // (0.1.11 and before: "screen" was only the default, written by every save - read as Auto now)
             g_settings.out_lines = n == 1080 || n == 900 || n == 720 || n == 540 ? n : g_defaults.out_lines;
         }
         else if (!strcmp(key, "antialias")) g_settings.antialias = !strcmp(val, "off") ? AA_OFF : !strcmp(val, "fxaa") ? AA_FXAA : AA_SMAA;
@@ -476,7 +475,7 @@ void settings_load(void) {
             for (int i = 1; i < N_LANGUAGES; i++)
                 if (!strcmp(v, g_language_codes[i])) g_settings.language = i;
         }
-        else if (!strcmp(key, "menu_tip_seen")) g_settings.menu_tip_seen = atoi(val) != 0, tip_key = true;
+        else if (!strcmp(key, "menu_tip_seen")) g_settings.menu_tip_seen = atoi(val) != 0, seen->tip_key = true;
         else if (!strcmp(key, "mods_off")) snprintf(g_settings.mods_off, sizeof g_settings.mods_off, "%s", val);
         else if (!strcmp(key, "coop_enabled")) g_settings.coop_enabled = atoi(val) != 0;
         else if (!strcmp(key, "coop_pc")) g_settings.coop_pc = atoi(val) != 0;
@@ -489,14 +488,13 @@ void settings_load(void) {
         else if (!strcmp(key, "coop_addr")) snprintf(g_settings.coop_addr, sizeof g_settings.coop_addr, "%s", val);
         else if (!strcmp(key, "mods_order")) snprintf(g_settings.mods_order, sizeof g_settings.mods_order, "%s", val);
         else if (!strcmp(key, "mods_code")) snprintf(g_settings.mods_code, sizeof g_settings.mods_code, "%s", val);
-        else if (!strcmp(key, "aspect_asked")) g_settings.aspect_asked = atoi(val) != 0, aspect_key = true;
+        else if (!strcmp(key, "aspect_asked")) g_settings.aspect_asked = atoi(val) != 0, seen->aspect_key = true;
         else bind_settings_load(key, val);  // bind_pad_* / bind_key_*: runtime/hle/bindings.c
     }
-    fclose(f);
-    if (!pad_gyro_axes_rev_key)
-        g_settings.pad_gyro_axes_rev = g_settings.pad_gyro_axes ? 1 : PAD_GYRO_AXES_REV;
-    if (!tip_key) g_settings.menu_tip_seen = true;  // (a settings file from before the note: not a first launch)
-    if (!aspect_key) g_settings.aspect_asked = true;  // (likewise: the aspect ratio was chosen already)
+}
+
+// What the file's values are held to after reading (settings_load's, and an import's)
+static void settings_clamp(void) {
 #define CLAMPF(v, lo, hi) ((v) != (v) ? 1.0f : (v) < (lo) ? (lo) : (v) > (hi) ? (hi) : (v))
     g_settings.color_saturation = CLAMPF(g_settings.color_saturation, 0.5f, 1.5f);
     g_settings.color_contrast = CLAMPF(g_settings.color_contrast, 0.8f, 1.3f);
@@ -505,13 +503,28 @@ void settings_load(void) {
     if (g_settings.volume > 2) g_settings.volume = 2;
     g_settings.music_volume = g_settings.music_volume < 0 ? 0 : g_settings.music_volume > 100 ? 100 : g_settings.music_volume;
     g_settings.effects_volume = g_settings.effects_volume < 0 ? 0 : g_settings.effects_volume > 100 ? 100 : g_settings.effects_volume;
+}
+
+void settings_load(void) {
+    static bool loaded;
+    if (!g_have_defaults) g_defaults = g_settings, g_have_defaults = true;
+    if (loaded) return;
+    loaded = true;
+    FILE *f = fopen(SETTINGS_FILE, "r");
+    if (!f) return;
+    SettingsSeen seen = {0};
+    settings_parse(f, &seen);
+    fclose(f);
+    if (!seen.pad_gyro_axes_rev_key)
+        g_settings.pad_gyro_axes_rev = g_settings.pad_gyro_axes ? 1 : PAD_GYRO_AXES_REV;
+    if (!seen.tip_key) g_settings.menu_tip_seen = true;  // (a settings file from before the note: not a first launch)
+    if (!seen.aspect_key) g_settings.aspect_asked = true;  // (likewise: the aspect ratio was chosen already)
+    settings_clamp();
     LOG("[settings] center_world_map %d after loading (aspect %d)\n", g_settings.center_world_map, g_settings.aspect);
     LOG("[settings] loaded %s\n", SETTINGS_FILE);
 }
 
-static void settings_save_locked(void) {
-    FILE *f = fopen(SETTINGS_FILE, "w");
-    if (!f) { LOG("[settings] cannot write %s\n", SETTINGS_FILE); return; }
+static void settings_write(FILE *f) {
     fprintf(f, "# BOTWRecompAndroid settings (edited from the in-game menu: F1, Esc, or Minus+Plus on a controller)\n");
     fprintf(f, "aspect = %s\n", g_settings.aspect == ASPECT_ORIGINAL ? "original" : "unlocked");
     fprintf(f, "center_world_map = %d\n", g_settings.center_world_map);
@@ -624,8 +637,273 @@ static void settings_save_locked(void) {
     fprintf(f, "mods_code = %s\n", g_settings.mods_code);
     fprintf(f, "mods_order = %s\n", g_settings.mods_order);
     bind_settings_save(f);
-    fclose(f);
 }
+
+static bool settings_save_locked(void) {
+    FILE *f = fopen(SETTINGS_FILE, "w");
+    if (!f) { LOG("[settings] cannot write %s\n", SETTINGS_FILE); return false; }
+    settings_write(f);
+    bool ok = !ferror(f);
+    return !fclose(f) && ok;
+}
+
+#ifdef __ANDROID__
+// ---- export / import (the start screen's Files tab and the touch layout's row: ui/launcher.mm). The file is the
+// ini's own `key = value` text. Every key the ini has is in this table: LAYOUT (the touch buttons; "Only the
+// touch layout"), SHARED, or KEPT - never exported, and ignored on import: personal (co-op), made for this phone or its
+// GPU, or able to run a mod's code, and a file can come from a stranger. A key that isn't here counts as KEPT
+// (tools/test_settings_io.c fails until a new one is added).
+static const struct { const char *key; signed char cls; } k_keys[] = {
+#define L(k) {k, SETTINGS_LAYOUT}
+#define S(k) {k, SETTINGS_SHARED}
+#define K(k) {k, SETTINGS_KEPT}
+    L("touch_layout"), L("touch_icons_layout"), L("touch_sizes"), L("touch_icons_sizes"), L("touch_scale"),
+    L("touch_opacity"), L("touch_scheme"), L("touch_dpad"), L("touch_sticks_hidden"), L("touch_half_areas"),
+    S("aspect"), S("center_world_map"), S("fullscreen"), S("volume"), S("music_volume"), S("effects_volume"),
+    S("reverb"),
+    S("movie_audio"), S("show_fps"), S("motion"), S("motion_source"), S("motion_flat"), S("frame_generation"),
+    S("frame_generation_mult"), S("frame_generation_flow"), S("frame_generation_engine"), S("overlay"), S("overlay_bg"),
+    S("overlay_fps_color"), S("overlay_pos"), S("overlay_scale"), S("overlay_opacity"), S("overlay_items"),
+    S("frame_rate"), S("cutscenes_60"), S("touch_drag_camera"),
+    S("touch_drag_sens"), S("touch_cam_direct"), S("touch_cam_sens"), S("touch_cam_sens_y"), S("touch_cam_aim"),
+    S("touch_minimap_top"), S("touch_lock_toggle"), S("touch_run_toggle"), S("touch_auto_run"), S("touch_hide_events"),
+    S("touch_ride"), S("touch_aim_sens"), S("touch_talk"), S("stick_deadzone"), S("stick_anti_deadzone"),
+    S("vibration"),
+    S("vibration_phone"), S("upscaler"), S("output"), S("output_resolution") /* (0.1.11's, read still) */,
+    S("output_scaling"), S("scaling_filter"), S("color_saturation"), S("color_contrast"), S("color_brightness"),
+    S("antialias"), S("shadows"), S("bloom"), S("depth_of_field"), S("ambient_occlusion"), S("local_lights"),
+    S("light_shafts"), S("grass"), S("dynamic_min"), S("resolution"),
+    K("coop_enabled"), K("coop_pc"), K("coop_tint"), K("coop_port"), K("coop_name"), K("coop_room"), K("coop_addr"),
+    K("coop_map_off"), K("coop_enemyhp"), K("mods_off"), K("mods_order"), K("mods_code"), K("driver_env"),
+    K("gpu_model"),
+    K("gpu_heap"), K("heap_file"), K("inplace_reads"), K("turnip_lrz"), K("shader_int32"), K("sync_lag"),
+    K("dyn_render"), K("depth16"), K("present_fifo"), K("low_ram"), K("files_in_place"), K("native_code"),
+    K("core_turns"), K("pipe_prewarm"), K("gpu_floor"), K("pad_gyro_axes"), K("pad_gyro_axes_rev"), K("log_file"),
+    K("language"), K("aspect_asked"), K("menu_tip_seen"),
+    K("touch_controls") /* (off in a file from someone with a controller: no buttons left here) */,
+    K("thermal_cap") /* (this phone's protection) */,
+#undef L
+#undef S
+#undef K
+};
+
+int settings_key_class(const char *key) {  // -1: in no class
+    if (!strncmp(key, "bind_pad_", 9) || !strncmp(key, "bind_key_", 9)) return SETTINGS_SHARED;
+    for (size_t i = 0; i < sizeof k_keys / sizeof *k_keys; i++)
+        if (!strcmp(key, k_keys[i].key)) return k_keys[i].cls;
+    return -1;
+}
+
+#define IMPORT_HEADER "# BOTWRecompAndroid settings"
+#define BOM "\xef\xbb\xbf"
+
+int settings_import_check(const char *text, size_t n) {
+    if (n > SETTINGS_IMPORT_MAX) return SETTINGS_IO_TOO_BIG;
+    if (n >= 3 && !memcmp(text, BOM, 3)) text += 3, n -= 3;
+    if (n < strlen(IMPORT_HEADER) || memcmp(text, IMPORT_HEADER, strlen(IMPORT_HEADER)) || memchr(text, 0, n))
+        return SETTINGS_IO_NOT_OURS;
+    return SETTINGS_IO_OK;
+}
+
+// "1,2,-1": numbers only. The loader reads anything else as zeros - every button in one corner
+static bool number_list(const char *q) {
+    while (*q) {
+        char *end;
+        strtof(q, &end);
+        if (end == q) return false;
+        for (q = end; *q == ',' || *q == ' ' || *q == '\t'; q++) {}
+    }
+    return true;
+}
+
+// A touch array's line: the array to the defaults first, so one with fewer numbers than controls (an older version's)
+// doesn't leave some of them where they are here. False: not an array's line with bad text (it is left out)
+static bool import_array(const char *key, const char *val) {
+    float *a;
+    float def;
+    int n;
+    if (!strcmp(key, "touch_layout")) a = &g_settings.touch_pos[0][0], n = TOUCH_NCTL * 2, def = -1;
+    else if (!strcmp(key, "touch_icons_layout")) a = &g_settings.touch_pos2[0][0], n = TOUCH_NCTL2 * 2, def = -1;
+    else if (!strcmp(key, "touch_sizes")) a = g_settings.touch_size, n = TOUCH_NCTL, def = 0;
+    else if (!strcmp(key, "touch_icons_sizes")) a = g_settings.touch_size2, n = TOUCH_NCTL2, def = 0;
+    else return true;
+    if (!number_list(val)) return false;
+    for (int i = 0; i < n; i++) a[i] = def;
+    return true;
+}
+
+static float finite_in(float v, float lo, float hi, float def) {
+    return !isfinite(v) ? def : v < lo ? lo : v > hi ? hi : v;
+}
+static int int_in(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+// What an imported file's values are held to beyond the loader's clamps: the menu's and the layout editor's own ranges
+static void sanitize_layout(void) {
+    Settings *s = &g_settings;
+    for (int two = 0; two < 2; two++) {
+        float (*pos)[2] = two ? s->touch_pos2 : s->touch_pos, *size = two ? s->touch_size2 : s->touch_size;
+        for (int i = 0; i < (two ? TOUCH_NCTL2 : TOUCH_NCTL); i++) {
+            float *p = pos[i];  // (the editor keeps a button this far inside the screen; negative: the default place)
+            if (!(isfinite(p[0]) && isfinite(p[1]) && p[0] >= 0 && p[1] >= 0)) p[0] = p[1] = -1;
+            else p[0] = finite_in(p[0], 0.02f, 0.98f, -1), p[1] = finite_in(p[1], 0.03f, 0.97f, -1);
+            size[i] = isfinite(size[i]) && size[i] > 0.1f ? finite_in(size[i], 0.5f, 2.0f, 0) : 0;
+        }
+    }
+    s->touch_scale = finite_in(s->touch_scale, 0.6f, 1.6f, 1);
+    s->touch_opacity = finite_in(s->touch_opacity, 0.2f, 1, 1);
+    s->touch_scheme = s->touch_scheme == 0 ? 0 : 1;
+}
+
+static void sanitize_shared(void) {
+    Settings *s = &g_settings;
+    if (!isfinite(s->volume)) s->volume = 1;
+    if (s->lsfg_mult < 2 || s->lsfg_mult > 4) s->lsfg_mult = 2;
+    if (s->lsfg_flow != 0 && s->lsfg_flow != 25 && s->lsfg_flow != 50 && s->lsfg_flow != 100) s->lsfg_flow = 75;
+    s->overlay_scale = int_in(s->overlay_scale, 40, 150);
+    s->overlay_opacity = int_in(s->overlay_opacity, 20, 100);
+    s->overlay_bg = int_in(s->overlay_bg, 0, 100);
+    s->overlay_items &= OVERLAY_ALL | OVERLAY_LOW1 | OVERLAY_POWER;
+    float *o = s->overlay_pos;
+    if (!(isfinite(o[0]) && isfinite(o[1]) && o[0] >= 0 && o[0] <= 1 && o[1] >= 0 && o[1] <= 1)) o[0] = o[1] = -1;
+    s->touch_drag_sens = finite_in(s->touch_drag_sens, 0.25f, 4, 1);
+    s->touch_aim_sens = finite_in(s->touch_aim_sens, 0.25f, 2, 1);
+}
+
+// `text` (checked) into g_settings, under g_settings_lock. The ini lists only the bindings that differ from the
+// defaults, so a whole file (an export or the app's own ini: both have the first and the last key) starts from the
+// default bindings, or one changed here would survive the import; a partial file written by hand leaves them alone.
+// trusted: the copy from before an import, brought back as it was.
+static bool import_apply(const char *text, size_t n, bool layout_only, bool trusted) {
+    char *use = (char *)malloc(n + 2);
+    if (!use) return false;
+    size_t len = 0;
+    bool has_first = false, has_last = false;
+    const char *p = text, *end = text + n;
+    if (n >= 3 && !memcmp(p, BOM, 3)) p += 3;
+    while (p < end) {
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        size_t l = (size_t)((nl ? nl : end) - p);
+        char line[SETTINGS_LINE], key[64], val[1024] = "";
+        const char *start = p;
+        p = nl ? nl + 1 : end;
+        if (l >= sizeof line - 1) continue;  // (longer than the loader reads: it would take the rest as a line)
+        memcpy(line, start, l);
+        line[l] = 0;
+        line[strcspn(line, "\r")] = 0;
+        if (sscanf(line, " %63[^= ] = %1023[^\r\n]", key, val) < 1) continue;
+        has_first |= !strcmp(key, "aspect");  // (settings_write's first and last keys that an export keeps)
+        has_last |= !strcmp(key, "resolution");
+        int cls = settings_key_class(key);
+        if (cls < 0 || cls == SETTINGS_KEPT || (layout_only && cls != SETTINGS_LAYOUT)) continue;
+        if (!import_array(key, val)) continue;
+        size_t ll = strlen(line);
+        memcpy(use + len, line, ll), len += ll, use[len++] = '\n';
+    }
+    if (!layout_only && has_first && has_last) bind_defaults();
+    FILE *f = len ? fmemopen(use, len, "r") : NULL;
+    if (f) {
+        SettingsSeen seen = {0};
+        settings_parse(f, &seen);
+        fclose(f);
+    }
+    free(use);
+    if (!layout_only) settings_clamp();
+    if (!trusted) {
+        sanitize_layout();
+        if (!layout_only) sanitize_shared();
+    }
+    return f || !len;
+}
+
+// The settings from before an import, beside the settings file
+static void undo_path(char *out, size_t n) { snprintf(out, n, "%s.before-import", SETTINGS_FILE); }
+
+bool settings_undo_available(void) {
+    char path[1100];
+    undo_path(path, sizeof path);
+    FILE *f = fopen(path, "rb");
+    if (f) fclose(f);
+    return f != NULL;
+}
+
+static bool undo_keep(bool layout_only) {
+    char path[1100], tmp[1110];
+    undo_path(path, sizeof path);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return false;
+    settings_write(f);
+    if (layout_only) fprintf(f, "undo_scope = layout\n");  // (undoes only what the import brought)
+    bool ok = !ferror(f);
+    ok = !fclose(f) && ok && !rename(tmp, path);
+    if (!ok) remove(tmp);
+    return ok;
+}
+
+int settings_import(const char *text, size_t n, bool layout_only) {
+    int r = settings_import_check(text, n);
+    if (r != SETTINGS_IO_OK) return r;
+    pthread_mutex_lock(&g_settings_lock);
+    if (!undo_keep(layout_only) || !import_apply(text, n, layout_only, false) || !settings_save_locked())
+        r = SETTINGS_IO_WRITE;
+    pthread_mutex_unlock(&g_settings_lock);
+    LOG("[settings] import (%s): %d\n", layout_only ? "buttons" : "everything", r);
+    return r;
+}
+
+int settings_undo_import(void) {
+    char path[1100];
+    undo_path(path, sizeof path);
+    pthread_mutex_lock(&g_settings_lock);
+    int r = SETTINGS_IO_READ;
+    char *text = (char *)malloc(SETTINGS_IMPORT_MAX + 1);
+    FILE *f = text ? fopen(path, "rb") : NULL;
+    if (f) {
+        size_t n = fread(text, 1, SETTINGS_IMPORT_MAX, f);
+        text[n] = 0;
+        fclose(f);
+        if (settings_import_check(text, n) == SETTINGS_IO_OK) {
+            bool layout_only = strstr(text, "\nundo_scope = layout") != NULL;
+            r = import_apply(text, n, layout_only, true) && settings_save_locked() ? SETTINGS_IO_OK : SETTINGS_IO_WRITE;
+        }
+        if (r == SETTINGS_IO_OK) remove(path);
+    }
+    free(text);
+    pthread_mutex_unlock(&g_settings_lock);
+    LOG("[settings] undo of the last import: %d\n", r);
+    return r;
+}
+
+// The ini's text without the KEPT keys (malloc'd; NULL: it couldn't be made)
+char *settings_export_text(size_t *n) {
+    char *all = NULL;
+    size_t len = 0;
+    pthread_mutex_lock(&g_settings_lock);
+    FILE *f = open_memstream(&all, &len);
+    bool ok = false;
+    if (f) {
+        settings_write(f);
+        ok = !ferror(f);
+        ok = !fclose(f) && ok;
+    }
+    pthread_mutex_unlock(&g_settings_lock);
+    if (!ok) { free(all); return NULL; }
+    size_t out = 0;
+    for (char *p = all, *next; p < all + len; p = next) {  // (in place: lines only leave)
+        char *nl = (char *)memchr(p, '\n', (size_t)(all + len - p));
+        next = nl ? nl + 1 : all + len;
+        char key[64];
+        bool keep = *p == '#';
+        if (!keep && sscanf(p, " %63[^= \n]", key) == 1) {
+            int cls = settings_key_class(key);
+            keep = cls == SETTINGS_LAYOUT || cls == SETTINGS_SHARED;
+        }
+        if (keep) memmove(all + out, p, (size_t)(next - p)), out += (size_t)(next - p);
+    }
+    *n = out;
+    return all;
+}
+#endif
 
 void settings_save(void) {
     pthread_mutex_lock(&g_settings_lock);

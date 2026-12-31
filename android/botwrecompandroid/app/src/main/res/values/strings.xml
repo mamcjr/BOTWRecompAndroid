@@ -68,4 +68,14 @@
     <string name="coop_voice_muted_by_host">The host muted your microphone</string>
     <string name="coop_voice_share_invite">Share private voice invite</string>
     <string name="coop_voice_no_response">No voice response. Ask for a new invite and keep both games open.</string>
+    <string name="watch_map_title">Map on the watch</string>
+    <string name="watch_map_share">Share position and markers with the watch</string>
+    <string name="watch_map_code">Connection code (paste it in the settings of the Recomp Mapa app in Zepp):\n%1$s</string>
+    <string name="watch_map_letterbox">Game in 16:9 (with side bars)</string>
+    <string name="watch_map_area">Minimap area in %: left, top, right, bottom.\nKeep the minimap visible; menus show in the capture too.</string>
+    <string name="watch_map_area_error">Use four values from 0 to 100, with left &lt; right and top &lt; bottom.</string>
+    <string name="watch_map_copy_code">Copy code</string>
+    <string name="watch_map_copied">Code copied</string>
+    <string name="watch_map_save">Save</string>
+    <string name="watch_map_port_failed">Couldn\'t open the watch connection (port 18880).</string>
 </resources>
