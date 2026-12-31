@@ -12810,11 +12810,14 @@ static void draw_(CmdRec *r, bool indexed) {
             for (int i = 0; i < nskip; i++) if (last_hash == skip[i]) { stat_skipped++; return; }
         }
         {   // Video > Shadows off (g_settings.shadows; LARECOMP_SHADOWS=0 / 1 over it): the draws of a depth-only pass into a
-            // target outside the 3D scene's skipped - the shadow maps.
+            // target outside the 3D scene's skipped - the shadow maps (the sun's: 896x896, 3 layers, every frame). Not the
+            // small single-layer one, the map of what stands above the ground (rt_depth_once: 192x192, one frame now and
+            // then): without it the game finds no roof anywhere, and it rained inside stables and houses.
             static int env = -2;
             if (env == -2) env = getenv("LARECOMP_SHADOWS") ? atoi(getenv("LARECOMP_SHADOWS")) != 0 : -1;
-            if (!(env >= 0 ? env : g_settings.shadows) && AB("shadow") != 1 &&
-                st.rt.ncolor == 0 && st.rt.depth && vk_texture_scale_group(st.rt.depth) != RS_SCENE) {
+            NvnTexture *dt = st.rt.ncolor == 0 ? st.rt.depth : NULL;
+            if (!(env >= 0 ? env : g_settings.shadows) && AB("shadow") != 1 && dt && vk_texture_scale_group(dt) != RS_SCENE &&
+                (dt->target == 4 || dt->width > 256 || dt->height > 256)) {
                 stat_skipped++;
                 return;
             }
