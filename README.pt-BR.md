@@ -14,7 +14,7 @@ O projeto parte do motor do **[LAS Recomp](https://github.com/peiikai/LASRecomp)
 > [!WARNING]
 > **Beta.** Testado principalmente em um celular (POCO F7 Ultra, Adreno 830, driver Mesa Turnip). O desempenho e a
 > compatibilidade variam entre aparelhos; espere bugs, sobretudo em GPUs ainda não testadas fisicamente. Veja as
-> [notas da 0.9.5-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.9.5-beta) e as
+> [notas da 0.9.6-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.9.6-beta) e as
 > [notas de desenvolvimento](docs/BOTW-PORT.md).
 
 ## Plataforma suportada
@@ -212,6 +212,12 @@ Windows, Linux e macOS podem continuar sendo usados como ambientes de desenvolvi
   giroscópio que parava ao mirar com o arco (#877), a imagem que congelava nas Adreno 8xx (#878) e o minimapa que se
   mexia ao escolher uma runa (#879). Os shaders são preparados de novo uma vez; o código do jogo não é compilado de novo
   para quem vem da 0.9.3 ou da 0.9.4.
+- **0.9.6:** dá para exportar as configurações e o layout dos controles de toque para um arquivo e importar de novo, no
+  mesmo celular ou em outro (#888). Os menus estão traduzidos por completo nos outros 12 idiomas, e as letras em russo,
+  japonês, coreano e chinês não ficam mais pequenas demais (#892, italiano quase todo de @sempakf139-eng). A página de
+  Cheats aparece em todas as versões do jogo, e um arquivo de cheats feito para outra versão é recusado (#887). Com as
+  Sombras desligadas, não chove mais dentro dos estábulos e das casas (#893). Atualizar da 0.9.5 não compila o código do
+  jogo nem prepara os shaders de novo.
 - **Problemas conhecidos:** a grama baixa só aparece de perto; reflexos da água podem acompanhar a câmera; o fundo
   do menu de pausa pode ficar preto no driver padrão da Qualcomm; no driver da Arm para Mali mais novo que o r32 e nas
   Xclipse, partes do Link podem sumir por alguns segundos no primeiro golpe que ele leva.
