@@ -34,6 +34,7 @@
 #include "local_read.h"
 #include "mali_barriers.h"
 #ifdef __ANDROID__
+#include "../../services/audio_recovery.h"
 #include "mali_rp_opt.h"
 #include "vk_compile_lock.h"
 #include "shader_pack.h"
@@ -2953,8 +2954,11 @@ unsigned vk_background_count(void) { return g_background_count; }
 static void pcache_save_background(void);
 static bool SDLCALL background_watch(void *user, SDL_Event *e) {
     (void)user;
-    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) g_background_count++, nvn_background(true), pcache_save_background();
+    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) g_background_count++, nvn_background(true), audio_on_background(true), pcache_save_background();
     else if (e->type == SDL_EVENT_WILL_ENTER_FOREGROUND) g_background_count++, nvn_background(false);
+    // Signal audio foreground strictly after SDL3's Android_ResumeAudio() runs (between WILL and DID_ENTER_FOREGROUND).
+    else if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) audio_on_background(false);
+    else if (e->type == SDL_EVENT_AUDIO_DEVICE_REMOVED && !e->adevice.recording) audio_on_device_removed();
     return true;
 }
 #endif
