@@ -53,6 +53,16 @@ static bool frame_recent(uint64_t now, uint64_t seen, uint64_t max_age) {
     return seen && (now <= seen || now - seen <= max_age);
 }
 
+// Drawn lately (a full-width band, the scope's bars), and not by the map: its own pieces are full-width bands too, and its
+// frame has bars where the scope's are. In the map's last picture the game's menu flag is already off: they counted for
+// the world's first pictures, which came in the middle 16:9 part with black bars, the HUD off the screen's edges.
+static _Atomic uint64_t map_frame;
+static bool seen_since_map(uint64_t now, uint64_t seen, uint64_t max_age) {
+    return frame_recent(now, seen, max_age) && seen > atomic_load_explicit(&map_frame, memory_order_acquire);
+}
+// This picture is the map's: the pieces drawn are its own, not the HUD's, whatever the menu flag says
+static bool map_now(uint64_t now) { return frame_recent(now, atomic_load_explicit(&map_frame, memory_order_acquire), 0); }
+
 static bool g_allowed;              // (widescreen_set_allowed: tests)
 static _Atomic bool g_hooked;       // (the game code calls rt_persp_update: built with the hooks)
 static _Atomic int g_boot_aspect = -1;  // (the setting this boot of the game started with)
@@ -118,7 +128,7 @@ static _Atomic uintptr_t g_persp_vtables[PERSP_VTABLES];
 static uint64_t log_seen[256];
 static int log_nseen, log_vert_n, log_wide_n;
 
-static _Atomic uint64_t minimap_frame, talk_frame, band_frame, scope_frame, map_frame, menu_last, picker_frame;
+static _Atomic uint64_t minimap_frame, talk_frame, band_frame, scope_frame, menu_last, picker_frame;
 
 RT_ON_RESET(widescreen_reset) {
     atomic_store_explicit(&g_wide, 1.0f, memory_order_relaxed);
@@ -503,10 +513,10 @@ static float hud_anchor_wide(float x, float y, float row, float wide) {
     if (g_game_version < 182) return 0;  // (1.6.0: no menu detection, the HUD stays where the layout camera puts it)
     if (!isfinite(wide) || wide < NARROW_MIN || wide >= 0.999f || !ui_centred_wide(wide)) return 0;
     uint64_t now = renderer_present_count();
-    if (!picker_up(now) && (!in_world() || widescreen_in_menu() ||
-                            frame_recent(now, atomic_load_explicit(&band_frame, memory_order_acquire), 3))) return 0;
+    if (!picker_up(now) && (!in_world() || widescreen_in_menu() || map_now(now) ||
+                            seen_since_map(now, atomic_load_explicit(&band_frame, memory_order_acquire), 3))) return 0;
     if (frame_recent(now, atomic_load_explicit(&talk_frame, memory_order_acquire), 3)) return 0;
-    if (frame_recent(now, atomic_load_explicit(&scope_frame, memory_order_acquire), 3)) return 0;
+    if (seen_since_map(now, atomic_load_explicit(&scope_frame, memory_order_acquire), 3)) return 0;
     float e = 360.0f * (1.0f / wide - 1.0f);
     if (y < -360.5f || y > 360.5f || fabsf(x) >= 640.0f) return 0;
     if (x >= 290.0f && y >= -315.0f && y <= -140.0f) return widescreen_hud_top(x, y) != 0 ? e : -e;
@@ -526,8 +536,8 @@ static float hud_shift_wide(float x, float y, float row, float wide) {
     uint64_t now = renderer_present_count();
     if (picker_up(now)) {
         if (picker_piece(x, y)) return 0;
-    } else if (widescreen_in_menu() || !in_world() ||
-               frame_recent(now, atomic_load_explicit(&band_frame, memory_order_acquire), 3)) return 0;
+    } else if (widescreen_in_menu() || !in_world() || map_now(now) ||
+               seen_since_map(now, atomic_load_explicit(&band_frame, memory_order_acquire), 3)) return 0;
     // A talk's box on screen: nothing moves out. Its ends (+-284) and the name, and its answers (boxes at 450, texts from
     // 352) split from it (#200); and the windows a talk opens - the stable's horse list and its card, the mane and saddle
     // lists - are pieces whose centres sit at different x, moved by different amounts: the card's background left its
@@ -595,15 +605,19 @@ void widescreen_scope_seen(void) {
 
 // The map terrain pane was drawn recently while a game menu is up. Share that signal between
 // the terrain, markers, scissors and final presentation so they agree on the map's proportions.
+// (The scope draws a pane with the terrain's shader too, 1280 x 608: the map's only in a menu - or right after a picture
+// of the map: closing it, its last picture is drawn with the menu flag off and the world back under it.)
 void widescreen_map_seen(void) {
     extern uint64_t renderer_present_count(void);
-    atomic_store_explicit(&map_frame, renderer_present_count(), memory_order_release);
+    uint64_t now = renderer_present_count();
+    if (widescreen_in_menu() || frame_recent(now, atomic_load_explicit(&map_frame, memory_order_acquire), 1))
+        atomic_store_explicit(&map_frame, now, memory_order_release);
 }
 
 bool widescreen_map_open(float wide) {
     extern uint64_t renderer_present_count(void);
-    uint64_t seen = atomic_load_explicit(&map_frame, memory_order_acquire);
-    return shape_reshaped(wide) && frame_recent(renderer_present_count(), seen, 2) && widescreen_in_menu();
+    uint64_t now = renderer_present_count(), seen = atomic_load_explicit(&map_frame, memory_order_acquire);
+    return shape_reshaped(wide) && frame_recent(now, seen, 2) && (now <= seen || widescreen_in_menu());  // (drawn in this picture, or)
 }
 
 // "Center world map at 16:9" on a wide screen (g > 1): the map isn't stretched across the screen, the present crops the
@@ -636,7 +650,7 @@ bool widescreen_cropped(void) {
     extern uint64_t renderer_present_count(void);
     if (!widescreen_allowed()) return false;
     uint64_t sf = atomic_load_explicit(&scope_frame, memory_order_acquire);
-    bool scope = frame_recent(renderer_present_count(), sf, 3);
+    bool scope = seen_since_map(renderer_present_count(), sf, 3);
     float wide = load_wide();
     bool r = scope || framepace_on_title() || (widescreen_center_map() && widescreen_map_open(wide));
     log_map_inputs(wide, r);

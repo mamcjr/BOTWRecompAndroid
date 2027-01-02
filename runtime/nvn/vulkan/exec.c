@@ -8243,6 +8243,8 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 extern void widescreen_minimap_seen(void);  // (the minimap's disc, at 510, -240: it's on screen)
                 widescreen_minimap_seen();
             }
+            if (pane && g_cur_fs_hash == 0x788c13ca6535ac0full && fabsf(lx) < 1.0f && fabsf(ly) < 1.0f)
+                widescreen_map_seen();  // (the map's background: drawn before its markers, and its terrain after them)
             if (pane && g_cur_fs_hash == 0x9b989759db6e6606ull && fabsf(lx) < 1.0f &&
                 ((ly < -200.0f && ly > -270.0f) || fabsf(ly) < 80.0f)) {
                 // (a talk's box, at 0, -235; or the same box in the middle - a sign's text, a message: its rounded ends
@@ -8258,10 +8260,10 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     extern void widescreen_scope_seen(void);  // (the scope's frame bars: keep 16:9 crop with bars)
                     widescreen_scope_seen();
                 }
-                if (pane && g_cur_fs_hash == 0xe91b1fb6e1eb920bull && full_width_pane(f) && widescreen_in_menu())
+                if (pane && g_cur_fs_hash == 0xe91b1fb6e1eb920bull && full_width_pane(f))
                     widescreen_map_seen();  // (the map's terrain)
                 bool cropped = widescreen_cropped();
-                if (!cropped && widescreen_in_menu() && pane && g_cur_fs_hash == 0xe91b1fb6e1eb920bull && full_width_pane(f)) {
+                if (!cropped && widescreen_map_open(g) && pane && g_cur_fs_hash == 0xe91b1fb6e1eb920bull && full_width_pane(f)) {
                     // Stretch map terrain vertically to fill the narrow display (matching map_open markers/headers).
                     panefix_log("tall-map-terrain", f);
                     if (adapted) {
