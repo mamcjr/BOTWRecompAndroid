@@ -7997,6 +7997,16 @@ static bool full_width_pane(const float *f) {
     return f[132] >= 1279.5f && fabsf(f[134] + f[132] * 0.5f) < 0.5f && (ax < 1.0f || f[132] * 0.5f - ax >= wide_half());
 }
 
+// A talk's box, at 0, -235; or the same box in the middle - a sign's text, a message: its rounded ends moved out to the
+// screen's edges (#304). The game's Options > Message-window transparency goes up to an opaque box, drawn by a shader of
+// its own once it has faded in: the touch controls came back in the middle of the talk, and the box's ends and the
+// speaker's name went to the edges. The map draws with that one too, near the box's places (y -22 and -255): only right on them.
+static bool talk_box(float x, float y) {
+    if (fabsf(x) >= 1.0f) return false;
+    if (g_cur_fs_hash == 0x9b989759db6e6606ull) return (y < -200.0f && y > -270.0f) || fabsf(y) < 80.0f;
+    return g_cur_fs_hash == 0x7d1cb4940fa20f7eull && (fabsf(y + 235.0f) < 1.0f || fabsf(y) < 1.0f);
+}
+
 // A layout pane whose transformed bounds cover the full 720-unit height and at least a full screen width overlapping
 // the viewport (full-screen fades, blurred world backdrops, and 4542-wide sliding pause menu dimmers).
 static bool tall_full_cover(const float *f) {
@@ -8245,10 +8255,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
             }
             if (pane && g_cur_fs_hash == 0x788c13ca6535ac0full && fabsf(lx) < 1.0f && fabsf(ly) < 1.0f)
                 widescreen_map_seen();  // (the map's background: drawn before its markers, and its terrain after them)
-            if (pane && g_cur_fs_hash == 0x9b989759db6e6606ull && fabsf(lx) < 1.0f &&
-                ((ly < -200.0f && ly > -270.0f) || fabsf(ly) < 80.0f)) {
-                // (a talk's box, at 0, -235; or the same box in the middle - a sign's text, a message: its rounded ends
-                // moved out to the screen's edges, #304)
+            if (pane && talk_box(lx, ly)) {
                 extern void widescreen_talk_seen(void);
                 widescreen_talk_seen();
                 static bool told;
