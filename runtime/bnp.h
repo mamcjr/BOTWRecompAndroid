@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define BNP_VERSION "1"  // (in the merged folders' stamp: a change rebuilds them)
+#define BNP_VERSION "2"  // (in the merged folders' stamp: a change rebuilds them)
 
 // Reads one file of the game's image by its RomFS path; malloc'd bytes (*n) or NULL.
 typedef uint8_t *(*BnpRead)(void *ud, const char *path, size_t *n);

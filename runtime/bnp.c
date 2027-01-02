@@ -144,6 +144,7 @@ typedef struct {
     char root[1100];  // out_dir/romfs
     Written *w; int nw, capw;
     Touched *t; int nt, capt;
+    Touched *in; int nin, capin;           // archives merged inside a pack: the game's size (0: only mods have it), the merged one
     char **rstb_drop; int ndrop, capdrop;  // RSTB entries to take out (the texts' message archives)
     char *why; size_t why_size;
 } Ctx;
@@ -234,6 +235,26 @@ static void touch(Ctx *C, const char *name, size_t old_n, size_t new_n) {
     t->old_n = old_n, t->new_n = new_n;
 }
 
+// An archive merged inside a pack ("Layout/Common.sblarc" in Pack/Bootup.pack). The same one may be in several packs: the
+// most it grew counts.
+static void merged_inside(Ctx *C, const char *path, size_t game_n, size_t new_n) {
+    if (C->dlc) return;  // (as touch)
+    char name[192];
+    rstb_name_from_path(path, name, sizeof name);
+    int i = 0;
+    while (i < C->nin && strcmp(C->in[i].name, name)) i++;
+    if (i == C->nin) {
+        if (C->nin == C->capin) {
+            int c = C->capin ? C->capin * 2 : 64;
+            void *q = realloc(C->in, sizeof *C->in * (size_t)c);
+            if (!q) return;
+            C->in = q, C->capin = c;
+        }
+        snprintf(C->in[C->nin++].name, sizeof name, "%s", name);
+    } else if ((int64_t)new_n - (int64_t)game_n <= (int64_t)C->in[i].new_n - (int64_t)C->in[i].old_n) return;
+    C->in[i].old_n = game_n, C->in[i].new_n = new_n;
+}
+
 // A path in a log ("01007EF00011E000\\romfs\\Actor\\Pack\\X.sbactorpack", or a mod-relative one): its RomFS path in
 // out (slashes), when it belongs to this image (the game's or, dlc, the DLC's)
 static bool log_rel(Ctx *C, const char *p, char *out, size_t cap) {
@@ -269,8 +290,9 @@ static bool no_nested_merge(const char *name) {
 typedef struct { const uint8_t *d; size_t n; } Blob;
 
 // layers[0] the lowest (the game's), layers[n-1] the highest: every file of every layer, the highest one's copy; a nested
-// archive more than one layer has is merged the same way (Yaz0 kept as the highest layer had it).
-static uint8_t *merge_sarcs(const Blob *L, int n, size_t *out_n, int depth) {
+// archive more than one layer has is merged the same way (Yaz0 kept as the highest layer had it). game: layers[0] is the
+// game's own.
+static uint8_t *merge_sarcs(Ctx *C, const Blob *L, int n, bool game, size_t *out_n, int depth) {
     SarcArchive *A = calloc((size_t)n, sizeof *A);
     bool *ok = calloc((size_t)n, sizeof *ok);
     uint8_t *ret = NULL;
@@ -303,7 +325,9 @@ static uint8_t *merge_sarcs(const Blob *L, int n, size_t *out_n, int depth) {
                 }
                 uint8_t *m = NULL;
                 size_t mn = 0;
-                if (all) m = merge_sarcs(sub, nh, &mn, depth + 1);
+                bool sub_game = game && has[0] == 0;
+                if (all) m = merge_sarcs(C, sub, nh, sub_game, &mn, depth + 1);
+                if (m) merged_inside(C, f->name, sub_game ? sub[0].n : 0, mn);
                 for (int j = 0; j < nh; j++) free(dec[j]);
                 if (m) {
                     bool added;
@@ -382,7 +406,7 @@ static bool merge_packs(Ctx *C, const Mod *mods, int nm) {
         }
         if (nl >= 2 || (game && nl >= 1)) {  // (a new pack only one mod has: served from the mod as it is)
             size_t mn;
-            uint8_t *m = nl >= 2 ? merge_sarcs(L, nl, &mn, 0) : NULL;
+            uint8_t *m = nl >= 2 ? merge_sarcs(C, L, nl, game, &mn, 0) : NULL;
             if (m) ok = put_file(C, packs[i], m, mn), merged++;
             else logf_("[bnp] %s: not merged (not an archive?)", packs[i]);
             free(m);
@@ -1330,6 +1354,10 @@ static bool merge_rstb(Ctx *C, const Mod *mods, int nm) {
     BymlNode all;
     memset(&all, 0, sizeof all), all.type = BYML_HASH;
     bool ok = true;
+    // (what the game's own table says of the archives merged inside packs, before the mods' numbers)
+    uint32_t *own = calloc((size_t)C->nin + 1, sizeof *own);
+    if (!own) return rstb_free(&t), fail(C, "out of memory");
+    for (int i = 0; i < C->nin; i++) if (!rstb_get(&t, C->in[i].name, &own[i])) own[i] = 0;
     for (int mi = nm - 1; mi >= 0 && ok; mi--) {
         uint8_t *d = read_log(&mods[mi], "rstb.json", &n);
         if (!d) continue;
@@ -1350,6 +1378,21 @@ static bool merge_rstb(Ctx *C, const Mod *mods, int nm) {
         ok = rstb_set(&t, name, (uint32_t)size), set++;
     }
     byml_node_free(&all);
+    // the archives merged inside packs: the mods' numbers are for their own copy, made from the version of the game they
+    // had, and the merged one also has what this version's has. Too small, and the game doesn't load it: the menus'
+    // layouts (Layout/Common.sblarc) have 3 KB to spare in 1.9.0, and without them it crashes as it starts (#870)
+    int inside = 0;
+    for (int i = 0; ok && i < C->nin; i++) {
+        uint32_t cur;
+        if (!rstb_get(&t, C->in[i].name, &cur)) continue;  // (no entry: the game sizes that file itself)
+        size_t was = C->in[i].old_n, now = C->in[i].new_n;
+        uint64_t need = own[i] && was ? own[i] + (now > was ? (now - was + 0x1FF) / 0x100 * 0x100 : 0) : ((now + 0xFF) & ~(uint64_t)0xFF) + 0x1000;
+        if (need <= cur) continue;
+        if (need > 0xFFFFFFFFull) need = 0xFFFFFFFFull;
+        ok = rstb_set(&t, C->in[i].name, (uint32_t)need), inside++;
+    }
+    free(own);
+    if (inside) logf_("[bnp] ResourceSizeTable: %d raised for archives merged inside packs", inside);
     // what the merge made bigger: archives grow by their size, anything else (AAMP, BYML) by four times it
     for (int i = 0; ok && i < C->nt; i++) {
         uint32_t cur;
@@ -1491,7 +1534,7 @@ bool bnp_merge(const char *const *mod_dirs, int n, bool dlc, BnpRead read, void 
     }
     for (int i = 0; i < C.nw; i++) free(C.w[i].path);
     for (int i = 0; i < C.ndrop; i++) free(C.rstb_drop[i]);
-    free(C.w), free(C.t), free(C.rstb_drop), free(mods);
+    free(C.w), free(C.t), free(C.in), free(C.rstb_drop), free(mods);
     return ok;
 }
 

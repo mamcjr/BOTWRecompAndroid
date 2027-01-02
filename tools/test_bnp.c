@@ -1,6 +1,7 @@
 // Tests for the BCML mod (.bnp) support: runtime/bnp_parse.c, runtime/msbt.c, yaz0_compress, runtime/bnp.c (unpack and
 // merge) against the player's own RomFS (never copied into the repo) and a real .bnp (a Switch outfit mod).
 // Usage: test_bnp <romfs root> <a .bnp> <work dir>   (the work dir gets game data: keep it outside the repo)
+//        test_bnp <work dir>                         (only the tests with made-up files)
 #include "../runtime/bnp.h"
 #include "../runtime/bnp_parse.h"
 #include "../runtime/botw_formats.h"
@@ -398,13 +399,119 @@ static void test_mod(const char *romfs, const char *bnp, const char *work) {
     check("merge: the DLC part (nothing of the DLC's)", ok);
 }
 
+// An archive merged inside a pack, and its entry in the size table (#870). A made-up game: no game files needed.
+static void put(const char *root, const char *rel, uint8_t *d, size_t n) {
+    char p[1300], cmd[1400];
+    snprintf(p, sizeof p, "%s/%s", root, rel);
+    snprintf(cmd, sizeof cmd, "mkdir -p \"$(dirname '%s')\"", p);
+    FILE *f = system(cmd) ? NULL : fopen(p, "wb");
+    if (f) fwrite(d, 1, n, f), fclose(f);
+    free(d);
+}
+// Pack/Menus.pack with Layout/Common.sblarc in it: files of n1 and n2 bytes (0: without it). Returns the archive's size.
+static size_t put_menus(const char *root, const char *name1, size_t n1, const char *name2, size_t n2) {
+    uint8_t *zero = calloc(1, n1 > n2 ? n1 : n2);
+    SarcArchive in, pack;
+    sarc_init(&in), sarc_init(&pack);
+    if (n1) sarc_add(&in, name1, zero, n1, 8);
+    if (n2) sarc_add(&in, name2, zero, n2, 8);
+    size_t n, cn, pn;
+    uint8_t *d = sarc_write(&in, &n), *c = yaz0_compress(d, n, &cn);
+    sarc_add(&pack, "Layout/Common.sblarc", c, cn, 8);
+    uint8_t *p = sarc_write(&pack, &pn);
+    put(root, "Pack/Menus.pack", p, pn);
+    free(zero), free(d), free(c);
+    sarc_free(&in), sarc_free(&pack);
+    return n;
+}
+// The mod: adds blyt/New.bflyt, or has its own blyt/Menu.bflyt; its table says `says` for the archive (0: nothing). The
+// merged archive's size and its entry in the table (-1: none), with room the game's own had to spare.
+static bool nested_case(const char *work, bool adds, int64_t says, size_t room, bool entry, size_t *merged, int64_t *table) {
+    char game[1000], mod[1000], out[1000], cmd[3200], js[200], why[300] = "";
+    snprintf(game, sizeof game, "%s/nested/game", work), snprintf(mod, sizeof mod, "%s/nested/mod", work);
+    snprintf(out, sizeof out, "%s/nested/out", work);
+    snprintf(cmd, sizeof cmd, "rm -rf '%s/nested'", work);
+    if (system(cmd)) return false;
+    size_t gn = put_menus(game, "blyt/Menu.bflyt", 50000, "blyt/OnlyInThisVersion.bflyt", 30000);
+    Rstb t;
+    memset(&t, 0, sizeof t);
+    rstb_set(&t, "Layout/Other.blarc", 1234);
+    if (entry) rstb_set(&t, "Layout/Common.blarc", (uint32_t)(gn + room));
+    size_t tn;
+    uint8_t *td = rstb_write(&t, &tn);
+    rstb_free(&t);
+    put(game, "System/Resource/ResourceSizeTable.product.srsizetable", td, tn);
+    char mroot[1100];
+    snprintf(mroot, sizeof mroot, "%s/romfs", mod);
+    put_menus(mroot, adds ? "blyt/New.bflyt" : "blyt/Menu.bflyt", adds ? 20000 : 50000, NULL, 0);
+    put(mod, "bnp/info.json", (uint8_t *)strdup("{}"), 2);
+    snprintf(js, sizeof js, "{\"Pack/Menus.pack\": \"01007EF00011E000\\\\romfs\\\\Pack\\\\Menus.pack\"}");
+    put(mod, "bnp/logs/packs.json", (uint8_t *)strdup(js), strlen(js));
+    snprintf(js, sizeof js, "{\"Layout/Common.blarc\": %lld}", (long long)says);
+    if (says) put(mod, "bnp/logs/rstb.json", (uint8_t *)strdup(js), strlen(js));
+    const char *dirs[1] = {mod};
+    if (!bnp_merge(dirs, 1, false, rom_read, game, "nested", out, why, sizeof why)) return printf("  (%s)\n", why), false;
+    char root[1100];
+    snprintf(root, sizeof root, "%s/romfs", out);
+    size_t n, an = 0;
+    uint8_t *d = out_file(root, "Pack/Menus.pack", &n);
+    SarcArchive pack, in;
+    bool ok = d && sarc_read(d, n, false, &pack);
+    if (ok) {
+        SarcFile *f = sarc_find(&pack, "Layout/Common.sblarc");
+        uint8_t *a = f ? yaz0_decompress(f->data, f->size, &an) : NULL;
+        ok = a && sarc_read(a, an, false, &in);
+        if (ok) {
+            ok = sarc_find(&in, "blyt/Menu.bflyt") && sarc_find(&in, "blyt/OnlyInThisVersion.bflyt") && (!adds || sarc_find(&in, "blyt/New.bflyt"));
+            sarc_free(&in);
+        }
+        free(a);
+        sarc_free(&pack);
+    }
+    free(d);
+    *merged = an, *table = -1;
+    d = out_file(root, "System/Resource/ResourceSizeTable.product.srsizetable", &n);
+    uint32_t sz;
+    if (d && rstb_read(d, n, &t)) {
+        if (rstb_get(&t, "Layout/Common.blarc", &sz)) *table = sz;
+        ok = ok && rstb_get(&t, "Layout/Other.blarc", &sz) && sz == 1234;
+        rstb_free(&t);
+    } else ok = false;
+    free(d);
+    return ok;
+}
+static void test_nested_size(const char *work) {
+    size_t n;
+    int64_t t;
+    bool ok = nested_case(work, true, 0, 3000, true, &n, &t);
+    check("size table: an archive merged inside a pack, the mod says nothing", ok && t >= (int64_t)n + 3000);
+    ok = nested_case(work, true, 71000, 3000, true, &n, &t);
+    check("size table: ... the mod's number is for a smaller version of the game's file", ok && t >= (int64_t)n + 3000);
+    ok = nested_case(work, true, 85000, 3000, true, &n, &t);
+    check("size table: ... bigger than the game's, still too small", ok && t >= (int64_t)n + 3000);
+    ok = nested_case(work, true, 900000, 3000, true, &n, &t);
+    check("size table: ... already enough: kept", ok && t == 900000);
+    ok = nested_case(work, false, 0, 3000, true, &n, &t);
+    check("size table: the archive didn't grow: the game's number kept", ok && t == (int64_t)n + 3000);
+    ok = nested_case(work, true, 0, 0, false, &n, &t);
+    check("size table: no entry: none added", ok && t == -1);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2) {  // (what needs neither the game's files nor a mod)
+        bnp_log = logline;
+        test_parsers();
+        test_nested_size(argv[1]);
+        printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL PASSED", g_fail);
+        return g_fail != 0;
+    }
     if (argc < 4) {
-        fprintf(stderr, "usage: %s <romfs root> <a .bnp> <work dir>\n", argv[0]);
+        fprintf(stderr, "usage: %s <romfs root> <a .bnp> <work dir>\n       %s <work dir>  (only what needs no game files)\n", argv[0], argv[0]);
         return 2;
     }
     bnp_log = logline;
     test_parsers();
+    test_nested_size(argv[3]);
     test_yaz0(argv[1]);
     test_msbt(argv[1]);
     test_mod(argv[1], argv[2], argv[3]);
