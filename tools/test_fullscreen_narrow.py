@@ -727,6 +727,55 @@ int main(int argc, char **argv) {
     assert(sr.offset.x == 400 && sr.extent.width == 1600);
     g_settings.center_world_map = false;
 
+    /* 4i2. Closing the map: its last picture is drawn with the game's menu flag off and the world back under it. Its
+       frame's bars, where the scope's are, don't crop the world's pictures after it, and the HUD is at the edges at once */
+    for (int shape_i = 0; shape_i < 2; shape_i++) {
+        float mg = shape_i ? 1.25f : 0.9f;
+        for (int centre = 0; centre < 2; centre++) {
+            g_settings.center_world_map = centre;
+            widescreen_set_shape(mg); widescreen_set_factor(mg);
+            touch = false; menu = false; map_frame = scope_frame = band_frame = 0; frame += 40; scene = frame;
+            for (int k = 0; k < 8; k++) {
+                bool map = k < 4;
+                frame++; menu = k < 3; if (k >= 3) scene = frame;
+                float hx = shape_i ? widescreen_hud_shift(-574, 320) : widescreen_hud_anchor(-574, 320);
+                if (map) {
+                    g_cur_fs_hash = 0x788c13ca6535ac0full;  /* (its background comes first, before the markers) */
+                    init_f_defaults(f, base * mg); f[16] = f[21] = 1.0f; run_cbuf(f, sizeof f, &target);
+                    g_cur_fs_hash = 0x3911f651724ed296ull;  /* (its frame's bars) */
+                    for (int y = -304; y <= 304; y += 608) { init_f_defaults(f, base * mg); f[16] = f[21] = 1.0f; f[23] = (float)y; run_cbuf(f, sizeof f, &target); }
+                    g_cur_fs_hash = 0;  /* (a marker: on its place over the stretched terrain, in the last picture too) */
+                    init_f_defaults(f, base * mg); f[16] = f[21] = 1.0f; f[19] = 300; f[23] = 200; f[132] = f[133] = 40; f[134] = -20; f[135] = 20;
+                    run_cbuf(f, sizeof f, &target);
+                    if (!centre) eqf(copied[shape_i ? 19 : 23], shape_i ? 300.0f * mg : 200.0f / mg);
+                    /* (none of its pieces goes to the screen's edges as the HUD's do: centred, they left the terrain) */
+                    assert((shape_i ? widescreen_hud_shift(300, 200) : widescreen_hud_anchor(-574, 320)) == 0);
+                    g_cur_fs_hash = 0xe91b1fb6e1eb920bull;  /* (the terrain: stretched, unless the map is centred) */
+                    init_f_defaults(f, base * mg); f[16] = f[21] = 1.0f; f[132] = 1280; f[133] = 720; f[134] = -640; f[135] = 360;
+                    bool changed = run_cbuf(f, sizeof f, &target);
+                    assert(widescreen_map_open(mg));
+                    if (shape_i) { assert(changed); eqf(copied[16], centre ? 1.0f : mg); } else assert(changed == !centre);
+                } else {
+                    assert(!widescreen_map_open(mg));
+                    assert(shape_i ? hx < -150.0f : hx > 39.0f);
+                }
+                assert(widescreen_cropped() == (map && centre));
+            }
+            /* The scope has a pane with the terrain's shader too: still shown with bars, and not taken for the map */
+            frame += 40; scene = frame;
+            for (int k = 0; k < 4; k++) {
+                frame++; scene = frame;
+                g_cur_fs_hash = 0xe91b1fb6e1eb920bull;
+                init_f_defaults(f, base * mg); f[16] = f[21] = 1.0f; f[132] = 1280; f[133] = 608; f[134] = -640; f[135] = 304;
+                run_cbuf(f, sizeof f, &target);
+                g_cur_fs_hash = 0x3911f651724ed296ull;
+                init_f_defaults(f, base * mg); f[16] = f[21] = 1.0f; f[23] = 304; run_cbuf(f, sizeof f, &target);
+                assert(widescreen_cropped() && !widescreen_map_open(mg));
+            }
+        }
+    }
+    g_settings.center_world_map = false; g_cur_fs_hash = 0; frame += 40; scene = frame;
+
     /* 4j. draw_() narrow tall_ui viewport bypass & g_wide_backdrop scale-divergence check */
     boot(0.9f, ASPECT_UNLOCKED);
     proj[fvi] = orig_fovy; proj[ai] = base;
@@ -920,7 +969,7 @@ int main(int argc, char **argv) {
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--wsl', action='store_true')
-    parser.add_argument('--negative-control', choices=['camera', 'ui', 'anchor', 'map', 'center_map', 'crop', 'band', 'crop_title', 'oob_guard', 'tall_ui', 'backdrop', 'fovy', 'loading_yflip'])
+    parser.add_argument('--negative-control', choices=['camera', 'ui', 'anchor', 'map', 'center_map', 'crop', 'band', 'crop_title', 'oob_guard', 'tall_ui', 'backdrop', 'fovy', 'loading_yflip', 'map_close', 'map_last', 'map_scope', 'map_markers', 'map_pieces'])
     args = parser.parse_args()
 
     out_scale_src = (ROOT / 'runtime/nvn/output_scale.c').read_text(encoding='utf-8')
@@ -1025,6 +1074,26 @@ def main():
         old = 'else if (f[15] > 1.0f && g > 1.001f && f[0] > 0 && fabsf(a - 16.0f / 9.0f) < 0.01f)'
         assert old in source
         source = source.replace(old, 'else if (f[15] > 1.0f && g > 1.001f && f[0] > 0 && fabsf(f[5] / f[0] - 16.0f / 9.0f) < 0.01f)', 1)
+    elif args.negative_control == 'map_close':
+        old = 'bool scope = seen_since_map('
+        assert old in source
+        source = source.replace(old, 'bool scope = frame_recent(', 1)
+    elif args.negative_control == 'map_last':
+        old = '(now <= seen || widescreen_in_menu())'
+        assert old in source
+        source = source.replace(old, 'widescreen_in_menu()', 1)
+    elif args.negative_control == 'map_scope':
+        old = 'if (widescreen_in_menu() || frame_recent(now, atomic_load_explicit(&map_frame, memory_order_acquire), 1))'
+        assert old in source
+        source = source.replace(old, '', 1)
+    elif args.negative_control == 'map_markers':
+        old = 'if (pane && g_cur_fs_hash == 0x788c13ca6535ac0full && '
+        assert old in source
+        source = source.replace(old, old + '0 && ', 1)
+    elif args.negative_control == 'map_pieces':
+        old = 'static bool map_now(uint64_t now) { return '
+        assert old in source
+        source = source.replace(old, old + '0 && ', 1)
 
     with tempfile.TemporaryDirectory(prefix='fullscreen-narrow-') as directory:
         binary = Path(directory) / 'test'
