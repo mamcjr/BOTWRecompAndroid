@@ -776,6 +776,31 @@ int main(int argc, char **argv) {
     }
     g_settings.center_world_map = false; g_cur_fs_hash = 0; frame += 40; scene = frame;
 
+    /* 4i3. A talk's box, and a sign's in the middle: translucent, or opaque (another shader: the game's Message-window
+       transparency). While it's up the touch controls give way to it, and its name and ends don't go to the edges. Not
+       the map's pieces near it with the opaque one's shader */
+    for (int shape_i = 0; shape_i < 2; shape_i++) {
+        float mg = shape_i ? 1.25f : 0.9f;
+        static const struct { uint64_t fs; float x, y; bool box; } boxes[] = {
+            {0x9b989759db6e6606ull, 0, -235, true}, {0x9b989759db6e6606ull, 0, 0, true},
+            {0x7d1cb4940fa20f7eull, 0, -235, true}, {0x7d1cb4940fa20f7eull, 0, 0, true},
+            {0x7d1cb4940fa20f7eull, 0, -22, false}, {0x7d1cb4940fa20f7eull, 0, -255, false},
+            {0x7d1cb4940fa20f7eull, 392, -222, false}, {0x9b989759db6e6606ull, 328, -302, false}};
+        widescreen_set_shape(mg); widescreen_set_factor(mg);
+        for (size_t i = 0; i < sizeof boxes / sizeof *boxes; i++) {
+            touch = menu = false; frame += 40; scene = frame;
+            g_cur_fs_hash = boxes[i].fs;
+            init_f_defaults(f, base * mg); f[16] = f[21] = 0.67f; f[19] = boxes[i].x; f[23] = boxes[i].y;
+            run_cbuf(f, sizeof f, &target);
+            assert(widescreen_talk() == boxes[i].box);
+            float d = shape_i ? widescreen_hud_shift(-284, -235) : widescreen_hud_anchor(-574, 320);
+            assert(boxes[i].box ? d == 0 : shape_i ? d < -150.0f : d > 39.0f);
+            frame += 4; scene = frame;
+            assert(!widescreen_talk());
+        }
+    }
+    g_cur_fs_hash = 0; frame += 40; scene = frame;
+
     /* 4j. draw_() narrow tall_ui viewport bypass & g_wide_backdrop scale-divergence check */
     boot(0.9f, ASPECT_UNLOCKED);
     proj[fvi] = orig_fovy; proj[ai] = base;
@@ -969,7 +994,7 @@ int main(int argc, char **argv) {
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--wsl', action='store_true')
-    parser.add_argument('--negative-control', choices=['camera', 'ui', 'anchor', 'map', 'center_map', 'crop', 'band', 'crop_title', 'oob_guard', 'tall_ui', 'backdrop', 'fovy', 'loading_yflip', 'map_close', 'map_last', 'map_scope', 'map_markers', 'map_pieces'])
+    parser.add_argument('--negative-control', choices=['camera', 'ui', 'anchor', 'map', 'center_map', 'crop', 'band', 'crop_title', 'oob_guard', 'tall_ui', 'backdrop', 'fovy', 'loading_yflip', 'map_close', 'map_last', 'map_scope', 'map_markers', 'map_pieces', 'talk_opaque', 'talk_map'])
     args = parser.parse_args()
 
     out_scale_src = (ROOT / 'runtime/nvn/output_scale.c').read_text(encoding='utf-8')
@@ -1090,6 +1115,14 @@ def main():
         old = 'if (pane && g_cur_fs_hash == 0x788c13ca6535ac0full && '
         assert old in source
         source = source.replace(old, old + '0 && ', 1)
+    elif args.negative_control == 'talk_opaque':
+        old = 'return g_cur_fs_hash == 0x7d1cb4940fa20f7eull && ('
+        assert old in source
+        source = source.replace(old, old.replace('return ', 'return 0 && '), 1)
+    elif args.negative_control == 'talk_map':
+        old = '(fabsf(y + 235.0f) < 1.0f || fabsf(y) < 1.0f)'
+        assert old in source
+        source = source.replace(old, '(fabsf(y + 235.0f) < 35.0f || fabsf(y) < 80.0f)', 1)
     elif args.negative_control == 'map_pieces':
         old = 'static bool map_now(uint64_t now) { return '
         assert old in source
