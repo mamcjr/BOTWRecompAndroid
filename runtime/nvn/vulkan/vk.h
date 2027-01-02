@@ -215,6 +215,9 @@ VkImageView vk_dummy_view(int textype);
 // views[i] when has_view[i]; outside any pass, before anything reads them; waits for the GPU).
 VkImageView vk_bc_shadow_view(NvnTexture *t, const NvnTextureView *v, VkFormat *fmt, uint32_t *w, uint32_t *h);
 void vk_bc_shadows_resolve(NvnTexture *const *targets, const NvnTextureView *views, const uint8_t *has_view, int ntargets);
+// Buffer -> texture copy into a CPU-emulated BC texture: decodes/transcodes guest BC blocks into b->format.
+VkSpan vk_bc_decode_copy(const TexBackend *b, const uint8_t *src, uint64_t row, uint64_t img, uint32_t wb, uint32_t hb, uint32_t nz,
+                         uint32_t bsize);
 #endif
 VkFormat vk_sampled_format(NvnTexture *t, const NvnTextureView *v, bool has_view);
 bool vk_view_is_identity_swizzle(const NvnTexture *t, const NvnTextureView *v, bool has_view);
