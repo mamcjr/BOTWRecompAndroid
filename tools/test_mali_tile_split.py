@@ -10,6 +10,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 EXEC = ROOT / "runtime/nvn/vulkan/exec.c"
 COMPAT = ROOT / "runtime/nvn/vulkan/device_compat.h"
+RPOPT = ROOT / "runtime/nvn/vulkan/mali_rp_opt.h"
 
 PRELUDE = r"""
 #include <assert.h>
@@ -23,7 +24,8 @@ PRELUDE = r"""
 #define __ANDROID__ 1
 #define LOG(...) ((void)(0 && printf(__VA_ARGS__)))
 #define AB(what) ab
-static struct { bool dyn_render; } g_vk;
+static struct { bool dyn_render; bool mali_rp_merge_opt; } g_vk;
+static uint32_t g_mali_pass_draws;
 static bool mali_tile_stats, mali_tile_split;
 static bool mali_mrt_pass, mali_pass_feedback;
 static struct { _Atomic unsigned timed_splits, mrt_splits, deferrals; } mali_tiles;
@@ -37,6 +39,8 @@ static bool vk_driver_is_qualcomm(void) { return qualcomm; }
 static bool no_chunks_now(void) { return chunks_off; }
 static uint64_t SDL_GetTicksNS(void) { return now_ns; }
 static void renderer_submit(void) { submits++; }
+enum GpSplit { GP_LONG_PASS };
+static void submit_profiled_split(enum GpSplit reason) { (void)reason; renderer_submit(); }
 """
 
 TEST = r"""
@@ -112,7 +116,12 @@ def main():
     parser = compat[compat.index("static inline const char *vk_compat_skip_ws"):compat.index("static inline bool vk_dyn_render_auto_default")]
     digit = compat.index("static inline bool vk_compat_is_digit")
     parser = compat[digit:compat.index("\n", digit)] + "\n" + parser
-    policy = src[src.index("static void init_mali_tile_split(void)"):src.index("static bool gmem_miss_log_on(void)")]
+    rpopt = RPOPT.read_text()
+    max_draws = rpopt[rpopt.index("#define MALI_RP_MAX_DRAWS_PER_PASS"):rpopt.index("\n", rpopt.index("#define MALI_RP_MAX_DRAWS_PER_PASS"))] + "\n"
+    should_split_at = rpopt.index("static inline bool vk_mali_should_split_pass")
+    should_split = rpopt[should_split_at:rpopt.index("\n}\n", should_split_at) + 3]
+    policy_at = src.index("static void init_mali_tile_split(void)")
+    policy = src[policy_at:src.index("\n}\n", policy_at) + 3]
     splitter = src[src.index("static void split_long_pass(void) {"):src.index("static void exec_list(uint64_t handle, int depth) {")]
     compiler = shlex.split(os.getenv("CC", "cc"))
     scenarios = {
@@ -127,7 +136,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp) / "test.c"
         binary = Path(tmp) / "test"
-        source.write_text(PRELUDE + parser + policy + splitter + TEST)
+        source.write_text(PRELUDE + parser + max_draws + should_split + policy + splitter + TEST)
         env = {key: value for key, value in os.environ.items() if not key.startswith("LARECOMP_")}
         subprocess.run(
             [*compiler, "-std=gnu11", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(binary)],
